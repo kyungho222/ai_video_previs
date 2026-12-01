@@ -313,6 +313,13 @@ def create_video_router(service):
         await prepare_video_usage(service, options, body, source=usage_source, previous_job=previous_job,
                                   settings=work_settings, metadata=work_metadata, request_id=request.state.pipeline_id)
         options["scenePrompt"] = manager.scene_prompt(source)
+        from .audio_policy import resolve_audio_mix_mode
+        try:
+            options['audioMixMode'] = resolve_audio_mix_mode(
+                body.get('audioMixMode', (previous_job or {}).get('options', {}).get('audioMixMode')),
+                options['prompt'])
+        except ValueError as error:
+            raise HTTPException(400, detail=str(error)) from None
         requested_mode = body.get("referenceMode", "auto")
         if requested_mode == "auto":
             if previous_job:

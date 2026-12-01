@@ -28,7 +28,6 @@ from .prompt_filter import filter_user_prompts, PromptFilterError
 from .shortform_routes import create_shortform_router
 from .scenario_session import ScenarioSessions, scenario_prompt
 from .work_settings import request_work_metadata, effective_chat_model
-from .video_prompt import timeline_duration
 from .media_archive import MediaArchive, MediaExpired, ArchiveError, CLEANUP_INTERVAL
 from .retention_policy import is_expired
 
@@ -343,6 +342,14 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
         message_value = body.get("message", "" if scenario_session_id else None)
         if not isinstance(message_value, str):
             raise HTTPException(400, detail="장면 내용을 입력하세요.")
+        if not message_value.strip() and body.get('sourceJobId') and 'duration' in body:
+            from .work_settings import resolve_previs_duration
+            try:
+                requested_seconds = resolve_previs_duration(body, '')
+            except ValueError as error:
+                raise HTTPException(400, detail=str(error)) from None
+            message_value = (f'프리비즈 전체 길이를 {requested_seconds}초로 변경하세요. '
+                             '기존 장면의 행동과 컷 순서를 유지하며 시간표를 재배분하세요.')
         body = {**body, "message": message_value}
         scenario = None
         if scenario_session_id:
@@ -400,11 +407,6 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
             not isinstance(session_id, str) or not re.fullmatch(UUID, session_id)
         ):
             raise HTTPException(400, detail="sessionId 형식이 올바르지 않습니다.")
-        try:
-            duration = int(body.get("duration", 5))
-        except (ValueError, TypeError):
-            duration = 5
-        duration = duration if duration in (5, 10, 15) else 5
         scenario_titles = body.get("scenarioTitles")
         if scenario_titles is not None:
             if (not isinstance(scenario_titles, list) or not 1 <= len(scenario_titles) <= 40
@@ -412,9 +414,6 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
                                for title in scenario_titles)):
                 raise HTTPException(400, detail="시나리오 씬 목록을 확인하세요.")
             scenario_titles = [title.strip() for title in scenario_titles]
-        explicit_duration = timeline_duration(message) if scenario_titles is None else None
-        if explicit_duration in (5, 10, 15):
-            duration = explicit_duration
         aspect = body.get("aspect", "16:9")
         aspect = aspect if aspect in ("1:1", "3:4", "4:3", "9:16", "16:9") else "16:9"
         inspection_usage = []
@@ -441,6 +440,16 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
                 revision_base=resolve_revision_baseline(service,revision_source,session_id)
                 session_id=session_id or revision_base.get('sessionId')
                 baseline_prompt=revision_base.get('scenePrompt') or baseline_prompt
+            from .work_settings import resolve_previs_duration
+            try:
+                # Resolve against the new user input, not the combined old scenario.
+                duration = resolve_previs_duration(body, message_value.strip(),
+                    baseline_duration=(revision_base or {}).get('duration'))
+            except ValueError as error:
+                raise HTTPException(400, detail=str(error)) from None
+            pipeline_logger.info('[요청 %s] 프리비즈 길이 · %d초 · 수정 기준 %s초',
+                                 request.state.pipeline_id, duration,
+                                 (revision_base or {}).get('duration', '-'))
             pipeline_logger.info("[요청 %s] 프리비즈 프롬프트 검사 시작", request.state.pipeline_id)
             prompt_filter = await filter_user_prompts(
                 baseline_prompt, message, model=model, api_key=service.config.get("OPENAI_API_KEY"),

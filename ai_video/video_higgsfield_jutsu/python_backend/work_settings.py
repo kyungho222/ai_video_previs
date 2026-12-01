@@ -1,9 +1,44 @@
 """Request metadata shared by the scenario, previs and video stages."""
 from ai_video.model_gateway import canonical_model
+import re
 
 # Temporary override. Set False to restore frontend-selected chat models.
 FORCE_DEFAULT_CHAT_MODEL = False
 DEFAULT_VIDEO_ANALYSIS_MODEL = 'gemma4-26b-a4b-it'
+
+
+def resolve_previs_duration(body, message, *, baseline_duration=None):
+    """Latest explicit length edits win; an old script never overrides the UI."""
+    def seconds(raw):
+        if type(raw) not in (str, int, float):
+            raise ValueError('프리비즈 길이는 2~60초 사이의 정수로 입력하세요.')
+        match = re.fullmatch(r'\s*(\d+(?:\.0+)?)\s*(?:초|s|sec|seconds)?\s*', str(raw), re.I)
+        value = int(match[1].split('.')[0]) if match else None
+        if value is None or not 2 <= value <= 60:
+            raise ValueError('프리비즈 길이는 2~60초 사이의 정수로 입력하세요.')
+        return value
+
+    # Only total-video length edits, not an action lasting N seconds.
+    edits = list(re.finditer(
+        r'(\d+(?:\.0+)?)\s*초\s*로\s*(?:늘려|늘리|줄여|줄이|변경|수정|바꿔|바꾸|설정|맞춰|만들)'
+        r'|(?:영상|프리비즈|전체)\s*(?:의\s*)?(?:길이|시간|분량)\s*(?:를|을|는|은)?\s*[:=]?\s*(\d+(?:\.0+)?)\s*초'
+        r'|(?:video|previs|total)\s+(?:duration|length)\s*(?:to|is|=|:)?\s*(\d+(?:\.0+)?)\s*(?:seconds?|s)\b'
+        r'|(?:make|set)\s+(?:the\s+)?(?:video|previs)\s+(\d+(?:\.0+)?)\s*seconds?\s*long',
+        message or '', re.I))
+    edits = [edit for edit in edits if not re.match(r'\s*하지\s*(?:마|말|않)', (message or '')[edit.end():])]
+    if 'duration' in body and baseline_duration is None:
+        edits = [edit for edit in edits if edit.group(1) or edit.group(4)
+                 or re.match(r'\s*(?:로|으로)?\s*(?:변경|수정|늘려|줄여|설정|바꿔)', (message or '')[edit.end():])
+                 or re.search(r'\bto\b', edit[0], re.I)]
+    if edits:
+        return seconds(next(group for group in edits[-1].groups() if group is not None))
+    if 'duration' in body:
+        return seconds(body['duration'])
+    if baseline_duration is not None:
+        return seconds(baseline_duration)
+    from .video_prompt import timeline_duration
+    explicit = timeline_duration(message or '')
+    return seconds(explicit) if explicit is not None else 5
 
 
 def effective_chat_model(service, requested):

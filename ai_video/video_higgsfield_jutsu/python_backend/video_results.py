@@ -124,7 +124,8 @@ async def _wait_for_result(self, job, owner, reference, candidate, folder, updat
             await client.download(url, candidate, max_bytes=500 * 1024 * 1024)
             if options.get("audioMode") == "bgm":
                 update(message="첨부 음원과 생성된 보이스를 합성합니다.")
-                await mix_background_music(candidate, self.assets, options["audioAssets"])
+                await mix_background_music(candidate, self.assets, options["audioAssets"],
+                                           mix_mode=options.get('audioMixMode', 'sequential'))
             await self._review_completed_video(job, owner, reference, candidate, folder, update)
             if not self.store.publish_result(job_id, owner, candidate, folder / "wan.mp4"):
                 raise LostLease()

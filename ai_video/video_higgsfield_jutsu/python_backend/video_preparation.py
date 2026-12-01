@@ -19,6 +19,7 @@ from .video_errors import MAX_REFERENCE_BYTES, VideoError, PromptLengthError
 from .video_media import inspect_video
 from .reference_audio import upload_reference_audio
 from .bgm import VOICE_ONLY
+from .audio_policy import vocal_overlap_contract
 from .voice_diagnostics import build_voice_diagnostics
 from .scene_flow import FIRST_SCENE_CONTINUITY, SCENE_FLOW_RULES, continuous_guides
 from .creative_policy import KOREAN_ATMOSPHERE_RULE
@@ -318,6 +319,12 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
     )
     metadata["characterDirection"] = direction
     character_contract = direction_prompt(direction["cast"], direction["plan"]) if cast else ""
+    vocal_cues = vocal_overlap_contract(direction['cast'], options['prompt'],
+                                        character_context, options['duration'],
+                                        source_duration=metadata.get('previsTranscript', {}).get('sourceDuration'))
+    metadata['vocalOverlap'] = vocal_cues
+    if vocal_cues['prompt']:
+        character_contract += '\n' + vocal_cues['prompt']
     scene_budget = capabilities.prompt_limit
     metadata["promptBudget"] = {
         "limit": capabilities.prompt_limit, "scope": "combined", "commonRules": shared_overhead,
@@ -425,6 +432,8 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
     required_texts = [value for item in direction["cast"]
                       for value in (item["character_id"], item["voice_profile_id"])]
     required_texts += [entry["text"] for entry in (direction["plan"] or {}).get("dialogues", [])]
+    if vocal_cues['prompt']:
+        required_texts.append(vocal_cues['prompt'])
     if scene_flow == FIRST_SCENE_CONTINUITY:
         required_texts.append(SCENE_FLOW_RULES)
     if presentation:
@@ -458,17 +467,29 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
     metadata["promptConsolidation"] = fitted
     input_report["resolvedPrompt"] = prepared["prompt"]
     metadata["promptBudget"]["final"] = len(prepared["prompt"])
-    logging.getLogger("uvicorn.error").info(
+    logging.getLogger("uvicorn.error").debug(
         "[video-prompt-budget] job=%s lengths=%s", job_id,
         json.dumps(metadata["promptBudget"], ensure_ascii=False),
     )
-    metadata["inputValidation"] = input_report
     logging.getLogger("uvicorn.error").info(
+        "[작업 %s] 프롬프트 준비 · %d/%d자 · 여유 %d자", job_id,
+        len(prepared["prompt"]), capabilities.prompt_limit,
+        capabilities.prompt_limit - len(prepared["prompt"]),
+    )
+    metadata["inputValidation"] = input_report
+    logging.getLogger("uvicorn.error").debug(
         "[video-validation] job=%s input=%s reviews=%s issues=%s",
         job_id,
         input_report["status"],
         len(input_report["attempts"]),
         json.dumps(input_report["issues"], ensure_ascii=False),
+    )
+    validation_logger = logging.getLogger("uvicorn.error")
+    validation_log = validation_logger.info if input_report["status"] == "passed" else validation_logger.warning
+    validation_log(
+        "[작업 %s] 영상 입력 검증 · %s · 검토 %d회 · 확인 사항 %d건", job_id,
+        "통과" if input_report["status"] == "passed" else input_report["status"],
+        len(input_report["attempts"]), len(input_report["issues"]),
     )
     voice_diagnostics = None
     try:

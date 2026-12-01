@@ -42,6 +42,15 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   let scenarioPrompt = '';
   let scenarioSessionId = null;
   let revisionSourceJobId = null;
+  let revisionSettings = null;
+  function applyPrevisDuration(value) {
+    const seconds = Number(value);
+    if (!Number.isInteger(seconds) || seconds < 2 || seconds > 60) return;
+    const select = $('duration');
+    if (![...select.options].some(option => Number(option.value) === seconds))
+      select.add(new Option(seconds + '초', String(seconds)));
+    select.value = String(seconds);
+  }
   let editorVersion = 0;
   let sourceLoadEpoch = 0;
   let sourcesLoading = false;
@@ -121,6 +130,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     scenarioPrompt = '';
     scenarioSessionId = null;
     revisionSourceJobId = null;
+    revisionSettings = null;
     hideRecovered = true;
     sourceCards.clear();
     for (const [id, card] of wanCards) {
@@ -337,7 +347,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   async function followPrevis(job, tracker) {
     if (activePrevis?.jobId === job.jobId) sessionId = job.sessionId;
     if (job.version) log('v' + job.version + (job.baseVersion ? ' · v' + job.baseVersion + ' 기준 수정' : ' · 새 장면 생성'));
-    if (activePrevis?.jobId === job.jobId && [5, 10, 15].includes(job.duration)) $('duration').value = String(job.duration);
+    if (activePrevis?.jobId === job.jobId) applyPrevisDuration(job.duration);
     for (;;) {
       const data = await request('/api/jobs/' + encodeURIComponent(job.jobId) + '?after=' + tracker.cursor + '&completeOnly=true');
       if (data === null) {
@@ -352,7 +362,10 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
           message(entry.value, 'error');
         }
         if (entry.type === 'complete') {
-          if (activePrevis?.jobId === job.jobId) revisionSourceJobId = job.jobId;
+          if (activePrevis?.jobId === job.jobId) {
+            revisionSourceJobId = job.jobId;
+            revisionSettings = {duration: job.duration, aspect: job.aspect};
+          }
           renderOutput(entry.value);
         }
         tracker.cursor = entry.sequence;
@@ -398,7 +411,19 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   $('form').onsubmit = async event => {
     event.preventDefault();
     if (chatBusy) return;
-    const requirements = $('input').value.trim();
+    let requirements = $('input').value.trim();
+    if (!requirements && revisionSourceJobId && revisionSettings) {
+      const changes = [];
+      if (Number($('duration').value) !== Number(revisionSettings.duration))
+        changes.push('프리비즈 전체 길이를 ' + $('duration').value + '초로 변경하세요. 기존 장면의 행동과 컷 순서를 유지하며 시간표를 재배분하세요.');
+      if (revisionSettings.aspect && $('aspect').value !== revisionSettings.aspect)
+        changes.push('화면 비율을 ' + $('aspect').value + '로 변경하세요.');
+      requirements = changes.join('\n');
+      if (!requirements) {
+        message('변경할 길이·화면 비율을 선택하거나 수정 요청사항을 입력하세요.', 'error');
+        return;
+      }
+    }
     const text = revisionSourceJobId ? requirements : [scenarioPrompt, requirements && '추가 요청사항:\n' + requirements]
       .filter(Boolean).join('\n\n');
     if (!text) return;
@@ -451,6 +476,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         },
         body: JSON.stringify(payload)
       });
+      job.aspect = payload.aspect;
     } catch (error) {
       message(error.message, 'error');
       log(error.message, true);
@@ -581,11 +607,12 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
               const context = await request('/api/jobs/' + source.jobId + '/revision-context');
               if (version !== editorVersion) return;
               revisionSourceJobId = context.sourceJobId;
+              revisionSettings = {duration: context.duration, aspect: context.aspect};
               sessionId = context.sessionId;
               scenarioSessionId = null;
               scenarioPrompt = context.scenePrompt || media.scenePrompt || '';
               pendingScenarioTitles = context.scenarioTitles || undefined;
-              if ([5, 10, 15].includes(context.duration)) $('duration').value = String(context.duration);
+              applyPrevisDuration(context.duration);
               if (context.aspect) $('aspect').value = context.aspect;
               $('input').placeholder = '선택한 프리비즈의 수정 요청사항을 입력하세요.';
               message('수정 기준 프리비즈 선택 · ' + source.jobId.slice(0, 8));
@@ -677,6 +704,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       scenarioSessionId = null;
       scenarioPrompt = item.scenePrompt || item.request || '';
       revisionSourceJobId = null;
+      revisionSettings = null;
       void showPrevis(job,pendingPrevis('프리비즈 ' + item.jobId.slice(0,8) + ' · 작업 상태를 불러옵니다.'));
     } else {
       activePrevis = null;
@@ -688,6 +716,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       else message('작업 ' + item.jobId + ' · ' + (item.state === 'failed' ? '생성 실패 · History의 응답 JSON을 확인하세요.' : '보관된 프리비즈 파일이 없습니다.'));
       if (item.kind === 'job' && media.length) {
         revisionSourceJobId = item.jobId;
+        revisionSettings = item.duration ? {duration: item.duration, aspect: item.aspect} : null;
         sessionId = item.sessionId;
         scenarioSessionId = null;
         scenarioPrompt = item.scenePrompt || item.request || '';
@@ -764,7 +793,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     duration.min = '2';
     duration.max = '30';
     duration.step = '1';
-    duration.value = String(Number.isFinite(sourceDuration) ? Math.max(2, Math.min(15, Math.round(sourceDuration))) : 5);
+    duration.value = String(Number.isFinite(sourceDuration) ? Math.max(2, Math.min(30, Math.round(sourceDuration))) : 5);
     duration.required = true;
     const resolution = select([
       ['480P', '480p'],

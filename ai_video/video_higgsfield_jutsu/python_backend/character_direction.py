@@ -288,7 +288,12 @@ async def prepare_character_direction(request, *, store, cast, model, user_promp
         attempt['improved'] = len(profiles) > before
         record['attempts'].append(attempt)
         record['cast'] = cast
-        logging.getLogger('uvicorn.error').info('[character-voice] %s', json.dumps(attempt, ensure_ascii=False))
+        voice_logger = logging.getLogger('uvicorn.error')
+        voice_logger.debug('[character-voice] %s', json.dumps(attempt, ensure_ascii=False))
+        voice_log = voice_logger.warning if attempt.get('issue') else voice_logger.info
+        voice_log('[음성 설정] %s차 · 프로필 %d/%d명 · %s',
+                  attempt['attempt'], len(profiles), len(cast),
+                  '확인 필요 · 상세 DEBUG 로그 참조' if attempt.get('issue') else '정상')
         save_record()
     if cast and len(profiles) == len(cast):
         record.update(status='ready', plan={'characters': list(profiles.values()), 'actions': [], 'dialogues': []})

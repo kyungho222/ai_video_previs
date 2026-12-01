@@ -32,7 +32,9 @@ async def _run_audio_tool(*args):
     return stdout
 
 
-async def mix_background_music(candidate, assets, selected):
+async def mix_background_music(candidate, assets, selected, *, mix_mode='sequential'):
+    if mix_mode not in ('sequential', 'simultaneous'):
+        raise VideoError('첨부 음원 재생 방식을 확인하세요.')
     clips, limits = audio_clips(assets, selected)
     streams = await _run_audio_tool(
         "ffprobe", "-v", "error", "-select_streams", "a:0",
@@ -47,7 +49,11 @@ async def mix_background_music(candidate, assets, selected):
             f"atrim=end_sample={int(seconds * 48000)},asetpts=PTS-STARTPTS[m{index}]"
         )
     tracks = "".join(f"[m{index}]" for index in range(1, len(clips) + 1))
-    filters.append(f"{tracks}concat=n={len(clips)}:v=0:a=1,apad[bgm]")
+    if mix_mode == 'simultaneous':
+        filters.append(f"{tracks}amix=inputs={len(clips)}:duration=longest:normalize=0,"
+                       "alimiter=limit=0.95:level=0,apad[bgm]")
+    else:
+        filters.append(f"{tracks}concat=n={len(clips)}:v=0:a=1,apad[bgm]")
     if streams.strip():
         filters.extend((
             "[0:a:0]aresample=48000,aformat=channel_layouts=stereo,volume=0.8,apad[voice]",

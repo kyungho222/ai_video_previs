@@ -345,10 +345,12 @@ async def run_scene(client, job, design, history, emit):
     design = prepared['execution']
     if job.get('baseSnapshot'):
         from .scene_revision import revision_diagnostics
-        job['revisionApplication']=revision_diagnostics(job['baseSnapshot'],design,job.get('request',''))
+        job['revisionApplication']=revision_diagnostics(job['baseSnapshot'],design,job.get('request',''),
+                                                       duration=job['duration'])
         emit('log','[previs-revision] 기존 장면 수정 · 기준 '+str(job['baseSnapshot'].get('id'))
              +' · 객체 삭제 '+str(len(job['revisionApplication']['removedObjectIds']))
-             +'개 · 변경 '+str(len(job['revisionApplication']['changedObjectIds']))+'개')
+             +'개 · 변경 '+str(len(job['revisionApplication']['changedObjectIds']))+'개'
+             +' · 길이 '+str(job['baseSnapshot'].get('duration'))+' → '+str(job['duration'])+'초')
     job['objectUnion'] = prepared['objects']
     job['sceneDesignBeforeCorrection'] = prepared['beforeCorrection']
     job['serverSceneCorrection'] = prepared['correction']

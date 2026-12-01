@@ -132,7 +132,7 @@ def timeline_duration(prompt):
         )
     )
     match = matches[-1] if matches else None
-    return int(match[1]) if match and 2 <= int(match[1]) <= 30 else None
+    return int(match[1]) if match and 2 <= int(match[1]) <= 60 else None
 
 
 

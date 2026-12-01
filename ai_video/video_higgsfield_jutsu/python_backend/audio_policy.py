@@ -1,6 +1,101 @@
 """Shared language, voice and accompaniment contract for all video providers."""
 
 import re
+import json
+import math
+
+
+def resolve_audio_mix_mode(mode=None, prompt=''):
+    """Only explicit simultaneous playback changes the legacy sequential default."""
+    if mode is not None:
+        if mode not in ('sequential', 'simultaneous'):
+            raise ValueError('audioMixMode는 sequential 또는 simultaneous이어야 합니다.')
+        return mode
+    for sentence in re.split(r'[\n.!?]', prompt or ''):
+        if not re.search(r'음원|오디오|보이스|목소리|audio|voice', sentence, re.I):
+            continue
+        if re.search(r'겹치지|겹치면 안|동시.*(?:않|말|금지)|순서대로|차례대로|sequential|do not overlap', sentence, re.I):
+            continue
+        if re.search(r'동시에?\s*(?:재생|믹스|믹싱|혼합|나오|들리|합성)|겹쳐\s*(?:재생|줘|들)|simultaneous(?:ly)?|overlap', sentence, re.I):
+            return 'simultaneous'
+    return 'sequential'
+
+
+def vocal_overlap_contract(cast, request, context, duration, *, source_duration=None):
+    """Recover explicit vocal cues without assigning guessed speakers or times."""
+    aliases = {}
+    for actor in cast:
+        for name in [actor['character_id'], actor.get('label'), *actor.get('aliases', []),
+                     *actor.get('source_object_ids', [])]:
+            if isinstance(name, str) and name:
+                aliases.setdefault(name, set()).add(actor['character_id'])
+    cues, unresolved = [], []
+
+    def add(row):
+        speakers = row.get('speaker_ids')
+        if not isinstance(speakers, list) or not speakers or not isinstance(row.get('text'), str):
+            return
+        if any(not isinstance(s, str) or len(aliases.get(s, ())) != 1 for s in speakers):
+            unresolved.append({'kind': 'speaker_unresolved', 'speaker_ids': speakers})
+            return
+        cue = {'speaker_ids': list(dict.fromkeys(next(iter(aliases[s])) for s in speakers)),
+               'text': row['text']}
+        if 'start' in row or 'end' in row:
+            start, end = row.get('start'), row.get('end')
+            if not all(type(v) in (int, float) and math.isfinite(v) for v in (start, end)) or not 0 <= start < end <= duration:
+                unresolved.append({'kind': 'vocal_timing_unresolved', 'start': start, 'end': end})
+                return
+            cue.update(start=start, end=end)
+        if 'start' not in cue and any(c['speaker_ids'] == cue['speaker_ids'] and c['text'] == cue['text'] for c in cues):
+            return
+        if cue not in cues:
+            cues.append(cue)
+
+    def visit(value, depth=0, scale=1):
+        if depth > 12:
+            return
+        if isinstance(value, dict):
+            rows = value.get('dialogues')
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict):
+                        timed = dict(row)
+                        for key in ('start', 'end'):
+                            if type(timed.get(key)) in (int, float):
+                                timed[key] *= scale
+                        add(timed)
+            for key, child in value.items():
+                if key != 'dialogues':
+                    if key == 'previsTimeline' and child:
+                        if type(source_duration) not in (int, float) or not math.isfinite(source_duration) or source_duration <= 0:
+                            unresolved.append({'kind': 'source_timeline_duration_unresolved'})
+                            continue
+                        visit(child, depth + 1, duration / source_duration)
+                    else:
+                        visit(child, depth + 1, scale)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child, depth + 1, scale)
+
+    visit(context)
+    # Shared dialogue labels are explicit cast-wide instructions; never infer
+    # that any two independently named people must speak together.
+    groups = {'두 사람': 2, '세 사람': 3, '두 명': 2, '세 명': 3}
+    for line in (request or '').splitlines():
+        match = re.match(r'^\s*[-*]?\s*(전체|모두|전원|다 함께|두 사람|세 사람|두 명|세 명|all|everyone)\s*[:：]\s*[“\"](.+?)[”\"]\s*$', line, re.I)
+        if match and len(cast) >= 2:
+            label, text = match.groups()
+            if label in groups and groups[label] != len(cast):
+                unresolved.append({'kind': 'group_members_unresolved', 'label': label})
+            else:
+                add({'speaker_ids': [c['character_id'] for c in cast], 'text': text})
+    prompt = ''
+    if cues:
+        prompt = ('EXPLICIT VOCAL CUES: shared speaker_ids perform simultaneously in distinct voices, '
+                  'not one narrator. Preserve overlapping time ranges, exact words and solo turns. '
+                  'Untimed cues keep their original script position; do not invent timing.\n'
+                  + json.dumps(cues, ensure_ascii=False, separators=(',', ':')))
+    return {'cues': cues, 'unresolved': unresolved, 'prompt': prompt, 'additionalAiCalls': 0}
 
 VOICE_PERFORMANCE_RULES = (
     "VOICE DELIVERY: Default to brisk, natural conversational pacing, crisp consonants and short pauses. "

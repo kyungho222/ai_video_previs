@@ -25,7 +25,7 @@ def resolve_revision_baseline(service, source_job_id, session_id=None):
             'version':version,'sessionId':saved_session}
 
 
-def revision_diagnostics(baseline, execution, request):
+def revision_diagnostics(baseline, execution, request, *, duration=None):
     before=baseline.get('sceneDesign') or {}
     a={s['id']:s for s in before.get('subjects',[])}
     b={s['id']:s for s in execution.get('subjects',[])}
@@ -33,8 +33,10 @@ def revision_diagnostics(baseline, execution, request):
     removed=sorted(a.keys()-b.keys()); added=sorted(b.keys()-a.keys())
     actions=before.get('tracks')!=execution.get('tracks')
     cameras=before.get('scenes')!=execution.get('scenes')
+    timing=duration is not None and baseline.get('duration') != duration
     return {'sourceJobId':baseline.get('id'),'baseVersion':baseline.get('version'),
             'request':request,'changedObjectIds':changed,'removedObjectIds':removed,'addedObjectIds':added,
             'actionsChanged':actions,'shotsChanged':cameras,
-            'status':'structural_changes_detected' if changed or removed or added or actions or cameras else 'no_structural_change',
+            'durationChanged':timing,'previousDuration':baseline.get('duration'), 'requestedDuration':duration,
+            'status':'structural_changes_detected' if changed or removed or added or actions or cameras or timing else 'no_structural_change',
             'semanticStatus':'not_verified'}
