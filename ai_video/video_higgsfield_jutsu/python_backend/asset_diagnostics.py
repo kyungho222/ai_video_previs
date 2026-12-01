@@ -19,7 +19,63 @@ def asset_rows(assets):
 
 def log_asset_event(stage, *, job_id=None, **details):
     event={'stage':stage,'jobId':job_id,**details}
-    logging.getLogger('uvicorn.error').info('[asset-diagnostics] %s',json.dumps(event,ensure_ascii=False))
+    logger = logging.getLogger('uvicorn.error')
+    logger.debug('[asset-diagnostics] %s', json.dumps(event, ensure_ascii=False))
+
+    def emit(message, *, warning=False):
+        # Asset labels and model errors may contain physical newlines or long JSON.
+        message = ' '.join(str(message).split())
+        if len(message) > 300:
+            message = message[:297] + '...'
+        log = logger.warning if warning else logger.info
+        log('[작업 %s] [에셋] %s', ' '.join(str(job_id or '-').split())[:80], message)
+
+    if stage == 'guide_inputs':
+        counts = Counter(a.get('role') for a in details.get('assets', []))
+        names = {'background': '배경', 'character': '캐릭터', 'object': '사물', 'audio': '음원'}
+        summary = ' · '.join(f'{names.get(role, role or "미지정")} {count}개'
+                             for role, count in counts.items())
+        emit(f'준비 · 총 {details.get("originalAssetCount", 0)}개 · {summary}')
+    elif stage == 'cache':
+        decision = details.get('decision')
+        if decision == 'new':
+            emit('캐시 미사용 · 새로 처리')
+        elif decision == 'mismatch_rejected':
+            emit('캐시 불일치 · 기존 결과 재사용 불가', warning=True)
+        else:
+            emit(f'캐시 · {decision} · 에셋 재사용 {bool(details.get("reusedAssetParts"))}'
+                 f' · 매핑 재사용 {bool(details.get("reusedMapping"))}')
+    elif stage == 'sheet_analysis':
+        if details.get('status') == 'declared_single':
+            emit(f'캐릭터 처리 · 이미지당 1명 · 분류 AI 호출 {details.get("aiCalls", 0)}회')
+        else:
+            emit(f'캐릭터 시트 분석 · {details.get("attempt", "-")}차 · {details.get("status", "-")}')
+        if details.get('error'):
+            emit(f'분류 오류 · {str(details["error"]).split("{")[0]}', warning=True)
+    elif stage == 'asset_parts':
+        emit(f'원본 {details.get("originalAssetCount", 0)}개 · 매핑 대상 {details.get("mappingAssetCount", 0)}개')
+        if details.get('invalidSourceIndices'):
+            emit(f'잘못된 원본 번호 · {details["invalidSourceIndices"]}', warning=True)
+    elif stage == 'mapping_attempt':
+        expected = set(details.get('expectedAssetIndices', []))
+        received = set(details.get('receivedAssetIndices', []))
+        missing = details.get('missingAssetIndices', [])
+        duplicates = details.get('duplicateAssetIndices', [])
+        unexpected = details.get('unexpectedAssetIndices', [])
+        failed = bool(details.get('error') or details.get('fieldIssues') or missing or duplicates or unexpected)
+        emit(f'매핑 {details.get("attempt", "-")}차 {"조건 미달" if failed else "완료"}'
+             f' · {len(expected & received)}/{len(expected)}개 · 누락 {len(missing)} · 중복 {len(duplicates)}',
+             warning=failed)
+        for label, values in [('누락', missing), ('중복', duplicates), ('미등록', unexpected)]:
+            if values:
+                emit(f'{label} · {values}', warning=True)
+        if details.get('error'):
+            emit(f'오류 · {str(details["error"]).split("{")[0]}', warning=True)
+        elif details.get('fieldIssues'):
+            emit(f'필드 오류 · {len(details["fieldIssues"])}건 · 상세 DEBUG 로그 확인', warning=True)
+        if not failed:
+            for entity in details.get('entities', []):
+                emit(f'매핑 역할 · 에셋 {entity.get("assetIndices", [])} · {entity.get("label") or "역할 미지정"}')
     return event
 
 

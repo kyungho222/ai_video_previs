@@ -1836,8 +1836,11 @@ class SpatialGuideBuilder:
             analysis_sheets, sheet_refs = await asyncio.to_thread(
                 create_analysis_sheets, assets, directory / 'mapping-analysis', max_sheets=4-len(frames))
             logging.getLogger('uvicorn.error').info(
-                '[asset-mapping] 분석 시트 준비 · 에셋 %d개 · 시트 %d장 · 실제 에셋 크기 %s',
-                len(assets), len(analysis_sheets), json.dumps([r['renderedSize'] for r in sheet_refs]))
+                '[작업 %s] [에셋] 분석 시트 준비 · 원본 %d개 유지 · 시트 %d장',
+                job_id, len(assets), len(analysis_sheets))
+            logging.getLogger('uvicorn.error').debug(
+                '[asset-mapping] 분석 시트 크기 · %s',
+                json.dumps([r['renderedSize'] for r in sheet_refs]))
             bundle['analysisSheetReferences'] = sheet_refs
             save()
             await self.repair_mapping(
