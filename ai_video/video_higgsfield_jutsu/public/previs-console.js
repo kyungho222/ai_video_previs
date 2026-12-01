@@ -1,3 +1,4 @@
+import {createAiExchangeViewer, extractSystemPrompts} from './ai-exchanges.js?v=20261201-asset-mapping-detail';
 // Per-tab recovery and independent polling state; execution limits belong to the server.
 export function createPrevisTasks(storage, key) {
   const jobs = new Map();
@@ -29,6 +30,10 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   const $ = id => document.getElementById(id);
   const previsTasks = createPrevisTasks(sessionStorage, 'previs.activeJobs.v2:' + location.pathname);
   const jobChoices = new Map();
+  const aiTraceCards = new Map();
+  const systemPromptCalls = new Map();
+  let systemPromptJobId = null, systemPromptRefreshing = false, systemPromptEpoch = 0;
+
   const jobPicker = document.createElement('select');
   jobPicker.id = 'console-job-picker';
   jobPicker.setAttribute('aria-label', '진행 중 또는 이전 작업 선택');
@@ -143,16 +148,21 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     debug.payload = null;
     debug.response = null;
     debugHistory.length = 0;
+    aiTraceCards.clear();
+    systemPromptCalls.clear();
+    systemPromptEpoch++;
+    systemPromptJobId = null;
+    $('system-prompt-call')?.replaceChildren();
     debugSelected = -1;
     if ($('debug-step')) $('debug-step').replaceChildren();
     debugView();
     $('input').focus();
   }
 
-  function applyScenario({prompt, sceneTitles, sessionId: savedSessionId}) {
+  function applyScenario({displayPrompt, prompt, sceneTitles, sessionId: savedSessionId}) {
     resetConsole();
     pendingScenarioTitles = sceneTitles;
-    scenarioPrompt = prompt.trim();
+    scenarioPrompt = (displayPrompt ?? prompt).trim();
     scenarioSessionId = savedSessionId || null;
     $('input').placeholder = '추가 요청사항 (선택) · 비워 두고 보내기를 눌러도 생성됩니다.';
     message('시나리오 준비 완료 · 보내기를 누르면 프리비즈를 생성합니다.\n\n' + scenarioPrompt, 'user');
@@ -166,9 +176,56 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   };
 
   function debugView() {
+    const system = currentTab === 'system';
+    if ($('system-prompt-controls')) $('system-prompt-controls').hidden = !system;
+    if ($('debug-step')) $('debug-step').hidden = system;
+    if (system) { systemPromptView(); return; }
     const item = debugHistory[debugSelected] || debug;
     $('debug').textContent = item[currentTab] ? JSON.stringify(item[currentTab], null, 2) : '아직 ' + currentTab + ' 정보가 없습니다.';
   }
+
+  function systemPromptView() {
+    const selected = systemPromptCalls.get($('system-prompt-call')?.value);
+    const prompts = extractSystemPrompts(selected?.row.request);
+    if ($('system-prompt-refresh')) $('system-prompt-refresh').disabled = systemPromptRefreshing || !(selected?.jobId || systemPromptJobId);
+    if ($('system-prompt-status')) $('system-prompt-status').textContent = selected
+      ? 'Job ' + selected.jobId.slice(0,8) + ' · ' + (selected.row.stage || 'AI 호출') + ' · ' + (selected.row.model || '') + ' · ' + prompts.reduce((n,p) => n + p.text.length,0) + '자 · 실제 전송 기록'
+      : '프리비즈 요청 후 실제 전송된 시스템·개발자 지침을 확인할 수 있습니다. 과거 작업에는 기록이 없을 수 있습니다.';
+    if (currentTab !== 'system') return;
+    $('debug').textContent = prompts.length ? prompts.map(p => '[' + p.role + ']\n' + p.text).join('\n\n')
+      : selected ? '이 호출에는 별도로 기록된 시스템 지침이 없습니다. 전체 입력은 AI 요청·반환 JSON에서 확인하세요.'
+      : '아직 AI 전송 기록이 없습니다. 생성 중에는 새로고침을 눌러 기록을 조회할 수 있습니다.';
+  }
+
+  function updateSystemPrompts(jobId, entries = []) {
+    systemPromptJobId = jobId;
+    const select = $('system-prompt-call');
+    if (!select) return;
+    const previous = select.value;
+    for (const row of entries) if (row?.id) systemPromptCalls.set(jobId + ':' + row.id, {jobId, row});
+    select.replaceChildren(...[...systemPromptCalls].map(([key, value]) => new Option(
+      value.jobId.slice(0,8) + ' · ' + (value.row.stage || 'AI 호출') + ' · ' + (value.row.model || ''), key)));
+    if (systemPromptCalls.has(previous)) select.value = previous;
+    systemPromptView();
+  }
+  if ($('system-prompt-call')) $('system-prompt-call').onchange = systemPromptView;
+  if ($('system-prompt-refresh')) $('system-prompt-refresh').onclick = async () => {
+    const id = systemPromptCalls.get($('system-prompt-call')?.value)?.jobId || systemPromptJobId;
+    if (!id || systemPromptRefreshing) return;
+    const epoch = systemPromptEpoch;
+    systemPromptRefreshing = true;
+    systemPromptView();
+    try {
+      // Read-only trace lookup, independent of the completion-only generation poll.
+      const data = await request('/api/jobs/' + encodeURIComponent(id) + '?after=-1&completeOnly=false&waitSeconds=0');
+      if (epoch === systemPromptEpoch && systemPromptJobId) updateSystemPrompts(id, data?.aiExchanges || []);
+    } catch (error) {
+      if (epoch === systemPromptEpoch && $('system-prompt-status')) $('system-prompt-status').textContent = '시스템 프롬프트 조회 실패: ' + error.message;
+    } finally {
+      systemPromptRefreshing = false;
+      $('system-prompt-refresh').disabled = !(systemPromptJobId || systemPromptCalls.size);
+    }
+  };
 
   function recordDebug(type, value) {
     const following = debugSelected === debugHistory.length - 1;
@@ -318,6 +375,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
 
   function saveActivePrevis(job) {
     activePrevis = job;
+    systemPromptJobId = job.jobId;
+    systemPromptView();
     previsTasks.remember(job);
   }
 
@@ -334,16 +393,27 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     return pending;
   }
 
+  function renderPrevisAi(jobId, data) {
+    updateSystemPrompts(jobId, data.aiExchanges || []);
+    let viewer = aiTraceCards.get(jobId);
+    if (!viewer) {
+      viewer = createAiExchangeViewer(message('', 'ai-trace-result'), '프리비즈', jobId);
+      aiTraceCards.set(jobId, viewer);
+    }
+    viewer.update(data.aiExchanges || [], data.aiInput || {});
+  }
+
   async function followPrevis(job, tracker) {
     if (activePrevis?.jobId === job.jobId) sessionId = job.sessionId;
     if (job.version) log('v' + job.version + (job.baseVersion ? ' · v' + job.baseVersion + ' 기준 수정' : ' · 새 장면 생성'));
-    if (activePrevis?.jobId === job.jobId && [5, 10, 15].includes(job.duration)) $('duration').value = String(job.duration);
+    if (activePrevis?.jobId === job.jobId && [5, 10, 15, 30, 45, 60].includes(job.duration)) $('duration').value = String(job.duration);
     for (;;) {
       const data = await request('/api/jobs/' + encodeURIComponent(job.jobId) + '?after=' + tracker.cursor + '&completeOnly=true');
       if (data === null) {
         await new Promise(resolve => setTimeout(resolve, 1000));
         continue;
       }
+      renderPrevisAi(job.jobId, data);
       for (const entry of data.events) {
         if (entry.type === 'log') log(entry.value);
         if (entry.type === 'payload' || entry.type === 'response') recordDebug(entry.type, entry.value);
@@ -536,10 +606,18 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         row.textContent = '확인 불가 · ' + (limitation.subject ?? '') + ' 회전 중 정면 유지 · 시작 정면만 적용';
         details.append(row);
       }
-      for (const requirement of quality.requirements ?? []) {
+      const ledger = output.requirementLedger ?? quality.requirementLedger;
+      const stageLabels = {common: '공통', previs: '프리비즈', final: '최종 영상', unresolved: '적용 단계 미확정'};
+      const statusLabels = {fulfilled: '충족', unmet: '미충족', unverified: '확인 불가', not_applicable: '프리비즈 검증 제외',
+        matched: '충족', mismatch: '불일치', unknown: '확인 불가'};
+      for (const requirement of ledger?.requirements ?? quality.requirements ?? []) {
         const row = document.createElement('p');
-        row.textContent = ({matched: '충족', mismatch: '불일치', unknown: '확인 불가'}[requirement.status] ?? '확인 불가') +
+        row.textContent = (stageLabels[requirement.stage] ? stageLabels[requirement.stage] + ' · ' : '') +
+          (statusLabels[requirement.validationStatus ?? requirement.status] ?? '확인 불가') +
+          (requirement.priority ? ' · ' + (requirement.priority === 'required' ? '필수' : '권장') : '') +
           ' · ' + (requirement.sourceQuote ?? '전체 요청의 의미·외형·배경');
+        if (requirement.evidence) row.title = 'Blender 실행 근거 ' + requirement.evidence.length + '건 · ' +
+          (requirement.handlingStatus ?? '미확정');
         details.append(row);
       }
       result.append(details);
@@ -585,7 +663,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
               scenarioSessionId = null;
               scenarioPrompt = context.scenePrompt || media.scenePrompt || '';
               pendingScenarioTitles = context.scenarioTitles || undefined;
-              if ([5, 10, 15].includes(context.duration)) $('duration').value = String(context.duration);
+              if ([5, 10, 15, 30, 45, 60].includes(context.duration)) $('duration').value = String(context.duration);
               if (context.aspect) $('aspect').value = context.aspect;
               $('input').placeholder = '선택한 프리비즈의 수정 요청사항을 입력하세요.';
               message('수정 기준 프리비즈 선택 · ' + source.jobId.slice(0, 8));
@@ -686,6 +764,12 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         scenePrompt:item.scenePrompt || item.request || '',workSettings:item.workSettings}));
       if (media.length) renderOutput({message:'불러온 프리비즈 · ' + item.jobId,media,version:item.version});
       else message('작업 ' + item.jobId + ' · ' + (item.state === 'failed' ? '생성 실패 · History의 응답 JSON을 확인하세요.' : '보관된 프리비즈 파일이 없습니다.'));
+      if (item.kind === 'job') {
+        try {
+          const data = await request('/api/jobs/' + encodeURIComponent(item.jobId) + '?after=-1&completeOnly=true&waitSeconds=0');
+          if (data) renderPrevisAi(item.jobId, data);
+        } catch (error) { log('AI 요청·반환 기록 조회 실패: ' + error.message, true); }
+      }
       if (item.kind === 'job' && media.length) {
         revisionSourceJobId = item.jobId;
         sessionId = item.sessionId;
@@ -1183,6 +1267,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       };
       wanCards.set(job.id, card);
     }
+    if (!card.aiViewer) card.aiViewer = createAiExchangeViewer(card.container, '영상', job.id);
+    card.aiViewer.update(job.metadata?.aiExchanges || [], job.options || {}, job.metadata?.assetMappingDiagnostics || {});
     card.state.textContent = job.expired ? '보관기간이 만료되었습니다.' : job.message;
     card.state.classList.toggle('error', job.state === 'failed' || job.expired);
 
@@ -1364,9 +1450,10 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     mediaSource,
     attachWan,
     getModel: () => $('chat-model').value,
-    prepareScenario({prompt, sceneTitles, sessionId: savedSessionId}) {
-      if (!prompt.trim()) throw new Error('시나리오 내용을 입력하세요.');
-      const scenario = {prompt: prompt.trim(), sceneTitles: [...sceneTitles], sessionId: savedSessionId};
+    prepareScenario({displayPrompt, prompt, sceneTitles, sessionId: savedSessionId}) {
+      const visiblePrompt = displayPrompt ?? prompt;
+      if (typeof visiblePrompt !== 'string' || !visiblePrompt.trim()) throw new Error('시나리오 내용을 입력하세요.');
+      const scenario = {displayPrompt: visiblePrompt.trim(), sceneTitles: [...sceneTitles], sessionId: savedSessionId};
       if (chatSubmitting || shortformBusy || wanSubmitting.size) throw new Error('요청을 접수하고 있습니다. 잠시 후 다시 시도하세요.');
       applyScenario(scenario);
       return {queued: false};

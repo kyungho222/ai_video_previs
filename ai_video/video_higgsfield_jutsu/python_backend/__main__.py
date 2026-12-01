@@ -3,7 +3,7 @@
 import argparse
 import os
 import uvicorn
-from .app import create_app
+from ai_video.video_higgsfield_jutsu.python_backend.app import create_app
 
 
 def main():

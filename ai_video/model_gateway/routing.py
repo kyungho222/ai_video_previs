@@ -15,7 +15,11 @@ from urllib.parse import urlsplit
 from dotenv import dotenv_values
 import httpx
 
+from ai_video.ai_trace import traced_post
+from ai_video.json_integrity import load_model_json, ModelJSONIntegrityError
 from .protocol import chat_payload, response_payload
+from .structured_output import stream_chat_response
+from .schema_grammar import SchemaGrammarError, compile_schema_grammar
 
 
 BASES = {
@@ -150,7 +154,7 @@ async def _post_once(http, openai_key, path, body, *, config=None, route=None):
             raise ValueError('지원하지 않는 AI 요청 경로입니다.')
         if not openai_key:
             raise ValueError('콘텐츠 안전 검사를 위한 OPENAI_API_KEY가 필요합니다.')
-        return await http.post('https://api.openai.com/v1/' + path,
+        return await traced_post(http, 'https://api.openai.com/v1/' + path, trace_stage='입력 안전 검사',
                                headers={'Authorization':'Bearer ' + openai_key}, json=body)
     route = route or resolve_model(body.get('model'), config=config, openai_key=openai_key)
     headers = {'Authorization':'Bearer ' + route.api_key}
@@ -159,15 +163,29 @@ async def _post_once(http, openai_key, path, body, *, config=None, route=None):
         headers['anthropic-workspace-id'] = settings['ANTHROPIC_WORKSPACE_ID']
     native = route.provider == 'openai'
     payload = {**body,'model':route.model} if native else chat_payload(body,route)
-    response = await http.post(route.base_url + ('/responses' if native else '/chat/completions'),
+    compiled = (compile_schema_grammar(body['text']['format']['schema'])
+                if payload.get('structured_outputs', {}).get('grammar') else None)
+    response = await traced_post(http, route.base_url + ('/responses' if native else '/chat/completions'),
+                               trace_stage=body.get('text', {}).get('format', {}).get('name') or '장면·영상 분석',
+                               trace_sender=stream_chat_response if not native and payload.get('stream') else None,
+                               trace_metadata={**{k: v for k, v in compiled.items() if k != 'grammar'},
+                                               'schema': body['text']['format']['schema']} if compiled else None,
                                headers=headers, json=payload)
     if response.is_success and not native:
         try:
-            value = response_payload(response.json())
+            value = response_payload(load_model_json(response.text))
+        except ModelJSONIntegrityError:
+            raise
         except (ValueError, KeyError, TypeError, IndexError, AttributeError):
             response = httpx.Response(502, request=response.request,
                                       json={'error':{'code':'INVALID_MODEL_RESPONSE'}})
         else:
+            if compiled:
+                value.setdefault('generation_diagnostics', {}).update(
+                    constraintMode='grammar', schemaSha256=compiled['schemaSha256'],
+                    postValidation=compiled['postValidation'],
+                    serverWhitespaceConfiguration={'globalSetting':None,'status':'not_exposed_by_api',
+                        'requestConstraint':'bounded_grammar','maximumSpacesPerBoundary':1})
             clean_headers = {key:value for key,value in response.headers.items()
                              if key.lower() not in ('content-length','content-encoding')}
             response = httpx.Response(response.status_code, headers=clean_headers,
@@ -192,7 +210,9 @@ def _response_failure(response, body):
 
 def _response_failure_data(response, body):
     try:
-        data = response.json()
+        data = load_model_json(response.text)
+    except ModelJSONIntegrityError:
+        raise
     except ValueError:
         return 'invalid_json_response', False
     if not isinstance(data,dict):
@@ -301,9 +321,17 @@ async def routed_post(http, openai_key, path, body, *, config=None, allow_fallba
         try:
             route = resolve_model(body.get('model'), config=config, openai_key=openai_key)
             response = await _post_once(http, openai_key, path, body, config=config, route=route)
+            if response.is_success and response.json().get('generation_diagnostics'):
+                # A received (including aborted) generation belongs to the
+                # domain adapter's existing recovery budget, not HTTP retry.
+                return response
             code, safety = _response_failure(response, body)
             if code is None:
                 return response
+        except (ModelJSONIntegrityError, SchemaGrammarError):
+            # An ambiguous response must be preserved for inspection, not paid
+            # for again or sent to another model as a transport failure.
+            raise
         except (httpx.TransportError, ValueError) as caught:
             error = caught
             code = type(caught).__name__

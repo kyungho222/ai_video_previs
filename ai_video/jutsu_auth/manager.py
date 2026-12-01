@@ -1,6 +1,7 @@
 """Application-independent owner of Jutsu authentication and restoration."""
 import asyncio
 import logging
+import time
 
 from .browser_approval import approve_with_browser
 
@@ -58,17 +59,23 @@ class AuthenticationManager:
                 self._wake.set()
         return self.client.status
 
-    async def status(self):
-        if self.client.status['state'] == 'disconnected':
+    async def status(self, *, check=False):
+        source = 'probe' if check else 'snapshot'
+        if check or self.client.status['state'] == 'disconnected':
+            source = 'probe' if check else 'restoration'
             try:
                 await self.ensure()
             except (TimeoutError, RuntimeError):
                 pass
-        manual = self.client.status['state'] == 'authorizing' and not self.browser_auto_approve
-        return {**self.client.status, 'managedBy':'backend',
+        manual = self.client.status['state'] == 'authorizing' and (
+            not self.browser_auto_approve or not self.browser_profile or self.client.status.get('browserApprovalFailed', False))
+        failure = self.client.status.get('lastFailure') or {}
+        return {**self.client.status, 'managedBy':'backend', 'statusSource':source,
+                'observedAt':time.time(),
                 'browserAutoApprovalEnabled':self.browser_auto_approve,
                 **({'message':'Higgsfield 연결 버튼을 눌러 일반 브라우저에서 로그인·승인을 완료하세요.'} if manual else {}),
-                'authenticationRequired':self.client.status['state'] == 'authorizing'}
+                'authenticationRequired':self.client.status['state'] == 'authorizing' or failure.get('authenticationRequired', False),
+                'requiredAction':('login' if manual else failure.get('action'))}
 
     async def authorize(self):
         return await self.client.authorize()
@@ -86,11 +93,28 @@ class AuthenticationManager:
             # Each OAuth state gets one browser attempt; a new state is not delayed
             # by the previous flow's cooldown. Never log the authorization URL.
             self._last_browser_flow = url
-            try:
-                await approve_with_browser(url, getattr(self.client, 'redirect_url', self.redirect_url),
-                                           self.browser_profile, headless=self.headless)
-            except Exception as error:
-                logger.warning('[previs-auth] 브라우저 자동 승인 미완료 (%s)', type(error).__name__)
+            storage = self.client.storage
+            async with storage.exclusive('browser'):
+                if not storage.claim_browser(url):
+                    return
+                await self._approve_browser(url)
+
+    async def _approve_browser(self, url):
+        started = time.time()
+        try:
+            approved = await approve_with_browser(url, getattr(self.client, 'redirect_url', self.redirect_url),
+                                                 self.browser_profile, headless=self.headless)
+            self.client.status['browserApprovalFailed'] = approved is not True
+            self.client.storage.record_event('browser_approval', started=started, success=approved is True,
+                                             reason=None if approved is True else 'rejected')
+        except asyncio.CancelledError:
+            self.client.storage.record_event('browser_approval', started=started, success=False, reason='cancelled')
+            raise
+        except Exception as error:
+            self.client.status['browserApprovalFailed'] = True
+            self.client.storage.record_event('browser_approval', started=started, success=False,
+                                             reason='timeout' if isinstance(error, TimeoutError) else 'unknown')
+            logger.warning('[previs-auth] 브라우저 자동 승인 미완료 (%s)', type(error).__name__)
 
     async def maintain(self):
         previous = None

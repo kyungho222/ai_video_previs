@@ -46,7 +46,7 @@ export function initUsageHistory({request, apiUrl, openHistoryJob, openVideoJob}
   bulkDelete.addEventListener('click', async () => {
     if (deleting || loading) return;
     const selected = selections().filter(input => input.checked);
-    if (!selected.length || !window.confirm('선택한 ' + selected.length + '개 사용기록과 응답 JSON을 삭제할까요?\n영상 파일은 삭제되지 않습니다.')) return;
+    if (!selected.length || !window.confirm('선택한 ' + selected.length + '개 사용기록과 연결된 프리비즈·생성 영상 파일을 삭제할까요?\n다른 기록에서 사용하는 공유 파일은 보존합니다.')) return;
     deleting = true;
     const controls = [...historyPanel.querySelectorAll('button, input')].map(node => ({node, disabled:node.disabled}));
     for (const {node} of controls) node.disabled = true;
@@ -153,7 +153,7 @@ export function initUsageHistory({request, apiUrl, openHistoryJob, openVideoJob}
       }
     });
     noteForm.append(noteLabel, noteInput, noteSave, noteStatus);
-    previs.append(noteForm);
+    heading.append(noteForm);
     const prompts = element('section');
     prompts.append(element('h3', '채팅 프롬프트'));
     prompts.append(element('pre', item.request || item.scenePrompt || '저장된 프롬프트가 없습니다.'));
@@ -180,7 +180,9 @@ export function initUsageHistory({request, apiUrl, openHistoryJob, openVideoJob}
       }
       else if (job.state === 'completed') generated.append(element('p', '영상 보관기간이 만료됐거나 파일이 없습니다.'));
     }
-    grid.append(previs, prompts, generated);
+    const previsColumn = element('div', undefined, 'usage-history-previs-column');
+    previsColumn.append(previs, prompts);
+    grid.append(previsColumn, generated);
     const detailsButton = element('button', '응답 JSON 보기');
     detailsButton.type = 'button';
     detailsButton.setAttribute('aria-expanded', 'false');
@@ -214,7 +216,7 @@ export function initUsageHistory({request, apiUrl, openHistoryJob, openVideoJob}
     deleteButton.type = 'button';
     deleteButton.setAttribute('aria-label', 'Job ' + item.jobId + ' 기록 삭제');
     deleteButton.addEventListener('click', async () => {
-      if (!window.confirm('Job ' + item.jobId + '의 사용기록과 응답 JSON을 삭제할까요?\n영상 파일은 삭제되지 않습니다.')) return;
+      if (!window.confirm('Job ' + item.jobId + '의 사용기록과 연결된 프리비즈·생성 영상 파일을 삭제할까요?\n다른 기록에서 사용하는 공유 파일은 보존합니다.')) return;
       deleteButton.disabled = true;
       hideButton.disabled = true;
       deleteButton.textContent = '삭제 중…';

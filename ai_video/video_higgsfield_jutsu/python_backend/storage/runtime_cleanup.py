@@ -1,0 +1,251 @@
+"""History-owned local media lifecycle. Planning is read-only; deletion is explicit."""
+
+import json
+import os
+from pathlib import Path
+import re
+import time
+from threading import RLock
+
+from ai_video.video_higgsfield_jutsu.python_backend.storage.repositories import runtime_base
+
+IDENTIFIER = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
+GRACE_SECONDS = 24 * 60 * 60
+TERMINAL = {'completed', 'failed', 'archived'}
+LIFECYCLE_LOCK = RLock()
+
+
+def _linked(path):
+    # Python 3.11 on the deployment image has no Path.is_junction().
+    try:
+        return path.is_symlink() or bool(getattr(path.lstat(), 'st_file_attributes', 0) & 0x400)
+    except FileNotFoundError:
+        return False
+
+
+class CleanupBusy(RuntimeError):
+    pass
+
+
+class CleanupChanged(RuntimeError):
+    pass
+
+
+class CleanupFailed(RuntimeError):
+    pass
+
+
+class RuntimeCleanup:
+    def __init__(self, service, manager):
+        self.service = service
+        self.manager = manager
+        self.root = runtime_base(service.root).resolve() / 'runtime'
+
+    def _idle(self):
+        jobs, _ = self.service.store.history_snapshot()
+        videos = self.manager.store.all_jobs()
+        if any(state not in TERMINAL for _, state, _ in jobs) or any(
+            video['state'] not in TERMINAL for video in videos
+        ):
+            raise CleanupBusy('진행 중인 생성 작업이 있습니다. 완료 후 다시 삭제·정리하세요.')
+        return jobs, videos
+
+    def _records(self):
+        records = []
+        for hidden in (False, True):
+            offset = 0
+            while True:
+                page = self.service.usage_history.list_records(
+                    self.service, self.manager, offset=offset, limit=100, hidden=hidden)
+                records.extend(page['items'])
+                offset = page.get('nextOffset')
+                if offset is None:
+                    break
+        return records
+
+    def _safe(self, relative):
+        value = Path(relative)
+        if value.is_absolute() or '..' in value.parts or not value.parts:
+            raise ValueError('runtime 상대 경로가 올바르지 않습니다.')
+        if _linked(self.root):
+            raise ValueError('runtime 링크 경로는 정리하지 않습니다.')
+        path = self.root
+        for part in value.parts:
+            path = path / part
+            if _linked(path):
+                raise ValueError('링크 경로는 정리하지 않습니다.')
+        if not path.resolve().is_relative_to(self.root):
+            raise ValueError('runtime 외부 경로는 정리하지 않습니다.')
+        return path
+
+    @staticmethod
+    def _eligible(relative):
+        parts = relative.parts
+        if not parts:
+            return False
+        if parts[0] in {'archive', 'recovered'}:
+            return len(parts) == 2 and bool(IDENTIFIER.search(parts[1])) and relative.suffix in {
+                '.mp4', '.blend', '.json', '.part'}
+        if parts[0] in {'wan', 'wan-inputs'}:
+            return len(parts) > 2 and bool(IDENTIFIER.fullmatch(parts[1]))
+        if parts[0] == 'data':
+            return len(parts) > 2 and (
+                parts[1] == 'wan-assets' and bool(IDENTIFIER.match(parts[2]))
+                or parts[1] == 'remote-executions' and bool(IDENTIFIER.match(parts[2])))
+        return parts[0].startswith(('analysis-', 'review-', 'structured-', 'stage-replay-', 'job-transfer-',
+                                    'mapping-check-', 'adapter-recovery-tests-')) or parts[0] in {
+            'optimization-tests', 'previs-reviews', 'diagnostics',
+            'server-correction-review', 'shared-environment-review'}
+
+    def _files(self):
+        if not self.root.exists():
+            return
+        # os.walk does not follow symlinks; explicitly prune Windows junctions too.
+        for parent, directories, filenames in os.walk(self.root, followlinks=False):
+            directories[:] = [name for name in directories if not _linked(Path(parent)/name)]
+            for name in filenames:
+                relative = (Path(parent)/name).relative_to(self.root)
+                if self._eligible(relative):
+                    try:
+                        path = self._safe(relative)
+                    except ValueError:
+                        continue
+                    if path.is_file():
+                        yield relative, path
+
+    def _references(self, values):
+        ids, paths = set(), set()
+        def visit(value):
+            if isinstance(value, dict):
+                for item in value.values():
+                    visit(item)
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    visit(item)
+            elif isinstance(value, str):
+                ids.update(IDENTIFIER.findall(value.lower()))
+                candidate = value.replace('\\', '/')
+                if candidate.startswith('http:') or candidate.startswith('https:'):
+                    return
+                marker = candidate.find('runtime/')
+                if marker >= 0:
+                    relative = Path(candidate[marker+8:])
+                    try:
+                        self._safe(relative)
+                    except ValueError:
+                        return
+                    paths.add(relative.as_posix())
+        visit(values)
+        # Follow stored scene/checkpoint dependencies; never traverse arbitrary metadata paths.
+        read = set()
+        while ids - read:
+            pending = ids - read
+            read.update(pending)
+            for identifier in pending:
+                for relative in (f'archive/scene-{identifier}.json', f'recovered/{identifier}.json',
+                                 f'data/remote-executions/{identifier}.json'):
+                    path = self._safe(relative)
+                    if path.is_file():
+                        # Corrupt retained metadata must stop cleanup rather than lose dependencies.
+                        visit(json.loads(path.read_text(encoding='utf-8-sig')))
+        return ids, paths
+
+    @staticmethod
+    def _protected(relative, ids, paths):
+        text = relative.as_posix()
+        return bool(set(IDENTIFIER.findall(text)) & ids) or any(
+            text == path or text.startswith(path.rstrip('/')+'/') for path in paths)
+
+    def plan(self, *, delete_job_id=None, now=None):
+        with LIFECYCLE_LOCK:
+            jobs, videos = self._idle()
+            records = self._records()
+            if delete_job_id is not None and not IDENTIFIER.fullmatch(delete_job_id):
+                raise ValueError('작업 ID 형식이 올바르지 않습니다.')
+            kept = [r for r in records if r['jobId'] != delete_job_id]
+            kept_ids = {r['jobId'] for r in kept}
+            kept_videos = [v for v in videos if self._source_id(v) in kept_ids]
+            keep_values = [kept, kept_videos, [job for ident, _, job in jobs if ident in kept_ids]]
+            protected_ids, protected_paths = self._references(keep_values)
+            owned = {delete_job_id} if delete_job_id else set()
+            owned.update(v['id'] for v in videos if self._source_id(v) == delete_job_id and delete_job_id)
+            selected_videos = [v for v in videos if v['id'] in owned]
+            owned_assets, _ = self._references(selected_videos) if delete_job_id else (set(), set())
+            current = time.time() if now is None else now
+            files = []
+            for relative, path in self._files():
+                if self._protected(relative, protected_ids, protected_paths):
+                    continue
+                stat = path.stat()
+                path_ids = set(IDENTIFIER.findall(relative.as_posix()))
+                if delete_job_id:
+                    targeted = bool(path_ids & owned) or (
+                        relative.parts[:2] == ('data', 'wan-assets') and bool(path_ids & owned_assets))
+                    if not targeted:
+                        continue
+                elif stat.st_mtime > current - GRACE_SECONDS:
+                    continue
+                files.append({'path':relative.as_posix(), 'size':stat.st_size, 'mtimeNs':stat.st_mtime_ns})
+            return {'jobId':delete_job_id, 'files':files, 'filesPlanned':len(files),
+                    'bytesPlanned':sum(item['size'] for item in files),
+                    'historyRecordsKept':len(kept), 'graceSeconds':GRACE_SECONDS,
+                    'protectedIds':sorted(protected_ids), 'protectedPaths':sorted(protected_paths)}
+
+    @staticmethod
+    def _source_id(video):
+        source = video['source']
+        return source.get('jobId') or source.get('uploadedId') or source.get('recoveredId')
+
+    def apply(self, plan):
+        with LIFECYCLE_LOCK:
+            self._idle()
+            # Recompute from live History; never accept arbitrary client-supplied file lists.
+            current = self.plan(delete_job_id=plan.get('jobId'))
+            allowed = {item['path']:item for item in current['files']}
+            paths = []
+            for item in plan['files']:
+                path = self._safe(item['path'])
+                if not self._eligible(Path(item['path'])):
+                    raise ValueError('정리 대상이 아닌 경로입니다.')
+                if not path.exists():
+                    continue  # idempotent retry after partial completion
+                if allowed.get(item['path']) != item:
+                    raise CleanupChanged('파일 또는 History 참조가 변경되었습니다. 다시 확인하세요.')
+                paths.append((item, path))
+            removed, byte_count, failures = [], 0, []
+            for index, (item, path) in enumerate(paths):
+                if index % 32 == 0:
+                    self._idle()
+                try:
+                    stat = path.stat()
+                    if stat.st_size != item['size'] or stat.st_mtime_ns != item['mtimeNs']:
+                        raise CleanupChanged('정리 중 파일이 변경되었습니다. 다시 확인하세요.')
+                    path.unlink()
+                    removed.append('runtime/' + item['path'])
+                    byte_count += item['size']
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    failures.append(item['path'])
+            self.service.archive.forget_paths(removed)
+            if failures:
+                raise CleanupFailed('파일 삭제를 완료하지 못했습니다. 파일 사용 종료 후 다시 시도하세요: '
+                                    + ', '.join(failures[:5]))
+            # Only remove empty output directories; never recurse through deletion targets.
+            for _, path in reversed(paths):
+                parent = path.parent
+                while parent != self.root and parent not in {
+                    self.root/'data', self.root/'archive', self.root/'recovered', self.root/'wan', self.root/'wan-inputs'}:
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+                    parent = parent.parent
+            return {'filesDeleted':len(removed), 'bytesDeleted':byte_count}
+
+    def delete_history(self, job_id):
+        with LIFECYCLE_LOCK:
+            result = self.apply(self.plan(delete_job_id=job_id))
+            self.service.usage_history.delete(job_id)
+            return result
+

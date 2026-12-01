@@ -108,5 +108,7 @@ async def approve_with_browser(url, redirect, profile, *, headless=False):
                 await page.goto(url, wait_until="domcontentloaded")
                 if await approve_page(page, client_id, callback, pages=pages):
                     logger.info("[previs-auth] 브라우저 권한 승인 및 콜백 도착")
+                    return True
+                return False
         finally:
             await context.close()

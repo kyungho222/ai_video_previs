@@ -1,5 +1,6 @@
 """Translate Responses message/tool/schema data to Chat Completions and back."""
 import json
+from .schema_grammar import compile_schema_grammar, compact_value_contract
 
 
 def json_value_contract(schema):
@@ -112,6 +113,24 @@ def chat_payload(body, route):
             payload['response_format'] = {'type':'json_object'}
         else:
             payload['response_format'] = {'type':'json_schema','json_schema':schema}
+        policy = route.options.get('structured_output_policy') or {}
+        if fmt.get('name') in policy.get('stages', []) and payload['response_format']['type'] == 'json_schema':
+            if policy.get('mode') == 'grammar':
+                compiled = compile_schema_grammar(fmt['schema'])
+                payload.pop('response_format')
+                payload['structured_outputs'] = {'grammar': compiled['grammar']}
+                contract = ('\nResult field/type contract; return actual JSON values, never this notation: '
+                            + compact_value_contract(fmt['schema']))
+                if messages and messages[0]['role'] == 'system':
+                    messages[0] = {**messages[0], 'content': messages[0]['content'] + contract}
+                else:
+                    messages.insert(0, {'role': 'system', 'content': contract.lstrip()})
+            elif policy.get('disable_any_whitespace'):
+                # vLLM 0.24 validates this before merging response_format. It
+                # requires a constraint here, not the whitespace option alone.
+                payload['structured_outputs'] = {'json': fmt['schema'], 'disable_any_whitespace': True}
+            if policy.get('stream_guard'):
+                payload.update(stream=True, stream_options={'include_usage': True})
     for key, value in (route.options.get('extra_body') or {}).items():
         if key in ('model','messages','tools','response_format','stream'):
             raise ValueError('모델 매핑의 extra_body가 공통 요청 필드를 덮어쓸 수 없습니다.')
@@ -140,6 +159,11 @@ def response_payload(value):
     completed = choice.get('finish_reason') in ('stop','tool_calls') and bool(output)
     result = {'id':value.get('id'),'status':'completed' if completed else 'incomplete',
               'output_text':text,'output':output,'usage':usage}
+    result['provider_finish_reason'] = choice.get('finish_reason')
+    if value.get('generation_diagnostics'):
+        result['generation_diagnostics'] = value['generation_diagnostics']
+    if 'normalized_output_text' in value:
+        result['normalized_output_text'] = value['normalized_output_text']
     if not completed:
         result['incomplete_details'] = {'reason':choice.get('finish_reason') or 'unknown'}
     return result

@@ -142,7 +142,16 @@
       "api_base": "https://api-aipro.chatbaram.com/sllm/v1",
       "api_key_name": "local",
       "use_completion_tokens": false,
-      "schema_mode": "json_object"
+      "schema_mode": "json_schema",
+      "structured_output_policy": {
+        "stages": [
+          "previs_semantic_design",
+          "scene_adapter_completion",
+          "previs_semantic_recovery"
+        ],
+        "stream_guard": true,
+        "mode": "grammar"
+      }
     },
     "gpt-6-luna": {
       "api_model": "gpt-6-luna",

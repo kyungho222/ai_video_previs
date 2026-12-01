@@ -29,13 +29,13 @@ h1{font-size:21px;margin:3px 0}
 #usage-history-panel{flex:1;min-height:0;overflow:auto;padding:18px 20px}
 .usage-history-toolbar{display:flex;align-items:center;gap:14px;margin-bottom:16px}.usage-history-toolbar span{font-size:13px;color:#adc0d9}
 #usage-history-records{display:grid;gap:18px}.usage-history-record{padding:16px;border:1px solid #344155;border-radius:10px;background:#18212e}
-.usage-history-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px}.usage-history-heading h2{padding:0;border:0;font-size:14px;overflow-wrap:anywhere}.usage-history-heading span{font-size:12px;color:#adc0d9}
-.usage-history-grid{display:grid;grid-template-columns:1fr 1.15fr 1fr;gap:18px;margin-bottom:14px}.usage-history-grid section{min-width:0}.usage-history-grid h3{font-size:14px;margin:0 0 10px}.usage-history-grid h4{font-size:12px;color:#adc0d9;margin:12px 0 6px}
+.usage-history-heading{display:flex;align-items:center;justify-content:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:14px}.usage-history-heading h2{padding:0;border:0;font-size:14px;overflow-wrap:anywhere}.usage-history-heading span{font-size:12px;color:#adc0d9}
+.usage-history-grid{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,6fr);gap:24px;margin-bottom:14px;align-items:start}.usage-history-grid section{min-width:0}.usage-history-previs-column{display:grid;gap:18px;min-width:0}.usage-history-grid h3{font-size:14px;margin:0 0 10px}.usage-history-grid h4{font-size:12px;color:#adc0d9;margin:12px 0 6px}
 .usage-history-grid p,.usage-history-grid span{font-size:12px;color:#adc0d9;overflow-wrap:anywhere}.usage-history-video-id{margin-bottom:5px}
-.usage-history-record pre{flex:initial;max-height:230px;background:#0d131d;border:1px solid #344155;border-radius:7px;line-height:1.6}.usage-history-record video{width:100%;max-height:290px;margin:8px 0}
-.usage-history-note{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:10px}.usage-history-note label{font-size:12px}.usage-history-note input{flex:1;min-width:100px;width:0;box-sizing:border-box;padding:8px}.usage-history-note span{flex-basis:100%}
+.usage-history-record pre{flex:initial;max-height:230px;background:#0d131d;border:1px solid #344155;border-radius:7px;line-height:1.6}.usage-history-record video{width:100%;height:auto;max-height:none;object-fit:contain;margin:8px 0}
+.usage-history-note{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 0 auto;padding:0;border:0;flex:1 1 300px;max-width:480px}.usage-history-note label{font-size:12px}.usage-history-note input{flex:1;min-width:100px;width:0;box-sizing:border-box;padding:8px}.usage-history-note span{flex-basis:100%}.usage-history-note span:empty{display:none}
 .usage-history-record .usage-history-json{margin-top:12px;max-height:440px}.usage-history-json[hidden]{display:none}#usage-history-more{margin-top:16px}
-@media(max-width:900px){.usage-history-grid{grid-template-columns:1fr}.usage-history-heading{align-items:flex-start}#usage-history-panel{padding:12px}}
+@media(max-width:900px){.usage-history-grid{grid-template-columns:1fr}.usage-history-heading{align-items:flex-start}.usage-history-note{flex-basis:100%;max-width:none;margin-left:0}#usage-history-panel{padding:12px}}
 </style><style id="shortform-styles">
 #shortform-panel {
   --sf-muted: #adc0d9;
@@ -64,12 +64,12 @@ h1{font-size:21px;margin:3px 0}
 .sf-workspace { display: grid; flex: 1 1 0; min-height: 300px; grid-template-columns: minmax(0, 45fr) minmax(0, 55fr); grid-template-rows: minmax(0, 1fr); gap: 10px; }
 .sf-card { border: 1px solid var(--sf-line); border-radius: 15px; background: var(--sf-card); }
 .sf-editor { padding: 10px; display: flex; flex-direction: column; gap: 8px; }
-#sf-fields { display: grid; flex: 1 1 0; grid-template-columns: 64px minmax(0, 1fr); grid-template-rows: repeat(4, auto) minmax(0, 1fr); align-items: start; gap: 8px; border: 0; margin: 0; padding: 0; min-width: 0; min-height: 0; }
+#sf-fields { display: grid; flex: 1 1 0; grid-template-columns: 64px minmax(0, 1fr); grid-template-rows: repeat(5, auto) minmax(0, 1fr); align-items: start; gap: 8px; border: 0; margin: 0; padding: 0; min-width: 0; min-height: 0; }
 #sf-fields label { padding-top: 8px; font-size: 14px; }
 #sf-draft, .sf-scene-heading, #sf-scenes { grid-column: 1 / -1; }
 .sf-scene-heading { justify-content: space-between; }
 .sf-scene-heading h3 { font-size: 15px; margin: 0; }
-#sf-scenes { display: grid; grid-auto-rows: minmax(94px, 1fr); align-self: stretch; gap: 6px; padding: 6px; border: 1px solid var(--sf-line); border-radius: 11px; overflow: auto; overscroll-behavior-y: contain; scrollbar-gutter: stable; }
+#sf-scenes { display: grid; grid-auto-rows: minmax(170px, auto); align-content: start; align-self: stretch; gap: 6px; padding: 6px; border: 1px solid var(--sf-line); border-radius: 11px; overflow: auto; overscroll-behavior-y: contain; scrollbar-gutter: stable; }
 .sf-scene-row { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 6px; align-items: center; }
 .sf-order { display: grid; gap: 3px; }
 .sf-scene { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-rows: auto minmax(0, 1fr); align-self: stretch; align-items: center; gap: 4px 7px; padding: 6px 8px; border: 1px solid var(--sf-line); border-radius: 10px; background: var(--sf-input); }
@@ -95,6 +95,9 @@ h1{font-size:21px;margin:3px 0}
 .sf-preview h3 { font-size: 13px; margin: 0 0 10px; color: var(--sf-muted); }
 .sf-preview pre { max-height: 220px; padding: 10px; border: 1px solid var(--sf-line); border-radius: 7px; background: var(--sf-input); line-height: 1.6; }
 .sf-preview pre:empty { display: none; }
+#sf-common-label { padding-top: 8px; font-size: 14px; }
+#sf-common { white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px 10px; border: 1px solid var(--sf-line); border-radius: 8px; font-size: 14px; line-height: 1.5; }
+#sf-common:empty::before { content: "시나리오 생성 후 자동으로 표시됩니다."; color: var(--sf-muted); }
 #sf-status { color: var(--sf-muted); font-size: 14px; margin: 0 0 12px; }
 #sf-status:empty { display: none; }
 .sf-navigation { flex: none; }
@@ -126,6 +129,64 @@ h1{font-size:21px;margin:3px 0}
 #console-job-picker,
 #console-job-picker + button,
 #versions { display: none !important; }
+</style><style id="console-responsive-styles">
+/* Narrow screens use document scrolling rather than squeezed viewport panels. */
+main, .workspace, .chat, aside, .logs, .debug { min-width: 0; }
+@media (max-width: 760px), (max-width: 1000px) and (max-height: 500px) {
+  body { padding: 0; }
+  main { height: auto; min-height: 100dvh; overflow: visible; border-radius: 0; }
+  header { flex-wrap: wrap; gap: 10px; }
+  header > div { min-width: 0; }
+  header small { letter-spacing: 1px; overflow-wrap: anywhere; }
+  #connect { flex-shrink: 0; }
+  .console-status-bar { overflow-wrap: anywhere; }
+  .console-status-bar > * { min-width: 0; max-width: 100%; }
+  #usage-db-control { padding: 4px 0 !important; white-space: normal !important; }
+  .console-tabs { flex-wrap: wrap; padding: 8px; }
+  .console-tabs button { flex: 1 1 auto; min-height: 44px; }
+  .console-view { flex: none; }
+  .workspace { display: contents; }
+  .workspace > .chat { order: 0; }
+  #form { order: 1; }
+  .workspace > aside { order: 2; }
+  .console-view > footer { order: 3; }
+  .chat-heading { padding: 12px; gap: 10px; }
+  .chat-actions { width: 100%; gap: 6px; }
+  .chat-actions button { white-space: normal; min-height: 44px; }
+  .chat-actions select { max-width: 100%; flex-basis: 100%; }
+  #messages { flex: none; min-height: 260px; max-height: 65svh; overflow: auto; padding: 12px; }
+  .message { min-width: 0; max-width: 100%; padding: 12px; }
+  aside { grid-template-columns: minmax(0, 1fr); grid-template-rows: 200px 240px; border-left: 0; }
+  #logs { padding: 12px; }
+  #form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); padding: 12px; }
+  #form > * { min-width: 0; width: 100%; }
+  #form .chat-model-label, #input, #send { grid-column: 1 / -1; }
+  #form select { max-width: 100%; }
+  #input { min-height: 100px; }
+  #send { min-height: 44px; }
+  #shortform-panel { flex: none; overflow: visible; }
+  .sf-heading { align-items: stretch; }
+  .sf-header-field { flex: 1 1 100%; flex-wrap: wrap; }
+  .sf-header-field :is(select, input) { flex: 1; max-width: 100%; width: 100%; }
+  .sf-workspace { flex: none; min-height: 0; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; }
+  #sf-fields { flex: none; }
+  .sf-editor { min-width: 0; }
+  #sf-scenes { height: clamp(220px, 42dvh, 360px); grid-auto-rows: minmax(140px, auto); }
+  .sf-output { min-height: 320px; }
+  .sf-exchange { grid-template-rows: minmax(135px, auto) minmax(165px, auto); }
+  #sf-generate { width: 100%; min-height: 44px; }
+  #shortform-panel #sf-fields :is(input, textarea), .sf-header-field :is(select, input),
+  #form :is(textarea, select), .wan-panel :is(input, textarea, select) { font-size: 16px; }
+  .wan-panel { min-width: 0; padding: 10px; }
+  .wan-settings { gap: 8px; }
+  .wan-settings label { min-width: 0; flex: 1 1 100%; }
+  .wan-asset-pickers { grid-template-columns: minmax(0, 1fr); }
+  .wan-asset-previews { grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); }
+  .usage-history-toolbar { flex-wrap: wrap; gap: 8px; }
+  .usage-history-heading > * { min-width: 0; max-width: 100%; }
+  #usage-history-panel { flex: none; overflow: visible; }
+  .downloads { overflow-wrap: anywhere; }
+}
 </style></head><body>
 <main><header><div><small>HIGGSFIELD · 3D JUTSU CLOUD</small><h1>3D Jutsu Previs Console</h1></div><a id="connect" href="https://api-aipro.chatbaram.com/v1/previs/api/jutsu/connect" target="_blank" rel="noopener">Higgsfield 연결</a></header>
 <div class="console-status-bar">
@@ -136,7 +197,7 @@ h1{font-size:21px;margin:3px 0}
 </div>
 <nav class="console-tabs" role="tablist" aria-label="콘솔 보기"><button id="console-shortform-tab" type="button" class="active" role="tab" aria-selected="true" aria-controls="shortform-panel" data-console-view="shortform">시나리오 생성</button><button id="console-chat-tab" type="button" role="tab" aria-selected="false" aria-controls="console-panel" tabindex="-1" data-console-view="chat">프리비즈 생성</button><button id="console-history-tab" type="button" role="tab" aria-selected="false" aria-controls="usage-history-panel" tabindex="-1" data-console-view="history">History</button></nav>
 <section id="console-panel" class="console-view" role="tabpanel" aria-labelledby="console-chat-tab" hidden><div class="workspace"><section class="chat"><div class="chat-heading"><h2>채팅 <span>AI · 3D Jutsu</span></h2><div class="chat-actions" role="group" aria-label="채팅 화면 관리"><button id="load-previs" type="button" title="저장된 프리비즈와 Wan 작업 결과 불러오기" >프리비즈 불러오기</button><button id="versions" type="button">버전 기록</button><button id="reset" type="button" title="채팅·작업 로그를 비우고 새 대화 시작. 저장된 영상과 로그인은 유지됩니다.">초기화</button><button id="refresh" type="button" title="콘솔 페이지 새로고침">새로고침</button></div></div><div id="messages" aria-live="polite"><p class="welcome">원하는 장면과 동작, 배경, 카메라 구도를 입력하세요.</p></div></section><aside><section class="logs"><h2>작업 로그 <span>Higgsfield Cloud MCP</span></h2><div id="logs"></div></section><section class="debug"><nav><button class="active" data-tab="payload">Payload</button><button data-tab="response">Response</button></nav><pre id="debug">요청을 보내면 실제 MCP 호출 정보가 표시됩니다.</pre></section></aside></div>
-<form id="form"><label class="chat-model-label" for="chat-model">프리비즈 채팅 모델<select id="chat-model" aria-label="채팅 AI 모델" disabled><option value="">모델 목록 확인 중…</option></select></label><select id="duration" aria-label="영상 길이"><option value="5">5초</option><option value="10" selected>10초</option><option value="15">15초</option></select><select id="aspect" aria-label="화면 비율"><option>16:9</option><option selected>9:16</option><option>1:1</option><option>3:4</option><option>4:3</option></select><textarea id="input" rows="2" aria-label="요청사항" placeholder="요청사항을 입력하세요. 저장된 시나리오와 함께 전달됩니다."></textarea><button id="send">보내기</button></form>
+<form id="form"><label class="chat-model-label" for="chat-model">프리비즈 채팅 모델<select id="chat-model" aria-label="채팅 AI 모델" disabled><option value="">모델 목록 확인 중…</option></select></label><select id="duration" aria-label="영상 길이"><option value="5">5초</option><option value="10" selected>10초</option><option value="15">15초</option><option value="30">30초</option><option value="45">45초</option><option value="60">60초</option></select><select id="aspect" aria-label="화면 비율"><option>16:9</option><option selected>9:16</option><option>1:1</option><option>3:4</option><option>4:3</option></select><textarea id="input" rows="2" aria-label="요청사항" placeholder="요청사항을 입력하세요. 저장된 시나리오와 함께 전달됩니다."></textarea><button id="send">보내기</button></form>
 <footer>프리비즈: Higgsfield 3D Jutsu · 영상 생성: Wan 3.0 (MP4 참고)</footer></section><section id="usage-history-panel" role="tabpanel" aria-labelledby="console-history-tab" hidden><div class="usage-history-toolbar"><button id="usage-history-refresh" type="button">새로고침</button><span id="usage-history-status" role="status"></span></div><div id="usage-history-records"></div><button id="usage-history-more" type="button" hidden>더 보기</button></section>
 <section id="shortform-panel" role="tabpanel" aria-labelledby="console-shortform-tab">
   <div class="sf-heading">
@@ -158,8 +219,9 @@ h1{font-size:21px;margin:3px 0}
     <section class="sf-card sf-editor" aria-label="시나리오 편집">
       <fieldset id="sf-fields">
         <label for="sf-title">제목</label><input id="sf-title" maxlength="120" placeholder="제목을 입력하세요">
-        <label for="sf-summary">내용</label><textarea id="sf-summary" rows="2" maxlength="4000" placeholder="핵심 내용을 입력하세요"></textarea>
+        <label for="sf-summary">개요</label><textarea id="sf-summary" rows="2" maxlength="4000" placeholder="핵심 내용을 입력하세요"></textarea>
         <button id="sf-draft" type="button" disabled>시나리오 생성</button>
+        <span id="sf-common-label">공통 연출</span><div id="sf-common" role="region" aria-labelledby="sf-common-label"></div>
         <div class="sf-scene-heading"><h3>시나리오 *</h3><button id="sf-add" type="button" aria-label="장면 추가">+</button></div>
         <div id="sf-scenes"></div>
       </fieldset>
@@ -175,6 +237,16 @@ h1{font-size:21px;margin:3px 0}
           <h3 id="sf-response-label">Response</h3>
           <p id="sf-status" role="status"></p>
           <pre id="sf-response" tabindex="0" aria-labelledby="sf-response-label"></pre>
+          <details id="sf-prompt-details">
+            <summary>시나리오 저장 내용·호출 기록</summary>
+            <button id="sf-prompts-refresh" type="button" disabled>저장된 내용 조회</button>
+            <p id="sf-prompts-status" role="status">시나리오 생성 후 확인할 수 있습니다.</p>
+            <h3>사용자용 시나리오 (서버 저장본)</h3>
+            <pre id="sf-display-prompt" tabindex="0"></pre>
+            <h3>공통 시나리오 JSON (저장본)</h3>
+            <p>저장된 시나리오 JSON입니다. 프리비즈 실행 설계는 최종 확정 문장을 기준으로 후속 단계에서 수행합니다.</p>
+            <pre id="sf-production-prompt" tabindex="0"></pre>
+          </details>
         </section>
       </div>
     </section>
@@ -196,11 +268,11 @@ const apiBase = ["localhost", "127.0.0.1", "::1"].includes(location.hostname)
 document.getElementById("connect").href = apiBase + "/api/jutsu/connect";
 document.querySelector("nav[aria-label] a").href = apiBase + "/wan-upload.html";
 const [{initUsageHistory}, {renderVideoValidation}, {createApiClient}, {initPrevis}, {initShortform}] = await Promise.all([
-  import(apiBase + '/usage-history.js'),
+  import(apiBase + '/usage-history.js?v=20261130-layout'),
   import(apiBase + '/video-validation.js'),
   import(apiBase + '/api-client.js'),
   import(apiBase + '/previs-console.js'),
-  import(apiBase + '/shortform.js')
+  import(apiBase + '/shortform.js?v=20261201-scenario-compact')
 ]);
 const {
   apiUrl,
