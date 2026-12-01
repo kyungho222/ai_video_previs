@@ -14,10 +14,13 @@ const {
 });
 const $ = id => document.getElementById(id);
 const roles = {
-  character: '캐릭터',
   background: '배경',
-  other: '소품·기타'
+  character: '캐릭터',
+  object: '사물',
+  audio: '음원'
 };
+const imageAssets = () => assets.filter(asset => asset.role !== 'audio');
+const audioAssets = () => assets.filter(asset => asset.role === 'audio');
 const draftKey = 'wan-upload.draft.v1',
   pendingKey = 'wan-upload.pending.v1';
 let config = null,
@@ -82,7 +85,7 @@ function updateControls() {
     $('spatial-input').value = 'references';
     $('guide-count').value = 'auto';
   }
-  if (endpoints) $('spatial-input').value = 'first_last';
+  if (endpoints) $('spatial-input').value = 'first_frame';
   if (opening) $('spatial-input').value = 'first_frame';
   if (mode === 'spatial_motion') $('spatial-input').value = 'references';
   $('spatial-input').disabled = locked || !spatial || mode === 'spatial_motion' || opening || endpoints;
@@ -103,17 +106,17 @@ function updateControls() {
   }
   const available = !(spatial || comparing) || config?.spatialGuidesConfigured;
   $('guide-help').textContent = spatial && !available ? '공간 가이드에는 서버의 OPENAI_API_KEY 설정이 필요합니다.' : mode === 'spatial' ? '에셋을 적용한 공간 이미지만 전달합니다. MP4는 영상모델에 보내지 않으며 세부 동작은 모델이 구성합니다.' : mode === 'spatial_motion' ? '공간 이미지는 외형·구도, MP4는 동작 참고로 전달합니다. 동작이 더 강하게 고정될 수 있습니다.' : '원본 3D 장면에서 카메라·배치 전용 MP4를 렌더링합니다. 에셋과 행동 텍스트로 캐릭터의 세부 동작을 새로 생성합니다.';
-  if (endpoints) $('guide-help').textContent = !available ? '상세 분석·이미지 합성에는 서버의 OPENAI_API_KEY 설정이 필요합니다.' : '카메라·동선 상세 텍스트와 에셋이 적용된 시작·종료 이미지로 생성합니다. 캐릭터의 세부 동작은 영상모델이 구성합니다.';
+  if (endpoints) $('guide-help').textContent = !available ? '상세 분석·이미지 합성에는 서버의 OPENAI_API_KEY 설정이 필요합니다.' : '카메라·동선 상세 텍스트와 에셋이 적용된 시작 이미지 1장과 마무리 텍스트로 생성합니다. 캐릭터의 세부 동작은 영상모델이 구성합니다.';
   if (continuous) $('guide-help').textContent = '첫 씬을 기준으로 시작하며, 후속 씬은 행동·대사·구도 의도를 참고해 직전 위치와 움직임에서 이어갑니다. 명시적인 컷·장소 변경은 유지합니다.';
   if (comparing) {
     $('guide-help').textContent = !available ? '캐릭터 비교에는 서버의 OPENAI_API_KEY 설정이 필요합니다.' :
       opening ? '합성 구도 이미지와 프리비즈 MP4를 함께 전달합니다. MP4의 카메라 경로를 유지하고 세부 동작은 자연스럽게 재구성합니다.' :
       '멤버별 참조 이미지와 배경 에셋, 프리비즈 MP4를 함께 전달합니다.';
   }
-  if (spatial && $('spatial-input').value === 'references') $('guide-help').textContent += ' AI가 씬·카메라·등장·배치 변화와 최종 구도를 선택합니다. 에셋 ' + assets.length + '장 기준 가이드는 최대 ' + Math.max(0, 10 - assets.length) + '장입니다. 이미지 생성 수에 따라 요금과 시간이 늘어납니다.';
+  if (spatial && $('spatial-input').value === 'references') $('guide-help').textContent += ' AI가 씬·카메라·등장·배치 변화와 최종 구도를 선택합니다. 이미지 에셋 ' + imageAssets().length + '장 기준 가이드는 최대 ' + Math.max(0, 10 - imageAssets().length) + '장입니다. 이미지 생성 수에 따라 요금과 시간이 늘어납니다.';
   if (spatial && $('spatial-input').value !== 'references') $('guide-help').textContent += ' 시작·종료 방식은 별도 에셋 이미지를 보내지 않으므로, 해당 프레임 밖 캐릭터의 외형 유지가 약해질 수 있습니다.';
-  const endpointsUnsupported = endpoints && config && !config.spatialInputFormats?.includes('first_last');
-  if (endpointsUnsupported) $('guide-help').textContent = '선택 모델이 시작·종료 이미지 입력을 지원하지 않습니다.';
+  const endpointsUnsupported = endpoints && config && !config.spatialInputFormats?.includes('first_frame');
+  if (endpointsUnsupported) $('guide-help').textContent = '선택 모델이 시작 이미지 입력을 지원하지 않습니다.';
   const active = [...jobs.values()].some(job => !terminal(job) && job.source.uploadedId === selectedId);
   $('generate').disabled = endpointsUnsupported || busy || !config?.configured || (!pending && (!selected() || active || !available));
   $('generate').textContent = pending ? '동일 요청으로 접수 확인' : active ? '선택한 프리비즈 생성 진행 중' : spatial ? '공간 가이드 생성 후 영상 생성' : '영상 생성';
@@ -121,15 +124,18 @@ function updateControls() {
 
 function renderAssets() {
   $('asset-previews').replaceChildren();
-  $('asset-count').textContent = '등록한 에셋 ' + assets.length + '/10개';
+  $('asset-count').textContent = '이미지 ' + imageAssets().length + '/10개 · 음원 ' + audioAssets().length + '/' + (config?.referenceAudioLimit ?? 5) + '개';
+  let imageNumber = 0, audioNumber = 0;
   assets.forEach((asset, index) => {
     const tile = document.createElement('div');
     tile.className = 'asset-tile';
-    const image = document.createElement('img');
+    const audio = asset.role === 'audio';
+    const image = document.createElement(audio ? 'audio' : 'img');
     image.src = apiUrl('/api/video/assets/' + asset.id);
-    image.alt = roles[asset.role] + ' 에셋';
+    if (audio) { image.controls = true; image.preload = 'metadata'; }
+    else image.alt = roles[asset.role] + ' 에셋';
     const title = document.createElement('strong');
-    title.textContent = 'Image ' + (index + 1) + ' · ' + roles[asset.role];
+    title.textContent = (audio ? 'Audio ' + (++audioNumber) : 'Image ' + (++imageNumber)) + ' · ' + roles[asset.role];
     const name = document.createElement('span');
     name.textContent = asset.name;
     const remove = document.createElement('button');
@@ -219,8 +225,10 @@ for (const input of document.querySelectorAll('[data-role]')) input.onchange = a
   const files = Array.from(input.files ?? []);
   input.value = '';
   if (!files.length || busy || pending) return;
-  if (files.length + assets.length > 10 || files.some(file => file.size > 20 * 1024 * 1024)) {
-    feedback('에셋은 총 10개까지, 이미지당 20MB 이하로 선택하세요.', true);
+  const audio = input.dataset.role === 'audio';
+  const limit = audio ? config?.referenceAudioLimit ?? 5 : 10;
+  if (files.length + (audio ? audioAssets().length : imageAssets().length) > limit || files.some(file => file.size > (audio ? 10 : 20) * 1024 * 1024)) {
+    feedback(audio ? '음원은 최대 ' + limit + '개, 파일당 10MB 이하로 선택하세요.' : '이미지는 총 10개까지, 이미지당 20MB 이하로 선택하세요.', true);
     return;
   }
   busy = true;
@@ -423,7 +431,7 @@ $('generation-form').onsubmit = async event => {
       feedback('생성 길이는 양의 정수로 입력하세요.', true);
       return;
     }
-    if ((['text_endpoints', 'text_continuity'].includes($('reference-mode').value) || $('reference-mode').value.startsWith('spatial')) && !assets.length) {
+    if ((['text_endpoints', 'text_continuity'].includes($('reference-mode').value) || $('reference-mode').value.startsWith('spatial')) && !imageAssets().length) {
       feedback('공간 가이드에 적용할 에셋을 추가하세요.', true);
       return;
     }
@@ -438,6 +446,7 @@ $('generation-form').onsubmit = async event => {
       provider: $('video-provider').value,
       model: config.model,
       referenceMode: $('reference-mode').value,
+      allowUnverifiedGuides: $('allow-unverified-guides').checked,
       characterMotion: 'independent',
       sceneProjectId: $('scene-project').value.trim() || undefined,
       spatialInput: $('spatial-input').value,
@@ -499,7 +508,7 @@ async function start() {
     const draft = JSON.parse(localStorage.getItem(draftKey) || 'null');
     if (draft) {
       selectedId = draft.selectedId ?? '';
-      assets = Array.isArray(draft.assets) ? draft.assets.filter(asset => /^[a-f0-9-]{36}$/.test(asset.id) && roles[asset.role]).slice(0, 10) : [];
+      assets = Array.isArray(draft.assets) ? draft.assets.map(asset => ({...asset, role: asset.role === 'other' ? 'object' : asset.role})).filter(asset => /^[a-f0-9-]{36}$/.test(asset.id) && roles[asset.role]).slice(0, 15) : [];
       for (const id of ['prompt', 'duration', 'resolution', 'region', 'reference-mode', 'spatial-input', 'guide-count', 'scene-project'])
         if ((id !== 'reference-mode' || draft.inputPolicy === 'camera-text-endpoints-v1') && (id !== 'guide-count' || draft.guideSelection === 'key_scenes_v1') && draft[id] && (!$(id).options || [...$(id).options].some(option => option.value === draft[id]))) $(id).value = draft[id];
       restoredRegion = ['singapore', 'beijing'].includes(draft.region);

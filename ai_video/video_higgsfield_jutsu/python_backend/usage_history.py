@@ -44,7 +44,7 @@ class UsageHistory:
         identifier = job.get('id')
         if not isinstance(identifier, str) or not re.fullmatch(UUID, identifier):
             return
-        fields = ('request', 'scenePrompt', 'chatModel', 'sessionId', 'version', 'promptFilter', 'plan', 'workSettings', 'directorAttempts', 'unresolvedValidation')
+        fields = ('request', 'scenePrompt', 'chatModel', 'sessionId', 'version', 'promptFilter', 'plan', 'workSettings', 'usageMemberId', 'usageJobId', 'usageDbName', 'usageLogEnabled', 'usageLogOverride', 'requestId', 'directorAttempts', 'unresolvedValidation', 'intentQuality')
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             if db.execute('SELECT 1 FROM history_deleted WHERE job_id=?',(identifier,)).fetchone():
@@ -57,6 +57,14 @@ class UsageHistory:
             record['state'] = state
             db.execute('INSERT INTO history_jobs VALUES(?,?,?) ON CONFLICT(job_id) DO UPDATE SET data=excluded.data',
                        (identifier,json.dumps(redact(record),ensure_ascii=False),created or time.time()))
+
+    def latest_completed_session_job(self, session_id):
+        """Recover revision provenance after process-local state is lost."""
+        with self.db() as db:
+            row=db.execute("SELECT job_id FROM history_jobs WHERE json_extract(data,'$.sessionId')=? "
+                           "AND json_extract(data,'$.state')='completed' ORDER BY created DESC LIMIT 1",
+                           (session_id,)).fetchone()
+        return row['job_id'] if row else None
 
     def record_usage(self, job_id, row):
         if not isinstance(row, dict) or not isinstance(row.get('id'),str):
