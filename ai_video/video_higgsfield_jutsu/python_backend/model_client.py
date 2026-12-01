@@ -51,6 +51,10 @@ async def request_openai(http, api_key, path, body, emit, *, stage_label=None, s
             try:
                 response = await routed_post(http, api_key, path, body, allow_fallback=allow_fallback)
                 route_metadata = response.extensions.get('model_route', route_metadata)
+                if response.status_code in (401, 403):
+                    emit('log', '[api-auth] provider=' + str(route_metadata['provider'])
+                        + ' model=' + str(route_metadata['model']) + ' HTTP=' + str(response.status_code)
+                        + ' · API 키/권한 확인 필요 · Higgsfield 재인증 대상 아님')
                 if response.extensions.get('model_fallback'):
                     fallback_used = True
                     # Any subsequent retry stays on GPT; do not restart the failed provider.

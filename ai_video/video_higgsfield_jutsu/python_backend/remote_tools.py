@@ -7,6 +7,7 @@ import re
 import time
 
 import httpx
+from ai_video.jutsu_auth.connection_state import ConnectionFailure
 
 
 
@@ -106,6 +107,37 @@ async def call_tool(client, name, arguments, emit=None, *, sleep=asyncio.sleep):
     for attempt in range(3):
         try:
             result = await client.call(name, copy.deepcopy(original_arguments))
+        except ConnectionFailure as error:
+            if not error.details.get('retryable'):
+                raise
+            recover = getattr(client, 'recover_connection', None)
+            if recover is None:
+                raise
+            if emit:
+                emit('log', '[previs-auth] 연결 복구 · 기존 프로젝트/작업 ID 유지 · 변경 명령 재전송 없음')
+            await recover()
+            if not read_only:
+                project_id = original_arguments.get('projectId')
+                operation_id = original_arguments.get('operationId')
+                lookup = next((t['name'] for t in client.definitions if tool_kind(t['name']) == 'get_operation'), None)
+                if not project_id or not operation_id or not lookup:
+                    if emit:
+                        emit('log', '[previs-auth] 실행 결과 불명확 · 원격 작업 ID 없음 · 변경 명령 자동 재호출 중단')
+                    raise
+                if emit:
+                    emit('log', '[previs-auth] 기존 operationId로 상태 조회부터 재개 · AI 재설계 없음')
+                # Read-only recovery is bounded by the same retry budget below.
+                result = await call_tool(client, lookup,
+                    {'projectId':project_id, 'operationId':operation_id}, emit, sleep=sleep)
+                # A mismatched or absent receipt cannot certify the original edit.
+                data = result_data(result) or {}
+                operation = data.get('operation') or {}
+                if operation.get('id') != operation_id or operation.get('projectId') not in (None, project_id):
+                    raise error
+                return result
+            if attempt == 2:
+                raise
+            continue
         except (TimeoutError, ConnectionError, httpx.RequestError, RuntimeError):
             if not read_only or attempt == 2:
                 raise

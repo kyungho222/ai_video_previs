@@ -149,7 +149,8 @@ class MediaArchive:
                 "sceneAdapter": job.get("sceneAdapter"),
                 "sceneAdapterCompletion": job.get("sceneAdapterCompletion"),
                 "scenePrompt": job.get("scenePrompt", ""),
-                "spatialManifestRef": job.get("spatialManifestRef")}
+                "spatialManifestRef": job.get("spatialManifestRef"),
+                "sceneDiagnosticsRef": job.get("sceneDiagnosticsRef")}
         if job.get("scenarioTitles"):
             data["scenarioTitles"] = job["scenarioTitles"]
         if job.get('revisionApplication'):

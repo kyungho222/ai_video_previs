@@ -1,6 +1,7 @@
 """Application-independent owner of Jutsu authentication and restoration."""
 import asyncio
 import logging
+import hashlib
 
 from .browser_approval import approve_with_browser
 
@@ -58,15 +59,19 @@ class AuthenticationManager:
                 self._wake.set()
         return self.client.status
 
-    async def status(self):
-        if self.client.status['state'] == 'disconnected':
+    async def status(self, *, check=False):
+        if check or self.client.status['state'] == 'disconnected':
             try:
                 await self.ensure()
             except (TimeoutError, RuntimeError):
                 pass
-        manual = self.client.status['state'] == 'authorizing' and not self.browser_auto_approve
+        manual = self.client.status['state'] == 'authorizing' and (
+            not self.browser_auto_approve or not self.browser_profile or getattr(self, '_approval_failed', False))
         return {**self.client.status, 'managedBy':'backend',
+                'statusSource':'probe' if check else 'snapshot',
                 'browserAutoApprovalEnabled':self.browser_auto_approve,
+                'browserAutoApprovalAvailable':self.browser_auto_approve and bool(self.browser_profile),
+                'requiredAction':'login' if manual else None,
                 **({'message':'Higgsfield 연결 버튼을 눌러 일반 브라우저에서 로그인·승인을 완료하세요.'} if manual else {}),
                 'authenticationRequired':self.client.status['state'] == 'authorizing'}
 
@@ -87,9 +92,18 @@ class AuthenticationManager:
             # by the previous flow's cooldown. Never log the authorization URL.
             self._last_browser_flow = url
             try:
-                await approve_with_browser(url, getattr(self.client, 'redirect_url', self.redirect_url),
-                                           self.browser_profile, headless=self.headless)
+                storage = self.client.storage
+                marker = hashlib.sha256(url.encode()).hexdigest()
+                async with storage.exclusive('browser'):
+                    if storage.load('browser_attempt') == marker:
+                        return
+                    storage.save('browser_attempt', marker)
+                    result = await approve_with_browser(url, getattr(self.client, 'redirect_url', self.redirect_url),
+                                                       self.browser_profile, headless=self.headless)
+                    self._approval_failed = not bool(result)
+                    storage.record_event('browser_approval', success=bool(result), reason=None if result else 'manual_login_required')
             except Exception as error:
+                self._approval_failed = True
                 logger.warning('[previs-auth] 브라우저 자동 승인 미완료 (%s)', type(error).__name__)
 
     async def maintain(self):
@@ -101,7 +115,9 @@ class AuthenticationManager:
                 state = self.client.status['state']
                 marker = (state, self.client.status.get('message'))
                 if marker != previous:
-                    logger.info('[previs-auth] state=%s %s', state, self.client.status.get('message', ''))
+                    level = logging.DEBUG if state == 'connecting' else (
+                        logging.WARNING if state == 'unavailable' else logging.INFO)
+                    logger.log(level, '[previs-auth] state=%s %s', state, self.client.status.get('message', ''))
                     previous = marker
                 await self.approve_pending()
                 state = self.client.status['state']
@@ -131,7 +147,7 @@ class AuthenticationManager:
                     if state == 'unavailable':
                         raise RuntimeError(self.client.status['message'])
                     if state != previous:
-                        logger.info('[previs-auth] 생성 준비 대기 · state=%s', state)
+                        logger.debug('[previs-auth] 생성 준비 대기 · state=%s', state)
                         previous = state
                     await asyncio.sleep(.2)
                     if self.client.status['state'] == 'disconnected':

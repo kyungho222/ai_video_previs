@@ -130,6 +130,30 @@ def _jutsu_export_spatial_manifest():
     }
 
 
+def _jutsu_export_scene_diagnostics(value, *, name='previs-diagnostics.json'):
+    """Keep diagnostics in the committed blend; only media can be artifacts."""
+    import hashlib
+    serialized = _jutsu_json.dumps(value, ensure_ascii=False, allow_nan=False,
+                                  separators=(',', ':'))
+    raw = serialized.encode('utf-8')
+    target = _jutsu_bpy.data.texts.get(name)
+    if target is None:
+        target = _jutsu_bpy.data.texts.new(name)
+    target.use_fake_user = True
+    target.clear()
+    target.write(serialized)
+    validation = value.get('declarativeValidation') or {}
+    return {
+        'subjectCount': value.get('subjectCount'),
+        'declarativeValidation': {key: validation[key] for key in
+                                  ('passed', 'frames', 'framingChecked') if key in validation},
+        'sceneDiagnostics': {'version': 1, 'transport': 'blender_text_chunks',
+                             'name': name, 'mediaType': 'application/json',
+                             'chars': len(serialized), 'bytes': len(raw),
+                             'sha256': hashlib.sha256(raw).hexdigest()},
+    }
+
+
 def _jutsu_set_look(settings, name):
     candidates = [name]
     for prefix in ("AgX - ", "Filmic - "):

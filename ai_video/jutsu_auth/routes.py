@@ -1,5 +1,5 @@
 """Jutsu authentication HTTP contract, independent of the generation service."""
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Query
 from fastapi.responses import RedirectResponse
 
 
@@ -7,8 +7,12 @@ def create_auth_router(authentication):
     router = APIRouter(prefix='/api/jutsu')
 
     @router.get('/status')
-    async def status():
-        return await authentication.status()
+    async def status(check: bool = False):
+        return await authentication.status(check=check)
+
+    @router.get('/events')
+    async def events(limit: int = Query(100, ge=1, le=200)):
+        return {'events':authentication.client.storage.events(limit)}
 
     async def authorization_url():
         try:

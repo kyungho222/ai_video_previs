@@ -361,7 +361,7 @@ async def run_scene(client, job, design, history, emit):
     design = validate_scene(design, job['duration'], scene_count)
     emit('log', '[previs-adapter] 공통 장면 변환 완료 · 미확정 ' + str(len(prepared['unresolved'])) + '건')
     emit('checkpoint', None)
-    code = compile_scene(design, job['duration'], job['aspect'])
+    code = compile_scene(design, job['duration'], job['aspect'], job_id=job['id'])
     # Parse/compile locally before any project mutation; model strings are literals only.
     compile(code, '<server-owned-scene>', 'exec')
     project_id = await ensure_project(client, job, emit)
@@ -397,9 +397,11 @@ async def run_scene(client, job, design, history, emit):
         if error.get('code') == 'PYTHON_EXCEPTION' and 'Python camera framing could not fit focus geometry' in message:
             raise SceneDesignError(message)
         raise RuntimeError('Python 장면 실행 실패: ' + message)
-    validation = (operation.get('result') or {}).get('declarativeValidation') or {}
+    from .scene_diagnostics import load_scene_diagnostics
+    execution_result = await load_scene_diagnostics(client, operation, job, emit, invoke=invoke)
+    validation = execution_result.get('declarativeValidation') or {}
     job['runtimeValidation'] = validation
-    job['serverSceneCorrection']['runtime'] = (operation.get('result') or {}).get('serverCorrection', {})
+    job['serverSceneCorrection']['runtime'] = execution_result.get('serverCorrection', {})
     from .previs_reference import screen_order_changes
     runtime = job['serverSceneCorrection']['runtime']
     emit('log', '[previs-runtime-validation] ' + json.dumps(validation, ensure_ascii=False))
@@ -464,7 +466,10 @@ async def run_scene(client, job, design, history, emit):
     emit('checkpoint', None)
     emit('log', '[previs-scene] ' + ('Python 구도 검증 완료' if validation.get('passed') else 'Python 구도 검증 경고')
          + ' · MP4 렌더링 시작')
-    return await finalize_current_previs(client, job, history, emit, settled_operation=operation)
+    # Read-only queries can advance the tool's operation sequence. Refresh guards
+    # before rendering instead of reusing the preceding mutation's sequence.
+    settled = None if (job.get('sceneDiagnosticsRef') or {}).get('transport') == 'blender_text_chunks' else operation
+    return await finalize_current_previs(client, job, history, emit, settled_operation=settled)
 
 
 async def build_scene(request, client, job, history, emit):

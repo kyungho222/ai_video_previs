@@ -1,4 +1,4 @@
-export function initUsageHistory({request, apiUrl, openHistoryJob, openVideoJob}) {
+export function initUsageHistory({request, apiUrl, openHistoryJob}) {
   const historyPanel = document.getElementById('usage-history-panel');
   const records = document.getElementById('usage-history-records');
   const status = document.getElementById('usage-history-status');
@@ -111,7 +111,7 @@ export function initUsageHistory({request, apiUrl, openHistoryJob, openVideoJob}
       heading.append(open);
     }
     const grid = element('div', undefined, 'usage-history-grid');
-    const previs = element('section');
+    const previs = element('section', undefined, 'usage-history-previs');
     previs.append(element('h3', '프리비즈'));
     if (item.previs.length) {
       for (const media of item.previs) previs.append(video(media.url, '프리비즈 ' + item.jobId));
@@ -154,26 +154,20 @@ export function initUsageHistory({request, apiUrl, openHistoryJob, openVideoJob}
     });
     noteForm.append(noteLabel, noteInput, noteSave, noteStatus);
     previs.append(noteForm);
-    const prompts = element('section');
+    const prompts = element('section', undefined, 'usage-history-prompts');
     prompts.append(element('h3', '채팅 프롬프트'));
     prompts.append(element('pre', item.request || item.scenePrompt || '저장된 프롬프트가 없습니다.'));
     const applied = item.appliedPrompt || item.scenePrompt;
     if (applied && applied !== (item.request || item.scenePrompt)) {
       prompts.append(element('h4', '적용된 장면 프롬프트'), element('pre', applied));
     }
-    const generated = element('section');
+    const generated = element('section', undefined, 'usage-history-generated');
     generated.append(element('h3', '생성 영상'));
     const completedVideos = item.videos.filter(job => job.state === 'completed');
     if (!completedVideos.length) generated.append(element('p', '완료된 생성 영상이 없습니다.'));
     for (const job of completedVideos) {
       generated.append(element('p', '영상 Job ' + job.id, 'usage-history-video-id'));
       generated.append(element('span', stateLabels[job.state] || job.state));
-      if (openVideoJob) {
-        const open = element('button','영상 작업 불러오기');
-        open.type = 'button';
-        open.onclick = () => Promise.resolve(openVideoJob(job)).catch(error => { status.textContent = error.message; });
-        generated.append(open);
-      }
       if (job.videoUrl) {
         generated.append(video(job.videoUrl, '생성 영상 ' + job.id));
         if (job.expiresAt === null) generated.append(element('small', '영구 보관'));

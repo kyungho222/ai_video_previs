@@ -3,7 +3,8 @@
 import hashlib
 from pathlib import Path
 
-from .jutsu_auth import JutsuPythonClient, OAuthStorage
+from .client import JutsuPythonClient
+from .storage import OAuthStorage
 from .manager import AuthenticationManager, require_connection
 from .routes import create_auth_router
 

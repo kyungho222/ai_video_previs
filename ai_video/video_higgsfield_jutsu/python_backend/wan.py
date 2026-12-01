@@ -117,7 +117,8 @@ class WanClient:
     def check(self, response, action):
         if response.status_code in (401, 403):
             raise WanError(
-                "Wan API 인증·권한 오류입니다. API 키의 리전과 Wan 3.0 사용 권한을 확인하세요."
+                "Wan API 인증·권한 오류입니다. API 키의 리전과 Wan 3.0 사용 권한을 확인하세요.",
+                status_code=response.status_code,
             )
         if response.status_code == 429:
             raise WanError("Wan 요청 한도에 도달했습니다. 잠시 후 작업 상태를 확인하세요.")

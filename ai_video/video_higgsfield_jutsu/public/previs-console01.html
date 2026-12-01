@@ -30,12 +30,12 @@ h1{font-size:21px;margin:3px 0}
 .usage-history-toolbar{display:flex;align-items:center;gap:14px;margin-bottom:16px}.usage-history-toolbar span{font-size:13px;color:#adc0d9}
 #usage-history-records{display:grid;gap:18px}.usage-history-record{padding:16px;border:1px solid #344155;border-radius:10px;background:#18212e}
 .usage-history-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px}.usage-history-heading h2{padding:0;border:0;font-size:14px;overflow-wrap:anywhere}.usage-history-heading span{font-size:12px;color:#adc0d9}
-.usage-history-grid{display:grid;grid-template-columns:1fr 1.15fr 1fr;gap:18px;margin-bottom:14px}.usage-history-grid section{min-width:0}.usage-history-grid h3{font-size:14px;margin:0 0 10px}.usage-history-grid h4{font-size:12px;color:#adc0d9;margin:12px 0 6px}
+.usage-history-grid{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,6fr);grid-template-areas:"previs generated" "prompts generated";grid-template-rows:auto 1fr;align-items:start;gap:18px;margin-bottom:14px}.usage-history-previs{grid-area:previs}.usage-history-prompts{grid-area:prompts}.usage-history-generated{grid-area:generated}.usage-history-grid section{min-width:0}.usage-history-grid h3{font-size:14px;margin:0 0 10px}.usage-history-grid h4{font-size:12px;color:#adc0d9;margin:12px 0 6px}
 .usage-history-grid p,.usage-history-grid span{font-size:12px;color:#adc0d9;overflow-wrap:anywhere}.usage-history-video-id{margin-bottom:5px}
-.usage-history-record pre{flex:initial;max-height:230px;background:#0d131d;border:1px solid #344155;border-radius:7px;line-height:1.6}.usage-history-record video{width:100%;max-height:290px;margin:8px 0}
+.usage-history-record pre{flex:initial;max-height:230px;background:#0d131d;border:1px solid #344155;border-radius:7px;line-height:1.6}.usage-history-record video{width:100%;max-height:290px;margin:8px 0}.usage-history-generated video{height:auto;max-height:min(75dvh,720px);object-fit:contain}
 .usage-history-note{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:10px}.usage-history-note label{font-size:12px}.usage-history-note input{flex:1;min-width:100px;width:0;box-sizing:border-box;padding:8px}.usage-history-note span{flex-basis:100%}
 .usage-history-record .usage-history-json{margin-top:12px;max-height:440px}.usage-history-json[hidden]{display:none}#usage-history-more{margin-top:16px}
-@media(max-width:900px){.usage-history-grid{grid-template-columns:1fr}.usage-history-heading{align-items:flex-start}#usage-history-panel{padding:12px}}
+@media(max-width:900px){.usage-history-grid{grid-template-columns:1fr;grid-template-areas:"previs" "prompts" "generated";grid-template-rows:auto}.usage-history-heading{align-items:flex-start}#usage-history-panel{padding:12px}}
 </style><style id="shortform-styles">
 #shortform-panel {
   --sf-muted: #adc0d9;
@@ -186,7 +186,7 @@ const apiBase = ["localhost", "127.0.0.1", "::1"].includes(location.hostname)
 document.getElementById("connect").href = apiBase + "/api/jutsu/connect";
 document.querySelector("nav[aria-label] a").href = apiBase + "/wan-upload.html";
 const [{initUsageHistory}, {renderVideoValidation}, {createApiClient}, {initPrevis}, {initShortform}] = await Promise.all([
-  import(apiBase + '/usage-history.js'),
+  import(apiBase + '/usage-history.js?v=20261201-history-split'),
   import(apiBase + '/video-validation.js'),
   import(apiBase + '/api-client.js'),
   import(apiBase + '/previs-console.js?v=20261201-duration-60'),

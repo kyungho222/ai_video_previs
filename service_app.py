@@ -42,6 +42,9 @@ class ChatPollingAccessFilter(logging.Filter):
         if not isinstance(target, str):
             return True
         path = target.partition("?")[0]
+        if path.endswith('/api/jutsu/callback') or path.endswith('/jutsu/callback'):
+            # OAuth code/state must never appear in web access logs.
+            record.args = (*args[:2], path, *args[3:])
         if method == "GET":
             if status in (200, 204) and self.status_paths.fullmatch(path):
                 return False

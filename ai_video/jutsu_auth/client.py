@@ -1,0 +1,264 @@
+"""MCP session owner, tool discovery, connection recovery and call queue."""
+import asyncio
+import contextlib
+import logging
+import re
+import time
+from .storage import OAuthStorage
+from .oauth_flow import OAuthFlow
+from .call_wait import wait_connected, wait_call_result
+
+ENDPOINT = "https://mcp.higgsfield.ai/mcp"
+TOOL_DISCOVERY_TIMEOUT_SECONDS = 180
+TOOL_PATTERN = re.compile(
+    r"(?:^|_)scene_builder_3d_(create_project|list_projects|get_project|query_python|"
+    r"run_python|get_operation|get_artifact|get_blend|get_glb|search_assets|import_asset|show_scene)$"
+)
+WORKFLOW_TOOL_PATTERN = re.compile(r"(?:^|_)get_preset_instructions$")
+
+
+class JutsuPythonClient:
+    def __init__(self, storage_path, redirect_url):
+        self.storage = OAuthStorage(storage_path)
+        self.redirect_url = redirect_url
+        self.definitions = []
+        self.status = {
+            "state": "disconnected",
+            "message": "Higgsfield 인증이 필요합니다.",
+            "endpoint": ENDPOINT,
+            "tools": [],
+        }
+        self._task = None
+        self._ready = asyncio.Event()
+        self._calls = asyncio.Queue()
+        self._oauth_flow = OAuthFlow(self.storage, self.status.update, self._ready.set)
+        self._authorization_url = None
+        self._active_call = None
+        self._health_lock = asyncio.Lock()
+        self._recovery_lock = asyncio.Lock()
+
+    @property
+    def _authorization_url(self):
+        return self._oauth_flow.authorization_url
+
+    @_authorization_url.setter
+    def _authorization_url(self, value):
+        self._oauth_flow.authorization_url = value
+
+    async def _redirect(self, url):
+        return await self._oauth_flow.redirect(url)
+
+    async def _callback(self):
+        return await self._oauth_flow.callback()
+
+    async def _run(self):
+        try:
+            from mcp import ClientSession
+            from .oauth_provider import create_provider
+            from mcp.client.streamable_http import streamablehttp_client
+            from mcp.shared.auth import OAuthClientMetadata
+            from pydantic import AnyUrl
+
+            provider = create_provider(
+                server_url=ENDPOINT,
+                client_metadata=OAuthClientMetadata(
+                    client_name="3D Jutsu Previs Console Python",
+                    redirect_uris=[AnyUrl(self.redirect_url)],
+                    grant_types=["authorization_code", "refresh_token"],
+                    response_types=["code"],
+                    token_endpoint_auth_method="none",
+                ),
+                storage=self.storage,
+                redirect_handler=self._redirect,
+                callback_handler=self._callback,
+            )
+            # All transport contexts are entered/exited in this owner task.
+            async with streamablehttp_client(ENDPOINT, auth=provider) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    self._authorization_url = None
+                    self.status.update(
+                        state="connecting",
+                        message="Higgsfield 인증 완료. 3D 도구 목록을 확인하고 있습니다.",
+                    )
+                    self._ready.set()
+                    tools, cursor = [], None
+                    try:
+                        async with asyncio.timeout(TOOL_DISCOVERY_TIMEOUT_SECONDS):
+                            while True:
+                                page = await session.list_tools(cursor=cursor)
+                                tools.extend(page.tools)
+                                cursor = page.nextCursor
+                                if not cursor:
+                                    break
+                    except TimeoutError:
+                        self.status.update(
+                            state="unavailable",
+                            message="Higgsfield 인증은 완료됐지만 도구 목록 조회 시간이 초과되었습니다. 잠시 후 다시 연결하세요.",
+                            tools=[],
+                        )
+                        return
+                    self.definitions = [
+                        t.model_dump(mode="json", by_alias=True)
+                        for t in tools
+                        if TOOL_PATTERN.search(t.name) or WORKFLOW_TOOL_PATTERN.search(t.name)
+                    ]
+                    kinds = {
+                        match.group(1)
+                        for t in self.definitions
+                        if (match := TOOL_PATTERN.search(t["name"]))
+                    }
+                    available = {
+                        "create_project",
+                        "get_project",
+                        "run_python",
+                        "get_operation",
+                        "get_artifact",
+                    } <= kinds and any(
+                        WORKFLOW_TOOL_PATTERN.search(t["name"]) for t in self.definitions
+                    )
+                    self.status.update(
+                        state="connected" if available else "unavailable",
+                        message=(
+                            "Higgsfield 3D Jutsu 연결됨"
+                            if available
+                            else "인증은 완료됐지만 필요한 3D Jutsu 도구를 제공하지 않습니다."
+                        ),
+                        tools=[t["name"] for t in self.definitions],
+                        availableTools=[t.name for t in tools],
+                    )
+                    self.storage.record_event('tools_verified', success=available)
+                    self._authorization_url = None
+                    self._ready.set()
+                    while True:
+                        name, args, future = await self._calls.get()
+                        if future.cancelled():
+                            continue
+                        self._active_call = name
+                        try:
+                            if name == "__auth_ping__":
+                                await session.send_ping()
+                                result = {"ok": True}
+                            else:
+                                result = (await session.call_tool(name, arguments=args)).model_dump(
+                                    mode="json", by_alias=True
+                                )
+                            self._authentication_completed()
+                            if not future.done():
+                                future.set_result(result)
+                        except Exception as error:
+                            from .connection_state import classify_failure, ConnectionFailure
+                            details = classify_failure(error)
+                            if details['retryable']:
+                                self.status.update(state='disconnected', message='Higgsfield 연결 복구 필요 · 실행된 명령은 재전송하지 않습니다.')
+                            if not future.done():
+                                future.set_exception(ConnectionFailure(details))
+                            if name == "__auth_ping__" or details['retryable']:
+                                raise
+                        finally:
+                            self._active_call = None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            from .connection_state import classify_failure
+            details = classify_failure(exc)
+            self.storage.record_event('connection', success=False, reason=details['category'])
+            # Never expose exception bodies that may contain OAuth credentials.
+            logging.getLogger(__name__).error(
+                "Higgsfield Python connection failed (%s)", type(exc).__name__
+            )
+            self.status.update(
+                state="disconnected",
+                message="Python Higgsfield 연결 실패. SDK 설치와 연결 설정을 확인하고 다시 연결하세요.",
+                lastFailure=details,
+            )
+            self._authorization_url = None
+            self._ready.set()
+        finally:
+            if self.status['state'] == 'connected':
+                self.status.update(state='disconnected', message='Higgsfield 연결이 종료되었습니다.')
+            while not self._calls.empty():
+                _, _, future = self._calls.get_nowait()
+                if not future.done():
+                    future.set_exception(
+                        RuntimeError("Higgsfield 연결이 종료되었습니다. 다시 연결하세요.")
+                    )
+
+    async def start(self):
+        if self._task is None or self._task.done():
+            self._ready.clear()
+            self._task = asyncio.create_task(self._run())
+        await asyncio.wait_for(self._ready.wait(), 45)
+
+    async def check_connection(self):
+        """Backend-owned restoration and idle-session ping; never replay scene mutations."""
+        async with self._health_lock:
+            await self.start()
+            if self.status["state"] != "connected" or self._active_call or not self._calls.empty():
+                self.status['connectionCheck'] = {'outcome':'skipped_busy' if self._active_call or not self._calls.empty() else 'not_connected'}
+                return self.status
+            future = asyncio.get_running_loop().create_future()
+            await self._calls.put(("__auth_ping__", {}, future))
+            try:
+                await asyncio.wait_for(future, 20)
+                self.status["checkedAt"] = time.time()
+                self.status['connectionCheck'] = {'outcome':'passed', 'checkedAt':self.status['checkedAt']}
+            except (TimeoutError, RuntimeError):
+                # OAuth may be waiting for interactive consent; keep that flow alive.
+                if self.status["state"] == "authorizing":
+                    return self.status
+                if self._active_call == "__auth_ping__":
+                    await self.close()
+                self.status.update(
+                    state="disconnected", message="Higgsfield 연결을 자동으로 복구하고 있습니다."
+                )
+                self.status['connectionCheck'] = {'outcome':'failed'}
+            return self.status
+
+    def _authentication_completed(self):
+        if self.status['state'] == 'authorizing':
+            self.status.update(state='connected', message='Higgsfield 재인증 완료 · 기존 연결 작업 계속')
+            self._authorization_url = None
+            self.storage.record_event('reauthentication_completed', success=True)
+            logging.getLogger('uvicorn.error').info('[previs-auth] 재인증 완료 · 현재 도구 호출 결과 재사용')
+
+    async def _wait_connected(self, timeout=300):
+        return await wait_connected(self.start, self.status, timeout=timeout)
+
+    async def _wait_call_result(self, future, *, tool_timeout=70, auth_timeout=300):
+        return await wait_call_result(future, self.status, tool_timeout=tool_timeout, auth_timeout=auth_timeout)
+
+    async def recover_connection(self):
+        async with self._recovery_lock:
+            if self.status['state'] == 'connected' and self._task and not self._task.done():
+                return
+            try:
+                await self._wait_connected()
+            except Exception:
+                self.storage.record_event('reconnect', success=False, reason='connection_not_ready')
+                raise
+            self.storage.record_event('reconnect', success=True)
+
+    async def authorize(self):
+        await self.start()
+        if self.status["state"] == "disconnected":
+            raise RuntimeError(self.status["message"])
+        return self._authorization_url
+
+    async def call(self, name, arguments):
+        try:
+            await self._wait_connected()
+        except TimeoutError:
+            raise RuntimeError('Higgsfield 재인증 대기 시간이 초과되었습니다.') from None
+        if not any(t["name"] == name for t in self.definitions):
+            raise ValueError("허용되지 않은 Higgsfield 도구입니다.")
+        future = asyncio.get_running_loop().create_future()
+        await self._calls.put((name, arguments, future))
+        return await self._wait_call_result(future)
+
+    async def close(self):
+        if self._task:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+        self.status.update(state='disconnected', message='Higgsfield 연결이 종료되었습니다.')
