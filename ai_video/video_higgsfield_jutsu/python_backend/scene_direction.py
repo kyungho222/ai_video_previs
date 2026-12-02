@@ -19,6 +19,7 @@ _action['properties']['role'] = {'type': 'string', 'enum': ['performer', 'speake
 _action['required'].append('role')
 _camera = deepcopy(CAMERA)
 _camera['properties'].pop('directionPolicy', None)
+_camera['properties'].pop('interior', None)
 del _camera['properties']['focus']
 _camera['properties']['scope'] = {'type': 'string', 'enum': ['performers', 'all']}
 _camera['required'] = [k for k in _camera['properties'] if k != 'transition']
@@ -44,7 +45,7 @@ DIRECTION_SCHEMA = obj({
 # Separate relative spatial relationships from subject geometry and animation.
 DIRECTION_SCHEMA['properties']['relations'] = {**array(obj({
     'subject': {'type': 'string'}, 'target': {'type': 'string'},
-    'kind': {'type': 'string', 'enum': ['left_of', 'right_of', 'behind', 'in_front_of', 'supported_by', 'unsupported']},
+    'kind': {'type': 'string', 'enum': ['left_of', 'right_of', 'behind', 'in_front_of', 'supported_by', 'inside', 'attached_to', 'moves_with', 'rides_with', 'unsupported']},
     'scope': {'type': 'string', 'enum': ['initial', 'entire']},
     'evidence': {'type': 'string'},
 })), 'maxItems': 48}
@@ -62,6 +63,7 @@ DIRECTION_SCHEMA['properties']['requirements']['items']['properties'].update({
 DIRECTION_SCHEMA['properties']['beats']['items']['properties']['timingEvidence'] = {'type': ['string', 'null']}
 DIRECTION_SCHEMA['properties']['initialOwnership']=deepcopy(SCENE_SCHEMA['properties']['initialOwnership'])
 DIRECTION_SCHEMA['properties']['subjects']['items']['properties'].pop('geometryLocked',None)
+DIRECTION_SCHEMA['properties']['subjects']['items']['properties']['sizeMode']={'type':['string','null'],'enum':[None,'scale','dimensions']}
 DIRECTION_SCHEMA['properties']['relations']['items']['properties']['distance']={'type':['number','null'],'minimum':0}
 DIRECTION_SCHEMA['properties']['relations']['items']['properties']['kind']['enum'].append('distance')
 
@@ -212,7 +214,7 @@ def prepare_direction(value, adjustments=None):
     for index, beat in enumerate(beats):
         if not isinstance(beat, dict) or not isinstance(beat.get('actions'), list):
             continue
-        if beat.get('purpose') == 'wait' or (beat.get('purpose') == 'introduction' and beat.get('seconds') is not None):
+        if beat.get('purpose') in ('wait','introduction'):
             continue
         for action in beat['actions']:
             if isinstance(action, dict) and action.get('role') == 'speaker' and action.get('action') == 'idle':
@@ -224,6 +226,8 @@ def prepare_direction(value, adjustments=None):
     while len(beats) > 1:
         first = beats[0]
         if not isinstance(first, dict) or first.get('purpose') != 'introduction' or first.get('seconds') is not None:
+            break
+        if re.search(r'prepar|review|observ|준비|검토|관찰',str(first.get('intent','')),re.I):
             break
         actions = first.get('actions')
         if not isinstance(actions, list) or not actions or not all(isinstance(a, dict) and a.get('action') == 'idle' for a in actions):
@@ -272,6 +276,8 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
     cast = [s['id'] for s in subjects if isinstance(s, dict) and isinstance(s.get('id'), str) and s.get('kind') != 'prop']
     object_ids = {s['id'] for s in subjects if isinstance(s, dict) and isinstance(s.get('id'), str)}
     displays = {s['id'] for s in subjects if isinstance(s, dict) and s.get('kind') == 'prop' and is_display_prop(s.get('label'))}
+    for subject in subjects:
+        if subject.get('sizeMode') is None:subject.pop('sizeMode',None)
     cursor = 0
     for index, (beat, span) in enumerate(zip(beats, spans)):
         source_index = index + len(source.get('_introductions', []))

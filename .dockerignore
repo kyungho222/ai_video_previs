@@ -34,3 +34,6 @@
 /ai_video/temp_assets/
 /job-transfer-*/
 /job-transfer-*.zip
+
+# Local review artifacts
+review-artifacts/

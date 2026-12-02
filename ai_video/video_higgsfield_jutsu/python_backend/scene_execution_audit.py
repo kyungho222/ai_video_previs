@@ -17,6 +17,18 @@ def _history_rows(history):
 
 
 def _correction_for(before, after, field, history):
+    # Replay complete, identity-matched receipts before falling back to a single-field receipt.
+    rows=[r for r in _history_rows(history) if isinstance(r.get('before'),dict) and isinstance(r.get('after'),dict)]
+    keys=list(dict.fromkeys(['subject','action','sourceBeat','start','end','position','yaw','target',field]))
+    queue=[(before,[])];seen=set()
+    while queue and len(seen)<256:
+        current,reasons=queue.pop(0);signature=repr([(k,current.get(k)) for k in keys])
+        if signature in seen:continue
+        seen.add(signature)
+        if reasons and all(current.get(k)==after.get(k) for k in keys):return ' -> '.join(reasons)
+        for row in rows:
+            if row.get('subject')==before['subject'] and all(row['before'].get(k)==current.get(k) for k in keys):
+                queue.append((row['after'],reasons+[row['reason']]))
     for row in _history_rows(history):
         if row.get('subject')!=before['subject']:continue
         a,b=row['before'],row['after']
@@ -203,5 +215,69 @@ def audit_execution_measurements(plan, runtime):
         record('ownership' if observed else 'required_measurement_missing','unverified' if len(observed)!=len(values) or not values else
                'matched' if all(link['owner'] in s['ownership'] for s in observed) else 'mismatch',
                subject=link['prop'],owner=link['owner'],hand=link['hand'],measuredSamples=len(observed))
+    execution_links=plan.get('executionLinks') or {}
+    for link in execution_links.get('attachments',[]):
+        errors=[];seat_errors=[];tested=0
+        for row in frames:
+            if not link['start']<=row['time']<link['end']:continue
+            tested+=1;objects={s['id']:s for s in row['subjects']};child=objects.get(link['subject'],{});parent=objects.get(link['parent'],{})
+            if child.get('worldPosition') is None or parent.get('worldPosition') is None or parent.get('worldYaw') is None:continue
+            from .resources.scene_motion import _scene_rotate_xy
+            expected=[a+b for a,b in zip(parent['worldPosition'],_scene_rotate_xy(link['offset'],parent['worldYaw']))]
+            errors.append(math.dist(child['worldPosition'],expected))
+            seat=(parent.get('anchors') or {}).get('seat');pelvis=(child.get('joints') or {}).get('Pelvis')
+            if seat and pelvis:seat_errors.append(math.dist(seat,pelvis))
+        record('parent_motion','unverified' if len(errors)!=tested or not tested else 'matched' if max(errors)<=.03 else 'mismatch',subject=link['subject'],target=link['parent'],maximumError=max(errors,default=None))
+        if seat_errors:record('seat_contact','matched' if max(seat_errors)<=.05 else 'mismatch',subject=link['subject'],target=link['parent'],maximumError=max(seat_errors))
+    for contact in execution_links.get('contacts',[]):
+        tested=0;errors=[]
+        for row in frames:
+            if not contact['start']<=row['time']<contact['end']:continue
+            tested+=1;actor=next((s for s in row['subjects'] if s['id']==contact['subject']),{})
+            values=[c['distance'] for c in actor.get('anchorContacts',[]) if c['target']==contact['target'] and c['hand']==contact['hand'] and c['anchor']==contact['anchor']]
+            if values:errors.append(max(values))
+        record('sustained_contact','unverified' if len(errors)!=tested or not tested else 'matched' if max(errors)<=contact['tolerance'] else 'mismatch',subject=contact['subject'],target=contact['target'],hand=contact['hand'],maximumError=max(errors,default=None))
+    for requirement in execution_links.get('requirements',[]):
+        if requirement['kind'].startswith('unsupported_'):
+            record('execution_unsupported','unsupported',subject=requirement['subject'],target=requirement['target'],reason=requirement['kind'])
+        if requirement['kind']=='collision_free':
+            values=[v for row in frames if requirement['start']<=row['time']<requirement['end'] for v in row.get('collisions',[]) if v['subject']==requirement['subject'] and v['target']==requirement['target']]
+            status='unverified' if not values or any(v['classification']=='aabb_overlap_only' for v in values) else 'matched'
+            if any(v['classification']=='surface_intersection' for v in values):status='mismatch'
+            record('collision_free',status,subject=requirement['subject'],target=requirement['target'],surfaceIntersections=sum(v['classification']=='surface_intersection' for v in values),overlapOnly=sum(v['classification']=='aabb_overlap_only' for v in values))
+        if requirement['kind']=='preparation':
+            values=[s for row in frames if requirement['start']<=row['time']<requirement['end'] for s in row['subjects'] if s['id']==requirement['subject']]
+            speech=any(s.get('state',{}).get('vocal_action')=='speak' for s in values)
+            record('preparation_before_speech','unverified' if not values else 'mismatch' if speech else 'matched',subject=requirement['subject'])
+        if requirement['kind']=='tail_wag':
+            values=[s.get('partRotations',{}).get('tail') for row in frames if requirement['start']<=row['time']<requirement['end'] for s in row['subjects'] if s['id']==requirement['subject']]
+            values=[v[2] for v in values if v is not None]
+            record('tail_motion','unverified' if len(values)<2 else 'matched' if max(values)-min(values)>.03 else 'mismatch',subject=requirement['subject'])
+        if requirement['kind']=='motion_distance_shortfall':
+            values=[s['worldPosition'] for row in frames if requirement['start']<=row['time']<=requirement['end'] for s in row['subjects'] if s['id']==requirement['subject'] and s.get('worldPosition')]
+            observed=math.dist(values[0],values[-1]) if len(values)>=2 else None
+            record('requested_motion_distance','unverified' if observed is None else 'matched' if observed>=requirement['expectedDistance']*.95 else 'mismatch',subject=requirement['subject'],expectedDistance=requirement['expectedDistance'],measuredDistance=observed)
+        if requirement['kind']=='ground':
+            errors=[abs(s['meshBounds']['min'][2]-row['groundHeight']) for row in frames if requirement['start']<=row['time']<requirement['end'] and row.get('groundHeight') is not None for s in row['subjects'] if s['id']==requirement['subject'] and s.get('meshBounds')]
+            record('ground_contact','unverified' if not errors else 'matched' if max(errors)<.03 else 'mismatch',subject=requirement['subject'],maximumError=max(errors,default=None))
+        if requirement['kind']=='after_stop':
+            values=[s['worldPosition'] for row in frames if requirement['start']<=row['time']<requirement['end'] for s in row['subjects'] if s['id']==requirement['target'] and s.get('worldPosition')]
+            motion=[t for t in plan['tracks'] if t['subject']==requirement['target'] and t['action'] in ('move','walk','run','fly') and t['start']<requirement['end'] and t['end']>requirement['start']]
+            error=max((math.dist(values[0],v) for v in values),default=None)
+            record('action_after_stop','unverified' if len(values)<2 else 'mismatch' if motion or error>.03 else 'matched',subject=requirement['subject'],target=requirement['target'])
+        if requirement['kind']=='stop':
+            values=[s['worldPosition'] for row in frames if requirement['start']<=row['time']<requirement['end'] for s in row['subjects'] if s['id']==requirement['subject'] and s.get('worldPosition') is not None]
+            error=max((math.dist(values[0],v) for v in values),default=None)
+            record('stop_after_movement','unverified' if len(values)<2 else 'matched' if error<=.03 else 'mismatch',subject=requirement['subject'],maximumError=error)
+    for shot in plan['scenes']:
+        interior=shot['camera'].get('interior')
+        if not interior:continue
+        errors=[];tested=0
+        for row in frames:
+            if not shot['start']<=row['time']<shot['end']:continue
+            tested+=1;parent=next((s for s in row['subjects'] if s['id']==interior['parent']),{})
+            anchor=(parent.get('anchors') or {}).get(interior['anchor']);camera=(row.get('camera') or {}).get('position')
+            if anchor and camera:errors.append(math.dist(anchor,camera))
+        record('interior_camera','unverified' if len(errors)!=tested or not tested else 'matched' if max(errors)<=.03 else 'mismatch',subject=interior['parent'],maximumError=max(errors,default=None))
     return {'passed':not issues,'status':'unverified' if issues and all(i['status']=='unverified' for i in issues) else 'mismatch' if issues else 'sampled',
             'checks':checks,'issues':issues,'evidence':'evaluated_blender_measurements'}

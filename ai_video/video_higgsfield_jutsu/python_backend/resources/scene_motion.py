@@ -35,19 +35,26 @@ def camera_step(previous, desired, velocity, dt, max_speed, max_acceleration):
     return [a + b * dt for a, b in zip(previous, speed)], speed
 
 
-def _scene_target_position(plan, subject_id, time):
-    """Read only root paths; facing dependencies cannot recurse through other actors."""
-    position = next(s['position'][:] for s in plan['subjects'] if s['id'] == subject_id)
-    for track in plan.get('_all_tracks', plan['tracks']):
-        if track['subject'] != subject_id or track.get('channel') in ('gesture', 'vocal', 'gaze') or track['action']=='idle':
-            continue
-        if time < track['start']:
-            break
-        u = min(1., max(0., (time - track['start']) / (track['end'] - track['start'])))
-        current = _scene_mix(position, track['position'], u*u*(3-2*u))
-        if time < track['end']:
-            return current
-        position = track['position'][:]
+def _scene_target_position(plan, subject_id, time, trail=()):
+    """Position-only dependency evaluation never re-enters target-facing headings."""
+    if subject_id in trail:raise ValueError('attachment_cycle')
+    subject=next(s for s in plan['subjects'] if s['id']==subject_id)
+    position=subject['position'][:]
+    for track in plan.get('_all_tracks',plan['tracks']):
+        if track['subject']!=subject_id or track.get('channel') in ('gesture','vocal','gaze') or track['action']=='idle':continue
+        if time<track['start']:break
+        u=min(1.,max(0.,(time-track['start'])/(track['end']-track['start'])))
+        current=_scene_mix(position,track['position'],u*u*(3-2*u))
+        if time<track['end']:
+            position=current;break
+        position=track['position'][:]
+    links=[a for a in plan.get('executionLinks',{}).get('attachments',[]) if a['subject']==subject_id and a['start']<=time<=a['end']]
+    if links:
+        link=links[0];parent=link['parent']
+        point=_scene_target_position(plan,parent,time,(*trail,subject_id))
+        tracks=[{**t,'target':None} for t in plan.get('_all_tracks',plan['tracks']) if t['subject']==parent and t.get('channel') not in ('gesture','vocal','gaze')]
+        heading=_scene_position_heading(plan,parent,time,(*trail,subject_id))
+        return [a+b for a,b in zip(point,_scene_rotate_xy(link['offset'],heading))]
     return position
 
 
@@ -96,11 +103,11 @@ def _sample_single_track(plan, subject_id, time):
 def sample_track(plan, subject_id, time):
     tracks = [t for t in plan['tracks'] if t.get('subject') == subject_id]
     if not any('channel' in t for t in tracks):
-        return _sample_single_track(plan, subject_id, time)
+        return linked_root_sample(plan, subject_id, time)
     root_tracks = [t for t in tracks if t.get('channel') in ('movement', 'posture')]
     # Upper-body gestures and speech never own translation or root heading.
     # With no root channel, sample the authored initial transform unchanged.
-    primary = _sample_single_track({**plan, 'tracks': root_tracks, '_all_tracks': plan['tracks']}, subject_id, time)
+    primary = linked_root_sample(plan, subject_id, time)
     subject=next(s for s in plan['subjects'] if s['id']==subject_id)
     initial=subject.get('initialState') or {}
     initial_head=None
@@ -143,8 +150,8 @@ def sample_track(plan, subject_id, time):
             moving=t.get('tracking')=='continuous'
             observed=endpoint if moving else t['start']
             root_plan={**plan,'tracks':root_tracks,'_all_tracks':plan['tracks']}
-            origin=_sample_single_track(root_plan,subject_id,observed)
-            start=_sample_single_track(root_plan,subject_id,t['start'])
+            origin=linked_root_sample(plan,subject_id,observed)
+            start=linked_root_sample(plan,subject_id,t['start'])
             before=start['yaw'] if world_yaw is None else world_yaw
             target=t.get('target')
             if target=='camera':primary['headUnverified']=True
@@ -278,6 +285,14 @@ def measured_contact_validation(plan, frames):
         checks.append({'track':index, 'subject':track['subject'], 'target':track['target'],
                        'measuredSamples':len(observed), 'contactSamples':reached,
                        'status':'observed' if reached else 'missing' if observed else 'unverified'})
+    for link in plan.get('executionLinks',{}).get('contacts',[]):
+        required=[row for row in frames if link['start']<=row['time']<link['end']]
+        values=[c['distance'] for row in required for obj in row['subjects'] if obj['id']==link['subject'] for c in obj.get('anchorContacts',[]) if c['target']==link['target'] and c['hand']==link['hand'] and c['anchor']==link['anchor']]
+        checks.append({'subject':link['subject'],'target':link['target'],'hand':link['hand'],'measuredSamples':len(values),
+            'status':'unverified' if not required or len(values)!=len(required) else 'observed' if max(values)<=link['tolerance'] else 'missing'})
+    for requirement in plan.get('executionLinks',{}).get('requirements',[]):
+        if requirement['kind'].startswith('unsupported_') and any(k in requirement['kind'] for k in ('contact','anchor','seat')):
+            checks.append({'subject':requirement['subject'],'target':requirement['target'],'status':'unsupported','reason':requirement['kind']})
     return {'passed':all(c['status']=='observed' for c in checks), 'checks':checks,
             'status':'sampled' if checks else 'not_applicable', 'evidence':'evaluated_hand_to_target_distance'}
 
@@ -358,9 +373,9 @@ def validate_execution_continuity(plan,frames):
             'evidence':'evaluated_blender_geometry'}
 
 
-def pointing_goal(target, shoulders, reach=.56):
+def pointing_goal(target, shoulders, reach=.56, hand=None):
     """Select a reachable arm endpoint on the ray from shoulder to target."""
-    side = min(shoulders, key=lambda key: sum((a-b)**2 for a,b in zip(target,shoulders[key])))
+    side = ('L' if hand=='left' else 'R') if hand in ('left','right') else min(shoulders, key=lambda key: sum((a-b)**2 for a,b in zip(target,shoulders[key])))
     shoulder = shoulders[side]
     direction = [a-b for a,b in zip(target, shoulder)]
     distance = sum(v*v for v in direction)**.5
@@ -475,10 +490,35 @@ def camera_quality(samples, projection_warnings):
             continue
         shot = sample.get('shot', 0)
         anchor = anchors.setdefault(shot, sample)
-        displacement = max(sum((a-b)**2 for a,b in zip(sample[k], anchor[k])) ** .5
-                           for k in ('position', 'target'))
+        keys=('relativePosition','relativeTarget') if sample.get('reference') and sample.get('reference')==anchor.get('reference') and all(k in sample and k in anchor for k in ('relativePosition','relativeTarget')) else ('position','target')
+        displacement = max(sum((a-b)**2 for a,b in zip(sample[k], anchor[k])) ** .5 for k in keys)
         if displacement > .02:
             drift[shot] = max(drift.get(shot, 0), displacement)
     issues.extend({'kind': 'locked_drift', 'shot': shot, 'distance': distance} for shot, distance in drift.items())
     return {'status': 'mismatch' if issues else ('matched' if samples else 'unknown'), 'issues': issues,
             'frames': len(samples)}
+
+
+def linked_root_sample(plan,subject_id,time,trail=()):
+    if subject_id in trail:raise ValueError('attachment_cycle')
+    subject=next(s for s in plan['subjects'] if s['id']==subject_id)
+    tracks=[t for t in plan['tracks'] if t['subject']==subject_id and (t.get('channel') in ('movement','posture') or 'channel' not in t)]
+    result=_sample_single_track({**plan,'tracks':tracks,'_all_tracks':plan['tracks']},subject_id,time)
+    links=[a for a in plan.get('executionLinks',{}).get('attachments',[]) if a['subject']==subject_id and a['start']<=time<=a['end']]
+    if len(links)>1:raise ValueError('conflicting_parents')
+    if not links:return result
+    link=links[0];parent=linked_root_sample(plan,link['parent'],time,(*trail,subject_id))
+    # Linked roots inherit the parent frame. Explicit detach/local locomotion needs a new interval.
+    result['position']=[a+b for a,b in zip(parent['position'],_scene_rotate_xy(link['offset'],parent['yaw']))]
+    result['yaw']=parent['yaw']+link['yawOffset']
+    result['parentId']=link['parent']
+    return result
+
+
+def _scene_position_heading(plan,subject_id,time,trail=()):
+    if subject_id in trail:raise ValueError('attachment_cycle')
+    links=[a for a in plan.get('executionLinks',{}).get('attachments',[]) if a['subject']==subject_id and a['start']<=time<=a['end']]
+    if links:
+        return _scene_position_heading(plan,links[0]['parent'],time,(*trail,subject_id))+links[0]['yawOffset']
+    tracks=[{**t,'target':None} for t in plan.get('_all_tracks',plan['tracks']) if t['subject']==subject_id and t.get('channel') not in ('gesture','vocal','gaze')]
+    return _sample_single_track({**plan,'tracks':tracks},subject_id,time)['yaw']

@@ -73,19 +73,20 @@ def _scene_apply_human(rig, sample, frame, target=None):
         import bpy
         bpy.context.view_layer.update()
         local = root.matrix_world.inverted() @ Vector(target)
-        pointing = pointing_goal(list(local), {side:pose['joints'][side+'_Shoulder'] for side in ('L','R')})
+        pointing = pointing_goal(list(local), {side:pose['joints'][side+'_Shoulder'] for side in ('L','R')},hand=sample.get('gesture_hand'))
     for side, sign in (('L', -1), ('R', 1)):
         j = pose['joints']
         hip, foot = Vector(j[side + '_Hip']), Vector(j[side + '_Foot'])
         shoulder, hand = Vector(j[side + '_Shoulder']), Vector(j[side + '_Hand'])
         held=sample.get('heldHands',{}).get('left' if side=='L' else 'right')
-        if held is not None:
+        if pointing and side == pointing['side']:
+            hand = Vector((sign * .32, 0, .94 - pose['crouch']))
+            blend = min(1, sample.get('gesture_phase', sample['phase']) * 3)
+            hand = hand.lerp(Vector(pointing['hand']), blend)
+        elif held is not None:
             hand=root.matrix_world.inverted() @ Vector(held)
         elif pointing:
             hand = Vector((sign * .32, 0, .94 - pose['crouch']))
-            if side == pointing['side']:
-                blend = min(1, sample.get('gesture_phase', sample['phase']) * 3)
-                hand = hand.lerp(Vector(pointing['hand']), blend)
         elif side == ('L' if sample.get('gesture_hand')=='left' else 'R') and target is not None and (sample.get('gesture_action') or sample['action']) in ('reach', 'hold', 'slap', 'handshake'):
             # World target is converted into this actor's coordinates, including actor scale.
             local = root.matrix_world.inverted() @ Vector(target)
@@ -159,7 +160,7 @@ def _scene_fit_points(actual_points, transition_points):
     return actual_points if actual_points is transition_points else list(actual_points) + list(transition_points)
 
 
-def _scene_bounds(roots, scene, framing='full'):
+def _scene_bounds(roots, scene, framing='full', precise=False):
     import bpy
     from mathutils import Vector
     depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -169,6 +170,9 @@ def _scene_bounds(roots, scene, framing='full'):
         # Context props need their whole display surface, not a human upper-body crop.
         object_framing = 'full' if root.get('previs_kind') == 'prop' else framing
         selected = _scene_framing_meshes(meshes, object_framing)
+        if precise and object_framing=='medium':
+            core=[o for o in selected if o.name.rsplit('_',1)[-1] in ('Head','Nose','Torso')]
+            selected=core or selected
         head_based = object_framing == 'close' and selected is not meshes
         current = [o.evaluated_get(depsgraph).matrix_world @ Vector(c) for o in selected for c in o.bound_box]
         if not current:
@@ -183,6 +187,9 @@ def _scene_bounds(roots, scene, framing='full'):
                 center_x = (lo.x + hi.x) / 2
                 half = max(.12, (hi.z - lo.z) * .7)
                 lo.x, hi.x = center_x - half, center_x + half
+        if precise:
+            points.extend(p for p in current if p.z>=lo.z)
+            continue
         points.extend(Vector((x, y, z)) for x in (lo.x, hi.x) for y in (lo.y, hi.y) for z in (lo.z, hi.z))
     return points
 
@@ -211,7 +218,7 @@ def _scene_support_floor(focus_bases, surface_bounds, default=-.02, tolerance=.0
 def _scene_head_visible(scene,rig):
     import bpy
     from bpy_extras.object_utils import world_to_camera_view
-    head=rig['parts'].get('Head')
+    head=rig['parts'].get('Head') or rig['parts'].get('head')
     if head is None:return None
     origin=scene.camera.matrix_world.translation
     projection=world_to_camera_view(scene,scene.camera,head.matrix_world.translation)
@@ -219,12 +226,12 @@ def _scene_head_visible(scene,rig):
         return False
     direction=head.matrix_world.translation-origin
     hit,_,_,_,obj,_=scene.ray_cast(bpy.context.evaluated_depsgraph_get(),origin,direction.normalized(),distance=max(0,direction.length-.01))
-    return not hit or obj in (head,rig['parts'].get('Nose'))
+    return not hit or obj in (head,rig['parts'].get('Nose'),rig['parts'].get('nose'))
 
 
 def _scene_face_angle(scene,rig):
     from mathutils import Vector
-    head=rig['parts'].get('Head')
+    head=rig['parts'].get('Head') or rig['parts'].get('head')
     if head is None:return None
     front=head.matrix_world.to_quaternion() @ Vector((0,1,0))
     toward=scene.camera.matrix_world.translation-head.matrix_world.translation
@@ -256,6 +263,7 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames):
     """Reuse fit calculation and measured rays to select an unobstructed shot direction."""
     import bpy
     from bpy_extras.object_utils import world_to_camera_view
+    from mathutils import Vector
     old_frame=scene.frame_current
     measured_frames=sorted(set([frames[0],frames[len(frames)//2],frames[-1]])) if frames else [old_frame]
     headings={k:[] for k in setup['focus']}
@@ -292,11 +300,18 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames):
                         height=max(0,min(1,max(p.y for p in views))-max(0,min(p.y for p in views)))
                         score+=width*height*50
             for ident in setup['focus']:
-                rig=rigs[ident];head=rig['parts'].get('Head')
-                if head is None:continue
+                rig=rigs[ident];head=rig['parts'].get('Head') or rig['parts'].get('head')
+                if head is None:
+                    points=_scene_bounds([rig['root']],scene,'full')
+                    if points:
+                        center=sum(points,Vector((0,0,0)))/len(points);origin=camera.matrix_world.translation;delta=center-origin
+                        hit,_,_,_,obj,_=scene.ray_cast(bpy.context.evaluated_depsgraph_get(),origin,delta.normalized(),distance=max(0,delta.length-.01))
+                        if hit and obj not in [rig['root'],*rig['root'].children_recursive]:
+                            score+=100;missing.append({'frame':frame,'subject':ident,'part':'center'})
+                    continue
                 if not _scene_head_visible(scene,rig):
                     score+=100;missing.append({'frame':frame,'subject':ident,'part':'head'})
-                torso=rig['parts'].get('Torso')
+                torso=rig['parts'].get('Torso') or rig['parts'].get('body')
                 if torso and setup['framing']!='close':
                     origin=camera.matrix_world.translation;delta=torso.matrix_world.translation-origin
                     hit,_,_,_,obj,_=scene.ray_cast(bpy.context.evaluated_depsgraph_get(),origin,delta.normalized(),distance=delta.length-.01)
@@ -411,11 +426,12 @@ def _scene_build_camera(scene, rigs, plan):
         index = execution_shot_index(plan, time)
         beat = setups[index]
         setup = beat['camera']
+        camera.data.lens=12 if setup.get('interior') else 50
         setup_key=str(camera_lock_intervals(plan,index)[0]) if setup['movement'] in ('locked','pan') else str(index)
         if setup_key in resolved_setups:
             setup=resolved_setups[setup_key]
         roots = [rigs[key]['root'] for key in setup['focus']]
-        points = _scene_bounds(roots, scene, setup['framing'])
+        points = _scene_bounds(roots, scene, setup['framing'],precise=bool(setup.get('interior')))
         actual_points = points
         # The region of interest itself must change continuously. Switching from
         # head-only to full-body bounds in one frame defeats every pose smoother
@@ -474,6 +490,7 @@ def _scene_build_camera(scene, rigs, plan):
             target, target_velocity = camera_step(previous_target, target, target_velocity,
                                                    1 / 24, 3., 12.)
             position, target = Vector(position), Vector(target)
+        camera.data.lens=12 if setup.get('interior') else 50
         smoothed_position = position.copy()
         # Fit the actual new subject as well as the interpolated region. Fitting
         # only the latter can hide clipping during an otherwise smooth transition.
@@ -517,6 +534,18 @@ def _scene_build_camera(scene, rigs, plan):
             bpy.context.view_layer.update()
         # Framing takes precedence over motion limits. Report exceptional refits
         # rather than claiming continuity when geometry forced a camera jump.
+        interior=setup.get('interior')
+        if interior:
+            camera.data.lens=12
+            anchor=rigs[interior['parent']].get('anchors',{}).get(interior['anchor'])
+            if anchor is not None:
+                position=anchor.matrix_world.translation.copy()
+                head=rigs[setup['focus'][0]]['parts'].get('Head')
+                target=head.matrix_world.translation.copy() if head else target
+                pelvis=rigs[setup['focus'][0]]['parts'].get('Pelvis')
+                if head and pelvis:target=target.lerp(pelvis.matrix_world.translation,.25)
+                camera.location=position;camera.rotation_euler=(target-position).to_track_quat('-Z','Y').to_euler()
+                bpy.context.view_layer.update()
         actual_views = [world_to_camera_view(scene, camera, point) for point in actual_points]
         projection_issues = _scene_projection_issues([(p.x, p.y, p.z) for p in actual_views], setup['framing'])
         if projection_issues:
@@ -531,12 +560,16 @@ def _scene_build_camera(scene, rigs, plan):
                                     'distance': round(refit_distance, 4)})
         if previous_position is not None:
             position_velocity = list((position - previous_position) * 24)
+        camera.data.keyframe_insert(data_path='lens',frame=frame)
         _pv_key(camera, frame)
         previous_rotation = camera.rotation_euler.copy()
         previous_position, previous_target = position.copy(), target.copy()
         camera_samples.append({'frame': frame, 'shot': index, 'movement': setup['movement'],
                                'transitioning': blend < 1 or (setup.get('transition', 'continuous') != 'cut' and elapsed < .9), 'focus': setup['focus'], 'framing': setup['framing'],
                                'position': list(position), 'target': list(target), 'supportTop': support_floor})
+        if setup.get('interior'):
+            parent=rigs[setup['interior']['parent']]['root'];inverse=parent.matrix_world.inverted()
+            camera_samples[-1].update(reference=setup['interior']['parent'],relativePosition=list(inverse @ position),relativeTarget=list(inverse @ target))
     primary_ids = set(scene_visibility_roles(plan)['primary'])
     intervals = []
     for s in plan['scenes']:
@@ -636,11 +669,12 @@ def _scene_capture_composition(scene, rigs, plan):
                         'inFront':front, 'intersectsFrame':bool(box and box[2]>0 and box[0]<1 and box[3]>0 and box[1]<1), 'rendered':True,
                         'worldPosition':[round(float(v),4) for v in rig['root'].matrix_world.translation],
                         'worldYaw':round(_scene_math.degrees(rig['root'].matrix_world.to_euler().z),3),
+                        'meshBounds':_scene_mesh_bounds(scene,rig),
                         'worldBounds':({'min':[round(float(min(p[i] for p in points)),4) for i in range(3)],
                                        'max':[round(float(max(p[i] for p in points)),4) for i in range(3)]} if points else None),
                         'state':{k:state[k] for k in ('action','phase','posture','target','gesture_action','gesture_target','vocal_action','headYaw','headApproximate','headUnverified','gazeTarget','tracking') if k in state},
-                        'headWorldYaw':(round(_scene_math.degrees(rig['parts']['Head'].matrix_world.to_euler().z),3)
-                                        if 'Head' in rig['parts'] else None),
+                        'headWorldYaw':(round(_scene_math.degrees((rig['parts'].get('Head') or rig['parts'].get('head')).matrix_world.to_euler().z),3)
+                                        if 'Head' in rig['parts'] or 'head' in rig['parts'] else None),
                         'headVisible':_scene_head_visible(scene,rig),
                         'faceAngle':_scene_face_angle(scene,rig),
                         'stateEvidence':'python_execution_sampler',
@@ -651,6 +685,27 @@ def _scene_capture_composition(scene, rigs, plan):
                     if declared['kind']=='prop':
                         objects[-1]['supportSurface']=_scene_measured_support(scene,rig,declared)
                 by_id = {obj['id']:obj for obj in objects}
+                collisions=[]
+                for requirement in plan.get('executionLinks',{}).get('requirements',[]):
+                    if requirement['kind']!='collision_free' or not requirement['start']<=(frame-1)/24<requirement['end']:continue
+                    a=by_id.get(requirement['subject'],{}).get('meshBounds');b=by_id.get(requirement['target'],{}).get('meshBounds')
+                    overlap=bool(a and b and all(min(a['max'][i],b['max'][i])-max(a['min'][i],b['min'][i])>.005 for i in range(3)))
+                    intersects=_scene_surface_intersects(scene,rigs[requirement['subject']],rigs[requirement['target']]) if overlap else False
+                    collisions.append({'subject':requirement['subject'],'target':requirement['target'],'classification':'surface_intersection' if intersects else 'aabb_overlap_only' if overlap else 'separated','containmentChecked':False})
+
+                for contact in plan.get('executionLinks',{}).get('contacts',[]):
+                    if not contact['start'] <= (frame-1)/24 < contact['end']:continue
+                    actor=by_id.get(contact['subject']);part=rigs[contact['subject']]['parts'].get('L_Hand' if contact['hand']=='left' else 'R_Hand')
+                    anchor=rigs[contact['target']].get('anchors',{}).get(contact['anchor'])
+                    if actor is not None and part and anchor:
+                        actor.setdefault('anchorContacts',[]).append({'target':contact['target'],'anchor':contact['anchor'],'hand':contact['hand'],'distance':float((part.matrix_world.translation-anchor.matrix_world.translation).length)})
+                for ident,rig in rigs.items():
+                    if ident in by_id:
+                        by_id[ident]['anchors']={name:list(a.matrix_world.translation) for name,a in rig.get('anchors',{}).items()}
+                        by_id[ident]['partRotations']={name:list(part.rotation_euler) for name,part in rig['parts'].items() if name=='tail' or name.startswith('part_')}
+                        if ident in {a['subject'] for a in plan.get('executionLinks',{}).get('attachments',[])}:
+                            by_id[ident]['parentId']=next(a['parent'] for a in plan['executionLinks']['attachments'] if a['subject']==ident)
+
                 for ident, obj in by_id.items():
                     state = obj.get('state', {})
                     action = state.get('gesture_action') or state.get('action')
@@ -667,7 +722,7 @@ def _scene_capture_composition(scene, rigs, plan):
                         from mathutils import Vector
                         point = Vector(tuple((min(p[i] for p in bounds)+max(p[i] for p in bounds))/2 for i in range(3)))
                     obj['contacts'] = [{'target':target_id,'distance':round(float((hand-point).length),5),'evidence':'measured_geometry'}]
-                samples.append({'frame':frame, 'time':round((frame-1)/24,6), 'shot':index,
+                samples.append({'frame':frame, 'time':round((frame-1)/24,6), 'shot':index,'collisions':collisions,'groundHeight':max(float(p.z) for p in _scene_bounds([scene.objects['ENV_floor']],scene,'full')),
                     'camera':{'position':[round(float(v),4) for v in camera.matrix_world.translation],
                               'rotation':[round(float(v),4) for v in camera.matrix_world.to_euler()],
                               'lens':float(camera.data.lens),
@@ -696,7 +751,7 @@ def build_declarative_scene(plan, duration, aspect):
     scene.render.resolution_percentage = 100
     scene.world = bpy.data.worlds.new('SceneWorld')
     scene.world.color = plan['background']
-    _scene_primitive('ENV_floor', 'box', (0, 0, -.12), (120, 120, .2), (.28, .3, .33))
+    _scene_primitive('ENV_floor', 'box', (0, 0, -.1), (120, 120, .2), (.28, .3, .33))
     rigs = {}
     for s in plan['subjects']:
         if s['kind'] == 'human':
@@ -715,6 +770,14 @@ def build_declarative_scene(plan, duration, aspect):
                 parts['part_' + str(index)] = _scene_primitive(
                     s['id'] + '_part_' + str(index), shape, position, size, color, root)
             rig = {'root': root, 'parts': parts}
+        if s['kind']=='prop':
+            base=scene_geometry_base(s)/s['size'][2]
+            for part in rig['parts'].values():part.location.z-=base
+            rig['anchors']={}
+            for name,offset in scene_anchor_definitions(s).items():
+                anchor=bpy.data.objects.new(s['id']+'_anchor_'+name,None)
+                scene.collection.objects.link(anchor);anchor.parent=rig['root'];anchor.location=offset
+                rig['anchors'][name]=anchor
         rig['root']['previs_entity_id'] = s['id']
         rig['root']['previs_kind'] = s['kind']
         rig['root']['previs_label'] = s['label']
@@ -815,6 +878,10 @@ def build_declarative_scene(plan, duration, aspect):
                         sample['targetResolution'] = 'shared_handshake_goal'
             if s['kind'] == 'human':
                 sample['heldHands']={}
+                for contact in plan.get('executionLinks',{}).get('contacts',[]):
+                    if contact['subject']==s['id'] and contact['start']<=t<contact['end']:
+                        anchor=rigs[contact['target']].get('anchors',{}).get(contact['anchor'])
+                        if anchor:sample['heldHands'][contact['hand']]=list(anchor.matrix_world.translation)
                 for prop,link in grips.items():
                     if s['id'] in link['holders']:
                         points=_scene_bounds([rigs[prop]['root']],scene,'full')
@@ -828,11 +895,34 @@ def build_declarative_scene(plan, duration, aspect):
                 if sample['action'] in ('fall', 'lie_down'):
                     root.rotation_euler.x = sample['phase'] * _scene_math.pi / 2
                 gait = sample['action'] in ('walk', 'run', 'fly')
+                if s['kind'] in ('quadruped','bird'):
+                    angle=_scene_math.radians(sample.get('headYaw',0))
+                    for name in ('head','nose','L_ear','R_ear'):
+                        part=parts[name];initial=part.get('previs_rest')
+                        if initial is None:part['previs_rest']=list(part.location);initial=part['previs_rest']
+                        local=_scene_rotate_xy([initial[0],initial[1]-.48,0],sample.get('headYaw',0))
+                        part.location.x=local[0];part.location.y=.48+local[1];part.rotation_euler.z=angle;_pv_key(part,frame)
+                if s['kind']=='prop' and scene_prop_key(s.get('label'))=='car':
+                    delta=[a-b for a,b in zip(sample['position'],rig.get('previousWheelPosition',sample['position']))]
+                    forward=_scene_rotate_xy([0,1,0],sample['yaw']);sign=1 if sum(a*b for a,b in zip(delta,forward))>=0 else -1
+                    rig['wheelTravel']=rig.get('wheelTravel',0)+sign*_scene_math.sqrt(sum(v*v for v in delta))
+                    rig['previousWheelPosition']=sample['position'][:]
+                    distance=rig['wheelTravel'];radius=max(.001,.14*s['size'][2])
+                    for i in range(2,6):
+                        wheel=parts.get('part_'+str(i))
+                        if wheel:wheel.rotation_euler.x=distance/radius;_pv_key(wheel,frame)
                 for name, part in parts.items():
                     if 'front' in name or 'back' in name or 'wing' in name:
                         phase = (0 if name.startswith('L') else _scene_math.pi) + (0 if 'front' in name else _scene_math.pi)
                         part.rotation_euler.x = .5 * _scene_math.sin(sample['seconds'] * 10 + phase) if gait else 0
                         _pv_key(part, frame)
+                if 'tail' in parts:
+                    active=any(v['kind']=='tail_wag' and v['subject']==s['id'] and v['start']<=t<v['end'] for v in plan.get('executionLinks',{}).get('requirements',[]))
+                    parts['tail'].rotation_euler.z=.3*_scene_math.sin(t*8) if active else 0;_pv_key(parts['tail'],frame)
+                if s['kind'] in ('quadruped','bird') and sample['action'] not in ('jump','fly','fall'):
+                    bpy.context.view_layer.update()
+                    bottom=min((part.matrix_world @ Vector(c)).z for part in parts.values() for c in part.bound_box)
+                    root.location.z+=max(0.,sample['position'][2]-bottom)
                 _pv_key(root, frame)
         if grip_targets:
             bpy.context.view_layer.update()
@@ -856,6 +946,13 @@ def build_declarative_scene(plan, duration, aspect):
                 if after:
                     released_props.pop(ident,None)
             grips = next_grips
+            for prop,link in grips.items():
+                root=rigs[prop]['root'];points=_scene_bounds([root],scene,'full')
+                center=Vector(tuple((min(p[i] for p in points)+max(p[i] for p in points))/2 for i in range(3)))
+                goals=[rigs[owner]['parts']['L_Hand' if grip.get('hand')=='left' else 'R_Hand'].matrix_world.translation for owner,grip in link['holders'].items()]
+                if goals:
+                    root.location+=sum(goals,Vector((0,0,0)))/len(goals)-center;_pv_key(root,frame)
+            bpy.context.view_layer.update()
             for s in plan['subjects']:
                 if s['kind']=='prop' and s['id'] in grip_targets:
                     rigs[s['id']].setdefault('attachmentSamples',{})[frame] = sorted(grips.get(s['id'],{}).get('holders',{}))
@@ -981,3 +1078,33 @@ def build_declarative_scene(plan, duration, aspect):
                              'propGripDiagnostics': grip_history,
                              'projectionWarnings': json.loads(scene.camera.get('previs_projection_warnings', '[]'))},
         'sceneIntervals': [{'start': s['start'], 'end': s['end']} for s in plan['scenes']]}
+
+
+def _scene_surface_intersects(scene,first,second):
+    """Actual mesh surface intersections; containment is deliberately not inferred."""
+    import bpy
+    from mathutils.bvhtree import BVHTree
+    def tree(rig):
+        vertices=[];polygons=[];graph=bpy.context.evaluated_depsgraph_get()
+        for obj in rig['parts'].values():
+            if obj.type!='MESH' or obj.hide_render:continue
+            evaluated=obj.evaluated_get(graph);mesh=evaluated.to_mesh();offset=len(vertices)
+            vertices.extend(evaluated.matrix_world @ v.co for v in mesh.vertices)
+            polygons.extend(tuple(offset+i for i in p.vertices) for p in mesh.polygons)
+            evaluated.to_mesh_clear()
+        return BVHTree.FromPolygons(vertices,polygons) if polygons else None
+    a,b=tree(first),tree(second)
+    return bool(a.overlap(b)) if a and b else None
+
+
+def _scene_mesh_bounds(scene,rig):
+    import bpy
+    points=[];graph=bpy.context.evaluated_depsgraph_get()
+    for obj in rig['parts'].values():
+        if obj.type!='MESH' or obj.hide_render:continue
+        evaluated=obj.evaluated_get(graph);mesh=evaluated.to_mesh()
+        points.extend(evaluated.matrix_world @ v.co for v in mesh.vertices)
+        evaluated.to_mesh_clear()
+    if not points:return None
+    return {'min':[float(min(p[i] for p in points)) for i in range(3)],
+            'max':[float(max(p[i] for p in points)) for i in range(3)],'evidence':'evaluated_mesh_vertices'}

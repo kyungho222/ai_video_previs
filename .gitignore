@@ -22,3 +22,6 @@
 /restart-local.ps1
 /job-transfer-*/
 /job-transfer-*.zip
+
+# Local review artifacts
+/review-artifacts/

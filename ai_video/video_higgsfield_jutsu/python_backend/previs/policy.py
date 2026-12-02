@@ -33,7 +33,7 @@ Do not infer a screen-relative direction as a world direction when the camera ch
 Preserve the initial camera reference as cameras change; do not reposition objects solely to preserve screen order in later shots.
 Use kind=unsupported for required relations that cannot be represented faithfully; never silently omit them.
 Use stable ASCII subject IDs across every scene and revision. Human sizes are scale factors
-relative to a 1.94m human; quadruped/bird sizes scale a 1m proxy; prop sizes are metres.
+relative to a 1.94m human (sizeMode=scale); use sizeMode=dimensions only for actual metre dimensions. Quadruped/bird sizes scale a 1m proxy; prop sizes are metres.
 Positions are world metres, Z up, ground z=0; subject front is +Y, yaw is degrees around Z.
 Each subject has initialState={{posture,facingTarget,facingPart}}. Use posture=standing/sitting/crouching/lying_down
 for the requested initial pose, or null when unspecified. facingTarget is the stable ID of the

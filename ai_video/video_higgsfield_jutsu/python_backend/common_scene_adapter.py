@@ -98,6 +98,9 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     execution,gaze_changes=connect_legacy_gaze(execution,effective_request)
     execution,relations,ownership=prepare_initial_ownership(execution,relations,effective_request)
     relations,provenance=prioritize_relations(execution,relations,effective_request)
+    from .scene_execution_links import prepare_execution_links
+    execution,link_report=prepare_execution_links(execution,relations=relations,request=effective_request,
+        duration=max(s['end'] for s in execution['scenes']))
     execution=retain_spatial_context(execution,relations)
     if objects['skipped']:
         raise RelationError('필수 객체 수가 씬 한도를 초과합니다: '+str(objects['skipped']))
@@ -109,6 +112,11 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     execution, relations, contacts=prepare_initial_contacts(execution,relations,effective_request)
     correction['initialContact']=contacts
     supports, spatial, support_changes=normalize_support_relations(execution,relations,effective_request)
+    attached={a['subject'] for a in execution.get('executionLinks',{}).get('attachments',[])}
+    supports=[s for s in supports if s['subject'] not in attached]
+    spatial=[s for s in spatial if s.get('kind') not in ('inside','attached_to','moves_with','rides_with')]
+    execution['spatialContext']['relations']=[s for s in execution['spatialContext']['relations'] if not(s['subject'] in attached and s['kind']=='supported_by')]
+    correction['executionLinks']=link_report
     subjects={s['id']:s for s in execution['subjects']}
     unresolved, usable_supports=[],[]
     generated={row['id'] for row in objects['added']}
@@ -143,9 +151,16 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
         execution,state=resolve_scene_state(execution,usable_supports)
     support_warnings=deepcopy(state['warnings'])+unresolved
     execution, initial=resolve_initial_states(execution)
+    from .scene_execution_links import refresh_execution_links
+    execution,refreshed_links=refresh_execution_links(execution)
+    from .scene_execution_links import enforce_motion_clearance
+    execution,clearance=enforce_motion_clearance(execution,effective_request)
+    correction['motionClearance']=clearance
+    state['warnings'].extend(clearance['issues'])
+    state['linkRecalculation']=refreshed_links
     state['initialStates']=initial
     state['relationNormalization']=support_changes
-    state['warnings'].extend(unresolved + initial['warnings']+ownership['warnings']+dependencies['warnings'])
+    state['warnings'].extend(unresolved + initial['warnings']+ownership['warnings']+dependencies['warnings']+link_report['issues'])
     state['unresolvedSupports']=[deepcopy(r) for r in supports if r not in usable_supports]
     state['supportValidation']=validate_support_state(execution,usable_supports)
     state['supportValidation']['issues'].extend(w for w in support_warnings if w not in state['supportValidation']['issues'])

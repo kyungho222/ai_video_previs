@@ -23,7 +23,7 @@ def _legs(z=.35):
 
 
 def _wheels():
-    return [_sphere((x, y, .20), (.22, .22, .28), .35) for x in (-.38, .38) for y in (-.36, .36)]
+    return [_sphere((x, y, .20), (.12, .28, .28), .35) for x in (-.38, .38) for y in (-.36, .36)]
 
 
 CATALOG = {
@@ -62,7 +62,9 @@ CATALOG = {
     'streetlight': (('가로등','streetlight','street lamp'), [_cyl((0,0,.47),(.1,.1,.94),.7),_box((.18,0,.94),(.4,.1,.08)),_sphere((.35,0,.9),(.2,.2,.12),1.4)]),
     'sign': (('표지판','signpost','sign'), [_cyl((0,0,.4),(.1,.1,.8),.7),_box((0,0,.8),(.9,.12,.35))]),
     'fence': (('울타리','fence'), [_box((x,0,.5),(.08,.1,1)) for x in (-.45,-.2,.05,.3,.45)]+[_box((0,0,z),(1,.08,.08),.8) for z in (.25,.7)]),
-    'car': (('자동차','차량','car','automobile'), [_box((0,0,.36),(1,.75,.38)),_box((0,-.05,.66),(.62,.7,.3),.8)]+_wheels()),
+    'car': (('자동차','차량','car','automobile'), [_box((0,0,.36),(1,.75,.38)),_box((0,-.05,1.12),(.62,.7,.04),.8)]+_wheels()+[
+        _box((-.22,-.10,.39),(.32,.40,.06),.7),_box((-.22,-.30,.57),(.32,.05,.35),.7),
+        _cyl((-.22,.18,.68),(.18,.05,.18),.3)]),
     'bicycle': (('자전거','bicycle','bike'), [_sphere((0,y,.32),(.12,.55,.55),.4) for y in (-.36,.36)]+[_box((0,0,.47),(.1,.65,.12)),_box((0,-.2,.72),(.1,.1,.45)),_box((0,.25,.72),(.1,.1,.42))]),
     'bus': (('버스','bus'), [_box((0,0,.53),(1,.8,.7)),_box((0,-.41,.7),(.8,.03,.25),.4)]+_wheels()),
     'microphone': (('마이크','microphone','mic'), [_cyl((0,0,.4),(.18,.18,.8),.75),_sphere((0,0,.87),(.4,.4,.26),1.1)]),
@@ -164,3 +166,17 @@ def scene_geometry_base(subject):
 def is_display_prop(label):
     parts = scene_prop_parts(label)
     return parts is not None and any(parts == CATALOG[key][1] for key in ('display', 'monitor', 'blackboard'))
+
+
+def scene_anchor_definitions(subject):
+    """Catalog-owned local unit anchors, separate from visual support surfaces."""
+    key=scene_prop_key(subject.get('label'))
+    if key=='car':
+        base=scene_geometry_base(subject)/subject['size'][2]
+        anchors={'seat':[-.22,-.10,.42],'left_contact':[-.255,.18,.68],
+                 'right_contact':[-.185,.18,.68],'camera':[-.22,.32,.86]}
+        return {k:[v[0],v[1],v[2]-base] for k,v in anchors.items()}
+    if key in ('chair','bench','sofa','bed'):
+        low,high=scene_support_bounds(subject)
+        return {'seat':[(low[0]+high[0])/2,(low[1]+high[1])/2,high[2]]}
+    return {}

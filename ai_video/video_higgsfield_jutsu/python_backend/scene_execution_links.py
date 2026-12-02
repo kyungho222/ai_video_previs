@@ -1,0 +1,312 @@
+"""Server-owned relationship and timing execution; never requests another model."""
+from copy import deepcopy
+import math,re
+from .resources.scene_props import scene_prop_key,scene_anchor_definitions,scene_prop_parts,scene_geometry_base,CATALOG
+from .resources.scene_motion import sample_track,_scene_rotate_xy
+from .scene_contract import action_channel
+
+
+def _mentions_entity(text,subject):
+    terms=[subject['id'],subject['label']]
+    key=scene_prop_key(subject.get('label'))
+    if key:terms+=list(CATALOG[key][0])
+    if subject['kind']=='quadruped':terms+=['반려견','강아지','동물','dog','pet']
+    if subject['kind']=='human':
+        label=subject['label'].lower()
+        if re.search(r'(?<![a-z])(?:woman|female)(?![a-z])',label):terms+=['여자','여성']
+        elif re.search(r'(?<![a-z])(?:man|male)(?![a-z])',label):terms+=['남자','남성']
+    return any(re.search(r'(?<![A-Za-z0-9_])'+re.escape(term)+r'(?![A-Za-z0-9_])',text,re.I) for term in terms if term)
+
+
+def prepare_execution_links(design,*,relations,request,duration):
+    result=deepcopy(design);report={'changes':[],'issues':[],'aiCalls':0}
+    if 'executionLinks' in result:
+        links=result['executionLinks'];old=links.get('duration')
+        if old and old!=duration:
+            for key in ('attachments','contacts','requirements'):
+                for row in links[key]:
+                    row['start']*=duration/old;row['end']*=duration/old
+            links['duration']=duration
+            report['changes'].append({'field':'executionLinks.duration','before':old,'after':duration,'reason':'execution_link_retiming'})
+        result,refresh=refresh_execution_links(result);report['changes'].extend(refresh['changes'])
+        return result,report
+    objects={s['id']:s for s in result['subjects']}
+    for actor in objects.values():
+        if actor['kind']=='human':
+            heights=[]
+            for line in request.splitlines():
+                if not _is_clause_subject(line,actor):continue
+                match=re.search(r'(?:키(?:는|가)?|신장|height(?: is)?)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(cm|센티미터|m|미터)',line,re.I)
+                if match:heights.append(float(match[1])*(.01 if match[2].lower() in ('cm','센티미터') else 1))
+            if heights and max(heights)==min(heights):
+                before=actor['size'][:];actor['size']=[heights[0]/1.94]*3;actor['sizeMode']='scale'
+                report['changes'].append({'subject':actor['id'],'field':'size','before':before,'after':actor['size'][:],'reason':'source_explicit_height_units'})
+        if actor['kind']=='human' and actor.get('sizeMode')=='dimensions':
+            before=actor['size'][:];actor['size']=[actor['size'][2]/1.94]*3;actor['sizeMode']='scale'
+            report['changes'].append({'subject':actor['id'],'field':'size','before':before,'after':actor['size'][:],'reason':'authored_height_metres_to_rig_scale'})
+            report['changes'].append({'subject':actor['id'],'field':'sizeMode','before':'dimensions','after':'scale','reason':'explicit_dimension_conversion'})
+    links={'attachments':[],'contacts':[],'requirements':[],'duration':duration};result['executionLinks']=links
+    sections=re.split(r'(?:장면|scene)\s*\d+[^\n]*\n',request,flags=re.I)[1:]
+    candidates=[]
+    for relation in relations:
+        a,b=objects.get(relation.get('subject')),objects.get(relation.get('target'))
+        if not a or not b:continue
+        kind=relation.get('kind');kind='attached_to' if kind=='moves_with' else kind;anchors=scene_anchor_definitions(b)
+        seated=(a.get('initialState') or {}).get('posture')=='sitting'
+        evidence=relation.get('evidence','')
+        clauses=[line for line in request.splitlines() if _mentions_entity(line,a)]
+        if evidence and evidence in request:clauses.append(evidence)
+        seat_evidence=any(re.search(r'운전석|탑승|승객|운전자|driver|passenger|aboard|sit[^.\n]*inside',line,re.I) for line in clauses)
+        if kind=='supported_by' and not(seated and seat_evidence and anchors.get('seat')):continue
+        if kind not in ('inside','attached_to','rides_with','supported_by'):continue
+        candidates.append((a,b,kind,seated,anchors))
+    parents={};invalid=False
+    for a,b,kind,seated,anchors in candidates:
+        if a['id'] in parents and parents[a['id']]!=b['id']:
+            report['issues'].append({'kind':'conflicting_parents','subject':a['id']});invalid=True
+        parents[a['id']]=b['id']
+    for child in parents:
+        chain=set();node=child
+        while node in parents:
+            if node in chain:
+                report['issues'].append({'kind':'attachment_cycle','subject':child});invalid=True;break
+            chain.add(node);node=parents[node]
+    if invalid:
+        links['requirements']=[{'kind':'unsupported_'+i['kind'],'subject':i['subject'],'target':None,'start':0,'end':duration} for i in report['issues']]
+        return result,report
+    seats=set()
+    for a,b,kind,seated,anchors in candidates:
+        if seated and b['id'] in seats:
+            report['issues'].append({'kind':'seat_anchor_conflict','subject':a['id'],'target':b['id']});continue
+        if kind in ('inside','supported_by','rides_with') and not anchors.get('seat'):
+            report['issues'].append({'kind':'anchor_unavailable','subject':a['id'],'target':b['id'],'anchor':'seat'});continue
+        initial_yaw=b['yaw'];offset=_scene_rotate_xy([x-y for x,y in zip(a['position'],b['position'])],-initial_yaw)
+        if seated and anchors.get('seat'):
+            seats.add(b['id'])
+            offset=[x*y for x,y in zip(anchors['seat'],b['size'])];offset[2]-=.51*a['size'][2]
+            if offset[2]<0 and a.get('sizeMode') is None and max(a['size'])==min(a['size']) and not re.search(r'(?:키|height)\s*[:=]?\s*\d|배율|\d\s*배로|scale|giant|거인',request,re.I):
+                # A legacy generated scalar may be height rather than scale. Resolve only
+                # when the explicit seated enclosure rules out the original interpretation.
+                height=a['size'][2];candidate=height/1.94;seat=anchors['seat'][2]*b['size'][2]
+                parts=scene_prop_parts(b.get('label')) or []
+                top=max((p[1][2]+p[2][2]/2 for p in parts),default=0)*b['size'][2]-scene_geometry_base(b)
+                if 1.3<=height<=2.5 and seat>=.51*candidate and top-seat>=1.01*candidate:
+                    before=a['size'][:];a['size']=[candidate]*3;a['sizeMode']='scale';offset[2]=seat-.51*candidate
+                    report['changes'].append({'subject':a['id'],'field':'size','before':before,'after':a['size'][:],'reason':'seated_enclosure_resolves_legacy_height','evidence':request})
+            if offset[2]<0:
+                report['issues'].append({'kind':'seat_size_unsupported','subject':a['id'],'target':b['id']});continue
+            before=a['position'][:];a['position']=[x+y for x,y in zip(b['position'],_scene_rotate_xy(offset,initial_yaw))];a['yaw']=initial_yaw
+            report['changes'].append({'subject':a['id'],'field':'position','before':before,'after':a['position'][:],'reason':'parent_seat_anchor'})
+        link={'subject':a['id'],'parent':b['id'],'offset':offset,'yawOffset':a['yaw']-b['yaw'],'start':0,'end':duration}
+        if seated and anchors.get('seat'):link['anchor']='seat'
+        if link not in links['attachments']:links['attachments'].append(link)
+        windows=_contact_windows(request,a,b,result['scenes'],duration)
+        for begin,finish in windows:
+            for hand in ('left','right'):
+                key=hand+'_contact'
+                if key in anchors:links['contacts'].append({'subject':a['id'],'target':b['id'],'hand':hand,'anchor':key,'start':begin,'end':finish,'tolerance':.08})
+                else:report['issues'].append({'kind':'anchor_unavailable','subject':a['id'],'target':b['id'],'anchor':key})
+        for shot in result['scenes']:
+            section=sections[shot.get('sourceBeat',-1)] if sections and 0<=shot.get('sourceBeat',-1)<len(sections) else request
+            if shot['camera']['focus']==[a['id']] and re.search(r'내부|inside|interior',section,re.I):
+                if 'camera' in anchors:shot['camera']['interior']={'parent':b['id'],'anchor':'camera'}
+                else:report['issues'].append({'kind':'anchor_unavailable','subject':a['id'],'target':b['id'],'anchor':'camera'})
+    for track in result['tracks']:
+        actor=objects[track['subject']]
+        if track.get('tracking')=='once' and track.get('target') in objects and any(_mentions_entity(line,actor) and re.search(r'계속.*바라|continuously.*look|keep.*looking',line,re.I) for line in request.splitlines()):
+            before=deepcopy(track);track['tracking']='continuous'
+            report['changes'].append({'subject':actor['id'],'before':before,'after':deepcopy(track),'reason':'source_continuous_gaze'})
+    # Keep source-backed motion spanning cuts; use original section boundaries.
+    sections=re.split(r'(?:장면|scene)\s*\d+[^\n]*\n',request,flags=re.I)[1:]
+    tracks=result['tracks']
+    for beat,section in enumerate(sections):
+        for actor in objects.values():
+            if actor['kind']=='quadruped' and any(_mentions_entity(line,actor) and re.search(r'꼬리.*흔|wag.*tail',line,re.I) for line in section.splitlines()):
+                shot=next((s for s in result['scenes'] if s.get('sourceBeat')==beat),None)
+                if shot:links['requirements'].append({'kind':'tail_wag','subject':actor['id'],'target':None,'start':shot['start'],'end':shot['end']})
+    for track in list(tracks):
+        if track['action'] not in ('move','walk','run','fly'):continue
+        actor=objects[track['subject']];beat=track.get('sourceBeat');before=deepcopy(track)
+        if isinstance(beat,int) and beat+1<len(sections):
+            next_shot=next((s for s in result['scenes'] if s.get('sourceBeat')==beat+1),None)
+            continued=any(_mentions_entity(line,actor) and re.search(r'계속.*(?:이동|전진)|continue.*(?:mov|driv)|maintain.*course',line,re.I) for line in sections[beat+1].splitlines())
+            if next_shot and continued and not any(t is not track and t['subject']==track['subject'] and t.get('channel',action_channel(t['action'])) in ('movement','posture') and t['start']<next_shot['end'] and t['end']>track['end'] and t['action']!='idle' for t in tracks):
+                track['end']=next_shot['end']
+                for idle in list(tracks):
+                    if idle is track or idle['subject']!=track['subject'] or idle['action']!='idle' or idle.get('channel')!='movement':continue
+                    if idle['start']<track['end'] and idle['end']>before['end']:
+                        old_idle=deepcopy(idle)
+                        if idle['end']<=track['end']:tracks.remove(idle)
+                        else:idle['start']=track['end']
+                        report['changes'].append({'subject':idle['subject'],'before':old_idle,'after':deepcopy(idle) if idle in tracks else None,'reason':'source_continuation_supersedes_idle'})
+        own=sections[beat] if isinstance(beat,int) and beat<len(sections) else ''
+        stop=any(_mentions_entity(line,actor) and re.search(r'(?:뒤|후|then|after).*(?:멈|정지|stop)',line,re.I) for line in own.splitlines())
+        if stop and not (track.get('target') and (track.get('motion') or {}).get('reference')=='target'):
+            origin=sample_track(result,track['subject'],track['start'])['position'];distance=math.dist(origin,track['position']);end=track['end'];span=end-track['start']
+            speed=2.4 if track['action']=='run' else .9
+            moving=min(span*.8,max(1/24,distance/speed))
+            if span-moving>=1/24:
+                track['end']=track['start']+moving
+                tracks.append({**track,'action':'idle','start':track['end'],'end':end})
+                links['requirements'].append({'kind':'stop','subject':track['subject'],'target':None,'start':track['end'],'end':end})
+        if before!=track:report['changes'].append({'subject':track['subject'],'before':before,'after':deepcopy(track),'reason':'source_backed_timeline_preservation'})
+    if any(c.get('reason')=='source_backed_timeline_preservation' for c in report['changes']):
+        tracks.sort(key=lambda t:(t['start'],t.get('channel',''),t['subject']))
+    links['requirements'] += [{'kind':'contact','subject':c['subject'],'target':c['target'],'start':c['start'],'end':c['end']} for c in links['contacts']]
+    first_shot=result['scenes'][0]
+    if sections and re.search(r'준비|자료.*검토|prepare|review.*documents',sections[0],re.I) and not re.search(r'동시에|simultaneously',sections[0],re.I):
+        for actor in objects.values():
+            if actor['kind']=='human':links['requirements'].append({'kind':'preparation','subject':actor['id'],'target':None,'start':first_shot['start'],'end':first_shot['end']})
+    for track in tracks:
+        beat=track.get('sourceBeat');actor=objects[track['subject']]
+        if track['action']=='idle' and isinstance(beat,int) and beat<len(sections) and any(_mentions_entity(line,actor) and re.search(r'멈|정차|stop',line,re.I) for line in sections[beat].splitlines()):
+            req={'kind':'stop','subject':actor['id'],'target':None,'start':track['start'],'end':track['end']}
+            if req not in links['requirements']:links['requirements'].append(req)
+        if track.get('channel',action_channel(track['action']))=='gesture' and track.get('target') in parents and re.search(r'(?:정차|멈춘).*?(?:뒤|후)|after.*stop',request,re.I):
+            links['requirements'].append({'kind':'after_stop','subject':track['subject'],'target':parents[track['target']],'start':track['start'],'end':track['end']})
+    for actor in objects.values():
+        if any(_mentions_entity(line,actor) and re.search(r'바닥|도로|ground|road',line,re.I) and re.search(r'뜨지|통과하지|접지|위에서 이동|not float|grounded',line,re.I) for line in request.splitlines()):
+            links['requirements'].append({'kind':'ground','subject':actor['id'],'target':None,'start':0,'end':duration})
+    # Required contact survives model relationship/anchor omissions.
+    for actor in objects.values():
+        if actor['kind']!='human':continue
+        contact_requested=any(_mentions_entity(line,actor) and re.search(r'양손|both hands',line,re.I) and re.search(r'잡|접촉|hold|grip|touch',line,re.I) for line in request.splitlines())
+        if contact_requested and not any(c['subject']==actor['id'] for c in links['contacts']) and not any(i.get('subject')==actor['id'] for i in report['issues']):
+            report['issues'].append({'kind':'contact_target_unresolved','subject':actor['id']})
+    for actor in sorted(objects.values(),key=lambda a:a['kind']=='prop'):
+        if actor['kind']=='quadruped' and any(_mentions_entity(line,actor) and re.search(r'도로.*진입하지|not enter.*road|stay.*walkway',line,re.I) for line in request.splitlines()):
+            report['issues'].append({'kind':'movement_region_unresolved','subject':actor['id']})
+        for target in objects.values():
+            if target['id']==actor['id']:continue
+            if any(_mentions_entity(line,actor) and _mentions_entity(line,target) and re.search(r'충돌하지|no collision|not collide',line,re.I) for line in request.splitlines()):
+                if not any(v['kind']=='collision_free' and {v['subject'],v['target']}=={actor['id'],target['id']} for v in links['requirements']):
+                    links['requirements'].append({'kind':'collision_free','subject':actor['id'],'target':target['id'],'start':0,'end':duration})
+    for attachment in links['attachments']:
+        if any(t['subject']==attachment['parent'] and t['action']=='turn' and t.get('target') is not None for t in tracks):
+            report['issues'].append({'kind':'target_dependent_parent_heading','subject':attachment['subject'],'target':attachment['parent']})
+    for issue in report['issues']:
+        links['requirements'].append({'kind':'unsupported_'+issue['kind'],'subject':issue['subject'],'target':issue.get('target'),'start':0,'end':duration})
+    report['attachments']=deepcopy(links['attachments'])
+    if not any(links[k] for k in ('attachments','contacts','requirements')):result.pop('executionLinks')
+    return result,report
+
+
+def refresh_execution_links(design):
+    result=deepcopy(design);objects={s['id']:s for s in result['subjects']};changes=[]
+    for link in result.get('executionLinks',{}).get('attachments',[]):
+        child,parent=objects[link['subject']],objects[link['parent']]
+        if link.get('anchor')=='seat':
+            anchor=scene_anchor_definitions(parent).get('seat')
+            if anchor:
+                link['offset']=[x*y for x,y in zip(anchor,parent['size'])];link['offset'][2]-=.51*child['size'][2]
+        if link['start']==0:
+            expected=sample_track(result,child['id'],0)
+            if child['position']!=expected['position']:
+                changes.append({'subject':child['id'],'field':'position','before':child['position'][:],'after':expected['position'][:],'reason':'dependent_transform_recalculation'})
+                child['position']=expected['position'][:]
+    return result,{'changes':changes,'aiCalls':0}
+
+
+def enforce_motion_clearance(design,request=''):
+    """Conservative physical correction only for an explicit no-collision pair.
+
+    Validate the complete remaining timeline, reserving room for subsequent motion.
+    Root origins, camera, timing, independent gestures and unrelated pairs are unchanged.
+    """
+    import time
+    start=time.perf_counter();result=deepcopy(design);changes=[];issues=[]
+    pairs=[v for v in result.get('executionLinks',{}).get('requirements',[]) if v['kind']=='collision_free']
+    if not pairs:return result,{'changes':[],'issues':[],'seconds':time.perf_counter()-start,'aiCalls':0}
+    objects={s['id']:s for s in result['subjects']};end=max(s['end'] for s in result['scenes'])
+    bounds={}
+    for ident,actor in objects.items():
+        if actor['kind']=='prop':
+            parts=scene_prop_parts(actor.get('label')) or [('box',(0,0,.5),(1,1,1),1)]
+            low=[min(p[1][i]-p[2][i]/2 for p in parts)*actor['size'][i] for i in range(3)]
+            high=[max(p[1][i]+p[2][i]/2 for p in parts)*actor['size'][i] for i in range(3)]
+            base=scene_geometry_base(actor);low[2]-=base;high[2]-=base
+        else:
+            low,high=([-1,-.6,0],[1,.8,1.94]) if actor['kind']=='human' else ([-.4,-.8,0],[.4,.85,1.17])
+            low=[v*s for v,s in zip(low,actor['size'])];high=[v*s for v,s in zip(high,actor['size'])]
+        bounds[ident]=(low,high)
+    def world_box(ident,t):
+        from .resources.scene_motion import linked_root_sample
+        pose=linked_root_sample(result,ident,t);low,high=bounds[ident]
+        if objects[ident]['kind']=='human':
+            from .resources.scene_motion import human_pose
+            joints=list(human_pose(pose)['joints'].values())+[[0,.18,1.76]]
+            low=[(min(v[i] for v in joints)-.10)*objects[ident]['size'][i] for i in range(3)]
+            high=[(max(v[i] for v in joints)+.10)*objects[ident]['size'][i] for i in range(3)]
+            low[2]=0
+        points=[_scene_rotate_xy([x,y,z],pose['yaw']) for x in (low[0],high[0]) for y in (low[1],high[1]) for z in (low[2],high[2])]
+        return ([min(p[i] for p in points)+pose['position'][i] for i in range(3)],
+                [max(p[i] for p in points)+pose['position'][i] for i in range(3)])
+    for track in result['tracks']:
+        if track['action'] not in ('move','walk','run','fly'):continue
+        relevant=[v for v in pairs if track['subject'] in (v['subject'],v['target'])]
+        if not relevant:continue
+        parents={v['subject']:v['parent'] for v in result.get('executionLinks',{}).get('attachments',[])}
+        def depends(child,parent):
+            seen=set()
+            while child in parents and child not in seen:
+                seen.add(child);child=parents[child]
+                if child==parent:return True
+            return False
+        if any(depends(v['target'],v['subject']) or depends(v['subject'],v['target']) for v in relevant):
+            issues.append({'kind':'collision_attachment_conflict','subject':track['subject']});continue
+        origin=sample_track(result,track['subject'],track['start'])['position'];before=deepcopy(track);destination=track['position'][:]
+        times=[f/24 for f in range(round(track['start']*24),round(end*24))]
+        others={v['target'] if v['subject']==track['subject'] else v['subject'] for v in relevant}
+        foreign={other:[world_box(other,t) for t in times] for other in others}
+        def safe(fraction):
+            track['position']=[a+(b-a)*fraction for a,b in zip(origin,destination)]
+            for index,t in enumerate(times):
+                low,high=world_box(track['subject'],t)
+                for other in others:
+                    a,b=foreign[other][index]
+                    if any(v['start']<=t<v['end'] and other in (v['subject'],v['target']) for v in relevant) and all(min(high[i],b[i])-max(low[i],a[i])>-.03 for i in range(3)):return False
+            return True
+        if safe(1):continue
+        if not safe(0):
+            track['position']=destination
+            issues.append({'kind':'no_clear_start_for_requested_motion','subject':track['subject']});continue
+        lo,hi=0.,1.
+        for _ in range(18):
+            mid=(lo+hi)/2
+            if safe(mid):lo=mid
+            else:hi=mid
+        safe(lo);after=deepcopy(track)
+        for hold in result['tracks']:
+            if hold['subject']==track['subject'] and hold['action']=='idle' and hold['start']>=track['end'] and hold['position']==destination:hold['position']=track['position'][:]
+        changes.append({'subject':track['subject'],'field':'position','before':before,'after':after,'reason':'explicit_collision_clearance'})
+        explicit=[line for line in request.splitlines() if _is_clause_subject(line,objects[track['subject']]) and re.search(r'\d+(?:\.\d+)?\s*(?:m|미터)|한\s*걸음|두\s*걸음|one step|two steps',line,re.I)]
+        if explicit and lo<.95:
+            expected=math.dist(origin,destination)
+            result['executionLinks']['requirements'].append({'kind':'motion_distance_shortfall','subject':track['subject'],'target':None,'start':track['start'],'end':track['end'],'expectedDistance':expected})
+    for issue in issues:
+        result['executionLinks']['requirements'].append({'kind':'unsupported_'+issue['kind'],'subject':issue['subject'],'target':None,'start':0,'end':end})
+    return result,{'changes':changes,'issues':issues,'seconds':time.perf_counter()-start,'aiCalls':0}
+
+
+def _contact_windows(request,actor,parent,scenes,duration):
+    windows=[];beat=None
+    for line in request.splitlines():
+        heading=re.search(r'(?:장면|scene)\s*(\d+)',line,re.I)
+        if heading:beat=int(heading[1])-1
+        if re.search(r'^\s*#*\s*(?:공통|common)',line,re.I):beat=None
+        if not (_mentions_entity(line,actor) and re.search(r'양손|both hands',line,re.I) and re.search(r'잡|접촉|hold|grip|touch',line,re.I)):continue
+        target_known=_mentions_entity(line,parent) or (scene_prop_key(parent.get('label'))=='car' and re.search(r'운전대|steering',line,re.I))
+        if not target_known:continue
+        shot=next((s for s in scenes if s.get('sourceBeat')==beat),None) if beat is not None else None
+        windows.append([shot['start'],shot['end']] if shot else [0,duration])
+    merged=[]
+    for start,end in sorted(windows):
+        if merged and start<=merged[-1][1]+1e-8:merged[-1][1]=max(merged[-1][1],end)
+        else:merged.append([start,end])
+    return merged
+
+
+def _is_clause_subject(line,actor):
+    # A referenced target is not the subject of a movement/size requirement.
+    prefix=re.split(r'(?:은|는|이|가)(?=\s)|\b(?:moves?|walks?|runs?|is|has|drives?)\b',line,maxsplit=1,flags=re.I)[0]
+    return _mentions_entity(prefix,actor)

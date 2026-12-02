@@ -51,6 +51,7 @@ SCENE_SCHEMA = obj({
 })
 SCENE_SCHEMA['properties']['subjects'].update(minItems=1, maxItems=24)
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['geometryLocked']={'type':'boolean'}
+SCENE_SCHEMA['properties']['subjects']['items']['properties']['sizeMode']={'type':'string','enum':['scale','dimensions']}
 # Server-owned spatial references, carried into runtime protection/validation, never AI direction fields.
 SCENE_SCHEMA['properties']['spatialContext'] = obj({'relations':array(obj({
     'subject':TEXT,'target':TEXT,'kind':TEXT,'scope':TEXT,'referenceFrame':TEXT,
@@ -82,6 +83,17 @@ SCENE_SCHEMA['properties']['executionConstraints']=obj({'distances':array(obj({
     'subject':TEXT,'target':TEXT,'distance':NUMBER}))})
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['initialPosture'] = {'type': 'boolean'}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['faceCamera'] = {'type': 'boolean'}
+
+
+CAMERA['properties']['interior']=obj({'parent':TEXT,'anchor':TEXT})
+SCENE_SCHEMA['properties']['executionLinks']=obj({
+    'attachments':array(obj({'subject':TEXT,'parent':TEXT,'offset':VECTOR,'yawOffset':NUMBER,'start':NUMBER,'end':NUMBER})),
+    'contacts':array(obj({'subject':TEXT,'target':TEXT,'hand':{'type':'string','enum':['left','right']},'anchor':TEXT,'start':NUMBER,'end':NUMBER,'tolerance':NUMBER})),
+    'requirements':array(obj({'kind':TEXT,'subject':TEXT,'target':{'type':['string','null']},'start':NUMBER,'end':NUMBER})),
+})
+SCENE_SCHEMA['properties']['executionLinks']['properties']['duration']=NUMBER
+SCENE_SCHEMA['properties']['executionLinks']['properties']['requirements']['items']['properties']['expectedDistance']=NUMBER
+SCENE_SCHEMA['properties']['executionLinks']['properties']['attachments']['items']['properties']['anchor']=TEXT
 
 
 def action_channel(action, body_part=None):
@@ -161,6 +173,26 @@ def validate_scene(value, duration, scene_count=None):
         if isinstance(pos, list) and len(pos) > 2 and finite(pos[2]) and pos[2] < 0:
             fail(path + '.position[2]', 'subject position.z must be at or above ground')
         number(s.get('yaw'), -720, 720, path + '.yaw')
+    links=value.get('executionLinks') if isinstance(value.get('executionLinks'),dict) else {}
+    parent_map={}
+    for n,row in enumerate(links.get('attachments',[]) if isinstance(links.get('attachments',[]),list) else []):
+        if not isinstance(row,dict):continue
+        a,b=row.get('subject'),row.get('parent')
+        if not isinstance(a,str) or not isinstance(b,str):continue
+        if a not in ids or b not in ids or a==b:fail(f'executionLinks.attachments[{n}]','invalid parent reference')
+        if a in parent_map:fail(f'executionLinks.attachments[{n}]','conflicting parent intervals are unsupported')
+        parent_map[a]=b
+        if finite(row.get('start')) and finite(row.get('end')) and not 0<=row['start']<row['end']<=duration:fail('executionLinks.attachments','invalid interval')
+    for node in parent_map:
+        seen=set()
+        while node in parent_map:
+            if node in seen:fail('executionLinks.attachments','attachment_cycle');break
+            seen.add(node);node=parent_map[node]
+    for row in links.get('contacts',[]) if isinstance(links.get('contacts',[]),list) else []:
+        if not isinstance(row,dict):continue
+        if not isinstance(row.get('subject'),str) or not isinstance(row.get('target'),str):continue
+        if row.get('subject') not in ids or row.get('target') not in ids:fail('executionLinks.contacts','invalid contact reference')
+        if finite(row.get('start')) and finite(row.get('end')) and not 0<=row['start']<row['end']<=duration:fail('executionLinks.contacts','invalid interval')
     previous = {}
     human_actions = HUMAN_GESTURES + ('slap', 'point', 'raise_hand', 'wave', 'wave_both', 'hand_heart', 'clap', 'kick', 'stomp', 'dance', 'sit', 'speak')
     for i, t in rows('tracks'):
@@ -182,7 +214,7 @@ def validate_scene(value, duration, scene_count=None):
         number(end, 0, duration, path + '.end')
         if finite(start) and finite(end):
             key = (actor, t.get('channel', 'legacy'))
-            if end - start < 1 / 24 or (known_actor and start < previous.get(key, 0) - 1e-6):
+            if end - start < 1 / 24 - 1e-9 or (known_actor and start < previous.get(key, 0) - 1e-6):
                 fail(path, 'actor tracks must be ordered, nonoverlapping and last at least one frame')
             if known_actor:
                 previous[key] = end
@@ -205,12 +237,14 @@ def validate_scene(value, duration, scene_count=None):
         start, end = s.get('start'), s.get('end')
         number(start, 0, duration, path + '.start')
         number(end, 0, duration, path + '.end')
-        if finite(start) and finite(end) and ((last is not None and abs(start - last) > .001) or end - start < 1 / 24):
+        if finite(start) and finite(end) and ((last is not None and abs(start - last) > .001) or end - start < 1 / 24 - 1e-9):
             fail(path, 'scene intervals must continuously cover the duration')
         last = end if finite(end) else None
         c = s.get('camera')
         if not isinstance(c, dict):
             continue
+        interior=c.get('interior')
+        if isinstance(interior,dict) and isinstance(interior.get('parent'),str) and interior['parent'] not in ids:fail(path+'.camera.interior.parent','unknown interior parent')
         focus = c.get('focus')
         if isinstance(focus, list):
             valid_refs = all(isinstance(v, str) and v in ids for v in focus)
