@@ -1,0 +1,444 @@
+"""Previs input, job status, revision and media HTTP endpoints."""
+import asyncio
+import json
+import logging
+from pathlib import Path
+import re
+import sqlite3
+import time
+from ai_video.model_gateway import canonical_model, model_options
+from fastapi import APIRouter, HTTPException, Request, Query
+from fastapi.responses import FileResponse, Response
+from ..ai_usage import report_usage
+from ..previs_diagnostics import build_previs_diagnostics
+from ..store import revision_instruction
+from ..usage_registration import prepare_previs_usage
+from ..repositories import runtime_base
+from ..pipeline_log import log_request, logger as pipeline_logger
+from ..prompt_filter import filter_user_prompts, PromptFilterError
+from ..scenario.sessions import scenario_prompt
+from ..work_settings import request_work_metadata, effective_chat_model
+from ..media_archive import MediaExpired, ArchiveError
+from ..retention_policy import is_expired
+UUID = r"[a-f0-9-]{36}"
+
+def create_previs_router(service):
+    router = APIRouter()
+
+    @router.get("/api/chat/models")
+    async def chat_models():
+        return {"models": service.chat_models, "default": canonical_model(service.default_model),
+                "options": model_options(service.config, default=service.default_model)}
+
+    @router.post("/api/previs/generate", status_code=202)
+    @router.post("/api/chat", status_code=202, include_in_schema=False)
+    @log_request("프리비즈 생성")
+    async def chat(request: Request):
+        if len(await request.body()) > 16384:
+            raise HTTPException(413, detail="입력이 너무 깁니다.")
+        try:
+            body = await request.json()
+        except ValueError:
+            raise HTTPException(400, detail="JSON 요청 형식이 올바르지 않습니다.") from None
+        if not isinstance(body, dict):
+            raise HTTPException(400, detail="장면 내용을 입력하세요.")
+        header_session_id = request.headers.get("sessionId")
+        body_session_id = body.get("sessionId")
+        lowercase_session_id = body.get("sessionid")
+        if body_session_id is not None and lowercase_session_id is not None and body_session_id != lowercase_session_id:
+            raise HTTPException(400, detail="sessionId와 sessionid가 일치하지 않습니다.")
+        if body_session_id is None:
+            body_session_id = lowercase_session_id
+        body = {**body, "sessionId": body_session_id}
+        if header_session_id and body_session_id and header_session_id != body_session_id:
+            raise HTTPException(400, detail="헤더와 본문의 sessionId가 일치하지 않습니다.")
+        scenario_session_id = header_session_id or body_session_id
+        message_value = body.get("message", "" if scenario_session_id else None)
+        if not isinstance(message_value, str):
+            raise HTTPException(400, detail="장면 내용을 입력하세요.")
+        if not message_value.strip() and body.get('sourceJobId') and 'duration' in body:
+            from ..work_settings import resolve_previs_duration
+            try:
+                requested_seconds = resolve_previs_duration(body, '')
+            except ValueError as error:
+                raise HTTPException(400, detail=str(error)) from None
+            message_value = (f'프리비즈 전체 길이를 {requested_seconds}초로 변경하세요. '
+                             '기존 장면의 행동과 컷 순서를 유지하며 시간표를 재배분하세요.')
+        body = {**body, "message": message_value}
+        scenario = None
+        if scenario_session_id:
+            if not isinstance(scenario_session_id, str) or not re.fullmatch(UUID, scenario_session_id):
+                raise HTTPException(400, detail="sessionId 형식이 올바르지 않습니다.")
+            try:
+                scenario = service.scenarios.get(scenario_session_id)
+            except ValueError:
+                raise HTTPException(400, detail="sessionId 형식이 올바르지 않습니다.") from None
+            except FileNotFoundError:
+                if header_session_id:
+                    raise HTTPException(404, detail="저장된 시나리오가 없습니다. 시나리오를 다시 생성하세요.") from None
+                # A body sessionId may refer to the existing previs chat, not a scenario.
+        if scenario is not None:
+            requirements = body["message"].strip()
+            requirements = re.sub(r"^추가\s*요청사항\s*[:：]\s*", "", requirements).strip()
+            body = {
+                **body,
+                **{key: value for key, value in scenario["settings"].items() if key != "model"},
+                "message": scenario_prompt(scenario) + ("\n\n추가 요청사항:\n" + requirements if requirements else ""),
+                "scenarioTitles": [scene["title"] for scene in scenario["scenes"]],
+                "sessionId": scenario_session_id,
+            }
+        message = body["message"].strip()
+        if not message or len(message) > 8000:
+            pipeline_logger.warning(
+                "[요청 %s] 프리비즈 입력 검증 실패 · header_session=%s body_session=%s "
+                "scenario_loaded=%s input_chars=%d resolved_chars=%d limit=8000",
+                request.state.pipeline_id, bool(header_session_id), bool(body_session_id),
+                scenario is not None, len(message_value.strip()), len(message),
+            )
+            if not message:
+                detail = (
+                    "저장된 시나리오를 불러오지 못했습니다. 시나리오를 다시 선택하거나 생성하세요."
+                    if scenario_session_id else
+                    "장면 내용이 비어 있습니다. 시나리오를 선택하거나 장면 내용을 입력하세요."
+                )
+            else:
+                detail = (
+                    f"시나리오와 추가 요청사항을 합친 내용이 {len(message):,}자로 8,000자를 초과했습니다. "
+                    "제목·개요·장면 내용 또는 추가 요청사항을 줄여 주세요."
+                    if scenario is not None else
+                    f"장면 내용이 {len(message):,}자로 8,000자를 초과했습니다. 내용을 줄여 주세요."
+                )
+            raise HTTPException(400, detail=detail)
+        model = effective_chat_model(service, body.get("model", service.default_model))
+        if not isinstance(model, str) or model not in service.chat_models:
+            raise HTTPException(400, detail="허용된 채팅 모델을 선택하세요.")
+        try:
+            work_metadata = request_work_metadata(body)
+        except ValueError as error:
+            raise HTTPException(400, detail=str(error)) from None
+        session_id = body.get("sessionId")
+        if session_id is not None and (
+            not isinstance(session_id, str) or not re.fullmatch(UUID, session_id)
+        ):
+            raise HTTPException(400, detail="sessionId 형식이 올바르지 않습니다.")
+        scenario_titles = body.get("scenarioTitles")
+        if scenario_titles is not None:
+            if (not isinstance(scenario_titles, list) or not 1 <= len(scenario_titles) <= 40
+                    or not all(isinstance(title, str) and 1 <= len(title.strip()) <= 120
+                               for title in scenario_titles)):
+                raise HTTPException(400, detail="시나리오 씬 목록을 확인하세요.")
+            scenario_titles = [title.strip() for title in scenario_titles]
+        aspect = body.get("aspect", "16:9")
+        aspect = aspect if aspect in ("1:1", "3:4", "4:3", "9:16", "16:9") else "16:9"
+        inspection_usage = []
+        try:
+            new_scene = body.get("newScene", False)
+            if type(new_scene) is not bool:
+                raise HTTPException(400, detail="newScene은 boolean이어야 합니다.")
+            new_scene = new_scene or bool(
+                re.match(
+                    r"^(?:새로운?\s*장면|새\s*장면|new\s+scene)\s*(?:생성|시작|만들|:|$)",
+                    message,
+                    re.I,
+                )
+            )
+            baseline_prompt = service.store.prompt_context(session_id, new_scene=new_scene)
+            revision_base=None
+            revision_source=body.get('sourceJobId')
+            if not revision_source and session_id and not baseline_prompt and not new_scene:
+                previous_source=service.usage_history.latest_completed_session_job(session_id)
+                if isinstance(previous_source,str):
+                    revision_source=previous_source
+            if revision_source and not new_scene:
+                from ..scene_revision import resolve_revision_baseline
+                revision_base=resolve_revision_baseline(service,revision_source,session_id)
+                session_id=session_id or revision_base.get('sessionId')
+                baseline_prompt=revision_base.get('scenePrompt') or baseline_prompt
+            from ..work_settings import resolve_previs_duration
+            try:
+                # Resolve against the new user input, not the combined old scenario.
+                duration = resolve_previs_duration(body, message_value.strip(),
+                    baseline_duration=(revision_base or {}).get('duration'))
+            except ValueError as error:
+                raise HTTPException(400, detail=str(error)) from None
+            pipeline_logger.info('[요청 %s] 프리비즈 길이 · %d초 · 수정 기준 %s초',
+                                 request.state.pipeline_id, duration,
+                                 (revision_base or {}).get('duration', '-'))
+            pipeline_logger.info("[요청 %s] 프리비즈 프롬프트 검사 시작", request.state.pipeline_id)
+            prompt_filter = await filter_user_prompts(
+                baseline_prompt, message, model=model, api_key=service.config.get("OPENAI_API_KEY"),
+                transport=service.transport, usage_sink=inspection_usage.append, allow_fallback=True, combined=True,
+            )
+            # The scenario is already in the completed baseline; persist only the
+            # new correction so it stays distinct and receives priority.
+            store_message = (revision_instruction(scenario_prompt(scenario), message)
+                             if scenario is not None and baseline_prompt and requirements else
+                             revision_instruction(baseline_prompt,message) if baseline_prompt else message)
+            job, session, history = service.store.create(
+                store_message, session_id, duration, aspect, new_scene=new_scene,
+                **({"scenario_titles": scenario_titles} if scenario_titles else {}),
+                **({"work_settings": {"model": model, **work_metadata}} if work_metadata else {}),
+                baseline=revision_base,
+            )
+        except PromptFilterError as error:
+            raise HTTPException(error.status_code, detail=str(error)) from None
+        except ValueError as exc:
+            raise HTTPException(409, detail=str(exc)) from None
+        job["chatModel"] = model
+        job["sessionId"] = session
+        await prepare_previs_usage(service, job, body, scenario=scenario,
+                                   metadata=work_metadata, request_id=request.state.pipeline_id)
+        job["promptFilter"] = prompt_filter
+        try:
+            service.store.checkpoint(job)
+            service.usage_history.save_previs(job, "running")
+        except (OSError, ValueError, sqlite3.Error):
+            logging.getLogger("uvicorn.error").warning("job=%s 사용기록 저장 지연", job["id"])
+
+        def save_inspection_usage(value):
+            service.store.emit(job["id"], "ai_usage", value)
+            service.usage_history.record_usage(job["id"], value)
+
+        for row in inspection_usage:
+            report_usage(save_inspection_usage,
+                         {**row, "job_id": job["id"], "session_id": session})
+        pipeline_logger.info("[요청 %s] [작업 %s] 프리비즈 실행 대기 · 모델 %s",
+                             request.state.pipeline_id, job["id"], model)
+        task = asyncio.create_task(service.execute(job, history))
+        tracker = getattr(service.store, "track_execution", None)
+        if tracker is not None:
+            tracker(job["id"], task)
+        service.tasks.add(task)
+        task.add_done_callback(service.tasks.discard)
+        return {
+            "jobId": job["id"],
+            "sessionId": session,
+            "duration": duration,
+            "sceneId": job["sceneId"],
+            "version": job["version"],
+            "baseVersion": job["baseVersion"],
+        }
+
+    @router.get("/api/sessions/{session_id}/versions")
+    async def scene_versions(session_id: str):
+        if not re.fullmatch(UUID, session_id):
+            raise HTTPException(400, detail="세션 ID 형식이 올바르지 않습니다.")
+        return {"versions": service.store.versions(session_id)}
+
+    @router.get('/api/jobs/{job_id}/revision-context')
+    async def revision_context(job_id: str):
+        from ..scene_revision import resolve_revision_baseline
+        try:
+            baseline=resolve_revision_baseline(service,job_id)
+        except ValueError as error:
+            raise HTTPException(409,detail=str(error)) from None
+        return {'sourceJobId':baseline['id'], 'sessionId':baseline.get('sessionId'),
+                'sceneId':baseline.get('sceneId'), 'version':baseline.get('version'),
+                'scenePrompt':baseline.get('scenePrompt'), 'scenarioTitles':baseline.get('scenarioTitles'),
+                'duration':baseline.get('duration'), 'aspect':baseline.get('aspect')}
+
+    @router.get("/api/jobs/{job_id}/source")
+    async def version_source(job_id: str):
+        data = service.store.get(job_id)
+        if data is None:
+            raise HTTPException(404, detail="작업을 찾을 수 없습니다.")
+        job = data["data"]
+        return {
+            key: job.get(key)
+            for key in (
+                "sceneId",
+                "version",
+                "baseVersion",
+                "request",
+                "plan",
+                "sceneDesign",
+                "sceneState",
+                "sceneAdapter",
+                "sceneAdapterCompletion",
+                "sceneDirection",
+                "directionAdjustments",
+                "rawSceneDirection",
+                "rawSceneModelResponse",
+                "normalizedSceneDirection",
+                "normalizationChanges",
+                "canonicalSceneStatus",
+                "intentQuality",
+                "pipeline",
+                "designValidation",
+                "projectCreation",
+                "workerDrafts",
+                "directorAttempts",
+                "unresolvedValidation",
+                "repairHistory",
+                "cameraScale",
+                "cameraMetrics",
+                "cameraQuality",
+                "codeOperations",
+                "codeValidation",
+                "remoteProjects",
+                "reviewBudget",
+                "finalization",
+                "spatialManifestRef",
+            )
+        }
+
+    @router.get("/api/jobs/{job_id}")
+    async def job(job_id: str, request: Request, after: int = -1,
+                  complete_only: bool = Query(True, alias="completeOnly"),
+                  wait_seconds: float = Query(25, alias="waitSeconds", ge=0, le=25)):
+        deadline = time.monotonic() + wait_seconds
+        cursor = after
+        while True:
+            data = service.store.get(job_id, cursor)
+            if data is None:
+                raise HTTPException(404, detail="작업을 찾을 수 없습니다.")
+            if not complete_only or data['state'] != 'running':
+                if complete_only:
+                    # Return the final output and complete usage, never progress snapshots.
+                    data = service.store.get(job_id, -1)
+                events = data['events']
+                visible = ({'complete'} if data['state'] == 'completed' else {'error','complete'})
+                return {"state":data['state'],
+                        "events":[event for event in events if not complete_only or event['type'] in visible],
+                        "ai_usage":[event['value'] for event in events if event['type'] == 'ai_usage'],
+                        "previsDiagnostics": build_previs_diagnostics(data.get('data') or {})}
+            if time.monotonic() >= deadline or await request.is_disconnected():
+                return Response(status_code=204, headers={"Retry-After":"1", "Cache-Control":"no-store"})
+            cursor = max((event['sequence'] for event in data['events']), default=cursor)
+            await asyncio.sleep(min(0.5, max(0, deadline - time.monotonic())))
+
+    @router.get("/api/recovered")
+    async def recovered():
+        results = []
+        directory = runtime_base(service.root) / "runtime/recovered"
+        for file in sorted(directory.glob("*.json")):
+            if not re.fullmatch(UUID, file.stem):
+                continue
+            try:
+                data = json.loads(file.read_text(encoding="utf-8-sig"))
+            except (ValueError, OSError):
+                continue
+            media = []
+            for ext, kind in (("mp4", "video/mp4"), ("blend", "application/x-blender")):
+                path = directory / (file.stem + "." + ext)
+                if path.is_symlink():
+                    continue
+                try:
+                    asset = service.archive.track(
+                        "recovered-" + file.stem + "-" + ext, path, created=path.stat().st_mtime
+                    )
+                    service.archive.path(asset["key"])
+                except (MediaExpired, FileNotFoundError):
+                    continue
+                media.append(
+                    {
+                        "name": "previs." + ext,
+                        "mediaType": kind,
+                        "url": "/api/recovered/" + file.stem + "." + ext,
+                        "expiresAt": asset["expiresAt"],
+                        **(
+                            {
+                                "videoSource": {"recoveredId": file.stem},
+                                "wanSource": {"recoveredId": file.stem},
+                            }
+                            if ext == "mp4"
+                            else {}
+                        ),
+                    }
+                )
+                if ext == "mp4":
+                    media[-1]["scenePrompt"] = (
+                        data.get("scenePrompt", "")
+                        if isinstance(data.get("scenePrompt", ""), str)
+                        else ""
+                    )
+                    media[-1]["sourceDuration"] = data.get("durationSeconds", 5)
+            if media:
+                results.append(
+                    {
+                        "message": f"복구된 프리비즈가 준비되었습니다. {data.get('durationSeconds', '')}초 · {data.get('fps', 24)}fps",
+                        "media": media,
+                    }
+                )
+        return {"results": results}
+
+    @router.get("/api/recovered/{filename}")
+    async def recovered_file(filename: str, download: bool = False):
+        if not re.fullmatch(UUID + r"\.(mp4|blend)", filename):
+            raise HTTPException(404, detail="결과물이 없습니다.")
+        file = runtime_base(service.root) / "runtime/recovered" / filename
+        key = "recovered-" + filename.rsplit(".", 1)[0] + "-" + file.suffix[1:]
+        record = service.archive.record(key)
+        if record and is_expired(record["expiresAt"]):
+            raise HTTPException(410, detail=str(MediaExpired()))
+        if not file.is_file() or file.is_symlink():
+            raise HTTPException(404, detail="결과물이 없습니다.")
+        asset = service.archive.track(key, file, created=file.stat().st_mtime)
+        try:
+            file = service.archive.path(asset["key"])
+        except MediaExpired as error:
+            raise HTTPException(410, detail=str(error)) from None
+        return FileResponse(
+            file,
+            media_type="video/mp4" if file.suffix == ".mp4" else "application/x-blender",
+            filename=f"previs-{Path(filename).stem}{file.suffix}",
+            content_disposition_type="attachment" if download else "inline",
+            headers={"cache-control": "no-store"},
+        )
+
+    @router.get("/api/jobs/{job_id}/media/{index}")
+    async def media(job_id: str, index: int, request: Request, download: bool = False):
+        job = service.store.get(job_id)
+        if job is None:
+            try:
+                archived = service.archive.previs(job_id, index)
+            except MediaExpired as error:
+                raise HTTPException(410, detail=str(error)) from None
+            except FileNotFoundError:
+                raise HTTPException(404, detail="저장된 결과 파일이 없습니다.") from None
+            except ArchiveError as error:
+                raise HTTPException(502, detail=str(error)) from None
+            return FileResponse(
+                archived["path"],
+                media_type="video/mp4",
+                filename=f"previs-{job_id}-{index}.mp4",
+                content_disposition_type="attachment" if download else "inline",
+                headers={"cache-control": "no-store"},
+            )
+        if index < 0 or index >= len(job["data"]["media"]):
+            raise HTTPException(404, detail="결과물이 없습니다.")
+        item = job["data"]["media"][index]
+        try:
+            if "archive" not in item:
+                # Older jobs can be archived on first access, within their
+                # original retention window. Reading never resets the clock.
+                from datetime import datetime
+
+                completed = next(
+                    (
+                        event["time"]
+                        for event in reversed(job["events"])
+                        if event["type"] == "complete"
+                    ),
+                    None,
+                )
+                created = datetime.fromisoformat(completed).timestamp() if completed else 0
+                item = await service.archive.save(job_id, index, item, created=created)
+                service.store.replace_media(job_id, index, item)
+            path = service.archive.path(item["archive"]["key"])
+        except MediaExpired as error:
+            raise HTTPException(410, detail=str(error)) from None
+        except FileNotFoundError:
+            raise HTTPException(404, detail="저장된 결과 파일이 없습니다.") from None
+        except ArchiveError as error:
+            raise HTTPException(502, detail=str(error)) from None
+        extension = ".mp4" if item["mediaType"] == "video/mp4" else ".blend"
+        return FileResponse(
+            path,
+            media_type=item["mediaType"],
+            filename=f"previs-{job_id}-{index}{extension}",
+            content_disposition_type="attachment" if download else "inline",
+            headers={"cache-control": "no-store"},
+        )
+
+    return router

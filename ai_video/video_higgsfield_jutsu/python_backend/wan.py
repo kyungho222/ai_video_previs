@@ -78,6 +78,22 @@ def build_wan_prompt(
 
 
 class WanClient:
+    # Official Wan3.0 material combinations document editing intent with reference_video.
+    supports_reference_edit = True
+
+    @staticmethod
+    def validate_media_types(types):
+        if any(t in ('first_frame','last_frame') for t in types) and any(t.startswith('reference_') for t in types):
+            raise WanError('Wan 시작 이미지 방식은 참조 영상·이미지·음원과 혼합할 수 없습니다.')
+
+    @staticmethod
+    def reference_delivery(mode, spatial_input, *, has_video, guide_count):
+        first = mode in ('spatial', 'spatial_motion') and spatial_input in ('first_frame', 'first_last')
+        return {'provider': 'wan', 'referenceVideoSent': bool(has_video and not first),
+                'imageCount': guide_count, 'controlGuarantee': 'generative_reference_only',
+                'videoExclusionReason': 'provider_first_frame_reference_video_mutually_exclusive' if first else None,
+                'source': 'https://www.alibabacloud.com/help/en/model-studio/wan3-video-generation-api-reference/'}
+
     capabilities = VideoCapabilities(
         provider="wan",
         label="Wan 3.0",
@@ -236,6 +252,7 @@ class WanClient:
                 for image in reference_images:
                     media.append({"type": "reference_image", "url": image["url"]})
         media.extend({"type": "reference_audio", "url": url} for url in reference_audio or ())
+        self.validate_media_types([item['type'] for item in media])
         if final_prompt is None:
             prompt = build_wan_prompt(
                 prompt,

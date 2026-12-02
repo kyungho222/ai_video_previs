@@ -52,6 +52,12 @@ class JutsuPythonClient:
         return await self._oauth_flow.callback()
 
     async def _run(self):
+        # A transport task group can cancel call_tool before raising its grouped
+        # network error. Keep the dequeued receipt until the owner has unwound.
+        pending_future = None
+        pending_name = None
+        connection_failure = None
+        started = time.time()
         try:
             from mcp import ClientSession
             from .oauth_provider import create_provider
@@ -134,6 +140,7 @@ class JutsuPythonClient:
                         name, args, future = await self._calls.get()
                         if future.cancelled():
                             continue
+                        pending_future, pending_name = future, name
                         self._active_call = name
                         try:
                             if name == "__auth_ping__":
@@ -162,10 +169,14 @@ class JutsuPythonClient:
         except Exception as exc:
             from .connection_state import classify_failure
             details = classify_failure(exc)
-            self.storage.record_event('connection', success=False, reason=details['category'])
+            from .connection_state import ConnectionFailure
+            connection_failure = ConnectionFailure(details)
+            self.storage.record_event('connection', success=False, reason=details['category'], started=started)
             # Never expose exception bodies that may contain OAuth credentials.
             logging.getLogger(__name__).error(
-                "Higgsfield Python connection failed (%s)", type(exc).__name__
+                "Higgsfield Python connection failed (%s) category=%s activeTool=%s",
+                type(exc).__name__, details['category'],
+                pending_name if pending_future is not None and not pending_future.done() else None,
             )
             self.status.update(
                 state="disconnected",
@@ -175,14 +186,19 @@ class JutsuPythonClient:
             self._authorization_url = None
             self._ready.set()
         finally:
+            from .connection_state import ConnectionFailure
+            failure = connection_failure or ConnectionFailure({
+                'category': 'session_lost', 'retryable': True, 'httpStatus': None,
+                'authenticationRequired': False, 'action': 'reconnect',
+            })
+            if pending_future is not None and not pending_future.done():
+                pending_future.set_exception(failure)
             if self.status['state'] == 'connected':
                 self.status.update(state='disconnected', message='Higgsfield 연결이 종료되었습니다.')
             while not self._calls.empty():
                 _, _, future = self._calls.get_nowait()
                 if not future.done():
-                    future.set_exception(
-                        RuntimeError("Higgsfield 연결이 종료되었습니다. 다시 연결하세요.")
-                    )
+                    future.set_exception(ConnectionFailure(failure.details))
 
     async def start(self):
         if self._task is None or self._task.done():

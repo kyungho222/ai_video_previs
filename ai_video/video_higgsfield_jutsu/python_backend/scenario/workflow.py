@@ -1,0 +1,54 @@
+"""Scenario generation, usage completion and persisted session workflow."""
+import time
+from uuid import uuid4
+from ..pipeline_log import logger
+from ..prompt_filter import PromptFilterError
+from .generation import generate_scenario
+from ..usage_registration import begin_scenario_usage
+
+
+class ScenarioGenerationError(RuntimeError):
+    """Only admission/model failures are translated to provider HTTP errors."""
+
+    def __init__(self, message, status_code):
+        self.status_code = status_code
+        super().__init__(message)
+
+
+async def create_scenario(service, body, *, model, request_id, admission_cache):
+    title, summary = body["title"], body["summary"]
+    session_id = str(uuid4())
+    scenario_job_id = str(uuid4())
+    usage = await begin_scenario_usage(service, body, job_id=scenario_job_id,
+                                       session_id=session_id, request_id=request_id)
+    stage_state = 'failed'
+    try:
+        started = time.monotonic()
+        try:
+            async with service.slots:
+                result = await generate_scenario(
+                    title=title.strip(), summary=summary.strip(), model=model,
+                    api_key=service.config.get("OPENAI_API_KEY"), transport=service.transport,
+                    request_id=request_id,
+                    usage_sink=usage.capture,
+                    admission_cache=admission_cache,
+                )
+        except PromptFilterError as error:
+            raise ScenarioGenerationError(str(error), error.status_code) from None
+        except RuntimeError as error:
+            raise ScenarioGenerationError(str(error), 502) from None
+        logger.info("[요청 %s] 시나리오 생성 완료 · 씬 %d개 · %.2f초",
+                    request_id, len(result["scenes"]), time.monotonic() - started)
+        result["sessionId"] = service.scenarios.save({
+            "job_id": scenario_job_id,
+            **usage.snapshot_fields,
+            "title": title.strip(), "summary": summary.strip(), "scenes": result["scenes"],
+            "settings": {"model": model, "db_name": body.get("db_name", ""),
+                         "chatbotid": body.get("chatbotid", "")},
+        }, session_id=session_id)
+        result['job_id'] = scenario_job_id
+        usage.annotate_result(result)
+        stage_state = 'completed'
+        return result
+    finally:
+        usage.finish(stage_state)

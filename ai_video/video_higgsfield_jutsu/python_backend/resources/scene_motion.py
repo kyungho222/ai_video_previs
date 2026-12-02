@@ -27,6 +27,22 @@ def camera_step(previous, desired, velocity, dt, max_speed, max_acceleration):
     return [a + b * dt for a, b in zip(previous, speed)], speed
 
 
+def _scene_target_position(plan, subject_id, time):
+    """Read only root paths; facing dependencies cannot recurse through other actors."""
+    position = next(s['position'][:] for s in plan['subjects'] if s['id'] == subject_id)
+    for track in plan.get('_all_tracks', plan['tracks']):
+        if track['subject'] != subject_id or track.get('channel') in ('gesture', 'vocal'):
+            continue
+        if time < track['start']:
+            break
+        u = min(1., max(0., (time - track['start']) / (track['end'] - track['start'])))
+        current = _scene_mix(position, track['position'], u*u*(3-2*u))
+        if time < track['end']:
+            return current
+        position = track['position'][:]
+    return position
+
+
 def _sample_single_track(plan, subject_id, time):
     subject = next(s for s in plan['subjects'] if s['id'] == subject_id)
     position, yaw = subject['position'][:], subject['yaw']
@@ -41,16 +57,25 @@ def _sample_single_track(plan, subject_id, time):
         u = min(1., max(0., (time - track['start']) / span))
         smooth = u * u * (3 - 2 * u)
         current = _scene_mix(position, track['position'], smooth)
-        current_yaw = yaw + (track['yaw'] - yaw) * smooth
+        # Wrapped endpoints describe headings; explicitly multi-turn values retain authored rotation.
+        endpoint_yaw = track['yaw']
+        if (track['action'] == 'turn' and track.get('target') not in (None, 'camera')
+                and abs(endpoint_yaw) <= 180):
+            target = _scene_target_position(plan, track['target'], min(time, track['end']))
+            endpoint_yaw = face_camera_yaw(current, target, yaw)
+        delta = endpoint_yaw - yaw
+        if abs(track['yaw']) <= 180:
+            delta = (delta + 180) % 360 - 180
+        current_yaw = yaw + delta * smooth
         if time < track['end']:
             return {'position': current, 'yaw': current_yaw, 'action': track['action'],
                     'phase': 1. if track.get('initialPosture') else u, 'seconds': time - track['start'], 'target': track['target'],
                     'posture': posture if track['action'] in ('idle', 'speak', 'turn', 'wave', 'wave_both', 'hand_heart', 'clap', 'salute', 'handshake', 'push', 'pull', 'arms_up', 'raise_hand', 'point', 'reach', 'hold', 'slap') else None}
-        position, yaw = track['position'][:], track['yaw']
+        position, yaw = track['position'][:], yaw + delta
         last_action, last_target = track['action'], track['target']
-        if last_action in ('sit', 'crouch'):
+        if last_action in ('sit', 'crouch', 'fall', 'lie_down'):
             posture = last_action
-        elif last_action in ('move', 'walk', 'run', 'jump', 'fall', 'lie_down', 'fly'):
+        elif last_action in ('move', 'walk', 'run', 'jump', 'fly'):
             posture = None
     # Pose states persist between action intervals; cyclic gestures stop at the endpoint.
     action = last_action if last_action in ('sit', 'crouch', 'fall', 'lie_down', 'hold', 'raise_hand', 'hand_heart', 'arms_up', 'point', 'reach') else 'idle'
@@ -64,7 +89,7 @@ def sample_track(plan, subject_id, time):
     root_tracks = [t for t in tracks if t.get('channel') in ('movement', 'posture')]
     # Upper-body gestures and speech never own translation or root heading.
     # With no root channel, sample the authored initial transform unchanged.
-    primary = _sample_single_track({**plan, 'tracks': root_tracks}, subject_id, time)
+    primary = _sample_single_track({**plan, 'tracks': root_tracks, '_all_tracks': plan['tracks']}, subject_id, time)
     for channel in ('gesture', 'vocal'):
         channel_tracks = [t for t in tracks if t.get('channel') == channel]
         active = [t for t in channel_tracks if t['start'] <= time < t['end']]
@@ -78,6 +103,15 @@ def sample_track(plan, subject_id, time):
             primary[channel + '_seconds'] = sample['seconds']
             if channel == 'gesture':
                 primary['gesture_target'] = sample['target']
+                if active and sample['seconds'] < .15:
+                    current = active[0]
+                    previous = [t for t in channel_tracks if t['end'] <= current['start']]
+                    if previous and not current.get('target') and not previous[-1].get('target'):
+                        prior = previous[-1]
+                        primary['gesture_from'] = {'action': prior['action'], 'phase': 1.,
+                            'seconds': prior['end'] - prior['start']}
+                        u = min(1., sample['seconds'] / min(.15, (current['end']-current['start'])/3))
+                        primary['gesture_blend'] = u*u*(3-2*u)
     return primary
 
 
@@ -86,6 +120,92 @@ def action_target(sample):
     if sample.get('gesture_action') is not None:
         return sample.get('gesture_target')
     return sample.get('target')
+
+
+def execution_shot_index(plan, time):
+    """Use the same actual frame time for camera keys and measurement labels."""
+    return next((i for i, shot in enumerate(plan['scenes']) if time < shot['end']),
+                len(plan['scenes']) - 1)
+
+
+def execution_sample_frames(plan, first, last, fps=24):
+    """Include camera/action boundaries, not only a few arbitrary fractions."""
+    frames = {first, last}
+    for row in [*plan.get('scenes', []), *plan.get('tracks', [])]:
+        start, end = row['start'], row['end']
+        for time in (start, (start + end) / 2, end):
+            frame = int(round(time * fps)) + first
+            frames.update((max(first, min(last, frame)), max(first, min(last, frame - 1))))
+    return sorted(frames)
+
+
+def _scene_rotate_xy(vector, yaw):
+    angle = _scene_math.radians(yaw)
+    c, s = _scene_math.cos(angle), _scene_math.sin(angle)
+    return [vector[0]*c-vector[1]*s, vector[0]*s+vector[1]*c, vector[2]]
+
+
+def held_prop_targets(plan, samples, links):
+    """Existing measured grips follow holders; all holder proposals have equal weight."""
+    subjects = {s['id']: s for s in plan['subjects']}
+    targets = {}
+    for prop, link in links.items():
+        proposals, headings = [], []
+        for actor, grip in link['holders'].items():
+            sample = samples[actor]
+            offset = _scene_rotate_xy(grip['offset'], sample['yaw'])
+            crouch = human_pose(sample)['crouch']
+            offset[2] += (grip['crouch']-crouch) * subjects[actor]['size'][2]
+            proposals.append([a+b for a,b in zip(sample['position'], offset)])
+            headings.append(sample['yaw']+grip['yawOffset'])
+        if proposals:
+            yaw = headings[0] + sum((h-headings[0]+180)%360-180 for h in headings)/len(headings)
+            targets[prop] = {'position':[sum(p[i] for p in proposals)/len(proposals) for i in range(3)], 'yaw':yaw}
+    return targets
+
+
+def update_prop_grips(plan, samples, links, hands, contact_points, time):
+    """Acquire only observed reachable contact; explicit prop motion wins over carrying."""
+    subjects = {s['id']:s for s in plan['subjects']}
+    moving = {t['subject'] for t in plan['tracks'] if t['start'] <= time < t['end']
+              and t['action'] in ('move','walk','run','fly','jump','fall','turn')}
+    active = {}
+    for actor, sample in samples.items():
+        target = action_target(sample)
+        if ((sample.get('gesture_action') or sample['action']) == 'hold' and subjects[actor]['kind']=='human'
+                and target in subjects and subjects[target]['kind']=='prop' and target not in moving):
+            active.setdefault(target, set()).add(actor)
+    result = {}
+    for prop, holders in active.items():
+        previous = links.get(prop, {}).get('holders', {})
+        confirmed = {actor:previous[actor] for actor in holders if actor in previous}
+        for actor in holders - set(confirmed):
+            hand, contact = hands.get(actor), contact_points.get(prop)
+            if hand is None or contact is None or sum((a-b)**2 for a,b in zip(hand,contact)) > .08**2:
+                continue
+            sample = samples[actor]
+            offset = [a-b for a,b in zip(samples[prop]['position'], sample['position'])]
+            confirmed[actor] = {'offset':_scene_rotate_xy(offset, -sample['yaw']),
+                'yawOffset':samples[prop]['yaw']-sample['yaw'], 'crouch':human_pose(sample)['crouch']}
+        if confirmed:
+            result[prop] = {'holders':confirmed}
+    return result
+
+
+def measured_contact_validation(plan, frames):
+    checks = []
+    for index, track in enumerate(plan['tracks']):
+        if track['action'] not in ('hold', 'handshake') or not track.get('target'):
+            continue
+        observed = [contact for row in frames if track['start'] <= row['time'] < track['end']
+                    for obj in row['subjects'] if obj['id']==track['subject']
+                    for contact in obj.get('contacts', []) if contact['target']==track['target']]
+        reached = sum(c['distance'] <= .08 for c in observed)
+        checks.append({'track':index, 'subject':track['subject'], 'target':track['target'],
+                       'measuredSamples':len(observed), 'contactSamples':reached,
+                       'status':'observed' if reached else 'missing' if observed else 'unverified'})
+    return {'passed':all(c['status']=='observed' for c in checks), 'checks':checks,
+            'status':'sampled' if checks else 'not_applicable', 'evidence':'evaluated_hand_to_target_distance'}
 
 
 def pointing_goal(target, shoulders, reach=.56):
@@ -169,9 +289,16 @@ def human_pose(sample):
             elif arm_action == 'handshake':
                 hand = [.32 - .03 * lift, .5 * lift, .94 + .25 * lift + .05 * lift * _scene_math.sin(arm_seconds * 8) - crouch]
         joints[side + '_Hand'] = hand
+    if sample.get('gesture_from'):
+        prior = sample['gesture_from']
+        before = human_pose({**sample, 'gesture_from': None,
+            'gesture_action': prior['action'], 'gesture_phase': prior['phase'], 'gesture_seconds': prior['seconds']})
+        for side in ('L', 'R'):
+            key = side + '_Hand'
+            joints[key] = _scene_mix(before['joints'][key], joints[key], sample['gesture_blend'])
     return {'joints': joints, 'crouch': crouch,
             'jump': .45 * _scene_math.sin(_scene_math.pi * u) if action == 'jump' else 0,
-            'fall': min(1, u * 1.5) if action in ('fall', 'lie_down') else 0}
+            'fall': min(1, u * 1.5) if action in ('fall', 'lie_down') else 1 if sample.get('posture') in ('fall','lie_down') else 0}
 
 
 def camera_transition(index, elapsed, duration, transition):

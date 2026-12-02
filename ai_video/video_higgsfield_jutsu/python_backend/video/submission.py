@@ -1,0 +1,180 @@
+"""Upload finalized references and submit once after the persistent submission guard."""
+import asyncio
+from .errors import PromptLengthError
+from ..reference_audio import upload_reference_audio
+from .prompts import PROMPT_POLICY_VERSION
+from ..previs_timeline import bind_source_identity
+from .results import LostLease
+from dataclasses import dataclass
+from pathlib import Path
+from .models import VideoCapabilities
+from ..previs_reference import verify_execution_contract, verify_execution_source, execution_contract_prompt
+from ..camera_reference import source_scene_reference
+from .errors import VideoError
+from .policy import PREVIS_VIDEO_EDIT_RULES
+
+@dataclass(frozen=True)
+class SubmissionInputs:
+    """Prepared scene/media facts passed unchanged to the paid submission boundary."""
+    prepared: dict
+    model_reference: Path
+    sends_video: bool
+    comparison: str | None
+    mode: str
+    spatial: bool
+    spatial_input: str
+    separated: bool
+    asset_files: list[dict]
+    bundle: dict | None
+    guide_directory: Path
+    capabilities: VideoCapabilities
+    generation_prompt: str
+    scene_prompt: str
+    metadata: dict
+
+
+async def submit_prepared(self, job, owner, reference, update, inputs):
+    job_id, options, metadata = job["id"], job["options"], inputs.metadata
+    client = self.adapter_for(options)
+    prepared = inputs.prepared
+    model_reference = inputs.model_reference
+    sends_video = inputs.sends_video
+    comparison = inputs.comparison
+    mode = inputs.mode
+    spatial = inputs.spatial
+    spatial_input = inputs.spatial_input
+    separated = inputs.separated
+    asset_files = inputs.asset_files
+    bundle = inputs.bundle
+    guide_directory = inputs.guide_directory
+    capabilities = inputs.capabilities
+    generation_prompt = inputs.generation_prompt
+    scene_prompt = inputs.scene_prompt
+    contract = metadata.get('executionContract')
+    if contract:
+        try:
+            verify_execution_contract(contract)
+            verify_execution_source(contract, source_scene_reference(self.service, job['source']) or {}, metadata['sourceIdentity'])
+            fixed = execution_contract_prompt(contract, options['duration'])
+            # Accept the exact previous serialization for already-prepared jobs;
+            # both variants decode to the same hash-pinned execution facts.
+            variants = {fixed, execution_contract_prompt(contract, options['duration'], compact=False),
+                        execution_contract_prompt(contract, options['duration'], record_tables=False)}
+            if sum(prepared['prompt'].count(value) for value in variants) != 1:
+                raise ValueError('최종 입력의 확정 연출 정보가 누락·변경 또는 중복됐습니다.')
+        except ValueError as error:
+            raise VideoError(str(error)) from None
+    reference_url = await client.upload(model_reference, options["region"]) if sends_video else None
+    ratio = "adaptive"
+    if (
+        (comparison or mode == "images" or spatial and spatial_input == "references")
+        and metadata.get("width")
+        and metadata.get("height")
+    ):
+        ratios = {
+            "21:9": 21 / 9,
+            "16:9": 16 / 9,
+            "4:3": 4 / 3,
+            "1:1": 1,
+            "3:4": 3 / 4,
+            "9:16": 9 / 16,
+        }
+        ratio = min(
+            ratios, key=lambda key: abs(ratios[key] - metadata["width"] / metadata["height"])
+        )
+    reference_images = []
+    for current in asset_files if not spatial or spatial_input == "references" else []:
+        path = current["path"]
+        url = await client.upload(
+            path, options["region"], media_type=current.get("mediaType", "image/jpeg")
+        )
+        reference_images.append({"url": url, "role": current["role"]})
+    guide_frames = []
+    if spatial:
+        for guide in bundle["guides"]:
+            url = await client.upload(
+                guide_directory / guide["name"], options["region"], media_type="image/png"
+            )
+            guide_frames.append({"url": url, "time": guide["time"]})
+    reference_audio = []
+    if options.get("audioMode") != "bgm":
+        reference_audio = await upload_reference_audio(
+            client, self.assets, options.get("audioAssets", []), options["region"]
+        )
+    media_types = ([item['type'] for item in client.build_media(
+        mode, spatial_input, reference_images, guide_frames, reference_url)]
+        if mode in ('spatial', 'spatial_motion') else
+        ['reference_video'] * int(sends_video) + ['reference_image'] * len(reference_images))
+    media_types += ['reference_audio'] * len(reference_audio)
+    if hasattr(client, 'validate_media_types'):
+        client.validate_media_types(media_types)
+    delivery = (client.reference_delivery(mode, spatial_input,
+                has_video='reference_video' in media_types, guide_count=len(guide_frames))
+                if hasattr(client, 'reference_delivery') else
+                {'referenceVideoSent': 'reference_video' in media_types, 'controlGuarantee': 'unverified'})
+    delivery.update(mediaTypes=media_types, payloadStatus='prepared',
+                    contractSha256=contract['sha256'] if contract else None,
+                    sourceSha256=metadata['sourceIdentity'].get('sha256'),
+                    referenceVideoKind='camera_staging' if separated else 'original' if sends_video else None,
+                    imageCount=sum(t in ('reference_image','first_frame','last_frame') for t in media_types),
+                    startingImageCount=media_types.count('first_frame'))
+    delivery['requestedUse'] = ('structure_preserving_video_edit' if contract and delivery['referenceVideoSent']
+                                and getattr(client,'supports_reference_edit',False)
+                                and PREVIS_VIDEO_EDIT_RULES in prepared['prompt'] else 'generative_reference')
+    delivery['providerInterpretation'] = 'not_independently_verified'
+    if delivery['referenceVideoSent']:
+        delivery['modelReferenceSha256'] = (metadata['sourceIdentity'].get('sha256') if model_reference == reference else
+            (await asyncio.to_thread(bind_source_identity, job['source'], model_reference))['sha256'])
+    metadata['referenceDelivery'] = delivery
+    update(
+        metadata={
+            **metadata,
+            "submittedPrompt": prepared["prompt"],
+            "referenceMode": mode,
+            "referenceVideoSent": delivery['referenceVideoSent'],
+            "referenceVideoKind": "camera_staging" if separated else "original" if sends_video else None,
+            "outputRatio": ratio,
+            "spatialInput": spatial_input if spatial else None,
+            "inputMediaTypes": media_types,
+            "promptPolicyVersion": PROMPT_POLICY_VERSION,
+            "promptExtend": capabilities.prompt_extend,
+        }
+    )
+    if not 1 <= len(prepared["prompt"]) <= capabilities.prompt_limit:
+        raise PromptLengthError(
+            f"통합 프롬프트는 선택 모델 기준 {capabilities.prompt_limit}자 이하여야 합니다."
+        )
+    await asyncio.to_thread(bind_source_identity, job["source"], reference, metadata["sourceIdentity"])
+    if contract:
+        try:
+            verify_execution_source(contract, source_scene_reference(self.service, job['source']) or {}, metadata['sourceIdentity'])
+        except ValueError as error:
+            raise VideoError(str(error)) from None
+    # Commit this phase before the paid video request. A crash here must not resubmit.
+    if not self.store.begin_submission(job_id, owner):
+        raise LostLease()
+    extra = (
+        {"guide_frames": guide_frames, "spatial_input": spatial_input}
+        if mode in ("spatial", "spatial_motion")
+        else {}
+    )
+    if reference_audio:
+        extra["reference_audio"] = reference_audio
+    task_id = await client.submit(
+        reference_url,
+        generation_prompt,
+        options["duration"],
+        options["resolution"],
+        options["region"],
+        reference_images=reference_images,
+        scene_prompt=scene_prompt,
+        reference_mode=mode,
+        ratio=ratio,
+        final_prompt=prepared["prompt"],
+        **extra,
+    )
+    delivery['payloadStatus'] = 'accepted'
+    delivery['acceptedTaskId'] = task_id
+    update(provider_id=task_id, state="running", message="영상 생성 중입니다.", metadata={**metadata, 'referenceDelivery': delivery})
+    job = self.store.get(job_id)
+    return job

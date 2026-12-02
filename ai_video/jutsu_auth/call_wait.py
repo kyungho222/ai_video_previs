@@ -24,7 +24,8 @@ async def wait_call_result(future, status, *, tool_timeout=70, auth_timeout=300)
             auth = status['state'] == 'authorizing'
             budget = auth_remaining if auth else remaining
             if budget <= 0:
-                raise TimeoutError('Higgsfield 재인증 또는 도구 응답 대기 초과')
+                raise TimeoutError('Higgsfield 재인증 대기 시간 초과' if auth
+                                   else 'Higgsfield 도구 응답 대기 시간 초과')
             started = time.monotonic()
             await asyncio.wait([future], timeout=min(.05, budget))
             elapsed = time.monotonic() - started
