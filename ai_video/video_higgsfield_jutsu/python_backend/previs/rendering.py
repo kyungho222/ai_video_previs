@@ -2,6 +2,7 @@
 
 import ast
 import json
+import time
 from uuid import uuid4
 
 from ..cloud_python import prepare_cloud_python, motion_requirements
@@ -317,6 +318,7 @@ async def finalize_current_previs(client, job, history, emit, *, settled_operati
     job.setdefault("codeOperations", []).append(record)
     job["finalization"].update(state="rendering", operationId=operation_id)
     emit("checkpoint", None)
+    render_started=time.monotonic()
     try:
         content, _ = await invoke("run_python", arguments)
     except Exception as error:
@@ -329,8 +331,12 @@ async def finalize_current_previs(client, job, history, emit, *, settled_operati
         record["status"] = "failed" if status in ("failed", "timed_out", "expired") else "unknown"
         emit("checkpoint", None)
         raise
+    finally:
+        job.setdefault('pipelineTiming',{})['mp4_render_remote_wall']=time.monotonic()-render_started
     record["status"] = "succeeded"
+    retrieval_started=time.monotonic()
     result = await retrieve(content.get("operation") or {})
+    job['pipelineTiming']['artifact_resolution_wall']=time.monotonic()-retrieval_started
     if result:
         return result
     raise RuntimeError("렌더링은 종료됐지만 게시된 MP4 파일 정보를 찾지 못했습니다.")

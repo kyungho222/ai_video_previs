@@ -1,5 +1,6 @@
 """Compile and execute a prepared scene, then retain measured execution results."""
 import json
+import time
 from uuid import uuid4
 from ..cloud_python import prepare_cloud_python
 from .rendering import finalize_current_previs
@@ -31,12 +32,18 @@ def execution_validation_issues(validation):
     return issues or [{'path': 'execution', 'message': 'Runtime validation failed', 'details': validation}]
 
 async def run_scene(client, job, design, history, emit):
+    prepared_started=time.monotonic()
     design = prepare_execution(design, job, emit)
     emit('log', '[previs-adapter] 공통 장면 변환 완료 · 미확정 ' + str(len(job['sceneAdapter']['unresolved'])) + '건')
     emit('checkpoint', None)
     code = compile_scene(design, job['duration'], job['aspect'], job_id=job['id'])
     # Parse/compile locally before any project mutation; model strings are literals only.
     compile(code, '<server-owned-scene>', 'exec')
+    prepared_code=prepare_cloud_python(code)
+    code_bytes=len(prepared_code.encode('utf-8'))
+    job['sceneAdapter']['executionBytes']=code_bytes
+    if code_bytes>262144:raise RuntimeError(f'원격 Python 코드가 262144바이트 제한을 초과했습니다: {code_bytes}바이트. 실행 정보를 생략하지 않았습니다.')
+    job.setdefault('pipelineTiming',{})['python_execution_preparation']=time.monotonic()-prepared_started
     project_id = await ensure_project(client, job, emit)
     content = await invoke(client, 'get_project', {'projectId': project_id}, emit)
     project = content.get('project') or {}
@@ -52,11 +59,13 @@ async def run_scene(client, job, design, history, emit):
     job['composition'] = {'state': 'building', 'projectId': project_id}
     emit('checkpoint', None)
     emit('log', '[previs-scene] Python 장면·동작·카메라 구성 시작')
+    remote_started=time.monotonic()
     content = await invoke(client, 'run_python', {
         'projectId': project_id, 'operationId': operation_id, 'revision': revision,
         'expectedSceneSequence': sequence, 'waitSeconds': 8,
-        'code': prepare_cloud_python(code),
+        'code': prepared_code,
     }, emit)
+    job.setdefault('pipelineTiming',{})['remote_build_wall']=time.monotonic()-remote_started
     operation = content.get('operation') or {}
     if operation.get('projectId') != project_id or operation.get('id') != operation_id:
         record['status'] = 'unknown'
@@ -71,12 +80,22 @@ async def run_scene(client, job, design, history, emit):
             raise SceneDesignError(message)
         raise RuntimeError('Python 장면 실행 실패: ' + message)
     from .diagnostics import load_scene_diagnostics
+    diagnostics_started=time.monotonic()
     execution_result = await load_scene_diagnostics(client, operation, job, emit, invoke=invoke)
+    job['pipelineTiming']['diagnostics_transfer']=time.monotonic()-diagnostics_started
     validation = execution_result.get('declarativeValidation') or {}
     job['runtimeValidation'] = validation
     job['serverSceneCorrection']['runtime'] = execution_result.get('serverCorrection', {})
     from ..previs_reference import screen_order_changes
     runtime = job['serverSceneCorrection']['runtime']
+    job['pipelineTiming']['blender']=runtime.get('phaseTiming',{})
+    integrity=job.get('sceneAdapter',{}).get('executionIntegrity') or {'passed':False,'issues':[{'kind':'execution_contract_unverified'}]}
+    validation['executionContract']=integrity
+    from ..scene_execution_audit import audit_execution_measurements
+    measured_started=time.monotonic()
+    validation['requiredMeasurements']=audit_execution_measurements(design,runtime)
+    job['pipelineTiming']['server_measurement_validation']=time.monotonic()-measured_started
+    if not integrity['passed'] or not validation['requiredMeasurements']['passed']:validation['passed']=False
     emit('log', '[previs-runtime-validation] ' + json.dumps(validation, ensure_ascii=False))
     for diagnostic_key in ('projectionWarnings', 'cameraMotionWarnings', 'secondaryVisibility'):
         if runtime.get(diagnostic_key):
@@ -112,12 +131,19 @@ async def run_scene(client, job, design, history, emit):
     job['mutated'] = True
     job['composition']['state'] = 'completed'
     runtime = job['serverSceneCorrection']['runtime']
-    quality = assess_intent(job.get('sceneDirection'), design, runtime, request_sources(job.get('request', ''), history))
+    verification_started=time.monotonic()
+    quality = assess_intent(job.get('sceneDirection'), design, runtime, request_sources(job.get('request', ''), history),
+                            corrections=[job.get('serverSceneCorrection'),job.get('sceneState'),job.get('relationQuality')],
+                            measurement_audit=validation['requiredMeasurements'])
     recovery_issues = [issue for row in job.get('designValidation', []) for issue in row.get('issues', [])]
     relation_issues = [{'path':'relations', 'message':job['relationQuality']['error']}] if job.get('relationQuality',{}).get('error') else []
-    if recovery_issues or relation_issues:
+    quality['recoveryHistory']=recovery_issues
+    if relation_issues:
         quality['status'] = 'mismatch'
-        quality['issues'].extend(recovery_issues + relation_issues)
+        quality['issues'].extend(relation_issues)
+    validation['sourceEvidence']={'passed':not quality['sourceEvidenceAudit']['issues'],
+        'issues':quality['sourceEvidenceAudit']['issues'],'evidence':'literal_source_vs_plan'}
+    if not validation['sourceEvidence']['passed']:validation['passed']=False
     if not validation.get('passed'):
         quality['status'] = 'mismatch'
         quality['issues'].extend(i for i in execution_validation_issues(validation)
@@ -125,6 +151,8 @@ async def run_scene(client, job, design, history, emit):
     quality['limitations'] = [r for r in job.get('directionAdjustments', [])
                               if r.get('reason') == 'front_start_only_for_turn']
     job['intentQuality'] = quality
+    job['pipelineTiming']['server_execution_audit']=time.monotonic()-verification_started
+    emit('log','[previs-phase-timing] '+json.dumps(job['pipelineTiming'],ensure_ascii=False))
     job['cameraQuality'] = {'projectId': project_id, 'issues': quality['issues'],
                             'status': 'mismatch' if quality['issues'] else quality['camera']['status'],
                             'framingChecked': bool(runtime.get('cameraQuality'))}

@@ -2,7 +2,7 @@
 import copy
 import math
 import re
-from .contract_validation import contract_issues
+from .contract_validation import contract_issues, preserve_optional_fields
 
 HUMAN_GESTURES = ('salute', 'handshake', 'push', 'pull', 'arms_up', 'kick_left', 'stomp_left', 'step_side', 'step_back', 'foot_tap')
 ACTIONS = HUMAN_GESTURES + ('idle', 'speak', 'walk', 'run', 'wave', 'wave_both', 'hand_heart', 'clap', 'kick', 'stomp', 'dance', 'raise_hand', 'point', 'reach', 'hold',
@@ -220,6 +220,21 @@ def validate_scene(value, duration, scene_count=None):
             number(c.get(key), -720, 720, path + '.camera.' + key)
     if last is not None and abs(last - duration) > .001:
         fail('scenes', 'scenes must end at requested duration')
+    for i,subject in rows('subjects'):
+        if not isinstance(subject,dict):continue
+        initial=subject.get('initialState') or {}
+        if not isinstance(initial,dict):continue
+        if isinstance(initial.get('facingTarget'),str) and (initial['facingTarget'] not in ids or initial['facingTarget']==subject.get('id')):
+            fail(f'subjects[{i}].initialState.facingTarget','unknown or self reference')
+    for i,link in rows('initialOwnership'):
+        if not isinstance(link,dict) or not all(isinstance(link.get(k),str) for k in ('prop','owner')):continue
+        if kinds.get(link.get('prop'))!='prop' or kinds.get(link.get('owner'))!='human':
+            fail(f'initialOwnership[{i}]','ownership requires a registered prop and human owner')
+    context=value.get('spatialContext');relations=context.get('relations') if isinstance(context,dict) else []
+    for i,relation in enumerate(relations if isinstance(relations,list) else []):
+        if not isinstance(relation,dict) or not all(isinstance(relation.get(k),str) for k in ('subject','target')):continue
+        if relation.get('subject') not in ids or relation.get('target') not in ids or relation.get('subject')==relation.get('target'):
+            fail(f'spatialContext.relations[{i}]','unknown or self reference')
     if issues:
         raise SceneValidationError(issues)
     return copy.deepcopy(value)
@@ -278,6 +293,7 @@ def execution_scene(value, duration, *, titles=(), request=''):
             state_schema = SCENE_SCHEMA['properties']['subjects']['items']['properties']['initialState']
             if not contract_issues(initial, state_schema):
                 subjects[-1]['initialState'] = copy.deepcopy(initial)
+        preserve_optional_fields(subject,subjects[-1],SCENE_SCHEMA['properties']['subjects']['items'],repairs,f'subjects[{index}]')
     ids = {s['id'] for s in subjects}
     kinds = {s['id']: s['kind'] for s in subjects}
 
@@ -309,15 +325,16 @@ def execution_scene(value, duration, *, titles=(), request=''):
             continue
         end = number(track.get('end'), start + minimum_span, duration, duration)
         target = reference(track.get('target'))
-        target = target if (target in ids and target != subject) or (target == 'camera' and action == 'point') else None
+        target = target if (target in ids and target != subject) or target == 'camera' else None
         normalized_tracks.append({'subject': subject, 'action': action, 'start': start, 'end': end,
             **{k:track[k] for k in ('bodyPart','tracking','hand','ownership') if track.get(k) in SCENE_SCHEMA['properties']['tracks']['items']['properties'][k]['enum'] and k in track},
-            **({'motion':copy.deepcopy(track['motion'])} if isinstance(track.get('motion'),dict) else {}),
+            **({'motion':copy.deepcopy(track['motion'])} if isinstance(track.get('motion'),dict) and not contract_issues(track['motion'],SCENE_SCHEMA['properties']['tracks']['items']['properties']['motion']) else {}),
             **({'channel':channel} if channel != 'legacy' else {}),
             **({'sourceBeat':track['sourceBeat']} if type(track.get('sourceBeat')) is int and track['sourceBeat'] >= 0 else {}),
             'position': vector(track.get('position'), -50, 50, [0, 0, 0], ground=True),
             'yaw': number(track.get('yaw'), -720, 720), 'target': target})
         previous[key] = end
+        preserve_optional_fields(track,normalized_tracks[-1],SCENE_SCHEMA['properties']['tracks']['items'],repairs,f'tracks[{len(normalized_tracks)-1}]')
     raw_scenes = source.get('scenes')
     raw_scenes = [s for s in raw_scenes if isinstance(s, dict)][:40] if isinstance(raw_scenes, list) else []
     count = len(titles) or len(raw_scenes) or 1
@@ -352,6 +369,8 @@ def execution_scene(value, duration, *, titles=(), request=''):
                 'azimuth': number(camera.get('azimuth'), -720, 720),
                 'end_azimuth': number(camera.get('end_azimuth'), -720, 720),
                 'elevation': number(camera.get('elevation'), CAMERA_ELEVATION['minimum'], CAMERA_ELEVATION['maximum'], 10)}})
+        preserve_optional_fields(camera,scenes[-1]['camera'],CAMERA,repairs,f'scenes[{index}].camera')
+        preserve_optional_fields(interval,scenes[-1],SCENE_SCHEMA['properties']['scenes']['items'],repairs,f'scenes[{index}]')
     design = {'description': description, 'subjects': subjects, 'tracks': normalized_tracks, 'scenes': scenes,
               'background': vector(source.get('background'), 0, 1, [.12, .14, .18])}
     for key in ('initialOwnership','executionConstraints'):
@@ -360,6 +379,14 @@ def execution_scene(value, duration, *, titles=(), request=''):
     context=source.get('spatialContext')
     if isinstance(context,dict) and not contract_issues(context,SCENE_SCHEMA['properties']['spatialContext']):
         design['spatialContext']=copy.deepcopy(context)
+    preserve_optional_fields(source,design,SCENE_SCHEMA,repairs)
+    def remap_references(value):
+        if isinstance(value,list):return [remap_references(v) for v in value]
+        if isinstance(value,dict):return {k:reference(v) if k in ('subject','target','owner','prop','facingTarget') and isinstance(v,str)
+                                       else remap_references(v) for k,v in value.items()}
+        return value
+    for key in ('initialOwnership','executionConstraints','spatialContext'):
+        if key in design:design[key]=remap_references(design[key])
     if set(source) - set(design):
         repairs.append('지원하지 않는 장면 필드 제외')
     for key in design:

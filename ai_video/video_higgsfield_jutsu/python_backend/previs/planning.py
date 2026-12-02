@@ -1,5 +1,6 @@
 """Existing AI direction call and bounded Python recovery; no remote scene mutations."""
 import json
+import time
 from ..creative_policy import FRONT_CAMERA_RULE, KOREAN_ATMOSPHERE_RULE
 from ..object_union import extract_prompt_hints
 from ..scene_contract import legacy_plan
@@ -43,12 +44,15 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         budget['used'] += 1
         attempt = budget['used']
         emit('log', f'[previs-design] AI 장면 설계 {attempt}/{DESIGN_ATTEMPT_LIMIT} · 모델 {model}')
+        design_started=time.monotonic()
         response = await request('responses', {
             'model': model, 'instructions': PLAN_INSTRUCTIONS + '\n' + KOREAN_ATMOSPHERE_RULE + '\n' + FRONT_CAMERA_RULE,
             'input': messages,
             'text': {'format': {'type': 'json_schema', 'name': 'previs_scene_design',
                                 'strict': True, 'schema': direction_wire_schema()}},
         }, stage_label='프리비즈 장면 설계')
+        job.setdefault('pipelineTiming',{})['ai_design']=time.monotonic()-design_started
+        adapter_started=time.monotonic()
         job['rawSceneModelResponse'] = response
         if any(p.get('type') == 'refusal' for o in response.get('output', []) for p in o.get('content', [])):
             raise RuntimeError('선택 모델의 안전 정책으로 장면 설계가 거절되었습니다.')
@@ -108,6 +112,8 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                 'conventions':recovered['conventions'], 'normalizationChanges':recovered['changes']}
             emit('log', '[previs-design] Python 복구 후 생성 계속: ' + json.dumps({
                 'issues':recovered['errors'], 'changes':recovered['changes']}, ensure_ascii=False))
+        finally:
+            job.setdefault('pipelineTiming',{})['normalization_and_recovery']=time.monotonic()-adapter_started
         job['sceneDesign'] = design
         job['plan'] = legacy_plan(design)
         job['pipeline'] = {'version': 'direction-v2', 'model': model}

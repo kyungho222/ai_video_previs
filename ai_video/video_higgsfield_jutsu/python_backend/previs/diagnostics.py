@@ -1,7 +1,11 @@
 """Restore diagnostics by bounded read-only queries, never repeat scene creation."""
 import hashlib
+import base64
+import binascii
 import json
 import re
+import time
+import zlib
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,7 +16,30 @@ from ..repositories import FEATURE_ROOT
 
 
 MAX_DIAGNOSTICS_BYTES = 64 * 1024 * 1024
-CHUNK_CHARS = 8192  # Worst case JSON escapes stay well below the 256 KiB result cap.
+CHUNK_CHARS = 16384  # Even non-BMP JSON escapes (12 bytes/char) leave envelope room.
+ENCODED_CHUNK_CHARS = 192 * 1024  # Base64 is ASCII and needs no JSON escaping.
+
+
+def restore_text_payload(text, info):
+    """Validate transfer separately from bounded, lossless original restoration."""
+    if info.get('encoding') is None:
+        raw = text.encode('utf-8')
+    else:
+        try:
+            wire = text.encode('ascii')
+            if len(wire) != info['encodedBytes'] or hashlib.sha256(wire).hexdigest() != info['encodedSha256']:
+                raise ValueError('진단 압축 전송 크기 또는 해시가 일치하지 않습니다.')
+            packed = base64.b64decode(wire, validate=True)
+            decoder = zlib.decompressobj()
+            raw = decoder.decompress(packed, info['bytes'] + 1)
+            if len(raw) != info['bytes'] or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+                raise ValueError('진단 압축 데이터가 잘렸거나 복원 크기 제한을 초과했습니다.')
+        except (UnicodeError, binascii.Error, zlib.error) as error:
+            raise ValueError('진단 압축 데이터 형식이 올바르지 않습니다.') from error
+    value = validate_payload(raw, info)
+    if len(raw.decode('utf-8')) != info['chars']:
+        raise ValueError('진단 원본 문자 수가 일치하지 않습니다.')
+    return raw, value
 
 
 def validate_payload(raw, info):
@@ -26,9 +53,20 @@ def validate_payload(raw, info):
 
 
 async def read_text_diagnostics(client, operation, job, emit, info, invoke, directory):
+    started = time.monotonic()
     chars = info.get('chars')
     if type(chars) is not int or not 0 < chars <= info['bytes']:
         raise RuntimeError('Blender 진단 텍스트 길이가 올바르지 않습니다.')
+    encoding = info.get('encoding')
+    if encoding not in (None, 'zlib-base64'):
+        raise RuntimeError('지원하지 않는 진단 텍스트 인코딩입니다.')
+    if encoding and (type(info.get('encodedChars')) is not int
+            or not 0 < info['encodedChars'] <= MAX_DIAGNOSTICS_BYTES * 2
+            or type(info.get('encodedBytes')) is not int
+            or info.get('encodedBytes') != info['encodedChars']
+            or not isinstance(info.get('encodedSha256'), str)
+            or not re.fullmatch(r'[a-f0-9]{64}', info['encodedSha256'])):
+        raise RuntimeError('진단 압축 전송 메타데이터가 올바르지 않습니다.')
     job_key = str(job.get('id') or info['sha256'])
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', job_key):
         raise RuntimeError('진단 파일 작업 ID가 올바르지 않습니다.')
@@ -39,32 +77,43 @@ async def read_text_diagnostics(client, operation, job, emit, info, invoke, dire
     emit('checkpoint', None)
     if path.is_file() and path.stat().st_size == info['bytes']:
         try:
-            value = validate_payload(path.read_bytes(), info)
+            cached = path.read_bytes()
+            value = validate_payload(cached, info)
+            if len(cached.decode('utf-8')) != chars:
+                raise ValueError('진단 캐시 문자 수가 일치하지 않습니다.')
         except (ValueError, UnicodeError):
             pass
         else:
             job['sceneDiagnosticsRef']['localPath'] = str(path)
+            job['sceneDiagnosticsRef']['transfer'] = {'cacheHit': True, 'queryCount': 0,
+                'seconds': time.monotonic() - started}
             return value
     chunks = []
-    for offset in range(0, chars, CHUNK_CHARS):
-        end = min(chars, offset + CHUNK_CHARS)
+    query_seconds = []
+    transfer_chars = info['encodedChars'] if encoding else chars
+    chunk_chars = ENCODED_CHUNK_CHARS if encoding else CHUNK_CHARS
+    for offset in range(0, transfer_chars, chunk_chars):
+        end = min(transfer_chars, offset + chunk_chars)
         code = (f"_text=bpy.data.texts.get({info['name']!r})\n"
                 "if _text is None:\n    raise RuntimeError('Diagnostic text missing')\n"
                 "_value=_text.as_string()\n"
                 f"result={{'offset':{offset},'chars':len(_value),'text':_value[{offset}:{end}]}}")
+        query_started = time.monotonic()
+        query_id = 'diagnostics-read-' + uuid4().hex[:20]
         data = await invoke(client, 'query_python', {'projectId': operation['projectId'],
-            'operationId': 'diagnostics-read-' + uuid4().hex[:20], 'waitSeconds': 8, 'code': code}, emit)
+            'operationId': query_id, 'waitSeconds': 8, 'code': code}, emit)
+        query_seconds.append(time.monotonic() - query_started)
         query = data.get('operation') or {}
-        if (query.get('status') != 'succeeded' or query.get('projectId', operation['projectId']) != operation['projectId']
+        if (query.get('status') != 'succeeded' or query.get('id', query_id) != query_id
+                or query.get('projectId', operation['projectId']) != operation['projectId']
                 or operation.get('revisionAfter') is not None and query.get('revisionBefore') != operation['revisionAfter']):
             raise RuntimeError('진단 조회 중 장면 리비전이 변경되었거나 조회가 실패했습니다. 장면을 재실행하지 않았습니다.')
         part = query.get('result')
-        if (not isinstance(part, dict) or part.get('offset') != offset or part.get('chars') != chars
+        if (not isinstance(part, dict) or part.get('offset') != offset or part.get('chars') != transfer_chars
                 or not isinstance(part.get('text'), str) or len(part['text']) != end - offset):
             raise RuntimeError('진단 텍스트 조각의 순서 또는 길이가 일치하지 않습니다.')
         chunks.append(part['text'])
-    raw = ''.join(chunks).encode('utf-8')
-    value = validate_payload(raw, info)
+    raw, value = restore_text_payload(''.join(chunks), info)
     folder.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(path.name + '.' + uuid4().hex + '.part')
     try:
@@ -73,9 +122,14 @@ async def read_text_diagnostics(client, operation, job, emit, info, invoke, dire
     finally:
         partial.unlink(missing_ok=True)
     job['sceneDiagnosticsRef']['localPath'] = str(path)
+    job['sceneDiagnosticsRef']['transfer'] = {'cacheHit': False, 'encoding': encoding or 'plain',
+        'originalBytes': len(raw), 'transferredChars': transfer_chars,
+        'queryCount': len(chunks), 'querySeconds': query_seconds,
+        'seconds': time.monotonic() - started}
     emit('checkpoint', None)
     emit('log', '[previs-diagnostics] JSON 저장 완료 · ' + info['name'] + ' · '
-         + str(len(raw)) + '바이트 · 분할 조회 ' + str(len(chunks)) + '회 · 추가 AI 호출 없음')
+         + str(len(raw)) + '바이트 · 전송 ' + str(transfer_chars) + '문자 · 조회 '
+         + str(len(chunks)) + '회 · 추가 AI 호출 없음')
     return value
 
 

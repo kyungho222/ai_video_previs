@@ -224,6 +224,76 @@ def separate_scene_quality_checks(code):
     return ast.unparse(ast.fix_missing_locations(tree)) if rewrite.changed else code
 
 
+def select_runtime_dependencies(sources, code):
+    """Select transitive library bindings; preserve unknown namespace access safely.
+
+    All non-definition statements retain order and side effects. Literal namespace
+    keys and registry callbacks participate in closure, including across resources.
+    This deliberately does not specialize branches from object names or scene data.
+    """
+    units = []
+    providers = {}
+    for source in sources:
+        lines = source.splitlines(keepends=True)
+        for node in ast.parse(source).body:
+            start = min([node.lineno] + [d.lineno for d in getattr(node, 'decorator_list', [])])
+            units.append((node, ''.join(lines[start - 1:node.end_lineno]) + '\n'))
+            names = ({node.name} if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                     else {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)})
+            for name in names:
+                providers.setdefault(name, set()).add(len(units) - 1)
+
+    def references(tree):
+        parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        refs = set()
+        for node in ast.walk(tree):
+            dynamic_names = ('globals', 'locals', 'vars', 'eval', 'exec', '__import__')
+            if isinstance(node, ast.Attribute) and node.attr in (*dynamic_names, '__globals__', '__dict__'):
+                return None
+            if (isinstance(node, ast.ImportFrom) and node.module == 'builtins'
+                    and any(a.name in (*dynamic_names, '*') for a in node.names)):
+                return None
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                refs.add(node.id)
+                if node.id in ('eval', 'exec', '__import__'):
+                    return None
+                if node.id in ('globals', 'locals', 'vars'):
+                    parent = parents.get(node)
+                    if not isinstance(parent, ast.Call) or parent.func is not node:
+                        return None
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                refs.update(re.findall(r'[A-Za-z_]\w*', node.value))
+                if node.value in ('__globals__', '__dict__'):
+                    return None
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ('globals', 'locals', 'vars'):
+                parent = parents.get(node)
+                if isinstance(parent, ast.Subscript) and isinstance(parent.slice, ast.Constant) and isinstance(parent.slice.value, str):
+                    refs.add(parent.slice.value)
+                elif (isinstance(parent, ast.Attribute) and parent.attr == 'get'
+                      and isinstance(parents.get(parent), ast.Call)
+                      and parents[parent].args and isinstance(parents[parent].args[0], ast.Constant)
+                      and isinstance(parents[parent].args[0].value, str)):
+                    refs.add(parents[parent].args[0].value)
+                else:
+                    return None
+        return refs
+
+    selected = {i for i, (node, _) in enumerate(units)
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                or getattr(node, 'decorator_list', [])}
+    pending = [ast.parse(code)] + [units[i][0] for i in sorted(selected)]
+    while pending:
+        refs = references(pending.pop())
+        if refs is None:
+            return ''.join(sources)
+        for ref in refs:
+            for index in providers.get(ref, ()):
+                if index not in selected:
+                    selected.add(index)
+                    pending.append(units[index][0])
+    return ''.join(source for i, (_, source) in enumerate(units) if i in selected)
+
+
 def prepare_cloud_python(code, requirements=None):
     if not isinstance(code, str):
         raise ValueError("Python code required")
@@ -275,8 +345,9 @@ def prepare_cloud_python(code, requirements=None):
         )
     ]
     code, support = _support_injected_source_inspection(code, sources)
+    selected_source = select_runtime_dependencies(sources, reset + code + support)
     return (
-        "".join(sources)
+        selected_source
         + support
         + "\n_jutsu_motion_requirements="
         + repr(requirements or {})

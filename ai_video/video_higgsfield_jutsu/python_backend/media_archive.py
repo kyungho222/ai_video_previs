@@ -168,6 +168,7 @@ class MediaArchive:
                 data[field] = job[field]
         if job.get("workSettings"):
             data["workSettings"] = job["workSettings"]
+        if job.get('pipelineTiming'):data['pipelineTiming']=job['pipelineTiming']
         target = self.safe_path(Path("runtime/archive") / ("scene-" + job_id + ".json"))
         target.parent.mkdir(parents=True, exist_ok=True)
         partial = target.with_name(target.name + "." + uuid4().hex + ".part")

@@ -136,12 +136,22 @@ def _jutsu_export_scene_diagnostics(value, *, name='previs-diagnostics.json'):
     serialized = _jutsu_json.dumps(value, ensure_ascii=False, allow_nan=False,
                                   separators=(',', ':'))
     raw = serialized.encode('utf-8')
+    import base64
+    import zlib
+    encoded = base64.b64encode(zlib.compress(raw, 6)).decode('ascii')
+    transfer = {}
+    payload = serialized
+    if len(encoded) < len(raw):
+        payload = encoded
+        transfer = {'encoding': 'zlib-base64', 'encodedChars': len(encoded),
+                    'encodedBytes': len(encoded),
+                    'encodedSha256': hashlib.sha256(encoded.encode('ascii')).hexdigest()}
     target = _jutsu_bpy.data.texts.get(name)
     if target is None:
         target = _jutsu_bpy.data.texts.new(name)
     target.use_fake_user = True
     target.clear()
-    target.write(serialized)
+    target.write(payload)
     validation = value.get('declarativeValidation') or {}
     return {
         'subjectCount': value.get('subjectCount'),
@@ -150,7 +160,7 @@ def _jutsu_export_scene_diagnostics(value, *, name='previs-diagnostics.json'):
         'sceneDiagnostics': {'version': 1, 'transport': 'blender_text_chunks',
                              'name': name, 'mediaType': 'application/json',
                              'chars': len(serialized), 'bytes': len(raw),
-                             'sha256': hashlib.sha256(raw).hexdigest()},
+                             'sha256': hashlib.sha256(raw).hexdigest(), **transfer},
     }
 
 

@@ -61,6 +61,8 @@ def build_previs_diagnostics(job):
     return {'canonicalNormalization': {'status': job.get('canonicalSceneStatus', 'not_started'),
                                        'changes': deepcopy(job.get('normalizationChanges')),
                                        'errors': deepcopy(job.get('designValidation'))},
+            'executionAudit':deepcopy(job.get('intentQuality')),
+            'pipelineTiming':deepcopy(job.get('pipelineTiming')),
             'cameraReferences': camera_references,
             'screenComposition': deepcopy(runtime.get('screenComposition')),
             'secondaryVisibility': deepcopy(runtime.get('secondaryVisibility')),

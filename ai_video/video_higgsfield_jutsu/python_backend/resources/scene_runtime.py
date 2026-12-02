@@ -232,11 +232,19 @@ def _scene_face_angle(scene,rig):
     return _scene_math.degrees(front.angle(toward))
 
 
+def _scene_representative_yaw(values, body):
+    if not values:return body
+    distance=lambda a,b:abs((a-b+180)%360-180)
+    middle=min(values,key=lambda a:sum(distance(a,b) for b in values))
+    return middle if sum(distance(middle,v)<=20 for v in values)>len(values)/2 else body
+
+
 def _scene_view_angles(setup, actors):
     """Resolve once per shot from body heading; transient gaze never drives the camera."""
     policy=setup.get('directionPolicy') or {'reference':'world'}
     if policy['reference']=='world' or not actors:return [setup['azimuth']]
-    front=(-actors[0]['yaw'])%360
+    heading=actors[0].get('representativeYaw',actors[0]['yaw']) if policy['reference']=='subject' and policy.get('view')=='front' else actors[0]['yaw']
+    front=(-heading)%360
     view=policy.get('view','front')
     offset=policy.get('offset',180 if view=='back' else 90 if view=='side' else 0)
     seed=(front+offset)%360
@@ -247,12 +255,24 @@ def _scene_view_angles(setup, actors):
 def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames):
     """Reuse fit calculation and measured rays to select an unobstructed shot direction."""
     import bpy
+    from bpy_extras.object_utils import world_to_camera_view
     old_frame=scene.frame_current
+    measured_frames=sorted(set([frames[0],frames[len(frames)//2],frames[-1]])) if frames else [old_frame]
+    headings={k:[] for k in setup['focus']}
+    for frame in measured_frames:
+        scene.frame_set(frame);bpy.context.view_layer.update()
+        for k in setup['focus']:
+            head=rigs[k]['parts'].get('Head')
+            if head:headings[k].append(_scene_math.degrees(head.matrix_world.to_euler().z))
+    scene.frame_set(old_frame);bpy.context.view_layer.update()
     actors=[{'yaw':_scene_math.degrees(rigs[k]['root'].matrix_world.to_euler().z)}
             for k in setup['focus'] if 'Head' in rigs[k]['parts']]
+    for actor,key in zip(actors,[k for k in setup['focus'] if 'Head' in rigs[k]['parts']]):
+        actor['representativeYaw']=_scene_representative_yaw(headings[key],actor['yaw'])
     angles=_scene_view_angles(setup,actors)
+    front_subject=(setup.get('directionPolicy') or {}).get('reference')=='subject' and (setup.get('directionPolicy') or {}).get('view')=='front'
+    if front_subject:angles=list(dict.fromkeys(angles+[(angles[0]+a)%360 for a in (15,-15,30,-30,45,-45)]))
     best=None;attempts=[]
-    measured_frames=sorted(set([frames[0],frames[len(frames)//2],frames[-1]])) if frames else [old_frame]
     for angle in angles:
         candidate={**setup,'azimuth':angle,'end_azimuth':angle+(setup['end_azimuth']-setup['azimuth'])}
         position,target=_scene_camera_pose(camera,scene,envelope,candidate,0)
@@ -262,13 +282,22 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames):
             scene.frame_set(frame)
             camera.location=position;camera.rotation_euler=(target-position).to_track_quat('-Z','Y').to_euler()
             bpy.context.view_layer.update()
+            if front_subject and setup['framing']=='close':
+                for key,other in rigs.items():
+                    if key in setup['focus'] or 'Head' not in other['parts']:continue
+                    views=[world_to_camera_view(scene,camera,p) for p in _scene_bounds([other['root']],scene,'full')]
+                    views=[p for p in views if p.z>camera.data.clip_start]
+                    if views:
+                        width=max(0,min(1,max(p.x for p in views))-max(0,min(p.x for p in views)))
+                        height=max(0,min(1,max(p.y for p in views))-max(0,min(p.y for p in views)))
+                        score+=width*height*50
             for ident in setup['focus']:
                 rig=rigs[ident];head=rig['parts'].get('Head')
                 if head is None:continue
                 if not _scene_head_visible(scene,rig):
                     score+=100;missing.append({'frame':frame,'subject':ident,'part':'head'})
                 torso=rig['parts'].get('Torso')
-                if torso:
+                if torso and setup['framing']!='close':
                     origin=camera.matrix_world.translation;delta=torso.matrix_world.translation-origin
                     hit,_,_,_,obj,_=scene.ray_cast(bpy.context.evaluated_depsgraph_get(),origin,delta.normalized(),distance=delta.length-.01)
                     if hit and obj not in [rig['root'],*rig['root'].children_recursive]:
@@ -277,6 +306,7 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames):
                 # Group interaction may require profiles, but avoid backs when a clear side exists.
                 if face is not None:
                     score+=max(0,face-95)*.1
+                    if front_subject:score+=face*.01+max(0,face-70)*10
                     face_errors.append(round(face,3))
         attempts.append({'azimuth':round(angle,3),'score':round(score,4),'blocked':missing,'faceAngles':face_errors})
         if best is None or score<best[0]-1e-6:best=(score,candidate)
@@ -284,7 +314,7 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames):
     selected=best[1]
     return selected,{'reference':(setup.get('directionPolicy') or {}).get('reference','world'),
         'requestedAzimuth':setup['azimuth'],'resolvedAzimuth':selected['azimuth'],
-        'sampleFrames':measured_frames,'attempts':attempts,'objectTransformsChanged':False}
+        'sampleFrames':measured_frames,'representativeHeadings':actors,'attempts':attempts,'objectTransformsChanged':False}
 
 
 def _scene_measured_support(scene, rig, subject):
@@ -652,6 +682,8 @@ def _scene_capture_composition(scene, rigs, plan):
 
 def build_declarative_scene(plan, duration, aspect):
     import bpy
+    import time as _phase_clock
+    _phase_start=_phase_clock.perf_counter()
     scene = bpy.context.scene
     bpy.ops.object.select_all(action='SELECT')
     bpy.ops.object.delete(use_global=False)
@@ -833,7 +865,9 @@ def build_declarative_scene(plan, duration, aspect):
     motion_start = world_positions()
     scene.frame_set(scene.frame_end)
     motion_end = world_positions()
+    _built_at=_phase_clock.perf_counter()
     samples = _scene_build_camera(scene, rigs, plan)
+    _camera_at=_phase_clock.perf_counter()
     facing_diagnostics = []
     facing_tracks = [t for t in plan['tracks'] if t.get('faceCamera') and t.get('action') == 'turn' and t.get('bodyPart')!='head']
     if facing_tracks:
@@ -910,11 +944,13 @@ def build_declarative_scene(plan, duration, aspect):
                     _scene_apply_human(rigs[ident], sample, frame, scene.camera.matrix_world.translation.copy())
         for ident in camera_targets:
             _pv_linear([rigs[ident]['root'], *rigs[ident]['parts'].values()])
+    _actions_at=_phase_clock.perf_counter()
     visibility = previs_validate_visibility({})
     visibility, visibility_fallback = _scene_secondary_visibility(scene, rigs, plan, visibility)
     screen_composition = _scene_capture_composition(scene, rigs, plan)
     environment_validation=validate_environment_execution(plan,screen_composition['samples'])
     continuity_validation=validate_execution_continuity(plan,screen_composition['samples'])
+    _measured_at=_phase_clock.perf_counter()
     scene.frame_set(1)
     final_positions = world_positions()
     object_positions = {key: {'rootName': rig['root'].name, 'created': created_positions[key],
@@ -934,6 +970,8 @@ def build_declarative_scene(plan, duration, aspect):
         'visibility': visibility, 'camera': {'passed': quality['status'] == 'matched', 'issues': quality['issues']},
         'framingChecked': True, 'frames': len(samples)},
         'serverCorrection': {'objectPositions': object_positions, 'cameraQuality': quality, 'cameraMotionWarnings': json.loads(scene.camera['previs_motion_warnings']),
+                             'phaseTiming':{'scene_construction':_built_at-_phase_start,'camera_calculation':_camera_at-_built_at,
+                                'post_camera_actions':_actions_at-_camera_at,'execution_measurement':_measured_at-_actions_at},
                              'screenComposition': screen_composition,
                              'secondaryVisibility': visibility_fallback,
                              'facingDiagnostics': facing_diagnostics,

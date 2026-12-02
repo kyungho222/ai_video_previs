@@ -149,7 +149,7 @@ def prepare_authored_direction(value, request):
     return result, changes
 
 
-def assess_intent(direction, design, runtime, request):
+def assess_intent(direction, design, runtime, request, *, corrections=(), measurement_audit=None):
     """Coverage checks prove executable representation, never full text/video equivalence."""
     from .scene_direction import direction_candidate
     issues, requirements = [], []
@@ -158,16 +158,18 @@ def assess_intent(direction, design, runtime, request):
     tracks, scenes = design.get('tracks', []), design.get('scenes', [])
     duration = max((s.get('end', 0) for s in scenes), default=0)
     expected = direction_candidate(direction, duration) if beats else {'tracks': [], 'scenes': []}
-    # Exact intervals disambiguate repeated gestures by the same actor.
+    from .scene_execution_audit import audit_action_plan, audit_source_evidence, audit_execution_measurements
+    action_audit=audit_action_plan(expected,design,corrections)
+    issues.extend(action_audit['issues'])
+    # sourceBeat and verified correction history disambiguate legitimate partial changes.
     for track in expected['tracks']:
         if track.get('action') == 'idle':
             continue
         actor, motion = track.get('subject'), track.get('action')
         matching = [t for t in tracks if t.get('subject') == actor and t.get('action') == motion
-                    and abs(t['start'] - track['start']) < 1e-6 and abs(t['end'] - track['end']) < 1e-6]
+                    and (track.get('sourceBeat') is None or t.get('sourceBeat')==track['sourceBeat'])
+                    and t['start']<track['end'] and t['end']>track['start']]
         if not matching:
-            issues.append({'kind': 'action_missing', 'subject': actor, 'action': motion,
-                           'start': track['start'], 'end': track['end']})
             continue
         covered = sum(max(0, min(track['end'], s['end']) - max(track['start'], s['start']))
                       for s in scenes if actor in s.get('camera', {}).get('focus', []))
@@ -233,6 +235,10 @@ def assess_intent(direction, design, runtime, request):
                     issues.append({'kind': 'requirement_not_represented', 'id': row.get('id'), 'value': value, 'subjects': subjects})
         requirements.append({**row, 'subjects': subjects, 'status': status, 'sourceQuoteMatch': quote_match,
                              'representation': 'linked' if valid_links and indices else 'unlinked'})
+    source_audit=audit_source_evidence(request,design)
+    if measurement_audit is None:measurement_audit=audit_execution_measurements(design,runtime)
+    issues.extend(source_audit['issues'])
+    issues.extend(measurement_audit['issues'])
     measured = runtime.get('cameraQuality') or {}
     issues.extend(measured.get('issues', []))
     projection = runtime.get('projectionWarnings') or []
@@ -240,7 +246,9 @@ def assess_intent(direction, design, runtime, request):
         issues.append({'kind': 'framing', 'frames': len(projection), 'details': projection})
     if not requirements:
         requirements.append({'id': 'request', 'status': 'unknown', 'reason': 'No source-linked requirements available'})
-    return {'status': 'mismatch' if issues else 'unknown', 'issues': issues, 'requirements': requirements,
+    status='mismatch' if any(i.get('status')!='unverified' for i in issues) else 'unverified' if issues else 'unknown'
+    return {'status': status, 'issues': issues, 'requirements': requirements,
+            'actionPlanAudit':action_audit,'sourceEvidenceAudit':source_audit,'measurementAudit':measurement_audit,
             'coverage': {'status': 'mismatch' if coverage_failed else ('matched' if expected['scenes'] else 'unknown')},
             'camera': measured or {'status': 'unknown'},
             'semanticStatus': 'unknown', 'reason': 'Geometry checks do not validate dialogue, appearance or setting semantics'}

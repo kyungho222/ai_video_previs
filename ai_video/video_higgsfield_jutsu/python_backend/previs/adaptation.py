@@ -1,7 +1,7 @@
 """Common semantic adapter entry points and Python execution preparation."""
 import json
 from ..scene_correction import correct_scene
-from ..scene_relations import RelationError
+from ..scene_relations import RelationError, prioritize_relations
 from ..scene_contract import validate_scene
 from ..scene_state import resolve_initial_states, resolve_scene_state
 from ..scene_direction import camera_target_diagnostics
@@ -69,6 +69,20 @@ def prepare_execution(design, job, emit):
     if camera_targets:
         emit('log', '[previs-camera-targets] ' + json.dumps(camera_targets,ensure_ascii=False))
     design = validate_scene(design, job['duration'], scene_count)
+    from ..scene_direction import direction_candidate
+    from ..scene_execution_audit import audit_execution_fields
+    expected=direction_candidate(job['sceneDirection'],job['duration']) if job.get('sceneDirection') else design
+    if job.get('sceneDirection'):
+        _,provenance=prioritize_relations(design,job['sceneDirection'].get('relations') or [],job.get('scenePrompt') or job.get('request',''))
+        distances=[{k:r[k] for k in ('subject','target','distance')} for r in provenance.get('distances',[])]
+        if distances:
+            expected={**expected,'executionConstraints':{'distances':distances}}
+            if not design.get('executionConstraints'):
+                design['executionConstraints']={'distances':distances}
+                job['sceneState']['validationConditionRecovery']={'reason':'source_confirmed_distance_conditions','distances':distances,'aiCalls':0}
+    design=validate_scene(design,job['duration'],scene_count)
+    job['sceneAdapter']['executionIntegrity']=audit_execution_fields(expected,design,
+        [prepared['correction'],prepared['sceneState'],prepared['relationQuality']],job.get('scenePrompt') or job.get('request',''))
     return design
 
 

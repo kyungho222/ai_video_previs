@@ -1,0 +1,207 @@
+"""Server-side execution evidence checks; no model calls or Blender code expansion."""
+from copy import deepcopy
+import math
+import re
+from .resources.scene_props import CATALOG, scene_prop_parts
+from .object_union import _mentions, REFERENCE_NOUNS
+from .scene_contract import action_channel
+from .resources.scene_motion import sample_track, human_pose, face_camera_yaw
+
+
+def _history_rows(history):
+    if isinstance(history,dict):
+        if 'before' in history and 'after' in history and history.get('reason'):yield history
+        for value in history.values():yield from _history_rows(value)
+    elif isinstance(history,(tuple,list)):
+        for value in history:yield from _history_rows(value)
+
+
+def _correction_for(before, after, field, history):
+    for row in _history_rows(history):
+        if row.get('subject')!=before['subject']:continue
+        a,b=row['before'],row['after']
+        if isinstance(a,dict) and isinstance(b,dict):
+            if (a.get('subject')==before['subject'] and a.get('action')==before['action'] and
+                    a.get('start')==before.get('start') and a.get('end')==before.get('end') and
+                    a.get(field)==before.get(field) and b.get(field)==after.get(field) and
+                    a.get('sourceBeat')==before.get('sourceBeat')):return row['reason']
+        elif row.get('field','').split('.')[-1]==field and a==before.get(field) and b==after.get(field):
+            return row['reason']
+    return None
+
+
+def audit_execution_fields(expected, actual, corrections, source):
+    from .contract_validation import execution_field_losses
+    from .scene_contract import SCENE_SCHEMA
+    issues=[];approved=[]
+    for issue in execution_field_losses(expected,actual,SCENE_SCHEMA):
+        match=re.match(r'(subjects|tracks)\[(\d+)\]\.(.+)',issue['path'])
+        receipt=None
+        if match and issue['kind']=='execution_condition_changed':
+            row=expected[match[1]][int(match[2])];ident=row.get('id',row.get('subject'))
+            receipt=next((r for r in _history_rows(corrections) if r.get('subject')==ident and r.get('field')==match[3]
+                and r['before']==issue['before'] and r['after']==issue['after']
+                and (not r.get('sourceQuote') or r['sourceQuote'] in source)),None)
+        if receipt:approved.append({**issue,'status':'corrected','reason':receipt['reason']})
+        else:issues.append(issue)
+    return {'passed':not issues,'issues':issues,'corrections':approved,'evidence':'execution_contract_fields_and_correction_history'}
+
+
+def audit_action_plan(expected, actual, corrections=()):
+    checks=[];issues=[]
+    for old in expected.get('tracks',[]):
+        if old['action']=='idle':continue
+        candidates=[t for t in actual.get('tracks',[]) if t['subject']==old['subject'] and t['action']==old['action']
+            and (old.get('sourceBeat') is None or t.get('sourceBeat')==old['sourceBeat'])
+            and t['start']<old['end'] and t['end']>old['start']]
+        if not candidates:
+            issues.append({'kind':'action_missing','subject':old['subject'],'action':old['action'],'sourceBeat':old.get('sourceBeat')});continue
+        new=min(candidates,key=lambda t:abs(t['start']-old['start'])+abs(t['end']-old['end']))
+        fields=['start','end','target','bodyPart','tracking','hand','ownership','motion']
+        if action_channel(old['action'],old.get('bodyPart')) in ('movement','posture'):fields+=['position','yaw']
+        for field in fields:
+            a,b=old.get(field),new.get(field)
+            if field=='hand':a,b=a or 'right',b or 'right'
+            if a==b:continue
+            reason=_correction_for(old,new,field,corrections)
+            row={'kind':'action_field_changed','subject':old['subject'],'action':old['action'],'sourceBeat':old.get('sourceBeat'),
+                 'field':field,'before':deepcopy(a),'after':deepcopy(b),'status':'corrected' if reason else 'mismatch','correctionReason':reason}
+            checks.append(row)
+            if not reason:issues.append(row)
+    return {'status':'mismatch' if issues else 'represented','checks':checks,'issues':issues,'evidence':'execution_plan_not_measurement'}
+
+
+def _object_type(obj):
+    if not obj:return None
+    label=str(obj.get('label','')).lower()
+    found=_mentions(label,include_unmodeled=True)
+    return found[-1][0] if found else None
+
+
+def audit_source_evidence(source, design):
+    """Conservative literal contradictions only; unresolved roles are never invented."""
+    source=str(source or '')
+    objects={s['id']:s for s in design.get('subjects',[])};issues=[];checks=[]
+    mentioned=_mentions(str(source),include_unmodeled=True)
+    for key,quote in mentioned:
+        found=[s for s in objects.values() if s.get('kind')=='prop' and _object_type(s)==key]
+        if not found:issues.append({'kind':'required_object_missing','objectType':key,'sourceQuote':quote})
+        elif key in REFERENCE_NOUNS and re.search(r'각자|each|respective',source,re.I):
+            count=sum(s.get('kind')=='human' for s in objects.values())
+            if key=='document' and len(found)<count:
+                issues.append({'kind':'required_object_missing','objectType':key,'expectedCount':count,'actualCount':len(found),'sourceQuote':'각자'})
+    initial=re.split(r'(?:장면|scene)\s*2\b',source,maxsplit=1,flags=re.I)[0]
+    for line in initial.splitlines():
+        for fragment in re.findall(r'([^\n.]{1,120}?)(?:을|를)\s*(?:함께\s*)?(?:바라|응시)',line):
+            nouns=_mentions(fragment,include_unmodeled=True)
+            if not nouns:continue
+            expected=nouns[-1][0]
+            for actor in objects.values():
+                if actor.get('kind')!='human':continue
+                target=(actor.get('initialState') or {}).get('facingTarget')
+                if target and _object_type(objects.get(target))!=expected:
+                    issues.append({'kind':'initial_gaze_conflicts_source','subject':actor['id'],'target':target,'expectedObjectType':expected,'sourceQuote':line.strip()})
+        spatial=re.search(r'(.+?)(뒤|앞)(?:에|에서).*(?:앉|서\s|배치|위치)',line)
+        if spatial:
+            nouns=_mentions(spatial[1],include_unmodeled=True)
+            if nouns:
+                key=nouns[-1][0];expected='behind' if spatial[2]=='뒤' else 'in_front_of'
+                for rel in (design.get('spatialContext') or {}).get('relations',[]):
+                    a,b=objects.get(rel.get('subject')),objects.get(rel.get('target'))
+                    if a and b and _object_type(a)==key and b.get('kind')=='human' and rel['kind']==expected:
+                        issues.append({'kind':'relation_conflicts_source','subject':b['id'],'target':a['id'],'expected':expected,'actualSubject':a['id'],'sourceQuote':line.strip()})
+    vocabulary={k:v[0] for k,v in CATALOG.items()};vocabulary.update(REFERENCE_NOUNS)
+    source_beat=None
+    point_tracks=[t for t in design.get('tracks',[]) if t['action']=='point']
+    for line in source.splitlines():
+        heading=re.search(r'(?:장면|scene)\s*(\d+)',line,re.I)
+        if heading:source_beat=int(heading[1])-1
+        if not re.search(r'가리키|point',line,re.I):continue
+        targets=[key for key,aliases in vocabulary.items() if any(re.search(re.escape(a)+r'(?:을|를)',line,re.I) for a in aliases)]
+        tools=[key for key,aliases in vocabulary.items() if any(re.search(re.escape(a)+r'(?:으로|로)',line,re.I) for a in aliases)]
+        if len(targets)!=1:continue
+        for track in point_tracks:
+            if source_beat is not None and track.get('sourceBeat')!=source_beat:continue
+            if source_beat is None and len(point_tracks)>1:continue
+            target=objects.get(track.get('target'))
+            if _object_type(target)!=targets[0]:
+                issues.append({'kind':'action_target_conflicts_source','subject':track['subject'],'actualTarget':track.get('target'),
+                    'expectedObjectType':targets[0],'sourceQuote':line.strip(),'sourceBeat':track.get('sourceBeat')})
+            for link in design.get('initialOwnership',[]):
+                if link['owner']==track['subject'] and _object_type(objects.get(link['prop'])) in tools:
+                    if (track.get('hand') or 'right')!=link['hand']:
+                        issues.append({'kind':'tool_hand_conflicts_ownership','subject':track['subject'],'tool':link['prop'],'expectedHand':link['hand'],'actualHand':track.get('hand') or 'right'})
+    unique=[];seen=set()
+    for row in issues:
+        key=repr(sorted((k,v) for k,v in row.items() if k!='sourceQuote'))
+        if key not in seen:unique.append(row);seen.add(key)
+    return {'status':'mismatch' if unique else 'unknown','issues':unique,'checks':checks,'evidence':'literal_source_and_execution_plan','semanticCompleteness':'unverified'}
+
+
+def audit_execution_measurements(plan, runtime):
+    frames=(runtime.get('screenComposition') or {}).get('samples') or [];checks=[];issues=[]
+    def record(kind,status,**facts):
+        row={'kind':kind,'status':status,**facts};checks.append(row)
+        if status!='matched':issues.append(row)
+    for subject in plan.get('subjects',[]):
+        if not any(s.get('id')==subject['id'] and s.get('worldPosition') is not None for row in frames for s in row['subjects']):
+            record('required_measurement_missing','unverified',subject=subject['id'],field='worldPosition')
+    for shot in plan.get('scenes',[]):
+        policy=shot['camera'].get('directionPolicy') or {}
+        if policy.get('reference')!='subject' or policy.get('view')!='front':continue
+        for ident in shot['camera']['focus']:
+            values=[s for row in frames if shot['start']<=row['time']<shot['end'] for s in row['subjects'] if s['id']==ident]
+            angles=[s['faceAngle'] for s in values if type(s.get('faceAngle')) in (int,float)]
+            record('face_direction' if angles else 'required_measurement_missing',
+                   'unverified' if len(angles)!=len(values) or not angles else 'matched' if max(angles)<=70 else 'mismatch',
+                   subject=ident,start=shot['start'],end=shot['end'],maximumAngle=max(angles,default=None))
+    for track in plan.get('tracks',[]):
+        values=[(row,s) for row in frames if track['start']<=row['time']<track['end'] for s in row['subjects'] if s['id']==track['subject']]
+        if not values and track['action']!='idle':
+            record('required_measurement_missing','unverified',subject=track['subject'],action=track['action'],sourceBeat=track.get('sourceBeat'))
+        if values and track['action']!='idle':
+            errors=[];yaw_errors=[]
+            kind=next(s['kind'] for s in plan['subjects'] if s['id']==track['subject'])
+            for row,obj in values:
+                state=sample_track(plan,track['subject'],row['time']);position=obj.get('worldPosition')
+                if not position:continue
+                desired=list(state['position'])
+                if kind=='human':
+                    pose=human_pose(state);desired[2]+=pose['jump']+.1*pose['fall']
+                errors.append(math.dist(position,desired))
+                if obj.get('worldYaw') is not None and not track.get('faceCamera'):
+                    yaw_errors.append(abs((obj['worldYaw']-state['yaw']+180)%360-180))
+            record('root_execution','unverified' if len(errors)!=len(values) else 'matched' if max(errors)<=.03 else 'mismatch',
+                   subject=track['subject'],action=track['action'],sourceBeat=track.get('sourceBeat'),maximumPositionError=max(errors,default=None))
+            if yaw_errors:record('root_direction','matched' if max(yaw_errors)<=3 else 'mismatch',subject=track['subject'],maximumError=max(yaw_errors))
+        if track.get('tracking') in ('once','continuous') and track.get('target') not in (None,'camera') and values:
+            comparisons=[]
+            observations=values if track['tracking']=='continuous' else values[-1:]
+            for row,obj in observations:
+                if track['tracking']=='continuous' and row['time']<track['start']+.35:continue
+                anchor=row if track['tracking']=='continuous' else values[0][0]
+                objects={s['id']:s for s in anchor['subjects']};a=objects.get(track['subject'],{});b=objects.get(track['target'],{})
+                origin=a.get('worldPosition');target=b.get('worldPosition')
+                yaw=obj.get('worldYaw') if track.get('bodyPart')=='body' else obj.get('headWorldYaw')
+                if origin is None or target is None or yaw is None:continue
+                desired=face_camera_yaw(origin,target,yaw)
+                comparisons.append(abs((yaw-desired+180)%360-180))
+            record('tracking_direction' if comparisons else 'required_measurement_missing',
+                   'unverified' if not comparisons else 'matched' if max(comparisons)<=12 else 'mismatch',
+                   subject=track['subject'],target=track['target'],tracking=track['tracking'],maximumError=max(comparisons,default=None))
+        if track['action']=='point':
+            rows=[r for r in (runtime.get('pointingDiagnostics') or {}).get(track['subject'],[]) if track['start']<=((r['frame']-1)/24)<track['end']]
+            expected='L' if track.get('hand')=='left' else 'R'
+            record('executed_hand' if rows else 'required_measurement_missing','unverified' if not rows else 'matched' if all(r['side']==expected for r in rows) else 'mismatch',
+                   subject=track['subject'],expectedHand=expected,actualHands=sorted({r['side'] for r in rows}))
+    for link in plan.get('initialOwnership',[]):
+        releases=[t['start'] for t in plan.get('tracks',[]) if (t.get('target')==link['prop'] and t.get('ownership')=='release')
+                  or (t['subject']==link['prop'] and t['action'] in ('fly','fall','move'))]
+        until=min(releases,default=float('inf'))
+        values=[s for row in frames if row['time']<until for s in row['subjects'] if s['id']==link['prop']]
+        observed=[s for s in values if isinstance(s.get('ownership'),list)]
+        record('ownership' if observed else 'required_measurement_missing','unverified' if len(observed)!=len(values) or not values else
+               'matched' if all(link['owner'] in s['ownership'] for s in observed) else 'mismatch',
+               subject=link['prop'],owner=link['owner'],hand=link['hand'],measuredSamples=len(observed))
+    return {'passed':not issues,'status':'unverified' if issues and all(i['status']=='unverified' for i in issues) else 'mismatch' if issues else 'sampled',
+            'checks':checks,'issues':issues,'evidence':'evaluated_blender_measurements'}

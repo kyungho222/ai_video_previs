@@ -82,7 +82,9 @@ async def execute_job(self, job, history):
                 try:
                     archived.append(await self.archive.save(job["id"], index, item))
                 finally:
-                    timing(f"결과 파일 {index + 1} 저장", time.monotonic() - save_started)
+                    elapsed=time.monotonic()-save_started
+                    job.setdefault('pipelineTiming',{})['file_storage']=job.setdefault('pipelineTiming',{}).get('file_storage',0)+elapsed
+                    timing(f"결과 파일 {index + 1} 저장", elapsed)
             job["media"] = archived
             job["media"] = self.archive.complete(job["id"], job["media"])
             try:
@@ -90,6 +92,7 @@ async def execute_job(self, job, history):
             except (OSError, ValueError, sqlite3.Error, ArchiveError):
                 safe_event("log", "3D 장면 연결 정보 보관을 완료하지 못했습니다. 프로젝트 주소를 함께 보관하세요.")
             output["media"] = job["media"]
+        response_started=time.monotonic()
         output["media"] = [
             {
                 "name": item["name"],
@@ -110,6 +113,7 @@ async def execute_job(self, job, history):
             }
             for index, item in enumerate(output["media"])
         ]
+        job.setdefault('pipelineTiming',{})['response_preparation']=time.monotonic()-response_started
         output.update(
             sceneId=job.get("sceneId"),
             version=job.get("version"),

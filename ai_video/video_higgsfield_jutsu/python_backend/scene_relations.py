@@ -131,21 +131,26 @@ def connect_legacy_gaze(design,request):
     Targets must already be structured IDs. Never infer gaze from target alone.
     """
     result=deepcopy(design);changes=[]
-    locked=bool(re.search(r'(?:하체|몸|body).{0,30}(?:방향|direction).{0,20}(?:변경하지|유지|fixed|unchanged)',request,re.I))
+    lock_match=re.search(r'(?:하체|몸|body).{0,30}(?:방향|direction).{0,20}(?:변경하지|유지|fixed|unchanged)',request,re.I)
+    locked=bool(lock_match)
     head_source=bool(re.search(r'고개.{0,30}돌|머리.{0,30}돌|turn.{0,20}head',request,re.I))
     if not locked or not head_source:return result,changes
     objects={s['id']:s for s in result['subjects']}
     for s in result['subjects']:
         initial=s.get('initialState') or {}
         if initial.get('posture')=='sitting' and initial.get('facingTarget'):
+            before=initial.get('facingPart')
             initial['facingPart']='head'
-            changes.append({'subject':s['id'],'reason':'source_locked_body_initial_look_is_head'})
+            changes.append({'subject':s['id'],'field':'initialState.facingPart','before':before,'after':'head',
+                            'sourceQuote':lock_match.group(0),'reason':'source_locked_body_initial_look_is_head'})
     for t in result['tracks']:
         intent=' '.join(s['description'] for s in result['scenes'] if s.get('sourceBeat')==t.get('sourceBeat'))
         if (t.get('tracking') is None and t['action'] in ('idle','speak') and t.get('target') in objects
                 and objects[t['target']]['kind']=='human' and re.search(r'head|고개|머리',intent,re.I)):
+            before=deepcopy(t)
             t.update(bodyPart='head',tracking='continuous')
-            changes.append({'subject':t['subject'],'target':t['target'],'reason':'source_head_turn_uses_structured_target'})
+            changes.append({'subject':t['subject'],'target':t['target'],'before':before,'after':deepcopy(t),
+                            'sourceQuote':lock_match.group(0),'reason':'source_head_turn_uses_structured_target'})
     return result,changes
 
 

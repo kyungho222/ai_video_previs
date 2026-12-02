@@ -48,3 +48,44 @@ def contract_issues(value, schema, path='', *, allow_extra=False):
                 fail('text length outside allowed bounds')
     visit(value,schema,path)
     return issues
+
+
+def preserve_optional_fields(source, target, schema, changes, path=''):
+    """Retain schema-valid optional execution data, never unknown or malformed fields."""
+    for key,spec in schema.get('properties',{}).items():
+        if key not in source or key in target or key in schema.get('required',[]):continue
+        where=f'{path}.{key}' if path else key
+        if contract_issues(source[key],spec):
+            changes.append(where+': invalid optional execution field excluded')
+        else:
+            target[key]=deepcopy(source[key])
+            changes.append(where+': optional execution field preserved')
+
+
+def execution_field_losses(source, target, schema, path='', *, _protected=False):
+    """Detect lost valid contract fields by stable entity/track/shot identity."""
+    issues=[]
+    if isinstance(source,dict) and isinstance(target,dict):
+        for key,spec in schema.get('properties',{}).items():
+            if key not in source:continue
+            where=f'{path}.{key}' if path else key
+            if key not in target:
+                if not contract_issues(source[key],spec):
+                    issues.append({'kind':'execution_field_lost','path':where})
+            else:issues.extend(execution_field_losses(source[key],target[key],spec,where,
+                _protected=_protected or key not in schema.get('required',[])))
+    elif isinstance(source,list) and isinstance(target,list) and schema.get('items',{}).get('type')=='object':
+        for index,row in enumerate(source):
+            if not isinstance(row,dict):continue
+            keys=(['id'] if 'id' in row else ['subject','action','sourceBeat'] if 'subject' in row else
+                  ['sourceBeat','start','end'] if 'camera' in row else [])
+            candidates=[r for r in target if isinstance(r,dict) and all(r.get(k)==row.get(k) for k in keys)] if keys else target[index:index+1]
+            if len(candidates)>1 and 'start' in row:
+                exact=[r for r in candidates if r.get('start')==row.get('start') and r.get('end')==row.get('end')]
+                candidates=exact or [r for r in candidates if r.get('start')==row.get('start')]
+            if len(candidates)==1:issues.extend(execution_field_losses(row,candidates[0],schema['items'],f'{path}[{index}]',_protected=_protected))
+            elif not contract_issues(row,schema['items']):
+                issues.append({'kind':'execution_record_lost' if not candidates else 'execution_identity_unverified','path':f'{path}[{index}]','status':'unverified'})
+    elif _protected and type(source) in (str,bool,int,float) and source!=target and not contract_issues(source,schema):
+        issues.append({'kind':'execution_condition_changed','path':path,'before':deepcopy(source),'after':deepcopy(target)})
+    return issues

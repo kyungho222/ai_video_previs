@@ -7,11 +7,16 @@ from .prop_layout import default_prop_spec, prop_position, add_environment_backd
 # Camera terms usually describe the viewpoint, rather than a physical prop.
 EXCLUDED_ALIASES = {'camera', '카메라'}
 NEGATION = re.compile(r'^(?:\s|[이가은는을를도와과,])*?(?:없(?:다|는|이|고|음|어)|빼|제외|제거|치우|놓지\s*않|두지\s*않|만들지\s*않)', re.I)
+# Linguistic roles, separate from independent prop instances and mesh definitions.
+MATERIAL_MODIFIERS = {'나무','돌','wood','stone','glass','metal','유리','철'}
+REFERENCE_NOUNS = {'document':('자료','서류','문서','document','paper'), 'pen':('펜','pen')}
 
 
-def _mentions(text):
+def _mentions(text, *, include_unmodeled=False):
     matches = []
-    for key, (aliases, _) in CATALOG.items():
+    vocabulary={key:value[0] for key,value in CATALOG.items()}
+    if include_unmodeled:vocabulary.update(REFERENCE_NOUNS)
+    for key, aliases in vocabulary.items():
         for alias in aliases:
             if alias in EXCLUDED_ALIASES:
                 continue
@@ -25,6 +30,11 @@ def _mentions(text):
                 matches.append((match.start(), match.end(), key, match.group()))
     selected = []
     for start, end, key, word in sorted(matches, key=lambda m: (m[0], -(m[1] - m[0]))):
+        if word.lower() in MATERIAL_MODIFIERS and any(
+            other_start>=end and other_key!=key and other_start-end<=12 and
+            re.fullmatch(r'(?:\s|제|재질|소재|으로|로|만든|된|의)*',text[end:other_start])
+            for other_start,_,other_key,_ in matches):
+            continue
         if any(start < old[1] and end > old[0] for old in selected):
             continue
         selected.append((start, end, key, word))
