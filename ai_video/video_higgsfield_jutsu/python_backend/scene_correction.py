@@ -2,7 +2,7 @@
 from copy import deepcopy
 import colorsys
 import re
-from .resources.scene_props import CATALOG, scene_prop_parts, is_display_prop
+from .resources.scene_props import CATALOG, scene_prop_parts, is_display_prop, scene_environment_type
 
 
 def correct_scene(design):
@@ -23,17 +23,32 @@ def correct_scene(design):
             color_changes.append({'subject': subject['id'], 'field': 'color', 'before': before,
                             'after': color[:], 'reason': 'distinct_previs_actor_color'})
     for subject in subjects.values():
-        if subject['kind'] != 'prop' or scene_prop_parts(subject.get('label')) != CATALOG['stage'][1]:
+        environment=scene_environment_type(subject.get('label'))
+        if subject['kind']=='prop' and environment and subject['shape']!='box':
+            before=subject['shape'];subject['shape']='box'
+            changes.append({'subject':subject['id'],'field':'shape','before':before,'after':'box',
+                            'reason':'environment_proxy_shape','environmentType':environment})
+    for subject in subjects.values():
+        environment=scene_environment_type(subject.get('label'))
+        if subject['kind'] != 'prop' or environment not in ('stage','floor','road','ceiling','terrain','wall'):
             continue
         if re.search(r'수직|세워|vertical|upright', str(subject.get('label', '')), re.I):
             continue
         before = subject['size'][:]
         # A platform has two broad horizontal axes and a thin vertical axis.
         # Change only the unambiguous case with thickness in the depth slot.
-        if before[1] < min(before[0], before[2]) * .15:
-            subject['size'] = [before[0], before[2], before[1]]
+        after=before[:]
+        if environment=='wall':
+            if before[2]<min(before[:2])*.15:after=[before[0],before[2],before[1]]
+        elif before[1]<min(before[0],before[2])*.15:
+            after=[before[0],before[2],before[1]]
+        elif environment!='stage' and before[0]<min(before[1:])*.15:
+            after=[before[2],before[1],before[0]]
+        if after!=before:
+            subject['size'] = after
             changes.append({'subject':subject['id'], 'field':'size', 'before':before,
-                            'after':subject['size'][:], 'reason':'horizontal_support_axes'})
+                            'after':subject['size'][:], 'reason':'vertical_environment_axes' if environment=='wall' else 'horizontal_support_axes',
+                            'environmentType':environment,'axes':['width','depth','height']})
     for subject in subjects.values():
         if subject['kind'] != 'prop' or not is_display_prop(subject.get('label')):
             continue
@@ -90,4 +105,25 @@ def correct_scene(design):
                     changes.append({'subject': actor['id'], 'field': 'track.position',
                                     'start': track['start'], 'before': before,
                                     'after': track['position'][:], 'reason': 'seat_support_alignment'})
+    # A source-linked work surface for seated people must not become a face-high
+    # wall. Correct only obvious inferred anchor/height errors, preserving XY.
+    for table in subjects.values():
+        if table['kind']!='prop' or scene_prop_parts(table.get('label'))!=CATALOG['table'][1]:continue
+        context=(result.get('spatialContext') or {}).get('relations',[])
+        actors=[subjects[r['subject']] for r in context if r.get('target')==table['id']
+            and r.get('subject') in subjects and subjects[r['subject']]['kind']=='human'
+            and (subjects[r['subject']].get('initialState') or {}).get('posture')=='sitting']
+        if not actors:continue
+        # An explicit model field is preserved; local adapter supplies this only
+        # when a source statement specifies this object's physical dimensions.
+        if table.get('geometryLocked'):continue
+        scale=min(a['size'][2] for a in actors)
+        top=table['position'][2]+.84*table['size'][2]
+        base=min(a['position'][2] for a in actors)
+        if top>base+1.06*scale:
+            before={'position':table['position'][:],'size':table['size'][:]}
+            table['position'][2]=base
+            table['size'][2]=.76*scale/.84
+            changes.append({'subject':table['id'],'field':'seated_work_surface','before':before,
+                'after':{'position':table['position'][:],'size':table['size'][:]},'reason':'seated_work_surface_below_shoulders'})
     return result, {'version': 1, 'changes': changes + color_changes, 'warnings': warnings, 'aiCalls': 0}

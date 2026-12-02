@@ -1,3 +1,5 @@
+import {createStylesheetPicker} from './stylesheet-picker.js?v=20261202-stylesheet-groups';
+
 // Per-tab recovery and independent polling state; execution limits belong to the server.
 export function createPrevisTasks(storage, key) {
   const jobs = new Map();
@@ -63,6 +65,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   };
   const debugHistory = [];
   let debugSelected = -1;
+  let activeGenerationDebug = null;
+  const previsDebugTraces = new Map(), videoDebugTraces = new Map();
   let hideRecovered = false,
     chatBusy = false,
     chatSubmitting = false,
@@ -154,6 +158,9 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     debug.response = null;
     debugHistory.length = 0;
     debugSelected = -1;
+    activeGenerationDebug = null;
+    previsDebugTraces.clear();
+    videoDebugTraces.clear();
     if ($('debug-step')) $('debug-step').replaceChildren();
     debugView();
     $('input').focus();
@@ -180,35 +187,63 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     $('debug').textContent = item[currentTab] ? JSON.stringify(item[currentTab], null, 2) : '아직 ' + currentTab + ' 정보가 없습니다.';
   }
 
-  function recordDebug(type, value) {
-    const following = debugSelected === debugHistory.length - 1;
-    if (type === 'payload') {
-      const last = debugHistory.at(-1);
-      const repeatedPoll = last?.payload?.tool?.endsWith('get_operation') && value.tool === last.payload.tool && value.arguments?.operationId === last.payload.arguments?.operationId;
-      if (repeatedPoll) {
-        last.payload = value;
-        last.response = null;
-      } else debugHistory.push({
-        payload: value,
-        response: null
-      });
-    } else if (debugHistory.length) debugHistory.at(-1).response = value;
-    debug[type] = value;
-    if (following || debugSelected < 0) debugSelected = debugHistory.length - 1;
+  function refreshDebugSelector() {
     let selector = $('debug-step');
     if (!selector) {
       selector = document.createElement('select');
       selector.id = 'debug-step';
-      selector.setAttribute('aria-label', '도구 호출 기록');
+      selector.setAttribute('aria-label', '생성 요청 및 도구 호출 기록');
+      selector.style.cssText = 'width:100%;max-width:100%;min-width:0;font-size:12px';
       $('debug').before(selector);
     }
-    selector.replaceChildren(...debugHistory.map((item, index) => new Option((index + 1) + '. ' + (item.payload?.tool || '응답'), String(index))));
+    selector.replaceChildren(...debugHistory.map((item, index) => new Option(
+      (index + 1) + '. ' + (item.label || item.payload?.tool || '응답'), String(index))));
     selector.value = String(debugSelected);
-    selector.onchange = () => {
-      debugSelected = Number(selector.value);
+    selector.onchange = () => { debugSelected = Number(selector.value); debugView(); };
+    debugView();
+  }
+
+  function generationTrace(label, url, payload) {
+    const entry = {kind: 'generation', label: label + ' · POST ' + apiUrl(url),
+      payload: JSON.parse(JSON.stringify(payload)), response: null};
+    debugHistory.push(entry);
+    activeGenerationDebug = entry;
+    debugSelected = debugHistory.length - 1;
+    debug.payload = entry.payload;
+    debug.response = null;
+    refreshDebugSelector();
+    return (type, value) => {
+      if (type !== 'response' || !debugHistory.includes(entry)) return;
+      entry.response = JSON.parse(JSON.stringify(value));
+      if (activeGenerationDebug === entry) debug.response = entry.response;
       debugView();
     };
-    debugView();
+  }
+
+  function debugError(error) {
+    return error.payload ?? {error: error.message, status: error.status ?? null, source: 'client'};
+  }
+
+  function recordDebug(type, value, group) {
+    const following = debugSelected === debugHistory.length - 1;
+    if (type === 'payload') {
+      const last = debugHistory.at(-1);
+      const repeatedPoll = last?.kind !== 'generation' && last?.group === group && last?.payload?.tool?.endsWith('get_operation') && value.tool === last.payload.tool && value.arguments?.operationId === last.payload.arguments?.operationId;
+      if (repeatedPoll) {
+        last.payload = value;
+        last.response = null;
+      } else debugHistory.push({
+        kind: 'tool', group,
+        payload: value,
+        response: null
+      });
+    } else {
+      const target = debugHistory.findLast(item => item.kind !== 'generation' && item.group === group);
+      if (target) target.response = value;
+    }
+    debug[type] = value;
+    if (!activeGenerationDebug && (following || debugSelected < 0)) debugSelected = debugHistory.length - 1;
+    refreshDebugSelector();
   }
   for (const button of document.querySelectorAll('[data-tab]')) button.onclick = () => {
     currentTab = button.dataset.tab;
@@ -269,10 +304,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   }
   let authWindow = null;
   async function beginLogin() {
-    if (lastAuthState === 'connected') {
-      await status();
-      return;
-    }
+    // A cached connected snapshot may be stale. Ask the backend on this click;
+    // it reuses valid authentication and returns the current pending flow.
     if (authWindow && !authWindow.closed) {
       authWindow.focus();
       return;
@@ -354,9 +387,10 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         await new Promise(resolve => setTimeout(resolve, 1000));
         continue;
       }
+      previsDebugTraces.get(job.jobId)?.('response', data);
       for (const entry of data.events) {
         if (entry.type === 'log') log(entry.value);
-        if (entry.type === 'payload' || entry.type === 'response') recordDebug(entry.type, entry.value);
+        if (entry.type === 'payload' || entry.type === 'response') recordDebug(entry.type, entry.value, job.jobId);
         if (entry.type === 'error') {
           log(entry.value, true);
           message(entry.value, 'error');
@@ -371,7 +405,6 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         tracker.cursor = entry.sequence;
       }
       if (!['running', 'queued'].includes(data.state)) {
-        recordDebug('response', data);
         clearActivePrevis(job.jobId);
         return;
       }
@@ -387,6 +420,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     try {
       await followPrevis(job, tracker);
     } catch (error) {
+      previsDebugTraces.get(job.jobId)?.('response', debugError(error));
       if (error.status === 404) {
         if (activePrevis?.jobId === job.jobId) sessionId = null;
         clearActivePrevis(job.jobId);
@@ -467,6 +501,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     message(requirements || '저장된 시나리오로 프리비즈를 생성합니다.', 'user');
     const pending = pendingPrevis('요청하신 프리비즈를 구성하고 있습니다.');
     let job;
+    const trace = generationTrace('프리비즈 생성', '/api/previs/generate', payload);
     try {
       job = await request('/api/previs/generate', {
         method: 'POST',
@@ -476,8 +511,11 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         },
         body: JSON.stringify(payload)
       });
+      trace('response', job);
+      previsDebugTraces.set(job.jobId, trace);
       job.aspect = payload.aspect;
     } catch (error) {
+      trace('response', debugError(error));
       message(error.message, 'error');
       log(error.message, true);
     } finally {
@@ -767,9 +805,10 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   async function attachWan(result, source, scenePrompt = '', sourceDuration = 5, workSettings) {
     let config = await videoConfig;
     let panelBusy = false;
+    let stylesheetPicker = null;
 
     function panelLocked() {
-      return panelBusy || sourceBusy(source);
+      return panelBusy || sourceBusy(source) || Boolean(stylesheetPicker?.busy);
     }
     const open = document.createElement('button');
     open.type = 'button';
@@ -879,19 +918,28 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       const audioLimit = config.referenceAudioLimit ?? 0;
       assetCount.textContent = '이미지 ' + countAssets(false) + '/10개 · 음원 ' + countAssets(true) + '/' + audioLimit + '개 · 이미지 에셋은 Image 번호로 참조할 수 있습니다.';
       let imageIndex = 0, audioIndex = 0;
-      selectedAssets.forEach(asset => {
+      // The backend resolves uploaded UUIDs first, then the selected design sheets.
+      // Keep displayed Image numbers in that same order for prompt references.
+      const queuedSheet = asset => asset.stylesheet && !asset.id;
+      const displayAssets = [...selectedAssets.filter(asset => !queuedSheet(asset)), ...selectedAssets.filter(queuedSheet)];
+      displayAssets.forEach(asset => {
         const tile = document.createElement('div');
         tile.className = 'wan-asset-tile';
         const audio = asset.role === 'audio';
         const reference = audio ? 'Audio ' + (++audioIndex) : 'Image ' + (++imageIndex);
-        const preview = document.createElement(audio ? 'audio' : 'img');
-        preview.src = asset.preview;
-        if (audio) {
+        const queuedSheet = asset.stylesheet && !asset.id;
+        const preview = document.createElement(queuedSheet ? 'p' : audio ? 'audio' : 'img');
+        if (queuedSheet) {
+          preview.className = 'wan-help';
+          preview.textContent = '영상 생성 요청 시 원본 가져오기';
+        } else if (audio) {
+          preview.src = asset.preview;
           preview.controls = true;
           preview.preload = 'none';
           preview.style.width = '100%';
           preview.setAttribute('aria-label', reference + ' 미리듣기');
         } else {
+          preview.src = asset.preview;
           preview.alt = roleNames[asset.role] + ' 에셋 미리보기';
         }
         const title = document.createElement('strong');
@@ -908,8 +956,10 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         remove.onclick = () => {
           if (panelLocked()) return;
           selectedAssets.splice(selectedAssets.indexOf(asset), 1);
-          URL.revokeObjectURL(asset.preview);
-          assetPreviewURLs.delete(asset.preview);
+          if (asset.preview) {
+            URL.revokeObjectURL(asset.preview);
+            assetPreviewURLs.delete(asset.preview);
+          }
           renderAssets();
           updatePanel();
         };
@@ -958,6 +1008,17 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     }
     renderAssets();
     assets.append(legend, assetHelp, assetPickers, previews, assetCount);
+    stylesheetPicker = createStylesheetPicker({request,
+      isLocked: () => panelBusy || sourceBusy(source),
+      canAdd: () => countAssets(false) < 10,
+      isSelected: id => selectedAssets.some(asset => asset.stylesheet?.id === id),
+      onSelect: saved => {
+        selectedAssets.push({id: null, role: saved.role, file: {name: saved.name}, stylesheet: saved.stylesheet});
+        renderAssets();
+      },
+      onStateChange: () => updatePanel()
+    });
+    assets.append(stylesheetPicker.element);
     const promptHelp = document.createElement('p');
     promptHelp.className = 'wan-help';
     promptHelp.textContent = '짧은 수정 요청만 입력해도 됩니다. 생략한 카메라·행동·씬 흐름은 프리비즈와 기존 장면 설명에서 이어받습니다. 에셋 전용 방식은 영상의 실제 동작을 참조할 수 없습니다.';
@@ -989,7 +1050,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       if (endpoints) note.textContent = '프리비즈를 카메라·동선 타임라인으로 분석하고 에셋을 적용한 시작 이미지 1장을 고정하고 마무리 구도는 텍스트로 전달합니다. 캐릭터 세부 동작은 영상모델이 구성합니다.';
       submit.textContent = locked ? '생성 대기·진행 중' : activeCount() >= maxConcurrentJobs ? '대기열에 추가' : spatial ? '공간 가이드 생성 후 영상 생성' : mode === 'images' ? '에셋과 텍스트로 생성' : 'MP4 전달하고 생성';
       for (const control of panel.querySelectorAll('textarea,input,select,button'))
-        if (control !== submit) control.disabled = locked;
+        if (control !== submit && !control.closest('.stylesheet-picker')) control.disabled = locked;
+      stylesheetPicker?.update();
       if (endpoints) spatialInput.value = 'first_frame';
       if (continuous) {
         spatialInput.value = 'references';
@@ -1059,17 +1121,17 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         feedback.textContent = '공간 가이드에 적용할 에셋을 추가하세요.';
         return;
       }
-      const requestId = crypto.randomUUID();
+      const pendingKey = Symbol('video-submit');
       panelBusy = true;
-      wanSubmitting.set(requestId, sourceKey(source));
+      wanSubmitting.set(pendingKey, sourceKey(source));
       updateBusy();
       feedback.textContent = '영상 생성 요청을 준비합니다…';
+      let trace;
       try {
         const selection = [...selectedAssets];
         const {model: chatModel, db_name, chatbotid} = workSettings ?? getWorkSettings();
         const body = {
           usageLogEnabled: getWorkSettings().usageLogEnabled === true,
-          requestId,
           source,
           prompt: prompt.value.trim(),
           duration: Number(duration.value),
@@ -1086,7 +1148,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
           spatialGuideCount: guideCount.value === 'auto' ? 'auto' : Number(guideCount.value)
         };
         for (const [index, asset] of selection.entries()) {
-          if (!asset.id) {
+          if (!asset.id && !asset.stylesheet) {
             feedback.textContent = '참고 에셋 ' + (index + 1) + '/' + selection.length + '개를 준비합니다…';
             const form = new FormData();
             form.append('file', asset.file);
@@ -1098,7 +1160,11 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
             asset.id = saved.id;
           }
         }
-        if (selection.length) body.assets = selection.map(asset => asset.id);
+        const registered = selection.filter(asset => asset.id);
+        if (registered.length) body.assets = registered.map(asset => asset.id);
+        const sheets = selection.filter(asset => asset.stylesheet && !asset.id);
+        if (sheets.length) body.category = sheets.map(asset => ({type: asset.role, stylesheetid: asset.stylesheet.id}));
+        trace = generationTrace('최종 영상 생성', '/api/video/generate', body);
         const job = await request('/api/video/generate', {
           method: 'POST',
           headers: {
@@ -1106,20 +1172,19 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
           },
           body: JSON.stringify(body)
         });
+        trace('response', job);
+        videoDebugTraces.set(job.id, trace);
         feedback.textContent = '영상 작업이 접수되었습니다. 아래에서 진행 상태를 확인하세요.';
-        wanSubmitting.delete(requestId);
-        await watchWan(job);
+        wanSubmitting.delete(pendingKey);
+        await watchWan(job, undefined, trace);
       } catch (error) {
-        feedback.textContent = error.message;
-        // A lost HTTP response is never grounds to submit another paid request.
-        try {
-          const job = await request('/api/video/jobs/' + requestId);
-          feedback.textContent = '기존 영상 작업의 상태를 확인합니다.';
-          wanSubmitting.delete(requestId);
-          await watchWan(job);
-        } catch {}
+        trace?.('response', debugError(error));
+        feedback.textContent = error.message + ' · 자동 재전송하지 않았습니다. 작업 목록에서 접수 여부를 확인하세요.';
+        // The backend owns the ID; a lost response cannot safely be resubmitted.
+        void refreshJobPicker();
+        void restoreWanJobs(false);
       } finally {
-        wanSubmitting.delete(requestId);
+        wanSubmitting.delete(pendingKey);
         panelBusy = false;
         updateBusy();
       }
@@ -1301,15 +1366,23 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       video.preload = 'metadata';
       video.src = apiUrl(job.videoUrl);
       const link = document.createElement('a');
-      link.href = apiUrl(job.videoUrl);
-      link.download = 'wan-' + job.id + '.mp4';
-      link.textContent = 'Wan 영상 다운로드';
-      card.container.append(video, link);
+      link.href = apiUrl(job.downloadUrl || job.videoUrl + '?download=1');
+      link.download = job.fileName || 'video-' + job.id + '.mp4';
+      link.textContent = 'MP4 다운로드';
+      const gifLink = document.createElement('a');
+      gifLink.href = apiUrl(job.gifUrl || '/api/video/jobs/' + job.id + '/gif');
+      gifLink.download = job.gifFileName || 'video-' + job.id + '.gif';
+      gifLink.textContent = 'GIF 다운로드';
+      const downloads = document.createElement('div');
+      downloads.className = 'downloads';
+      downloads.append(link, gifLink);
+      card.container.append(video, downloads);
       card.hasVideo = true;
     }
   }
   async function watchWan(job, outputTarget, trace) {
-    trace?.('response', job);
+    const publish = value => (trace || videoDebugTraces.get(job.id))?.('response', value);
+    publish(job);
     renderWanJob(job, outputTarget);
     if (['completed', 'failed'].includes(job.state)) {
       wanActiveSources.delete(job.id);
@@ -1324,11 +1397,11 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       while (!['completed', 'failed'].includes(job.state)) {
         await new Promise(resolve => setTimeout(resolve, 30_000));
         job = await request('/api/video/jobs/' + job.id);
-        trace?.('response', job);
+        publish(job);
         renderWanJob(job);
       }
     } catch (error) {
-      trace?.('response', {jobId: job.id, error: error.message});
+      publish({jobId: job.id, ...debugError(error)});
       log('Wan 상태 조회 실패: ' + error.message + ' 기존 작업은 유지됩니다. 프리비즈 불러오기 또는 새로고침으로 상태를 다시 확인하세요.', true);
     } finally {
       wanWatching.delete(job.id);

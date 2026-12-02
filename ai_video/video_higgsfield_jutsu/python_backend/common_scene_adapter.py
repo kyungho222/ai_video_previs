@@ -6,8 +6,9 @@ from .scene_direction import compile_direction
 from .scene_contract import validate_scene
 from .scene_intent import prepare_authored_direction
 from .scene_correction import correct_scene
-from .scene_relations import prepare_initial_contacts, reconcile_relations, derive_movement_limits, RelationError
-from .scene_state import normalize_support_relations, resolve_scene_state
+from .scene_relations import (prepare_initial_contacts, reconcile_relations, derive_movement_limits, RelationError,
+    prioritize_relations,prepare_initial_ownership,apply_initial_distances,recalculate_relative_execution,connect_legacy_gaze)
+from .scene_state import normalize_support_relations, resolve_scene_state, resolve_initial_states, validate_support_state
 from .object_union import merge_requested_props
 
 CONVENTIONS = {'positionAxes':['x','y','z'], 'sizeAxes':['width','depth','height'],
@@ -72,11 +73,32 @@ def adapt_scene_response(response, *, request, duration, titles=()):
             'adjustments':adjustments, 'conventions':deepcopy(CONVENTIONS)}
 
 
+def retain_spatial_context(design, relations):
+    result=deepcopy(design)
+    result['spatialContext']={'relations':[
+        {'subject':r['subject'],'target':r['target'],'kind':r.get('kind','unsupported'),
+         'scope':r.get('scope','entire'),'referenceFrame':r.get('referenceFrame','world')} for r in relations if isinstance(r,dict)
+        and isinstance(r.get('subject'),str) and isinstance(r.get('target'),str)
+        and isinstance(r.get('kind','unsupported'),str) and isinstance(r.get('scope','entire'),str)]}
+    return result
+
+
 def prepare_scene_execution(design, *, relations, request, limits=None, revision_request=None):
     # The AI returns a complete revised scene. Do not resurrect its removals
     # from historical nouns or reapply superseded source constraints.
     effective_request=request if revision_request is None else revision_request
     execution, objects=merge_requested_props(effective_request,design)
+    import re
+    from .resources.scene_props import CATALOG,scene_prop_parts
+    for subject in execution['subjects']:
+        if subject['kind']=='prop' and scene_prop_parts(subject.get('label'))==CATALOG['table'][1]:
+            if any(re.search(r'(?:높이|height|크기|dimensions)',line,re.I) and
+                   re.search(r'\d',line) and any(alias in line.lower() for alias in CATALOG['table'][0])
+                   for line in effective_request.splitlines()):subject['geometryLocked']=True
+    execution,gaze_changes=connect_legacy_gaze(execution,effective_request)
+    execution,relations,ownership=prepare_initial_ownership(execution,relations,effective_request)
+    relations,provenance=prioritize_relations(execution,relations,effective_request)
+    execution=retain_spatial_context(execution,relations)
     if objects['skipped']:
         raise RelationError('필수 객체 수가 씬 한도를 초과합니다: '+str(objects['skipped']))
     before=deepcopy(execution)
@@ -90,13 +112,14 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     subjects={s['id']:s for s in execution['subjects']}
     unresolved, usable_supports=[],[]
     generated={row['id'] for row in objects['added']}
-    from .resources.scene_props import CATALOG, scene_prop_parts
+    from .resources.scene_props import CATALOG, scene_prop_parts, scene_environment_type, scene_support_is_planar
     for relation in supports:
         target=subjects.get(relation.get('target'))
         size=target.get('size') if target else None
-        known_surface=bool(target and any(scene_prop_parts(target.get('label'))==CATALOG[key][1]
-                           for key in ('stage','table','chair','sofa','bench','bed')))
-        if (target and ((target['id'] in generated and not known_surface) or
+        known_surface=bool(target and (scene_environment_type(target.get('label')) in ('floor','road','terrain','room')
+                           or any(scene_prop_parts(target.get('label'))==CATALOG[key][1]
+                           for key in ('stage','table','chair','sofa','bench','bed'))))
+        if (target and (not scene_support_is_planar(target) or (target['id'] in generated and not known_surface) or
                 (isinstance(size,list) and len(size)==3 and size[2]>2*min(size[:2])))):
             unresolved.append({'stage':'support_geometry','subject':relation.get('subject'),
                                'target':target['id'],'size':deepcopy(size),
@@ -105,10 +128,31 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
             usable_supports.append(relation)
     execution, relation_quality=reconcile_relations(execution,spatial,
         limits=derive_movement_limits(effective_request,execution) if limits is None else limits)
+    execution,distance_changes=apply_initial_distances(execution,provenance['distances'],limits)
+    execution,dependencies=recalculate_relative_execution(execution,effective_request)
+    relation_quality.update(provenance=provenance,relativeExecution=dependencies,
+                           distanceCorrections=distance_changes,initialOwnership=ownership,gazeRecovery=gaze_changes)
+    if provenance['distances']:
+        execution['executionConstraints']={'distances':[{k:r[k] for k in ('subject','target','distance')} for r in provenance['distances']]}
     execution, state=resolve_scene_state(execution,usable_supports)
+    # Geometry corrected from an actual pose can alter a support's top. Resolve
+    # its dependents again before facing and before camera key generation.
+    execution,post_state_geometry=correct_scene(execution)
+    if post_state_geometry['changes']:
+        correction['changes'].extend(post_state_geometry['changes'])
+        execution,state=resolve_scene_state(execution,usable_supports)
+    support_warnings=deepcopy(state['warnings'])+unresolved
+    execution, initial=resolve_initial_states(execution)
+    state['initialStates']=initial
     state['relationNormalization']=support_changes
-    state['warnings'].extend(unresolved)
+    state['warnings'].extend(unresolved + initial['warnings']+ownership['warnings']+dependencies['warnings'])
     state['unresolvedSupports']=[deepcopy(r) for r in supports if r not in usable_supports]
+    state['supportValidation']=validate_support_state(execution,usable_supports)
+    state['supportValidation']['issues'].extend(w for w in support_warnings if w not in state['supportValidation']['issues'])
+    state['supportValidation']['passed']=not state['supportValidation']['issues']
+    if support_warnings and not state['supportValidation']['checks']:
+        state['supportValidation']['status']='unverified'
+    state['warnings'].extend(w for w in state['supportValidation']['issues'] if w not in state['warnings'])
     return {'version':1,'execution':execution,'beforeCorrection':before,'objects':objects,
             'correction':correction,'relationQuality':relation_quality,'sceneState':state,
             'unresolved':deepcopy(state['warnings']),

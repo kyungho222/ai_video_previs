@@ -91,10 +91,10 @@ CATALOG = {
 }
 
 
-def scene_prop_parts(label):
+def scene_prop_key(label):
     text = str(label or '').casefold()
     matches = []
-    for aliases, parts in CATALOG.values():
+    for key,(aliases, parts) in CATALOG.items():
         for alias in aliases:
             if alias.isascii():
                 pattern = r'(?<![a-z])' + re.escape(alias) + r'(?![a-z])'
@@ -104,8 +104,61 @@ def scene_prop_parts(label):
                 pattern = re.escape(alias)
             match = re.search(pattern, text)
             if match:
-                matches.append((match.end(), len(alias), parts))
+                matches.append((match.end(), len(alias), key))
     return max(matches, key=lambda item: (item[0], item[1]))[2] if matches else None
+
+
+def scene_environment_type(label):
+    key=scene_prop_key(label)
+    if key is not None:
+        return key if key in ('stage','wall','stairs','window','door','fence') else None
+    text=str(label or '').casefold()
+    for kind,pattern in (
+        ('floor',r'\bfloor\b|\bground\b|바닥|지면'),
+        ('road',r'\broad(?:way)?\b|\bstreet\b|도로|차도'),
+        ('ceiling',r'\bceiling\b|\broof\b|천장|지붕'),
+        ('terrain',r'\bterrain\b|지형'),
+        ('room',r'\b(?:classroom|room|studio|interior|apartment)\b|교실|거실|스튜디오|실내')):
+        if re.search(pattern,text):return kind
+    return None
+
+
+def scene_prop_parts(label):
+    key=scene_prop_key(label)
+    if key is not None:return CATALOG[key][1]
+    environment=scene_environment_type(label)
+    if environment in ('floor','road','ceiling','terrain'):
+        return [_box((0,0,.5),(1,1,1))]
+    if environment=='room':
+        # Open blocking environment: a floor and a rear wall, never an enclosing cube.
+        return [_box((0,0,.02),(1,1,.04)),_box((0,-.49,.5),(1,.02,1))]
+    return None
+
+
+def scene_support_part_indices(subject):
+    parts=scene_prop_parts(subject.get('label'))
+    if scene_prop_key(subject.get('label')) in ('chair','bench','sofa','bed','table') or scene_environment_type(subject.get('label'))=='room':
+        return [0]
+    if not parts:return [0]
+    top=max(p[1][2]+p[2][2]/2 for p in parts)
+    return [i for i,p in enumerate(parts) if abs(p[1][2]+p[2][2]/2-top)<1e-6]
+
+
+def scene_support_is_planar(subject):
+    parts=scene_prop_parts(subject.get('label'))
+    return (all(parts[i][0]=='box' for i in scene_support_part_indices(subject)) if parts else subject.get('shape')=='box')
+
+
+def scene_support_bounds(subject):
+    parts=scene_prop_parts(subject.get('label')) or [('box',(0,0,.5),(1,1,1),1)]
+    selected=[parts[i] for i in scene_support_part_indices(subject)]
+    return ([min(p[1][i]-p[2][i]/2 for p in selected) for i in range(3)],
+            [max(p[1][i]+p[2][i]/2 for p in selected) for i in range(3)])
+
+
+def scene_geometry_base(subject):
+    parts=scene_prop_parts(subject.get('label')) or [('box',(0,0,.5),(1,1,1),1)]
+    return min(p[1][2]-p[2][2]/2 for p in parts)*subject['size'][2] if subject.get('kind')=='prop' else 0
 
 
 def is_display_prop(label):

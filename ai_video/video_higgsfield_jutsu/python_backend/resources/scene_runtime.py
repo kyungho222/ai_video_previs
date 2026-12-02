@@ -42,6 +42,17 @@ def _scene_animal(subject):
     return {'root': root, 'parts': parts}
 
 
+def _scene_apply_head(parts, sample, crouch, frame):
+    angle=_scene_math.radians(sample.get('headYaw',0))
+    for name in ('Head','Nose'):
+        parts[name].location.z=1.76-crouch
+        parts[name].rotation_euler.z=angle
+        if name=='Nose':
+            parts[name].location.x=-.13*_scene_math.sin(angle)
+            parts[name].location.y=.13*_scene_math.cos(angle)
+        _pv_key(parts[name],frame)
+
+
 def _scene_apply_human(rig, sample, frame, target=None):
     from mathutils import Vector
     pose = human_pose(sample)
@@ -54,9 +65,7 @@ def _scene_apply_human(rig, sample, frame, target=None):
     _pv_key(root, frame)
     parts['Torso'].location.z = 1.25 - pose['crouch']
     parts['Pelvis'].location.z = .93 - pose['crouch']
-    for name in ('Head', 'Nose'):
-        parts[name].location.z = 1.76 - pose['crouch']
-        _pv_key(parts[name], frame)
+    _scene_apply_head(parts,sample,pose['crouch'],frame)
     _pv_key(parts['Torso'], frame)
     _pv_key(parts['Pelvis'], frame)
     pointing = None
@@ -69,17 +78,20 @@ def _scene_apply_human(rig, sample, frame, target=None):
         j = pose['joints']
         hip, foot = Vector(j[side + '_Hip']), Vector(j[side + '_Foot'])
         shoulder, hand = Vector(j[side + '_Shoulder']), Vector(j[side + '_Hand'])
-        if pointing:
+        held=sample.get('heldHands',{}).get('left' if side=='L' else 'right')
+        if held is not None:
+            hand=root.matrix_world.inverted() @ Vector(held)
+        elif pointing:
             hand = Vector((sign * .32, 0, .94 - pose['crouch']))
             if side == pointing['side']:
                 blend = min(1, sample.get('gesture_phase', sample['phase']) * 3)
                 hand = hand.lerp(Vector(pointing['hand']), blend)
-        elif side == 'R' and target is not None and (sample.get('gesture_action') or sample['action']) in ('reach', 'hold', 'slap', 'handshake'):
+        elif side == ('L' if sample.get('gesture_hand')=='left' else 'R') and target is not None and (sample.get('gesture_action') or sample['action']) in ('reach', 'hold', 'slap', 'handshake'):
             # World target is converted into this actor's coordinates, including actor scale.
             local = root.matrix_world.inverted() @ Vector(target)
             blend = min(1, sample.get('gesture_phase', sample['phase']) * 3)
             hand = hand.lerp(local, blend)
-        knee, foot = (Vector(p) for p in _pv_two_bone(hip, foot, .5, .5, (0, 1, 0)))
+        knee, foot = (Vector(p) for p in _pv_two_bone(hip, foot, pose['legLength'], pose['legLength'], (0, 1, 0)))
         elbow, hand = (Vector(p) for p in _pv_two_bone(shoulder, hand, .30, .28, (sign, .2, -.2)))
         if pointing and side == pointing['side']:
             desired, actual = local - shoulder, hand - shoulder
@@ -196,20 +208,122 @@ def _scene_support_floor(focus_bases, surface_bounds, default=-.02, tolerance=.0
     return height
 
 
+def _scene_head_visible(scene,rig):
+    import bpy
+    from bpy_extras.object_utils import world_to_camera_view
+    head=rig['parts'].get('Head')
+    if head is None:return None
+    origin=scene.camera.matrix_world.translation
+    projection=world_to_camera_view(scene,scene.camera,head.matrix_world.translation)
+    if projection.z<=0 or not (0<=projection.x<=1 and 0<=projection.y<=1):
+        return False
+    direction=head.matrix_world.translation-origin
+    hit,_,_,_,obj,_=scene.ray_cast(bpy.context.evaluated_depsgraph_get(),origin,direction.normalized(),distance=max(0,direction.length-.01))
+    return not hit or obj in (head,rig['parts'].get('Nose'))
+
+
+def _scene_face_angle(scene,rig):
+    from mathutils import Vector
+    head=rig['parts'].get('Head')
+    if head is None:return None
+    front=head.matrix_world.to_quaternion() @ Vector((0,1,0))
+    toward=scene.camera.matrix_world.translation-head.matrix_world.translation
+    if toward.length<1e-8:return None
+    return _scene_math.degrees(front.angle(toward))
+
+
+def _scene_view_angles(setup, actors):
+    """Resolve once per shot from body heading; transient gaze never drives the camera."""
+    policy=setup.get('directionPolicy') or {'reference':'world'}
+    if policy['reference']=='world' or not actors:return [setup['azimuth']]
+    front=(-actors[0]['yaw'])%360
+    view=policy.get('view','front')
+    offset=policy.get('offset',180 if view=='back' else 90 if view=='side' else 0)
+    seed=(front+offset)%360
+    if policy['reference']=='subject':return [seed]
+    return list(dict.fromkeys([seed]+[(seed+a)%360 for a in (30,-30,60,-60,90,-90,120,-120,150,-150,180)]))
+
+
+def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames):
+    """Reuse fit calculation and measured rays to select an unobstructed shot direction."""
+    import bpy
+    old_frame=scene.frame_current
+    actors=[{'yaw':_scene_math.degrees(rigs[k]['root'].matrix_world.to_euler().z)}
+            for k in setup['focus'] if 'Head' in rigs[k]['parts']]
+    angles=_scene_view_angles(setup,actors)
+    best=None;attempts=[]
+    measured_frames=sorted(set([frames[0],frames[len(frames)//2],frames[-1]])) if frames else [old_frame]
+    for angle in angles:
+        candidate={**setup,'azimuth':angle,'end_azimuth':angle+(setup['end_azimuth']-setup['azimuth'])}
+        position,target=_scene_camera_pose(camera,scene,envelope,candidate,0)
+        camera.location=position;camera.rotation_euler=(target-position).to_track_quat('-Z','Y').to_euler()
+        score=0.;missing=[];face_errors=[]
+        for frame in measured_frames:
+            scene.frame_set(frame)
+            camera.location=position;camera.rotation_euler=(target-position).to_track_quat('-Z','Y').to_euler()
+            bpy.context.view_layer.update()
+            for ident in setup['focus']:
+                rig=rigs[ident];head=rig['parts'].get('Head')
+                if head is None:continue
+                if not _scene_head_visible(scene,rig):
+                    score+=100;missing.append({'frame':frame,'subject':ident,'part':'head'})
+                torso=rig['parts'].get('Torso')
+                if torso:
+                    origin=camera.matrix_world.translation;delta=torso.matrix_world.translation-origin
+                    hit,_,_,_,obj,_=scene.ray_cast(bpy.context.evaluated_depsgraph_get(),origin,delta.normalized(),distance=delta.length-.01)
+                    if hit and obj not in [rig['root'],*rig['root'].children_recursive]:
+                        score+=30;missing.append({'frame':frame,'subject':ident,'part':'torso'})
+                face=_scene_face_angle(scene,rig)
+                # Group interaction may require profiles, but avoid backs when a clear side exists.
+                if face is not None:
+                    score+=max(0,face-95)*.1
+                    face_errors.append(round(face,3))
+        attempts.append({'azimuth':round(angle,3),'score':round(score,4),'blocked':missing,'faceAngles':face_errors})
+        if best is None or score<best[0]-1e-6:best=(score,candidate)
+    scene.frame_set(old_frame);bpy.context.view_layer.update()
+    selected=best[1]
+    return selected,{'reference':(setup.get('directionPolicy') or {}).get('reference','world'),
+        'requestedAzimuth':setup['azimuth'],'resolvedAzimuth':selected['azimuth'],
+        'sampleFrames':measured_frames,'attempts':attempts,'objectTransformsChanged':False}
+
+
+def _scene_measured_support(scene, rig, subject):
+    import bpy
+    from mathutils import Vector
+    depsgraph=bpy.context.evaluated_depsgraph_get()
+    points=[]
+    for index in scene_support_part_indices(subject):
+        mesh=rig['parts'].get('part_'+str(index))
+        if mesh is None or mesh.hide_render:continue
+        evaluated=mesh.evaluated_get(depsgraph)
+        points.extend(evaluated.matrix_world @ Vector(c) for c in evaluated.bound_box)
+    if not points:return None
+    low=[min(p[i] for p in points) for i in range(3)]
+    high=[max(p[i] for p in points) for i in range(3)]
+    rotation=rig['root'].matrix_world.to_euler()
+    return {'height':float(high[2]),'footprint':surface_xy_hull(points),
+            'bounds':{'min':low,'max':high},
+            'planar':scene_support_is_planar(subject),
+            'horizontal':abs(rotation.x)<1e-4 and abs(rotation.y)<1e-4,
+            'evidence':'evaluated_support_meshes'}
+
+
 def _scene_focus_support_height(scene, rigs, plan, focus):
     bases, surfaces = [], []
     for subject in plan['subjects']:
         if subject['kind'] == 'prop':
             root = rigs[subject['id']]['root']
-            points = _scene_bounds([root], scene, 'full')
-            if points:
-                surfaces.append(([min(p[i] for p in points) for i in range(3)],
-                                 [max(p[i] for p in points) for i in range(3)]))
+            surface=_scene_measured_support(scene,rigs[subject['id']],subject)
+            if surface and surface['horizontal'] and surface['planar']:
+                surfaces.append((surface['bounds']['min'],surface['bounds']['max']))
     if not surfaces:
         return -.02
     for subject in plan['subjects']:
         if subject['id'] in focus and subject['kind'] != 'prop':
-            bases.append(list(rigs[subject['id']]['root'].matrix_world.translation))
+            rig=rigs[subject['id']]
+            state=sample_track(plan,subject['id'],(scene.frame_current-1)/24)
+            anchor=rig['parts'].get('Pelvis') if state.get('posture')=='sit' or state['action']=='sit' else None
+            bases.append(list((anchor or rig['root']).matrix_world.translation))
     return _scene_support_floor(bases, surfaces)
 
 
@@ -257,6 +371,8 @@ def _scene_build_camera(scene, rigs, plan):
     motion_warnings = []
     floor_adjusted_shots = set()
     locked = {}
+    resolved_setups = {}
+    direction_diagnostics = []
     camera_samples = []
     projection_warnings = []
     for frame in range(scene.frame_start, scene.frame_end + 1):
@@ -265,6 +381,9 @@ def _scene_build_camera(scene, rigs, plan):
         index = execution_shot_index(plan, time)
         beat = setups[index]
         setup = beat['camera']
+        setup_key=str(camera_lock_intervals(plan,index)[0]) if setup['movement'] in ('locked','pan') else str(index)
+        if setup_key in resolved_setups:
+            setup=resolved_setups[setup_key]
         roots = [rigs[key]['root'] for key in setup['focus']]
         points = _scene_bounds(roots, scene, setup['framing'])
         actual_points = points
@@ -285,18 +404,23 @@ def _scene_build_camera(scene, rigs, plan):
                 points = [a.lerp(b, blend) for a, b in zip(previous_points, points)]
         u = max(0, min(1, (time - beat['start']) / (beat['end'] - beat['start'])))
         if setup['movement'] in ('locked', 'pan'):
-            lock_key = json.dumps(setup, sort_keys=True) + (':' + str(index) if setup.get('transition') == 'cut' else '')
+            interval_indices=camera_lock_intervals(plan,index)
+            lock_key = str(interval_indices[0])
             if lock_key not in locked:
                 # Fit the entire interval's moving envelope once; a fixed shot stays fixed.
                 # Identical locked setups across scenario cards are one continuous shot.
                 envelope = []
-                intervals = [beat] if setup.get('transition') == 'cut' else [s for s in setups if s['camera'] == setup]
+                intervals = [setups[i] for i in interval_indices]
                 frames = [f for s in intervals for f in range(
                     max(1, int(s['start'] * 24) + 1), min(scene.frame_end, int(s['end'] * 24)) + 1)]
                 for f in frames:
                     scene.frame_set(f)
                     envelope.extend(_scene_bounds(roots, scene, setup['framing']))
                 scene.frame_set(frame)
+                bpy.context.view_layer.update()
+                setup,diagnostic=_scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames)
+                resolved_setups[setup_key]=setup
+                direction_diagnostics.append({'shot':index,**diagnostic})
                 locked[lock_key] = _scene_camera_pose(camera, scene, envelope, setup, 0)
             position, target = locked[lock_key]
             if setup['movement'] == 'pan':
@@ -306,6 +430,10 @@ def _scene_build_camera(scene, rigs, plan):
                 high = Vector(tuple(max(p[i] for p in points) for i in range(3)))
                 target = (low + high) / 2
         else:
+            if setup_key not in resolved_setups:
+                setup,diagnostic=_scene_choose_camera_setup(camera,scene,rigs,setup,points,[frame])
+                resolved_setups[setup_key]=setup
+                direction_diagnostics.append({'shot':index,**diagnostic})
             position, target = _scene_camera_pose(camera, scene, points, setup, u)
         # Scenario cards are not cuts. Limit motion throughout the entire path,
         # including changes of framing, not just the first .3 seconds of a card.
@@ -391,6 +519,7 @@ def _scene_build_camera(scene, rigs, plan):
     camera['previs_declarative_framing_checked'] = True
     camera['previs_motion_warnings'] = json.dumps(motion_warnings)
     camera['previs_projection_warnings'] = json.dumps(projection_warnings)
+    camera['previs_direction_diagnostics'] = json.dumps(direction_diagnostics)
     _pv_linear([camera])
     return camera_samples
 
@@ -407,6 +536,9 @@ def _scene_secondary_visibility(scene, rigs, plan, before):
             'phase':'after_geometry_and_placement_correction','rechecked':False,
             'policy':{'minimumBodyOcclusionSeconds':.5,'frequentFrameRatio':.3,
                       'sustainedSeconds':1,'sustainedMinimumRatio':.1}}
+    protected=set(report['roles']['protected'])
+    report['protectedOccluders']=sorted({names[name] for row in before.get('subjects',[])
+        for name in row.get('bodyOccluderFrames',{}) if names.get(name) in protected})
     if not candidates:
         return before,report
     previous=[]
@@ -476,11 +608,18 @@ def _scene_capture_composition(scene, rigs, plan):
                         'worldYaw':round(_scene_math.degrees(rig['root'].matrix_world.to_euler().z),3),
                         'worldBounds':({'min':[round(float(min(p[i] for p in points)),4) for i in range(3)],
                                        'max':[round(float(max(p[i] for p in points)),4) for i in range(3)]} if points else None),
-                        'state':{k:state[k] for k in ('action','phase','posture','target','gesture_action','gesture_target','vocal_action') if k in state},
+                        'state':{k:state[k] for k in ('action','phase','posture','target','gesture_action','gesture_target','vocal_action','headYaw','headApproximate','headUnverified','gazeTarget','tracking') if k in state},
+                        'headWorldYaw':(round(_scene_math.degrees(rig['parts']['Head'].matrix_world.to_euler().z),3)
+                                        if 'Head' in rig['parts'] else None),
+                        'headVisible':_scene_head_visible(scene,rig),
+                        'faceAngle':_scene_face_angle(scene,rig),
                         'stateEvidence':'python_execution_sampler',
                         'ownership':rig.get('attachmentSamples', {}).get(frame, []),
                         'joints':{name:[round(float(v),4) for v in rig['parts'][name].matrix_world.translation]
-                                  for name in ('L_Hand','R_Hand','L_Foot','R_Foot','Head') if name in rig['parts']}})
+                                  for name in ('L_Hand','R_Hand','L_Foot','R_Foot','Head','Pelvis') if name in rig['parts']}})
+                    declared=next(s for s in plan['subjects'] if s['id']==ident)
+                    if declared['kind']=='prop':
+                        objects[-1]['supportSurface']=_scene_measured_support(scene,rig,declared)
                 by_id = {obj['id']:obj for obj in objects}
                 for ident, obj in by_id.items():
                     state = obj.get('state', {})
@@ -501,7 +640,8 @@ def _scene_capture_composition(scene, rigs, plan):
                 samples.append({'frame':frame, 'time':round((frame-1)/24,6), 'shot':index,
                     'camera':{'position':[round(float(v),4) for v in camera.matrix_world.translation],
                               'rotation':[round(float(v),4) for v in camera.matrix_world.to_euler()],
-                              'lens':float(camera.data.lens)}, 'subjects':objects})
+                              'lens':float(camera.data.lens),
+                              'directionPolicy':shot['camera'].get('directionPolicy')}, 'subjects':objects})
     finally:
         scene.frame_set(old_frame)
     return {'version':1, 'source':'evaluated_blender_geometry',
@@ -557,6 +697,7 @@ def build_declarative_scene(plan, duration, aspect):
     grips, released_props, grip_history = {}, {}, []
     grip_targets = {t['target'] for t in plan['tracks'] if t['action']=='hold'
                     and any(s['id']==t.get('target') and s['kind']=='prop' for s in plan['subjects'])}
+    grip_targets.update(link['prop'] for link in plan.get('initialOwnership',[]))
     for frame in range(1, scene.frame_end + 1):
         t = (frame - 1) / 24
         samples = {s['id']: sample_track(plan, s['id'], t) for s in plan['subjects']}
@@ -594,6 +735,21 @@ def build_declarative_scene(plan, duration, aspect):
                 rig['root'].rotation_euler.x = pose['fall']*_scene_math.pi/2
         bpy.context.view_layer.update()
         live = {key:{**samples[key], 'position':list(rig['root'].matrix_world.translation)} for key,rig in rigs.items()}
+        if frame==1:
+            from mathutils import Vector
+            for link in plan.get('initialOwnership',[]):
+                owner,prop,hand=link['owner'],link['prop'],link['hand']
+                actor=rigs[owner]['root'];root=rigs[prop]['root']
+                goal=actor.matrix_world @ Vector((-.32 if hand=='left' else .32,.18,1.22-human_pose(samples[owner])['crouch']))
+                points=_scene_bounds([root],scene,'full')
+                center=Vector(tuple((min(p[i] for p in points)+max(p[i] for p in points))/2 for i in range(3)))
+                root.location+=goal-center
+                samples[prop]['position']=list(root.location)
+                offset=[a-b for a,b in zip(root.location,actor.location)]
+                grips[prop]={'initial':True,'holders':{owner:{'offset':_scene_rotate_xy(offset,-samples[owner]['yaw']),
+                    'yawOffset':samples[prop]['yaw']-samples[owner]['yaw'],'crouch':human_pose(samples[owner])['crouch'],'hand':hand}}}
+                grip_history.append({'frame':1,'time':0,'prop':prop,'before':[],'after':[owner],'hand':hand,'evidence':'source_initial_ownership'})
+            bpy.context.view_layer.update()
         for ident, target_pose in held_prop_targets(plan, live, grips).items():
             # Explicit prop motion has priority; never cancel an authored throw/path.
             if any(x['subject']==ident and x['action'] in ('move','walk','run','fly','jump','fall','turn')
@@ -626,6 +782,12 @@ def build_declarative_scene(plan, duration, aspect):
                         target = (rig['root'].matrix_world @ Vector(mine) + target_root.matrix_world @ Vector(theirs)) / 2
                         sample['targetResolution'] = 'shared_handshake_goal'
             if s['kind'] == 'human':
+                sample['heldHands']={}
+                for prop,link in grips.items():
+                    if s['id'] in link['holders']:
+                        points=_scene_bounds([rigs[prop]['root']],scene,'full')
+                        sample['heldHands'][link['holders'][s['id']].get('hand','right')]=[
+                            (min(p[i] for p in points)+max(p[i] for p in points))/2 for i in range(3)]
                 _scene_apply_human(rig, sample, frame, target)
             else:
                 root, parts = rig['root'], rig['parts']
@@ -643,6 +805,8 @@ def build_declarative_scene(plan, duration, aspect):
         if grip_targets:
             bpy.context.view_layer.update()
             hands = {key:list(rig['parts']['R_Hand'].matrix_world.translation) for key,rig in rigs.items() if 'R_Hand' in rig['parts']}
+            hands.update({(key,side):list(rig['parts'][part].matrix_world.translation) for key,rig in rigs.items()
+                          for side,part in [('left','L_Hand'),('right','R_Hand')] if part in rig['parts']})
             contacts = {}
             for s in plan['subjects']:
                 if s['kind']=='prop' and s['id'] in grip_targets:
@@ -671,7 +835,7 @@ def build_declarative_scene(plan, duration, aspect):
     motion_end = world_positions()
     samples = _scene_build_camera(scene, rigs, plan)
     facing_diagnostics = []
-    facing_tracks = [t for t in plan['tracks'] if t.get('faceCamera') and t.get('action') == 'turn']
+    facing_tracks = [t for t in plan['tracks'] if t.get('faceCamera') and t.get('action') == 'turn' and t.get('bodyPart')!='head']
     if facing_tracks:
         from mathutils import Vector
         from bpy_extras.object_utils import world_to_camera_view
@@ -749,6 +913,8 @@ def build_declarative_scene(plan, duration, aspect):
     visibility = previs_validate_visibility({})
     visibility, visibility_fallback = _scene_secondary_visibility(scene, rigs, plan, visibility)
     screen_composition = _scene_capture_composition(scene, rigs, plan)
+    environment_validation=validate_environment_execution(plan,screen_composition['samples'])
+    continuity_validation=validate_execution_continuity(plan,screen_composition['samples'])
     scene.frame_set(1)
     final_positions = world_positions()
     object_positions = {key: {'rootName': rig['root'].name, 'created': created_positions[key],
@@ -761,7 +927,9 @@ def build_declarative_scene(plan, duration, aspect):
     projection = json.loads(scene.camera.get('previs_projection_warnings', '[]'))
     quality = camera_quality(samples, projection)
     return {'subjectCount': len(rigs), 'declarativeValidation': {
-        'passed': bool(visibility.get('passed', True)) and quality['status'] == 'matched' and screen_composition['contactValidation']['passed'],
+        'passed': bool(visibility.get('passed', True)) and quality['status'] == 'matched' and screen_composition['contactValidation']['passed'] and environment_validation['passed'] and continuity_validation['passed'],
+        'continuity':continuity_validation,
+        'environment':environment_validation,
         'contacts':screen_composition['contactValidation'],
         'visibility': visibility, 'camera': {'passed': quality['status'] == 'matched', 'issues': quality['issues']},
         'framingChecked': True, 'frames': len(samples)},
@@ -771,6 +939,7 @@ def build_declarative_scene(plan, duration, aspect):
                              'facingDiagnostics': facing_diagnostics,
                              'pointingDiagnostics': {key:rig.get('pointingDiagnostics', []) for key,rig in rigs.items() if rig.get('pointingDiagnostics')},
                              'cameraSamples': samples,
+                             'cameraDirection':json.loads(scene.camera.get('previs_direction_diagnostics','[]')),
                              'propGripDiagnostics': grip_history,
                              'projectionWarnings': json.loads(scene.camera.get('previs_projection_warnings', '[]'))},
         'sceneIntervals': [{'start': s['start'], 'end': s['end']} for s in plan['scenes']]}

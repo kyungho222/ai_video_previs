@@ -16,10 +16,10 @@
 - Work inline in the existing dirty workspace; preserve previous refactor and fixes. No commit/push/restart.
 
 ## Tasks
-- [ ] 1. Add failing tests for selective opening/paths/actions/camera/state/ownership coverage, internal field exclusion, literal dialogue and conflict classification. Implement selector in existing previs_reference.py.
-- [ ] 2. Test and implement one-area cast/voice/asset assembly, conservative provenance deduplication and fixed policy union in video/prompts.py. Record per-area characters, exclusions, coverage and full selected prompt.
-- [ ] 3. Integrate the selected route in native preparation/submission, retaining legacy route compatibility. Preserve input/output review and paid submission guard. Minimize correction context and protect structural areas.
-- [ ] 4. Compare old/new same-input prompts using archived execution and synthetic MP4 fixtures; run focused and related regressions. Review final diff and document limitations and measured lengths/calls/time.
+- [x] 1. Add failing tests for selective opening/paths/actions/camera/state/ownership coverage, internal field exclusion, literal dialogue and conflict classification. Implement selector in existing previs_reference.py.
+- [x] 2. Test and implement one-area cast/voice/asset assembly, conservative provenance deduplication and fixed policy union in video/prompts.py. Record per-area characters, exclusions, coverage and full selected prompt.
+- [x] 3. Integrate the selected route in native preparation/submission, retaining legacy route compatibility. Preserve input/output review and paid submission guard. Minimize correction context and protect structural areas.
+- [x] 4. Compare old/new same-input prompts using archived execution and synthetic MP4 fixtures; run focused and related regressions. Review final diff and document limitations and measured lengths/calls/time.
 
 ## Review focus
 - Unknown identity mappings and missing source measurements must remain unverified.
@@ -30,3 +30,12 @@
 
 ## Ledger
 - Initial: reviewed native/legacy preparation, full contract prompt append, spatial binding, cast direction, input review and submission guards. Full native raw contract is currently protected and repeated facts occupy multiple appended areas.
+
+- Review: one read-only reviewer found three important representation losses. Reproduced and fixed opening inherited contact/gesture, no-video closed-loop camera direction, and singular subject/track contact-failure assignment.
+- Ruling: unsupported world geometry remains internal; preserve qualitative screen/depth/facing, measured camera sweep/elevation, critical states and full action timing in the delivery view.
+- Ruling: preserve unprovable free prose rather than regex-drop semantic requirements. Length correction receives only that unique prose, with structural areas kept outside AI editing.
+- Concurrent work: asset-priority policy/validation changes appeared during execution and were preserved. One historical prompt snapshot now differs exactly by that policy; replacement check verifies that addition and unchanged routes.
+- Runtime acceptance remains open: no paid model A/B, remote Blender render, actual token bill or final photorealistic fidelity comparison under local-only authorization. This is not quality-completion evidence.
+- Report: docs/video_delivery_selection.md; comparison artifact: ai_video/runtime/delivery-selection-comparison.json.
+
+- Final verification: 216 passed, 4 deselected in 13.68s; exclusions and replacement route/policy check documented in report. Syntax/global-name checks and diff whitespace checks passed.

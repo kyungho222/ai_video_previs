@@ -33,6 +33,7 @@ export function createApiClient({
     if (!response.ok) {
       const message = errorOrder.map(key => payload[key]).find(Boolean) ?? defaultMessage;
       const error = Error(message);
+      error.payload = payload;
       if (attachStatus) error.status = response.status;
       throw error;
     }

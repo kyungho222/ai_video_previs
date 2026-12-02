@@ -171,7 +171,11 @@ class JutsuPythonClient:
             details = classify_failure(exc)
             from .connection_state import ConnectionFailure
             connection_failure = ConnectionFailure(details)
-            self.storage.record_event('connection', success=False, reason=details['category'], started=started)
+            try:
+                self.storage.record_event('connection', success=False, reason=details['category'], started=started)
+            except Exception as audit_error:
+                # Audit failure must not strand start()/authorize() in connecting.
+                logging.getLogger(__name__).warning('[previs-auth] 연결 오류 기록 실패 (%s)',type(audit_error).__name__)
             # Never expose exception bodies that may contain OAuth credentials.
             logging.getLogger(__name__).error(
                 "Higgsfield Python connection failed (%s) category=%s activeTool=%s",

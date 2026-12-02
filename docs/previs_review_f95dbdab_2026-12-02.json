@@ -1,0 +1,2023 @@
+{
+  "jobId": "f95dbdab-97af-4290-b0aa-2c7203cf7a5b",
+  "archive": "ai_video\\runtime\\archive\\scene-f95dbdab-97af-4290-b0aa-2c7203cf7a5b.json",
+  "duration": 10,
+  "verification": "existing_mp4_frames_and_archived_measured_data; no_ai_calls; no_code_changes; no_mp4_regeneration",
+  "summary": {
+    "initialMutualFacing": "observed",
+    "idleRootContinuity": "observed",
+    "soloCameraFocus": "observed",
+    "offscreenSpeaking": "not_tested_by_scenario",
+    "reactionShot": "not_tested_by_scenario",
+    "seatedPose": "not_tested_by_scenario",
+    "headBodySeparation": "not_tested_by_scenario",
+    "continuousFacing": "failed_after_crossing",
+    "approachAndStop": "failed",
+    "initialTwoMetreDistance": "failed_1.1m",
+    "microphoneOwnership": "unimplemented",
+    "standingKneePose": "visually_flexed"
+  },
+  "relationCorrection": [
+    {
+      "subject": "man",
+      "target": "woman",
+      "kind": "left_of",
+      "direction": [
+        -1.0,
+        0.0,
+        0
+      ],
+      "referenceFrame": "screen",
+      "offset": -3.1
+    }
+  ],
+  "cameras": [
+    {
+      "shot": 0,
+      "start": 0,
+      "end": 0.5,
+      "camera": {
+        "framing": "full",
+        "movement": "locked",
+        "azimuth": 0,
+        "end_azimuth": 0,
+        "elevation": 0,
+        "transition": "cut",
+        "focus": [
+          "man",
+          "woman"
+        ]
+      },
+      "observedFrames": 12,
+      "uniqueCameraPositions": 1
+    },
+    {
+      "shot": 1,
+      "start": 0.5,
+      "end": 3.3333333333333335,
+      "camera": {
+        "framing": "close",
+        "movement": "locked",
+        "azimuth": 0,
+        "end_azimuth": 0,
+        "elevation": 10,
+        "transition": "cut",
+        "focus": [
+          "man"
+        ]
+      },
+      "observedFrames": 68,
+      "uniqueCameraPositions": 1
+    },
+    {
+      "shot": 2,
+      "start": 3.3333333333333335,
+      "end": 6.666666666666667,
+      "camera": {
+        "framing": "close",
+        "movement": "locked",
+        "azimuth": 0,
+        "end_azimuth": 0,
+        "elevation": 10,
+        "transition": "cut",
+        "focus": [
+          "woman"
+        ]
+      },
+      "observedFrames": 80,
+      "uniqueCameraPositions": 1
+    },
+    {
+      "shot": 3,
+      "start": 6.666666666666667,
+      "end": 10,
+      "camera": {
+        "framing": "medium",
+        "movement": "locked",
+        "azimuth": 0,
+        "end_azimuth": 0,
+        "elevation": 0,
+        "transition": "cut",
+        "focus": [
+          "man",
+          "woman"
+        ]
+      },
+      "observedFrames": 80,
+      "uniqueCameraPositions": 1
+    }
+  ],
+  "reconstructedSamples": [
+    {
+      "time": 0,
+      "source": "archived_plan_current_pure_sampler",
+      "manPosition": [
+        2.1,
+        0.0,
+        0.04200000000000001
+      ],
+      "womanPosition": [
+        1,
+        0,
+        0.04200000000000001
+      ],
+      "distance": 1.1,
+      "manFacingError": 0.0,
+      "womanFacingError": 0.0
+    },
+    {
+      "time": 0.5,
+      "source": "archived_plan_current_pure_sampler",
+      "manPosition": [
+        2.1,
+        0.0,
+        0.04200000000000001
+      ],
+      "womanPosition": [
+        1,
+        0,
+        0.04200000000000001
+      ],
+      "distance": 1.1,
+      "manFacingError": 0.0,
+      "womanFacingError": 0.0
+    },
+    {
+      "time": 3.333333,
+      "source": "archived_plan_current_pure_sampler",
+      "manPosition": [
+        2.1,
+        0.0,
+        0.04200000000000001
+      ],
+      "womanPosition": [
+        1,
+        0,
+        0.04200000000000001
+      ],
+      "distance": 1.1,
+      "manFacingError": 0.0,
+      "womanFacingError": 0.0
+    },
+    {
+      "time": 6.666667,
+      "source": "archived_plan_current_pure_sampler",
+      "manPosition": [
+        2.099999999999937,
+        0.0,
+        0.04200000000000001
+      ],
+      "womanPosition": [
+        1,
+        0,
+        0.04200000000000001
+      ],
+      "distance": 1.099999999999937,
+      "manFacingError": 0.0,
+      "womanFacingError": 0.0
+    },
+    {
+      "time": 7.5,
+      "source": "archived_plan_current_pure_sampler",
+      "manPosition": [
+        1.771875,
+        0.0,
+        0.04200000000000001
+      ],
+      "womanPosition": [
+        1,
+        0,
+        0.04200000000000001
+      ],
+      "distance": 0.7718750000000001,
+      "manFacingError": 0.0,
+      "womanFacingError": 0.0
+    },
+    {
+      "time": 8.333333,
+      "source": "archived_plan_current_pure_sampler",
+      "manPosition": [
+        1.0500003150000006,
+        0.0,
+        0.04200000000000001
+      ],
+      "womanPosition": [
+        1,
+        0,
+        0.04200000000000001
+      ],
+      "distance": 0.05000031500000057,
+      "manFacingError": 0.0,
+      "womanFacingError": 0.0
+    },
+    {
+      "time": 8.375,
+      "source": "archived_plan_current_pure_sampler",
+      "manPosition": [
+        1.010633203125,
+        0.0,
+        0.04200000000000001
+      ],
+      "womanPosition": [
+        1,
+        0,
+        0.04200000000000001
+      ],
+      "distance": 0.010633203125000046,
+      "manFacingError": 0.0,
+      "womanFacingError": 0.0
+    },
+    {
+      "time": 8.416667,
+      "source": "archived_plan_current_pure_sampler",
+      "manPosition": [
+        0.9713153107875028,
+        0.0,
+        0.04200000000000001
+      ],
+      "womanPosition": [
+        1,
+        0,
+        0.04200000000000001
+      ],
+      "distance": 0.028684689212497227,
+      "manFacingError": 180.0,
+      "womanFacingError": 180.0
+    },
+    {
+      "time": 9,
+      "source": "archived_plan_current_pure_sampler",
+      "manPosition": [
+        0.4536000000000002,
+        0.0,
+        0.04200000000000001
+      ],
+      "womanPosition": [
+        1,
+        0,
+        0.04200000000000001
+      ],
+      "distance": 0.5463999999999998,
+      "manFacingError": 180.0,
+      "womanFacingError": 180.0
+    },
+    {
+      "time": 9.958333333333334,
+      "source": "archived_plan_current_pure_sampler",
+      "manPosition": [
+        0.0009761718750000981,
+        0.0,
+        0.04200000000000001
+      ],
+      "womanPosition": [
+        1,
+        0,
+        0.04200000000000001
+      ],
+      "distance": 0.9990238281249999,
+      "manFacingError": 180.0,
+      "womanFacingError": 180.0
+    }
+  ],
+  "observedSamples": [
+    {
+      "time": 0.0,
+      "shot": 0,
+      "camera": {
+        "position": [
+          1.55,
+          6.1501,
+          1.012
+        ],
+        "rotation": [
+          1.5708,
+          0.0,
+          -3.1416
+        ],
+        "lens": 50.0
+      },
+      "subjects": [
+        {
+          "id": "man",
+          "worldPosition": [
+            2.1,
+            0.0,
+            0.042
+          ],
+          "worldYaw": 90.0,
+          "headWorldYaw": 90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null,
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "woman",
+          "worldPosition": [
+            1.0,
+            0.0,
+            0.042
+          ],
+          "worldYaw": -90.0,
+          "headWorldYaw": -90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_man",
+          "worldPosition": [
+            -1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_woman",
+          "worldPosition": [
+            1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        }
+      ]
+    },
+    {
+      "time": 0.208333,
+      "shot": 0,
+      "camera": {
+        "position": [
+          1.55,
+          6.1501,
+          1.012
+        ],
+        "rotation": [
+          1.5708,
+          0.0,
+          -3.1416
+        ],
+        "lens": 50.0
+      },
+      "subjects": [
+        {
+          "id": "man",
+          "worldPosition": [
+            2.1,
+            0.0,
+            0.042
+          ],
+          "worldYaw": 90.0,
+          "headWorldYaw": 90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null,
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "woman",
+          "worldPosition": [
+            1.0,
+            0.0,
+            0.042
+          ],
+          "worldYaw": -90.0,
+          "headWorldYaw": -90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_man",
+          "worldPosition": [
+            -1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_woman",
+          "worldPosition": [
+            1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        }
+      ]
+    },
+    {
+      "time": 0.25,
+      "shot": 0,
+      "camera": {
+        "position": [
+          1.55,
+          6.1501,
+          1.012
+        ],
+        "rotation": [
+          1.5708,
+          0.0,
+          -3.1416
+        ],
+        "lens": 50.0
+      },
+      "subjects": [
+        {
+          "id": "man",
+          "worldPosition": [
+            2.1,
+            0.0,
+            0.042
+          ],
+          "worldYaw": 90.0,
+          "headWorldYaw": 90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null,
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "woman",
+          "worldPosition": [
+            1.0,
+            0.0,
+            0.042
+          ],
+          "worldYaw": -90.0,
+          "headWorldYaw": -90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_man",
+          "worldPosition": [
+            -1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_woman",
+          "worldPosition": [
+            1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        }
+      ]
+    },
+    {
+      "time": 0.458333,
+      "shot": 0,
+      "camera": {
+        "position": [
+          1.55,
+          6.1501,
+          1.012
+        ],
+        "rotation": [
+          1.5708,
+          0.0,
+          -3.1416
+        ],
+        "lens": 50.0
+      },
+      "subjects": [
+        {
+          "id": "man",
+          "worldPosition": [
+            2.1,
+            0.0,
+            0.042
+          ],
+          "worldYaw": 90.0,
+          "headWorldYaw": 90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null,
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "woman",
+          "worldPosition": [
+            1.0,
+            0.0,
+            0.042
+          ],
+          "worldYaw": -90.0,
+          "headWorldYaw": -90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_man",
+          "worldPosition": [
+            -1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_woman",
+          "worldPosition": [
+            1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        }
+      ]
+    },
+    {
+      "time": 0.5,
+      "shot": 1,
+      "camera": {
+        "position": [
+          2.1,
+          1.2449,
+          2.0215
+        ],
+        "rotation": [
+          1.3963,
+          0.0,
+          -3.1416
+        ],
+        "lens": 50.0
+      },
+      "subjects": [
+        {
+          "id": "man",
+          "worldPosition": [
+            2.1,
+            0.0,
+            0.042
+          ],
+          "worldYaw": 90.0,
+          "headWorldYaw": 90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null,
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "woman",
+          "worldPosition": [
+            1.0,
+            0.0,
+            0.042
+          ],
+          "worldYaw": -90.0,
+          "headWorldYaw": -90.0,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_man",
+          "worldPosition": [
+            -1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_woman",
+          "worldPosition": [
+            1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        }
+      ]
+    },
+    {
+      "time": 1.625,
+      "shot": 1,
+      "camera": {
+        "position": [
+          2.1,
+          1.2449,
+          2.0215
+        ],
+        "rotation": [
+          1.3963,
+          0.0,
+          -3.1416
+        ],
+        "lens": 50.0
+      },
+      "subjects": [
+        {
+          "id": "man",
+          "worldPosition": [
+            2.1,
+            0.0,
+            0.042
+          ],
+          "worldYaw": 90.0,
+          "headWorldYaw": 90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null,
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "woman",
+          "worldPosition": [
+            1.0,
+            0.0,
+            0.042
+          ],
+          "worldYaw": -90.0,
+          "headWorldYaw": -90.0,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_man",
+          "worldPosition": [
+            -1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_woman",
+          "worldPosition": [
+            1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        }
+      ]
+    },
+    {
+      "time": 1.666667,
+      "shot": 1,
+      "camera": {
+        "position": [
+          2.1,
+          1.2449,
+          2.0215
+        ],
+        "rotation": [
+          1.3963,
+          0.0,
+          -3.1416
+        ],
+        "lens": 50.0
+      },
+      "subjects": [
+        {
+          "id": "man",
+          "worldPosition": [
+            2.1,
+            0.0,
+            0.042
+          ],
+          "worldYaw": 90.0,
+          "headWorldYaw": 90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null,
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "woman",
+          "worldPosition": [
+            1.0,
+            0.0,
+            0.042
+          ],
+          "worldYaw": -90.0,
+          "headWorldYaw": -90.0,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_man",
+          "worldPosition": [
+            -1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_woman",
+          "worldPosition": [
+            1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        }
+      ]
+    },
+    {
+      "time": 1.875,
+      "shot": 1,
+      "camera": {
+        "position": [
+          2.1,
+          1.2449,
+          2.0215
+        ],
+        "rotation": [
+          1.3963,
+          0.0,
+          -3.1416
+        ],
+        "lens": 50.0
+      },
+      "subjects": [
+        {
+          "id": "man",
+          "worldPosition": [
+            2.1,
+            0.0,
+            0.042
+          ],
+          "worldYaw": 90.0,
+          "headWorldYaw": 90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null,
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "woman",
+          "worldPosition": [
+            1.0,
+            0.0,
+            0.042
+          ],
+          "worldYaw": -90.0,
+          "headWorldYaw": -90.0,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_man",
+          "worldPosition": [
+            -1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_woman",
+          "worldPosition": [
+            1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        }
+      ]
+    },
+    {
+      "time": 1.916667,
+      "shot": 1,
+      "camera": {
+        "position": [
+          2.1,
+          1.2449,
+          2.0215
+        ],
+        "rotation": [
+          1.3963,
+          0.0,
+          -3.1416
+        ],
+        "lens": 50.0
+      },
+      "subjects": [
+        {
+          "id": "man",
+          "worldPosition": [
+            2.1,
+            0.0,
+            0.042
+          ],
+          "worldYaw": 90.0,
+          "headWorldYaw": 90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null,
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "woman",
+          "worldPosition": [
+            1.0,
+            0.0,
+            0.042
+          ],
+          "worldYaw": -90.0,
+          "headWorldYaw": -90.0,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_man",
+          "worldPosition": [
+            -1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_woman",
+          "worldPosition": [
+            1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        }
+      ]
+    },
+    {
+      "time": 3.291667,
+      "shot": 1,
+      "camera": {
+        "position": [
+          2.1,
+          1.2449,
+          2.0215
+        ],
+        "rotation": [
+          1.3963,
+          0.0,
+          -3.1416
+        ],
+        "lens": 50.0
+      },
+      "subjects": [
+        {
+          "id": "man",
+          "worldPosition": [
+            2.1,
+            0.0,
+            0.042
+          ],
+          "worldYaw": 90.0,
+          "headWorldYaw": 90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null,
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "woman",
+          "worldPosition": [
+            1.0,
+            0.0,
+            0.042
+          ],
+          "worldYaw": -90.0,
+          "headWorldYaw": -90.0,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_man",
+          "worldPosition": [
+            -1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_woman",
+          "worldPosition": [
+            1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        }
+      ]
+    },
+    {
+      "time": 3.333333,
+      "shot": 2,
+      "camera": {
+        "position": [
+          1.0,
+          1.2449,
+          2.0215
+        ],
+        "rotation": [
+          1.3963,
+          0.0,
+          -3.1416
+        ],
+        "lens": 50.0
+      },
+      "subjects": [
+        {
+          "id": "man",
+          "worldPosition": [
+            2.1,
+            0.0,
+            0.042
+          ],
+          "worldYaw": 90.0,
+          "headWorldYaw": 90.0,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "woman",
+          "worldPosition": [
+            1.0,
+            0.0,
+            0.042
+          ],
+          "worldYaw": -90.0,
+          "headWorldYaw": -90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null,
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_man",
+          "worldPosition": [
+            -1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_woman",
+          "worldPosition": [
+            1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        }
+      ]
+    },
+    {
+      "time": 4.958333,
+      "shot": 2,
+      "camera": {
+        "position": [
+          1.0,
+          1.2449,
+          2.0215
+        ],
+        "rotation": [
+          1.3963,
+          0.0,
+          -3.1416
+        ],
+        "lens": 50.0
+      },
+      "subjects": [
+        {
+          "id": "man",
+          "worldPosition": [
+            2.1,
+            0.0,
+            0.042
+          ],
+          "worldYaw": 90.0,
+          "headWorldYaw": 90.0,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "woman",
+          "worldPosition": [
+            1.0,
+            0.0,
+            0.042
+          ],
+          "worldYaw": -90.0,
+          "headWorldYaw": -90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null,
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_man",
+          "worldPosition": [
+            -1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_woman",
+          "worldPosition": [
+            1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        }
+      ]
+    },
+    {
+      "time": 5.0,
+      "shot": 2,
+      "camera": {
+        "position": [
+          1.0,
+          1.2449,
+          2.0215
+        ],
+        "rotation": [
+          1.3963,
+          0.0,
+          -3.1416
+        ],
+        "lens": 50.0
+      },
+      "subjects": [
+        {
+          "id": "man",
+          "worldPosition": [
+            2.1,
+            0.0,
+            0.042
+          ],
+          "worldYaw": 90.0,
+          "headWorldYaw": 90.0,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "woman",
+          "worldPosition": [
+            1.0,
+            0.0,
+            0.042
+          ],
+          "worldYaw": -90.0,
+          "headWorldYaw": -90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null,
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_man",
+          "worldPosition": [
+            -1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_woman",
+          "worldPosition": [
+            1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        }
+      ]
+    },
+    {
+      "time": 6.625,
+      "shot": 2,
+      "camera": {
+        "position": [
+          1.0,
+          1.2449,
+          2.0215
+        ],
+        "rotation": [
+          1.3963,
+          0.0,
+          -3.1416
+        ],
+        "lens": 50.0
+      },
+      "subjects": [
+        {
+          "id": "man",
+          "worldPosition": [
+            2.1,
+            0.0,
+            0.042
+          ],
+          "worldYaw": 90.0,
+          "headWorldYaw": 90.0,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "woman",
+          "worldPosition": [
+            1.0,
+            0.0,
+            0.042
+          ],
+          "worldYaw": -90.0,
+          "headWorldYaw": -90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null,
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_man",
+          "worldPosition": [
+            -1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_woman",
+          "worldPosition": [
+            1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        }
+      ]
+    },
+    {
+      "time": 6.666667,
+      "shot": 3,
+      "camera": {
+        "position": [
+          0.9758,
+          5.2542,
+          1.4485
+        ],
+        "rotation": [
+          1.5708,
+          0.0,
+          -3.1416
+        ],
+        "lens": 50.0
+      },
+      "subjects": [
+        {
+          "id": "man",
+          "worldPosition": [
+            2.1,
+            0.0,
+            0.042
+          ],
+          "worldYaw": 90.0,
+          "headWorldYaw": 90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "walk",
+            "phase": 0.0,
+            "posture": null,
+            "target": "woman",
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "woman",
+          "worldPosition": [
+            1.0,
+            0.0,
+            0.042
+          ],
+          "worldYaw": -90.0,
+          "headWorldYaw": -90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null,
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_man",
+          "worldPosition": [
+            -1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_woman",
+          "worldPosition": [
+            1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        }
+      ]
+    },
+    {
+      "time": 8.291667,
+      "shot": 3,
+      "camera": {
+        "position": [
+          0.9758,
+          5.2542,
+          1.4485
+        ],
+        "rotation": [
+          1.5708,
+          0.0,
+          -3.1416
+        ],
+        "lens": 50.0
+      },
+      "subjects": [
+        {
+          "id": "man",
+          "worldPosition": [
+            1.0894,
+            0.0,
+            0.042
+          ],
+          "worldYaw": 90.0,
+          "headWorldYaw": 90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "walk",
+            "phase": 0.48749999999999977,
+            "posture": null,
+            "target": "woman",
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "woman",
+          "worldPosition": [
+            1.0,
+            0.0,
+            0.042
+          ],
+          "worldYaw": -90.0,
+          "headWorldYaw": -90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null,
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_man",
+          "worldPosition": [
+            -1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_woman",
+          "worldPosition": [
+            1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        }
+      ]
+    },
+    {
+      "time": 8.333333,
+      "shot": 3,
+      "camera": {
+        "position": [
+          0.9758,
+          5.2542,
+          1.4485
+        ],
+        "rotation": [
+          1.5708,
+          0.0,
+          -3.1416
+        ],
+        "lens": 50.0
+      },
+      "subjects": [
+        {
+          "id": "man",
+          "worldPosition": [
+            1.05,
+            0.0,
+            0.042
+          ],
+          "worldYaw": 90.0,
+          "headWorldYaw": 90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "walk",
+            "phase": 0.5000000000000001,
+            "posture": null,
+            "target": "woman",
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "woman",
+          "worldPosition": [
+            1.0,
+            0.0,
+            0.042
+          ],
+          "worldYaw": -90.0,
+          "headWorldYaw": -90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null,
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_man",
+          "worldPosition": [
+            -1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_woman",
+          "worldPosition": [
+            1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        }
+      ]
+    },
+    {
+      "time": 9.958333,
+      "shot": 3,
+      "camera": {
+        "position": [
+          0.9758,
+          5.2542,
+          1.4485
+        ],
+        "rotation": [
+          1.5708,
+          0.0,
+          -3.1416
+        ],
+        "lens": 50.0
+      },
+      "subjects": [
+        {
+          "id": "man",
+          "worldPosition": [
+            0.001,
+            0.0,
+            0.042
+          ],
+          "worldYaw": 90.0,
+          "headWorldYaw": 90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "walk",
+            "phase": 0.9875000000000002,
+            "posture": null,
+            "target": "woman",
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "woman",
+          "worldPosition": [
+            1.0,
+            0.0,
+            0.042
+          ],
+          "worldYaw": -90.0,
+          "headWorldYaw": -90.0,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null,
+            "vocal_action": "speak"
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_man",
+          "worldPosition": [
+            -1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": false,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        },
+        {
+          "id": "mic_woman",
+          "worldPosition": [
+            1.0,
+            0.2,
+            1.2
+          ],
+          "worldYaw": 0.0,
+          "headWorldYaw": null,
+          "intersectsFrame": true,
+          "state": {
+            "action": "idle",
+            "phase": 1.0,
+            "posture": null,
+            "target": null
+          },
+          "ownership": []
+        }
+      ]
+    }
+  ],
+  "gripDiagnostics": [],
+  "hiddenObjects": [],
+  "runtimePassed": false,
+  "measuredCameraQuality": {
+    "status": "matched",
+    "issues": [],
+    "frames": 240
+  },
+  "environmentIssueCount": 36,
+  "schemaIssues": [
+    {
+      "path": "beats[0].camera.timingEvidence",
+      "message": "unsupported field"
+    },
+    {
+      "path": "beats[1].camera.timingEvidence",
+      "message": "unsupported field"
+    },
+    {
+      "path": "beats[2].camera.timingEvidence",
+      "message": "unsupported field"
+    },
+    {
+      "path": "beats[3].camera.timingEvidence",
+      "message": "unsupported field"
+    }
+  ],
+  "requirements": [
+    {
+      "id": "req_cam_1",
+      "kind": "camera",
+      "sourceQuote": "카메라: 두 사람의 전신이 보이는 정면 고정 샷.",
+      "beats": [
+        0
+      ],
+      "value": "full",
+      "subjects": [
+        "man",
+        "woman"
+      ]
+    },
+    {
+      "id": "req_cam_2",
+      "kind": "camera",
+      "sourceQuote": "카메라: 남자 단독 클로즈업.",
+      "beats": [
+        1
+      ],
+      "value": "close",
+      "subjects": [
+        "man"
+      ]
+    },
+    {
+      "id": "req_cam_3",
+      "kind": "camera",
+      "sourceQuote": "카메라: 여자 단독 클로즈업.",
+      "beats": [
+        2
+      ],
+      "value": "close",
+      "subjects": [
+        "woman"
+      ]
+    },
+    {
+      "id": "req_cam_4",
+      "kind": "camera",
+      "sourceQuote": "카메라: 두 사람이 함께 보이는 정면 미디엄 샷.",
+      "beats": [
+        3
+      ],
+      "value": "medium",
+      "subjects": [
+        "man",
+        "woman"
+      ]
+    }
+  ]
+}

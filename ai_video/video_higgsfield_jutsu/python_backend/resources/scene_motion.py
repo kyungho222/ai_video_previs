@@ -16,6 +16,14 @@ def face_camera_yaw(position, camera_position, yaw, weight=1.):
     return yaw + delta * max(0., min(1., weight))
 
 
+def initial_posture_action(subject):
+    """Initial poses reuse the same pose states as completed posture actions."""
+    if subject.get('kind') != 'human':
+        return None
+    return {'sitting':'sit', 'crouching':'crouch', 'lying_down':'lie_down'}.get(
+        (subject.get('initialState') or {}).get('posture'))
+
+
 def camera_step(previous, desired, velocity, dt, max_speed, max_acceleration):
     """Continuous camera motion in world units, independent of Blender APIs."""
     def limit(vector, maximum):
@@ -31,7 +39,7 @@ def _scene_target_position(plan, subject_id, time):
     """Read only root paths; facing dependencies cannot recurse through other actors."""
     position = next(s['position'][:] for s in plan['subjects'] if s['id'] == subject_id)
     for track in plan.get('_all_tracks', plan['tracks']):
-        if track['subject'] != subject_id or track.get('channel') in ('gesture', 'vocal'):
+        if track['subject'] != subject_id or track.get('channel') in ('gesture', 'vocal', 'gaze') or track['action']=='idle':
             continue
         if time < track['start']:
             break
@@ -47,9 +55,11 @@ def _sample_single_track(plan, subject_id, time):
     subject = next(s for s in plan['subjects'] if s['id'] == subject_id)
     position, yaw = subject['position'][:], subject['yaw']
     last_action, last_target = 'idle', None
-    posture = None
+    posture = initial_posture_action(subject)
     for track in plan['tracks']:
         if track['subject'] != subject_id:
+            continue
+        if track['action']=='idle':
             continue
         if time < track['start']:
             break
@@ -61,8 +71,9 @@ def _sample_single_track(plan, subject_id, time):
         endpoint_yaw = track['yaw']
         if (track['action'] == 'turn' and track.get('target') not in (None, 'camera')
                 and abs(endpoint_yaw) <= 180):
-            target = _scene_target_position(plan, track['target'], min(time, track['end']))
-            endpoint_yaw = face_camera_yaw(current, target, yaw)
+            observed=track['start'] if track.get('tracking')=='once' else min(time,track['end'])
+            target = _scene_target_position(plan, track['target'], observed)
+            endpoint_yaw = face_camera_yaw(position if track.get('tracking')=='once' else current, target, yaw)
         delta = endpoint_yaw - yaw
         if abs(track['yaw']) <= 180:
             delta = (delta + 180) % 360 - 180
@@ -70,7 +81,7 @@ def _sample_single_track(plan, subject_id, time):
         if time < track['end']:
             return {'position': current, 'yaw': current_yaw, 'action': track['action'],
                     'phase': 1. if track.get('initialPosture') else u, 'seconds': time - track['start'], 'target': track['target'],
-                    'posture': posture if track['action'] in ('idle', 'speak', 'turn', 'wave', 'wave_both', 'hand_heart', 'clap', 'salute', 'handshake', 'push', 'pull', 'arms_up', 'raise_hand', 'point', 'reach', 'hold', 'slap') else None}
+                    'posture': posture if track.get('initialPosture') or track['action'] in ('idle', 'speak', 'turn', 'wave', 'wave_both', 'hand_heart', 'clap', 'salute', 'handshake', 'push', 'pull', 'arms_up', 'raise_hand', 'point', 'reach', 'hold', 'slap') else None}
         position, yaw = track['position'][:], yaw + delta
         last_action, last_target = track['action'], track['target']
         if last_action in ('sit', 'crouch', 'fall', 'lie_down'):
@@ -90,6 +101,13 @@ def sample_track(plan, subject_id, time):
     # Upper-body gestures and speech never own translation or root heading.
     # With no root channel, sample the authored initial transform unchanged.
     primary = _sample_single_track({**plan, 'tracks': root_tracks, '_all_tracks': plan['tracks']}, subject_id, time)
+    subject=next(s for s in plan['subjects'] if s['id']==subject_id)
+    initial=subject.get('initialState') or {}
+    initial_head=None
+    if initial.get('facingPart')=='head' and initial.get('facingTarget'):
+        initial_head=face_camera_yaw(subject['position'],_scene_target_position(plan,initial['facingTarget'],0),subject['yaw'])
+        local=(initial_head-primary['yaw']+180)%360-180
+        primary.update(headYaw=max(-85.,min(85.,local)),headApproximate=abs(local)>85)
     for channel in ('gesture', 'vocal'):
         channel_tracks = [t for t in tracks if t.get('channel') == channel]
         active = [t for t in channel_tracks if t['start'] <= time < t['end']]
@@ -103,6 +121,9 @@ def sample_track(plan, subject_id, time):
             primary[channel + '_seconds'] = sample['seconds']
             if channel == 'gesture':
                 primary['gesture_target'] = sample['target']
+                current=active[0] if active else channel_tracks[-1]
+                primary['gesture_hand']=current.get('hand') or 'right'
+                primary['ownership']=current.get('ownership')
                 if active and sample['seconds'] < .15:
                     current = active[0]
                     previous = [t for t in channel_tracks if t['end'] <= current['start']]
@@ -112,6 +133,35 @@ def sample_track(plan, subject_id, time):
                             'seconds': prior['end'] - prior['start']}
                         u = min(1., sample['seconds'] / min(.15, (current['end']-current['start'])/3))
                         primary['gesture_blend'] = u*u*(3-2*u)
+    gaze=[t for t in tracks if t['start']<=time and (t.get('channel')=='gaze' or
+        (t.get('tracking') in ('once','continuous') and t.get('target') not in (None,'camera')
+         and t['action']!='turn'))]
+    if gaze:
+        world_yaw=initial_head
+        for t in gaze:
+            endpoint=min(time,t['end'])
+            moving=t.get('tracking')=='continuous'
+            observed=endpoint if moving else t['start']
+            root_plan={**plan,'tracks':root_tracks,'_all_tracks':plan['tracks']}
+            origin=_sample_single_track(root_plan,subject_id,observed)
+            start=_sample_single_track(root_plan,subject_id,t['start'])
+            before=start['yaw'] if world_yaw is None else world_yaw
+            target=t.get('target')
+            if target=='camera':primary['headUnverified']=True
+            desired=(face_camera_yaw(origin['position'],_scene_target_position(plan,target,observed),before)
+                     if target not in (None,'camera') else t['yaw'])
+            span=min(.35,t['end']-t['start']) if moving else t['end']-t['start']
+            u=max(0.,min(1.,(endpoint-t['start'])/span))
+            world_yaw=before+((desired-before+180)%360-180)*u*u*(3-2*u)
+        local=(world_yaw-primary['yaw']+180)%360-180
+        if gaze[-1].get('bodyPart')=='body':
+            primary['yaw']=world_yaw
+            primary['bodyTracking']=True
+        else:
+            primary['headYaw']=max(-85.,min(85.,local))
+            primary['headApproximate']=abs(local)>85
+        primary['gazeTarget']=gaze[-1].get('target')
+        primary['tracking']=gaze[-1].get('tracking')
     return primary
 
 
@@ -126,6 +176,18 @@ def execution_shot_index(plan, time):
     """Use the same actual frame time for camera keys and measurement labels."""
     return next((i for i, shot in enumerate(plan['scenes']) if time < shot['end']),
                 len(plan['scenes']) - 1)
+
+
+def camera_lock_intervals(plan,index):
+    """A leading cut establishes a locked shot; continuous cards retain its fit."""
+    scenes=plan['scenes']
+    def signature(i):return {k:v for k,v in scenes[i]['camera'].items() if k!='transition'}
+    key=signature(index);first=last=index
+    while first>0 and scenes[first]['camera'].get('transition')!='cut' and signature(first-1)==key:
+        first-=1
+    while last+1<len(scenes) and scenes[last+1]['camera'].get('transition')!='cut' and signature(last+1)==key:
+        last+=1
+    return list(range(first,last+1))
 
 
 def execution_sample_frames(plan, first, last, fps=24):
@@ -170,9 +232,17 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time):
     moving = {t['subject'] for t in plan['tracks'] if t['start'] <= time < t['end']
               and t['action'] in ('move','walk','run','fly','jump','fall','turn')}
     active = {}
+    # Initial possession is state, not a repeated reach/hold gesture. Preserve it
+    # until an explicit release/transfer or independent prop motion.
+    for prop,link in links.items():
+        if link.get('initial') and prop not in moving:
+            ended=any(t['subject']==prop and t['action'] in ('move','fly','fall') and t['start']<=time for t in plan['tracks'])
+            ended=ended or any(t.get('target')==prop and t.get('ownership')=='release' and t['start']<=time for t in plan['tracks'])
+            if not ended:
+                active[prop]=set(link['holders'])
     for actor, sample in samples.items():
         target = action_target(sample)
-        if ((sample.get('gesture_action') or sample['action']) == 'hold' and subjects[actor]['kind']=='human'
+        if ((sample.get('gesture_action') or sample['action']) == 'hold' and sample.get('ownership')!='release' and subjects[actor]['kind']=='human'
                 and target in subjects and subjects[target]['kind']=='prop' and target not in moving):
             active.setdefault(target, set()).add(actor)
     result = {}
@@ -180,15 +250,19 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time):
         previous = links.get(prop, {}).get('holders', {})
         confirmed = {actor:previous[actor] for actor in holders if actor in previous}
         for actor in holders - set(confirmed):
-            hand, contact = hands.get(actor), contact_points.get(prop)
+            side=samples[actor].get('gesture_hand') or previous.get(actor,{}).get('hand','right')
+            hand, contact = hands.get((actor,side),hands.get(actor)), contact_points.get(prop)
             if hand is None or contact is None or sum((a-b)**2 for a,b in zip(hand,contact)) > .08**2:
                 continue
             sample = samples[actor]
             offset = [a-b for a,b in zip(samples[prop]['position'], sample['position'])]
             confirmed[actor] = {'offset':_scene_rotate_xy(offset, -sample['yaw']),
-                'yawOffset':samples[prop]['yaw']-sample['yaw'], 'crouch':human_pose(sample)['crouch']}
+                'yawOffset':samples[prop]['yaw']-sample['yaw'], 'crouch':human_pose(sample)['crouch'],'hand':side}
+            if sample.get('ownership')=='transfer':
+                confirmed={actor:confirmed[actor]}
+                break
         if confirmed:
-            result[prop] = {'holders':confirmed}
+            result[prop] = {'holders':confirmed,**({'initial':True} if links.get(prop,{}).get('initial') else {})}
     return result
 
 
@@ -206,6 +280,82 @@ def measured_contact_validation(plan, frames):
                        'status':'observed' if reached else 'missing' if observed else 'unverified'})
     return {'passed':all(c['status']=='observed' for c in checks), 'checks':checks,
             'status':'sampled' if checks else 'not_applicable', 'evidence':'evaluated_hand_to_target_distance'}
+
+
+def validate_execution_continuity(plan,frames):
+    """Independent execution checks: no AI requirements needed to measure state."""
+    checks=[];subjects={s['id']:s for s in plan['subjects']}
+    if not frames and (plan.get('initialOwnership') or plan.get('executionConstraints',{}).get('distances') or any(
+            t.get('tracking') or t.get('motion') for t in plan['tracks'])):
+        return {'passed':False,'status':'unverified','checks':[],'issues':[{'reason':'execution_measurements_missing'}]}
+    def check(kind,time,status,**facts):checks.append({'kind':kind,'time':time,'status':status,**facts})
+    for row in frames:
+        time=row['time'];objects={s['id']:s for s in row['subjects']}
+        shot=plan['scenes'][execution_shot_index(plan,time)]['camera']
+        policy=shot.get('directionPolicy') or {}
+        for ident in shot['focus']:
+            actor=objects.get(ident)
+            intentional=policy.get('allowOcclusion',False)
+            if subjects[ident]['kind']=='human' and not intentional and (shot['framing'] in ('close','medium') or len(shot['focus'])>1):
+                check('focus_head_visibility',time,'observed' if actor and actor.get('headVisible') is True else 'unverified' if not actor or actor.get('headVisible') is None else 'missing',subject=ident)
+            if (subjects[ident]['kind']=='human' and len(shot['focus'])==1 and
+                    policy.get('reference')=='subject' and policy.get('view')=='front'):
+                angle=(actor or {}).get('faceAngle')
+                check('face_direction',time,'unverified' if angle is None else 'observed' if angle<=70 else 'missing',
+                      subject=ident,angle=angle,maximumAngle=70)
+        for relation in plan.get('executionConstraints',{}).get('distances',[]):
+            if time>1/24:continue
+            a=objects.get(relation['subject']);b=objects.get(relation['target'])
+            distance=_scene_math.dist(a['worldPosition'][:2],b['worldPosition'][:2]) if a and b else None
+            check('initial_distance',time,'observed' if distance is not None and abs(distance-relation['distance'])<.03 else 'missing',
+                  subject=relation['subject'],target=relation['target'],measured=distance,expected=relation['distance'])
+        for link in plan.get('initialOwnership',[]):
+            prop=objects.get(link['prop']);owner=objects.get(link['owner'])
+            if not prop or not owner:
+                check('initial_ownership',time,'unverified',subject=link['prop']);continue
+            owned=link['owner'] in prop.get('ownership',[])
+            # Independent prop motion is an explicit release, not a missed grip.
+            released=any(t['subject']==link['prop'] and t['start']<=time and t['action'] in ('move','fly','fall') for t in plan['tracks'])
+            released=released or any(t.get('target')==link['prop'] and t['start']<=time and
+                (t.get('ownership')=='release' or (t.get('ownership')=='transfer' and t['subject'] in prop.get('ownership',[]))) for t in plan['tracks'])
+            if released:continue
+            hand=owner.get('joints',{}).get('L_Hand' if link['hand']=='left' else 'R_Hand')
+            bounds=prop.get('worldBounds');center=[(a+b)/2 for a,b in zip(bounds['min'],bounds['max'])] if bounds else None
+            error=_scene_math.dist(hand,center) if hand and center else None
+            check('initial_ownership',time,'observed' if owned and error is not None and error<.08 else 'missing',
+                  subject=link['prop'],owner=link['owner'],hand=link['hand'],distance=error)
+        for t in plan['tracks']:
+            if not t['start']<=time<t['end']:continue
+            actor=objects.get(t['subject']);target=objects.get(t.get('target'))
+            if not actor:continue
+            if t.get('tracking') in ('once','continuous') and target:
+                desired=face_camera_yaw(actor['worldPosition'],target['worldPosition'],actor['worldYaw'])
+                yaw=actor.get('headWorldYaw') if t.get('bodyPart')=='head' or (t.get('bodyPart')!='body' and t['action']!='turn') else actor['worldYaw']
+                if yaw is not None and t.get('tracking')=='continuous' and time>=t['start']+.35:
+                    error=abs((yaw-desired+180)%360-180)
+                    check('continuous_facing',time,'observed' if error<12 else 'missing',subject=t['subject'],target=t['target'],angleError=error)
+            if isinstance(t.get('motion'),dict) and t['motion'].get('reference')=='target' and target:
+                distance=_scene_math.dist(actor['worldPosition'][:2],target['worldPosition'][:2])
+                clearance=max(.2,(subjects[t['subject']]['size'][0]+subjects[t['target']]['size'][0])*.25+.15)
+                check('approach_clearance',time,'observed' if distance>=clearance-.03 else 'missing',
+                      subject=t['subject'],target=t['target'],distance=distance,clearance=clearance)
+    for t in plan['tracks']:
+        if not isinstance(t.get('motion'),dict) or t['motion'].get('reference')!='target':continue
+        # A scenario/camera boundary does not end the actor's stationary state.
+        # Stop at the next actual root change, never at the movement's own scene end.
+        finish=max((s['end'] for s in plan['scenes']),default=t['end'])
+        changes=[x['start'] for x in plan['tracks'] if x['subject']==t['subject'] and x['start']>=t['end']-1e-6
+                 and x is not t and x.get('channel', 'movement') in ('movement','posture')
+                 and (x['action'] not in ('idle',) or _scene_math.dist(x['position'],t['position'])>.001)]
+        hold_end=min(changes,default=finish)
+        observed=[o for row in frames if t['end']<=row['time']<hold_end
+                  for o in row['subjects'] if o['id']==t['subject']]
+        error=max((_scene_math.dist(o['worldPosition'],t['position']) for o in observed),default=None)
+        check('approach_stop',t['end'],'observed' if len(observed)>=2 and error<.03 else 'missing' if error is not None and error>=.03 else 'unverified',
+              subject=t['subject'],positionError=error,measuredSamples=len(observed),holdEnd=hold_end)
+    issues=[c for c in checks if c['status']!='observed']
+    return {'passed':not issues,'status':'sampled' if checks else 'not_applicable','checks':checks,'issues':issues,
+            'evidence':'evaluated_blender_geometry'}
 
 
 def pointing_goal(target, shoulders, reach=.56):
@@ -296,7 +446,7 @@ def human_pose(sample):
         for side in ('L', 'R'):
             key = side + '_Hand'
             joints[key] = _scene_mix(before['joints'][key], joints[key], sample['gesture_blend'])
-    return {'joints': joints, 'crouch': crouch,
+    return {'joints': joints, 'crouch': crouch,'legLength':.4255,
             'jump': .45 * _scene_math.sin(_scene_math.pi * u) if action == 'jump' else 0,
             'fall': min(1, u * 1.5) if action in ('fall', 'lie_down') else 1 if sample.get('posture') in ('fall','lie_down') else 0}
 

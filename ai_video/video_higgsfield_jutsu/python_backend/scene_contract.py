@@ -30,6 +30,13 @@ CAMERA = obj({'focus': array(TEXT), 'framing': {'type': 'string', 'enum': list(F
               'azimuth': NUMBER, 'end_azimuth': NUMBER, 'elevation': CAMERA_ELEVATION})
 # Optional for archived scenes; strict authored directions require transition.
 CAMERA['properties']['transition'] = {'type': 'string', 'enum': ['cut', 'continuous']}
+# Server-owned execution intent; deliberately excluded from the model's wire schema.
+CAMERA['properties']['directionPolicy'] = obj({
+    'reference': {'type':'string','enum':['world','subject','group']},
+    'view': {'type':'string','enum':['front','back','side','any']},
+    'allowOcclusion': {'type':'boolean'},
+})
+CAMERA['properties']['directionPolicy']['properties']['offset'] = NUMBER
 SCENE_SCHEMA = obj({
     'description': TEXT,
     'subjects': array(obj({'id': TEXT, 'label': TEXT, 'kind': {'type': 'string', 'enum': list(KINDS)},
@@ -43,16 +50,43 @@ SCENE_SCHEMA = obj({
     'background': VECTOR,
 })
 SCENE_SCHEMA['properties']['subjects'].update(minItems=1, maxItems=24)
+SCENE_SCHEMA['properties']['subjects']['items']['properties']['geometryLocked']={'type':'boolean'}
+# Server-owned spatial references, carried into runtime protection/validation, never AI direction fields.
+SCENE_SCHEMA['properties']['spatialContext'] = obj({'relations':array(obj({
+    'subject':TEXT,'target':TEXT,'kind':TEXT,'scope':TEXT,'referenceFrame':TEXT,
+}))})
+# Optional for archived executions; required by the new authored wire schema.
+SCENE_SCHEMA['properties']['subjects']['items']['properties']['initialState'] = obj({
+    'posture': {'type':['string','null'], 'enum':[None,'standing','sitting','crouching','lying_down']},
+    'facingTarget': {'type':['string','null']},
+})
+SCENE_SCHEMA['properties']['subjects']['items']['properties']['initialState']['properties']['facingPart']={
+    'type':['string','null'],'enum':[None,'body','head']}
 SCENE_SCHEMA['properties']['tracks'].update(maxItems=160)
 SCENE_SCHEMA['properties']['scenes'].update(minItems=1, maxItems=40)
 CAMERA['properties']['focus'].update(minItems=1, maxItems=24)
 # Optional for legacy tracks; new authored directions receive deterministic channels.
-SCENE_SCHEMA['properties']['tracks']['items']['properties']['channel'] = {'type': 'string', 'enum': ['movement', 'posture', 'gesture', 'vocal']}
+SCENE_SCHEMA['properties']['tracks']['items']['properties']['channel'] = {'type': 'string', 'enum': ['movement', 'posture', 'gesture', 'vocal', 'gaze']}
+SCENE_SCHEMA['properties']['tracks']['items']['properties'].update({
+    'bodyPart':{'type':['string','null'],'enum':[None,'body','head']},
+    'tracking':{'type':['string','null'],'enum':[None,'once','continuous']},
+    'motion':{**obj({'reference':{'type':'string','enum':['absolute','target']},
+        'distance':{'type':['number','null'],'minimum':0},
+        'evidence':{'type':['string','null']}}),'type':['object','null']},
+    'hand':{'type':['string','null'],'enum':[None,'left','right']},
+    'ownership':{'type':['string','null'],'enum':[None,'keep','release','transfer']},
+})
+SCENE_SCHEMA['properties']['initialOwnership']=array(obj({'prop':TEXT,'owner':TEXT,
+    'hand':{'type':'string','enum':['left','right']},'evidence':TEXT}))
+SCENE_SCHEMA['properties']['executionConstraints']=obj({'distances':array(obj({
+    'subject':TEXT,'target':TEXT,'distance':NUMBER}))})
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['initialPosture'] = {'type': 'boolean'}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['faceCamera'] = {'type': 'boolean'}
 
 
-def action_channel(action):
+def action_channel(action, body_part=None):
+    if action=='turn' and body_part=='head':
+        return 'gaze'
     if action == 'speak':
         return 'vocal'
     if action in ('sit', 'crouch', 'lie_down'):
@@ -238,11 +272,22 @@ def execution_scene(value, duration, *, titles=(), request=''):
             'size': vector(subject.get('size'), .05, 20, [1, 1, 1]),
             'position': vector(subject.get('position'), -50, 50, [0, 0, 0], ground=True),
             'yaw': number(subject.get('yaw'), -720, 720)})
+        initial = subject.get('initialState')
+        if type(subject.get('geometryLocked')) is bool:subjects[-1]['geometryLocked']=subject['geometryLocked']
+        if isinstance(initial, dict):
+            state_schema = SCENE_SCHEMA['properties']['subjects']['items']['properties']['initialState']
+            if not contract_issues(initial, state_schema):
+                subjects[-1]['initialState'] = copy.deepcopy(initial)
     ids = {s['id'] for s in subjects}
     kinds = {s['id']: s['kind'] for s in subjects}
 
     def reference(raw):
         return aliases.get(raw, raw) if isinstance(raw, str) else None
+
+    for subject in subjects:
+        initial = subject.get('initialState')
+        if initial and initial.get('facingTarget') is not None:
+            initial['facingTarget'] = reference(initial['facingTarget'])
 
     tracks = source.get('tracks')
     tracks = [t for t in tracks if isinstance(t, dict)][:160] if isinstance(tracks, list) else []
@@ -255,7 +300,7 @@ def execution_scene(value, duration, *, titles=(), request=''):
         action = track.get('action') if track.get('action') in ACTIONS else 'move'
         if kinds[subject] != 'human' and action in HUMAN_GESTURES + ('slap', 'point', 'raise_hand', 'wave', 'wave_both', 'hand_heart', 'clap', 'kick', 'stomp', 'dance', 'sit', 'speak'):
             action = 'move'
-        channel = action_channel(action) if 'channel' in track else 'legacy'
+        channel = action_channel(action,track.get('bodyPart')) if 'channel' in track or track.get('bodyPart')=='head' else 'legacy'
         key = (subject, channel)
         start = max(previous.get(key, 0), number(track.get('start'), 0, duration))
         minimum_span = 1 / 24 + 1e-6
@@ -266,6 +311,8 @@ def execution_scene(value, duration, *, titles=(), request=''):
         target = reference(track.get('target'))
         target = target if (target in ids and target != subject) or (target == 'camera' and action == 'point') else None
         normalized_tracks.append({'subject': subject, 'action': action, 'start': start, 'end': end,
+            **{k:track[k] for k in ('bodyPart','tracking','hand','ownership') if track.get(k) in SCENE_SCHEMA['properties']['tracks']['items']['properties'][k]['enum'] and k in track},
+            **({'motion':copy.deepcopy(track['motion'])} if isinstance(track.get('motion'),dict) else {}),
             **({'channel':channel} if channel != 'legacy' else {}),
             **({'sourceBeat':track['sourceBeat']} if type(track.get('sourceBeat')) is int and track['sourceBeat'] >= 0 else {}),
             'position': vector(track.get('position'), -50, 50, [0, 0, 0], ground=True),
@@ -307,6 +354,12 @@ def execution_scene(value, duration, *, titles=(), request=''):
                 'elevation': number(camera.get('elevation'), CAMERA_ELEVATION['minimum'], CAMERA_ELEVATION['maximum'], 10)}})
     design = {'description': description, 'subjects': subjects, 'tracks': normalized_tracks, 'scenes': scenes,
               'background': vector(source.get('background'), 0, 1, [.12, .14, .18])}
+    for key in ('initialOwnership','executionConstraints'):
+        if key in source and not contract_issues(source[key],SCENE_SCHEMA['properties'][key]):
+            design[key]=copy.deepcopy(source[key])
+    context=source.get('spatialContext')
+    if isinstance(context,dict) and not contract_issues(context,SCENE_SCHEMA['properties']['spatialContext']):
+        design['spatialContext']=copy.deepcopy(context)
     if set(source) - set(design):
         repairs.append('지원하지 않는 장면 필드 제외')
     for key in design:

@@ -31,6 +31,7 @@ CONSOLE_ASSETS = (
     "video-validation.js",
     "usage-history.js",
     "previs-console.js",
+    "stylesheet-picker.js",
     "shortform.js",
     "wan-upload.html",
     "wan-upload.js",
@@ -198,13 +199,34 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
             raise HTTPException(404, detail="사용기록을 찾을 수 없습니다.")
         return data
 
+    async def run_file_cleanup(action):
+        from .runtime_cleanup import CleanupBusy, CleanupChanged, CleanupFailed
+        try:
+            return await asyncio.to_thread(action)
+        except (CleanupBusy, CleanupChanged) as error:
+            raise HTTPException(409, detail=str(error)) from None
+        except (CleanupFailed, OSError, ValueError) as error:
+            pipeline_logger.warning('사용기록 파일 정리 중단 · %s', type(error).__name__)
+            raise HTTPException(503, detail='파일 정리를 완료하지 못했습니다. 기존 기록은 유지됩니다.') from None
+
+    @router.post('/api/usage-history/cleanup')
+    async def cleanup_runtime(apply: bool = False):
+        from .runtime_cleanup import RuntimeCleanup
+        def clean():
+            worker = RuntimeCleanup(service, video_router.manager)
+            plan = worker.plan(grace_seconds=0)
+            summary = {key:plan[key] for key in ('filesPlanned','bytesPlanned','historyRecordsKept')}
+            return {'ok':True, 'applied':apply, **summary, **(worker.apply(plan) if apply else {})}
+        return await run_file_cleanup(clean)
+
     @router.delete("/api/usage-history/{job_id}")
     async def delete_usage_history(job_id: str):
+        from .runtime_cleanup import RuntimeCleanup
         if not re.fullmatch(UUID, job_id):
             raise HTTPException(404, detail="사용기록을 찾을 수 없습니다.")
-        await asyncio.to_thread(service.usage_history.delete, job_id)
-        pipeline_logger.info("사용기록 삭제완료 · Job %s", job_id)
-        return {"ok": True, "jobId": job_id}
+        result = await run_file_cleanup(lambda: RuntimeCleanup(service, video_router.manager).delete_history(job_id))
+        pipeline_logger.info("사용기록·파일 삭제완료 · Job %s · 파일 %s개", job_id, result['filesDeleted'])
+        return {"ok": True, "jobId": job_id, **result}
 
     @router.post("/api/usage-history/{job_id}/note")
     async def usage_history_note(job_id: str, request: Request):

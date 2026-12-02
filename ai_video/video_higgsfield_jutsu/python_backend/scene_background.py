@@ -33,7 +33,9 @@ def prevent_background_intrusions(design, relations):
         bounds=[_bounds({**subject,'position':p}) for p in points]
         occupied.append(([min(b[0][i] for b in bounds) for i in range(3)],
                          [max(b[1][i] for b in bounds) for i in range(3)]))
-    constrained={r.get('subject') for r in relations}|{r.get('target') for r in relations}
+    constrained=set(roles['placementProtected'])
+    constrained.update(r.get('subject') for r in relations)
+    constrained.update(r.get('target') for r in relations)
     angle=math.radians((result.get('scenes') or [{}])[0].get('camera',{}).get('azimuth',0))
     depth=[math.sin(angle),math.cos(angle)]
     def overlap(a,b):

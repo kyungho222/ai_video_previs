@@ -1,0 +1,1876 @@
+{
+  "verification": "local_execution_reconstruction_only",
+  "results": [
+    {
+      "jobId": "cd9d8b2d",
+      "sourceArchive": "ai_video\\runtime\\archive\\scene-cd9d8b2d-0bfd-4fd5-8d54-41b5fbdc16b7.json",
+      "aiCalls": 0,
+      "mp4Regenerated": false,
+      "bundleBytes": 239893,
+      "seatContactValidation": {
+        "passed": true,
+        "status": "sampled",
+        "checks": [
+          {
+            "subject": "man",
+            "target": "chair_man",
+            "time": 0.0,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "chair_man",
+            "time": 0.20833333333333334,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "chair_man",
+            "time": 0.25,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "chair_man",
+            "time": 0.4583333333333333,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "chair_man",
+            "time": 0.5,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "chair_man",
+            "time": 2.4583333333333335,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "chair_man",
+            "time": 2.5,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "chair_man",
+            "time": 2.7083333333333335,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "chair_man",
+            "time": 2.75,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "chair_man",
+            "time": 4.958333333333333,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "chair_man",
+            "time": 5.0,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "chair_man",
+            "time": 7.458333333333333,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "chair_man",
+            "time": 7.5,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "chair_man",
+            "time": 9.958333333333334,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "chair_woman",
+            "time": 0.0,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "chair_woman",
+            "time": 0.20833333333333334,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "chair_woman",
+            "time": 0.25,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "chair_woman",
+            "time": 0.4583333333333333,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "chair_woman",
+            "time": 0.5,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "chair_woman",
+            "time": 2.4583333333333335,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "chair_woman",
+            "time": 2.5,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "chair_woman",
+            "time": 2.7083333333333335,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "chair_woman",
+            "time": 2.75,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "chair_woman",
+            "time": 4.958333333333333,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "chair_woman",
+            "time": 5.0,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "chair_woman",
+            "time": 7.458333333333333,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "chair_woman",
+            "time": 7.5,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "chair_woman",
+            "time": 9.958333333333334,
+            "status": "matched"
+          }
+        ],
+        "issues": [],
+        "evidence": "execution_sampler",
+        "aiCalls": 0
+      },
+      "cameraFocusBefore": [
+        [
+          "man",
+          "woman"
+        ],
+        [
+          "man",
+          "woman"
+        ],
+        [
+          "man",
+          "woman"
+        ]
+      ],
+      "cameraFocusAfter": [
+        [
+          "man",
+          "woman"
+        ],
+        [
+          "man",
+          "woman"
+        ],
+        [
+          "man",
+          "woman"
+        ]
+      ],
+      "cameraLockIntervals": [
+        [
+          0,
+          1,
+          2
+        ],
+        [
+          0,
+          1,
+          2
+        ],
+        [
+          0,
+          1,
+          2
+        ]
+      ],
+      "samples": [
+        {
+          "time": 0,
+          "objects": [
+            {
+              "id": "man",
+              "position": [
+                0.6000000000000001,
+                0.975,
+                0.0
+              ],
+              "yaw": 148.39249775375106,
+              "action": "sit",
+              "phase": 1.0,
+              "seconds": 0,
+              "target": "chair_man",
+              "posture": "sit",
+              "vocal_action": "speak",
+              "vocal_phase": 0.0,
+              "vocal_seconds": 0
+            },
+            {
+              "id": "woman",
+              "position": [
+                -0.5,
+                0.975,
+                0.0
+              ],
+              "yaw": -152.85031830221683,
+              "action": "sit",
+              "phase": 1.0,
+              "seconds": 0,
+              "target": "chair_woman",
+              "posture": "sit"
+            }
+          ]
+        },
+        {
+          "time": 2.5,
+          "objects": [
+            {
+              "id": "man",
+              "position": [
+                0.6000000000000001,
+                0.975,
+                0.0
+              ],
+              "yaw": 148.39249775375106,
+              "action": "sit",
+              "phase": 1.0,
+              "seconds": 2.5,
+              "target": "chair_man",
+              "posture": "sit",
+              "vocal_action": "speak",
+              "vocal_phase": 0.5,
+              "vocal_seconds": 2.5
+            },
+            {
+              "id": "woman",
+              "position": [
+                -0.5,
+                0.975,
+                0.0
+              ],
+              "yaw": -152.85031830221683,
+              "action": "sit",
+              "phase": 1.0,
+              "seconds": 2.5,
+              "target": "chair_woman",
+              "posture": "sit"
+            }
+          ]
+        },
+        {
+          "time": 5.0,
+          "objects": [
+            {
+              "id": "man",
+              "position": [
+                0.6000000000000001,
+                0.975,
+                0
+              ],
+              "yaw": 148.39249775375106,
+              "action": "sit",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": "chair_man",
+              "posture": "sit"
+            },
+            {
+              "id": "woman",
+              "position": [
+                -0.5,
+                0.975,
+                0
+              ],
+              "yaw": -152.85031830221683,
+              "action": "sit",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": "chair_woman",
+              "posture": "sit",
+              "vocal_action": "speak",
+              "vocal_phase": 0.0,
+              "vocal_seconds": 0.0
+            }
+          ]
+        },
+        {
+          "time": 7.5,
+          "objects": [
+            {
+              "id": "man",
+              "position": [
+                0.6000000000000001,
+                0.975,
+                0
+              ],
+              "yaw": 148.39249775375106,
+              "action": "sit",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": "chair_man",
+              "posture": "sit"
+            },
+            {
+              "id": "woman",
+              "position": [
+                -0.5,
+                0.975,
+                0
+              ],
+              "yaw": -152.85031830221683,
+              "action": "sit",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": "chair_woman",
+              "posture": "sit",
+              "vocal_action": "speak",
+              "vocal_phase": 0.5,
+              "vocal_seconds": 2.5
+            }
+          ]
+        },
+        {
+          "time": 9.958333333333334,
+          "objects": [
+            {
+              "id": "man",
+              "position": [
+                0.6000000000000001,
+                0.975,
+                0
+              ],
+              "yaw": 148.39249775375106,
+              "action": "sit",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": "chair_man",
+              "posture": "sit"
+            },
+            {
+              "id": "woman",
+              "position": [
+                -0.5,
+                0.975,
+                0
+              ],
+              "yaw": -152.85031830221683,
+              "action": "sit",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": "chair_woman",
+              "posture": "sit",
+              "vocal_action": "speak",
+              "vocal_phase": 0.9916666666666668,
+              "vocal_seconds": 4.958333333333334
+            }
+          ]
+        }
+      ],
+      "initialContact": {
+        "changes": [
+          {
+            "subject": "man",
+            "target": "chair_man",
+            "reason": "initial_state_uses_declared_seat"
+          },
+          {
+            "subject": "woman",
+            "target": "chair_woman",
+            "reason": "initial_state_uses_declared_seat"
+          },
+          {
+            "subject": "chair_man",
+            "field": "size",
+            "before": [
+              0.5,
+              0.5,
+              0.5
+            ],
+            "after": [
+              0.5,
+              0.5,
+              0.9444444444444444
+            ],
+            "reason": "seat_height_for_actor"
+          },
+          {
+            "subject": "chair_woman",
+            "field": "size",
+            "before": [
+              0.5,
+              0.5,
+              0.5
+            ],
+            "after": [
+              0.5,
+              0.5,
+              0.9444444444444444
+            ],
+            "reason": "seat_height_for_actor"
+          },
+          {
+            "subject": "man",
+            "field": "initialPosture",
+            "before": [
+              0.5,
+              0,
+              0
+            ],
+            "after": [
+              0.5,
+              0,
+              0
+            ],
+            "reason": "structured_initial_posture"
+          },
+          {
+            "subject": "woman",
+            "field": "initialPosture",
+            "before": [
+              -0.5,
+              0,
+              0
+            ],
+            "after": [
+              -0.5,
+              0,
+              0
+            ],
+            "reason": "structured_initial_posture"
+          }
+        ]
+      },
+      "seatPlacementCorrections": [
+        {
+          "subject": "chair_man",
+          "occupants": [
+            "man"
+          ],
+          "offset": [
+            0.10000000000000009,
+            0.975
+          ],
+          "reason": "occupied_initial_seat_follows_placement"
+        },
+        {
+          "subject": "chair_woman",
+          "occupants": [
+            "woman"
+          ],
+          "offset": [
+            0.0,
+            0.975
+          ],
+          "reason": "occupied_initial_seat_follows_placement"
+        }
+      ],
+      "subjects": [
+        {
+          "id": "man",
+          "label": "man",
+          "kind": "human",
+          "shape": "cylinder",
+          "color": [
+            0.85,
+            0.3621,
+            0.255
+          ],
+          "size": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "position": [
+            0.6000000000000001,
+            0.975,
+            0.0
+          ],
+          "yaw": 148.39249775375106,
+          "initialState": {
+            "posture": "sitting",
+            "facingTarget": "table"
+          }
+        },
+        {
+          "id": "woman",
+          "label": "woman",
+          "kind": "human",
+          "shape": "cylinder",
+          "color": [
+            0.255,
+            0.3215,
+            0.85
+          ],
+          "size": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "position": [
+            -0.5,
+            0.975,
+            0.0
+          ],
+          "yaw": -152.85031830221683,
+          "initialState": {
+            "posture": "sitting",
+            "facingTarget": "table"
+          }
+        },
+        {
+          "id": "chair_man",
+          "label": "chair_man",
+          "kind": "prop",
+          "shape": "box",
+          "color": [
+            0.2,
+            0.2,
+            0.2
+          ],
+          "size": [
+            0.5,
+            0.5,
+            0.9444444444444444
+          ],
+          "position": [
+            0.6000000000000001,
+            0.975,
+            0
+          ],
+          "yaw": 0,
+          "initialState": {
+            "posture": null,
+            "facingTarget": null
+          }
+        },
+        {
+          "id": "chair_woman",
+          "label": "chair_woman",
+          "kind": "prop",
+          "shape": "box",
+          "color": [
+            0.2,
+            0.2,
+            0.2
+          ],
+          "size": [
+            0.5,
+            0.5,
+            0.9444444444444444
+          ],
+          "position": [
+            -0.5,
+            0.975,
+            0
+          ],
+          "yaw": 0,
+          "initialState": {
+            "posture": null,
+            "facingTarget": null
+          }
+        }
+      ]
+    },
+    {
+      "jobId": "52878641",
+      "sourceArchive": "ai_video\\runtime\\archive\\scene-52878641-aeac-43ce-9b8d-7fb6ce27f336.json",
+      "aiCalls": 0,
+      "mp4Regenerated": false,
+      "rawReconstructionError": "Scene validation failed:\n1. beats[0].camera.timingEvidence: unsupported field",
+      "executionSource": "stored_sceneDesign_not_fresh_raw_adapter",
+      "bundleBytes": 237054,
+      "seatContactValidation": {
+        "passed": true,
+        "status": "sampled",
+        "checks": [
+          {
+            "subject": "actor_test",
+            "target": "env_floor",
+            "time": 0.0,
+            "status": "matched"
+          },
+          {
+            "subject": "actor_test",
+            "target": "env_floor",
+            "time": 4.958333333333333,
+            "status": "matched"
+          },
+          {
+            "subject": "actor_test",
+            "target": "env_floor",
+            "time": 5.0,
+            "status": "matched"
+          },
+          {
+            "subject": "actor_test",
+            "target": "env_floor",
+            "time": 9.958333333333334,
+            "status": "matched"
+          }
+        ],
+        "issues": [],
+        "evidence": "execution_sampler",
+        "aiCalls": 0
+      },
+      "cameraFocusBefore": [
+        [
+          "actor_test"
+        ]
+      ],
+      "cameraFocusAfter": [
+        [
+          "actor_test"
+        ]
+      ],
+      "cameraLockIntervals": [
+        [
+          0
+        ]
+      ],
+      "samples": [
+        {
+          "time": 0,
+          "objects": [
+            {
+              "id": "actor_test",
+              "position": [
+                0.0,
+                0.0,
+                0.1
+              ],
+              "yaw": 0,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null
+            }
+          ]
+        },
+        {
+          "time": 2.5,
+          "objects": [
+            {
+              "id": "actor_test",
+              "position": [
+                0.0,
+                0.0,
+                0.1
+              ],
+              "yaw": 0,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null
+            }
+          ]
+        },
+        {
+          "time": 5.0,
+          "objects": [
+            {
+              "id": "actor_test",
+              "position": [
+                0.0,
+                0.0,
+                0.1
+              ],
+              "yaw": 0,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null
+            }
+          ]
+        },
+        {
+          "time": 7.5,
+          "objects": [
+            {
+              "id": "actor_test",
+              "position": [
+                0.0,
+                0.0,
+                0.1
+              ],
+              "yaw": 0,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null
+            }
+          ]
+        },
+        {
+          "time": 9.958333333333334,
+          "objects": [
+            {
+              "id": "actor_test",
+              "position": [
+                0.0,
+                0.0,
+                0.1
+              ],
+              "yaw": 0,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "jobId": "38b0bb5c",
+      "sourceArchive": "ai_video\\runtime\\archive\\scene-38b0bb5c-0b82-4996-9d80-026991d75a66.json",
+      "aiCalls": 0,
+      "mp4Regenerated": false,
+      "bundleBytes": 238690,
+      "seatContactValidation": {
+        "passed": true,
+        "status": "sampled",
+        "checks": [
+          {
+            "subject": "man",
+            "target": "studio_floor",
+            "time": 0.0,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "studio_floor",
+            "time": 0.20833333333333334,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "studio_floor",
+            "time": 0.25,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "studio_floor",
+            "time": 0.4583333333333333,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "studio_floor",
+            "time": 0.5,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "studio_floor",
+            "time": 2.4583333333333335,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "studio_floor",
+            "time": 2.5,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "studio_floor",
+            "time": 2.7083333333333335,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "studio_floor",
+            "time": 2.75,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "studio_floor",
+            "time": 4.958333333333333,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "studio_floor",
+            "time": 5.0,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "studio_floor",
+            "time": 7.458333333333333,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "studio_floor",
+            "time": 7.5,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "studio_floor",
+            "time": 9.958333333333334,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "studio_floor",
+            "time": 10.0,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "studio_floor",
+            "time": 12.458333333333334,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "studio_floor",
+            "time": 12.5,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "studio_floor",
+            "time": 14.958333333333334,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "studio_floor",
+            "time": 0.0,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "studio_floor",
+            "time": 0.20833333333333334,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "studio_floor",
+            "time": 0.25,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "studio_floor",
+            "time": 0.4583333333333333,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "studio_floor",
+            "time": 0.5,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "studio_floor",
+            "time": 2.4583333333333335,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "studio_floor",
+            "time": 2.5,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "studio_floor",
+            "time": 2.7083333333333335,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "studio_floor",
+            "time": 2.75,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "studio_floor",
+            "time": 4.958333333333333,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "studio_floor",
+            "time": 5.0,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "studio_floor",
+            "time": 7.458333333333333,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "studio_floor",
+            "time": 7.5,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "studio_floor",
+            "time": 9.958333333333334,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "studio_floor",
+            "time": 10.0,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "studio_floor",
+            "time": 12.458333333333334,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "studio_floor",
+            "time": 12.5,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "studio_floor",
+            "time": 14.958333333333334,
+            "status": "matched"
+          }
+        ],
+        "issues": [],
+        "evidence": "execution_sampler",
+        "aiCalls": 0
+      },
+      "cameraFocusBefore": [
+        [
+          "man",
+          "woman"
+        ],
+        [
+          "man"
+        ],
+        [
+          "woman"
+        ],
+        [
+          "man",
+          "woman"
+        ]
+      ],
+      "cameraFocusAfter": [
+        [
+          "man",
+          "woman"
+        ],
+        [
+          "man"
+        ],
+        [
+          "woman"
+        ],
+        [
+          "man",
+          "woman"
+        ]
+      ],
+      "cameraLockIntervals": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          2
+        ],
+        [
+          3
+        ]
+      ],
+      "samples": [
+        {
+          "time": 0,
+          "objects": [
+            {
+              "id": "man",
+              "position": [
+                3.1,
+                0.0,
+                0.1
+              ],
+              "yaw": 0,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null,
+              "vocal_action": "speak",
+              "vocal_phase": 0.0,
+              "vocal_seconds": 0
+            },
+            {
+              "id": "woman",
+              "position": [
+                2,
+                0,
+                0.1
+              ],
+              "yaw": 180,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null
+            }
+          ]
+        },
+        {
+          "time": 3.75,
+          "objects": [
+            {
+              "id": "man",
+              "position": [
+                3.1,
+                0.0,
+                0.1
+              ],
+              "yaw": 0,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null,
+              "vocal_action": "speak",
+              "vocal_phase": 0.75,
+              "vocal_seconds": 3.75
+            },
+            {
+              "id": "woman",
+              "position": [
+                2,
+                0,
+                0.1
+              ],
+              "yaw": 180,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null
+            }
+          ]
+        },
+        {
+          "time": 7.5,
+          "objects": [
+            {
+              "id": "man",
+              "position": [
+                3.1,
+                0.0,
+                0.1
+              ],
+              "yaw": 0,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null
+            },
+            {
+              "id": "woman",
+              "position": [
+                2,
+                0,
+                0.1
+              ],
+              "yaw": 180,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null,
+              "vocal_action": "speak",
+              "vocal_phase": 0.5,
+              "vocal_seconds": 2.5
+            }
+          ]
+        },
+        {
+          "time": 11.25,
+          "objects": [
+            {
+              "id": "man",
+              "position": [
+                3.1,
+                0.0,
+                0.1
+              ],
+              "yaw": 0,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null,
+              "vocal_action": "speak",
+              "vocal_phase": 0.25,
+              "vocal_seconds": 1.25
+            },
+            {
+              "id": "woman",
+              "position": [
+                2,
+                0,
+                0.1
+              ],
+              "yaw": 180,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null,
+              "vocal_action": "speak",
+              "vocal_phase": 0.25,
+              "vocal_seconds": 1.25
+            }
+          ]
+        },
+        {
+          "time": 14.958333333333334,
+          "objects": [
+            {
+              "id": "man",
+              "position": [
+                3.1,
+                0.0,
+                0.1
+              ],
+              "yaw": 0,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null,
+              "vocal_action": "speak",
+              "vocal_phase": 0.9916666666666668,
+              "vocal_seconds": 4.958333333333334
+            },
+            {
+              "id": "woman",
+              "position": [
+                2,
+                0,
+                0.1
+              ],
+              "yaw": 180,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null,
+              "vocal_action": "speak",
+              "vocal_phase": 0.9916666666666668,
+              "vocal_seconds": 4.958333333333334
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "jobId": "fb2f9e2c",
+      "sourceArchive": "ai_video\\runtime\\archive\\scene-fb2f9e2c-d427-440b-81a8-90c7b2ec57e9.json",
+      "aiCalls": 0,
+      "mp4Regenerated": false,
+      "bundleBytes": 238927,
+      "seatContactValidation": {
+        "passed": true,
+        "status": "not_applicable",
+        "checks": [],
+        "issues": [],
+        "evidence": "execution_sampler",
+        "aiCalls": 0
+      },
+      "cameraFocusBefore": [
+        [
+          "male_dancer",
+          "female_dancer"
+        ],
+        [
+          "male_dancer"
+        ],
+        [
+          "male_dancer",
+          "female_dancer"
+        ]
+      ],
+      "cameraFocusAfter": [
+        [
+          "male_dancer",
+          "female_dancer"
+        ],
+        [
+          "male_dancer"
+        ],
+        [
+          "male_dancer",
+          "female_dancer"
+        ]
+      ],
+      "cameraLockIntervals": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          2
+        ]
+      ],
+      "samples": [
+        {
+          "time": 0,
+          "objects": [
+            {
+              "id": "male_dancer",
+              "position": [
+                0.0,
+                0.7,
+                0.0
+              ],
+              "yaw": 0.0,
+              "action": "dance",
+              "phase": 0.0,
+              "seconds": 0,
+              "target": null,
+              "posture": null
+            },
+            {
+              "id": "female_dancer",
+              "position": [
+                1.0,
+                0.7,
+                0.0
+              ],
+              "yaw": 0.0,
+              "action": "dance",
+              "phase": 0.0,
+              "seconds": 0,
+              "target": null,
+              "posture": null
+            }
+          ]
+        },
+        {
+          "time": 2.5,
+          "objects": [
+            {
+              "id": "male_dancer",
+              "position": [
+                -0.341796875,
+                0.221484375,
+                0.0
+              ],
+              "yaw": 0.0,
+              "action": "dance",
+              "phase": 0.625,
+              "seconds": 2.5,
+              "target": null,
+              "posture": null
+            },
+            {
+              "id": "female_dancer",
+              "position": [
+                0.658203125,
+                0.221484375,
+                0.0
+              ],
+              "yaw": 0.0,
+              "action": "dance",
+              "phase": 0.625,
+              "seconds": 2.5,
+              "target": null,
+              "posture": null
+            }
+          ]
+        },
+        {
+          "time": 5.0,
+          "objects": [
+            {
+              "id": "male_dancer",
+              "position": [
+                -0.5,
+                0,
+                0
+              ],
+              "yaw": 0,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null,
+              "vocal_action": "speak",
+              "vocal_phase": 0.3333333333333333,
+              "vocal_seconds": 1.0
+            },
+            {
+              "id": "female_dancer",
+              "position": [
+                0.5,
+                0,
+                0
+              ],
+              "yaw": 0,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null
+            }
+          ]
+        },
+        {
+          "time": 7.5,
+          "objects": [
+            {
+              "id": "male_dancer",
+              "position": [
+                -0.5,
+                0.0,
+                0.0
+              ],
+              "yaw": 0.0,
+              "action": "dance",
+              "phase": 0.16666666666666666,
+              "seconds": 0.5,
+              "target": null,
+              "posture": null
+            },
+            {
+              "id": "female_dancer",
+              "position": [
+                0.5,
+                0.0,
+                0.0
+              ],
+              "yaw": 0.0,
+              "action": "dance",
+              "phase": 0.16666666666666666,
+              "seconds": 0.5,
+              "target": null,
+              "posture": null
+            }
+          ]
+        },
+        {
+          "time": 9.958333333333334,
+          "objects": [
+            {
+              "id": "male_dancer",
+              "position": [
+                -0.5,
+                0.0,
+                0.0
+              ],
+              "yaw": 0.0,
+              "action": "dance",
+              "phase": 0.9861111111111113,
+              "seconds": 2.958333333333334,
+              "target": null,
+              "posture": null
+            },
+            {
+              "id": "female_dancer",
+              "position": [
+                0.5,
+                0.0,
+                0.0
+              ],
+              "yaw": 0.0,
+              "action": "dance",
+              "phase": 0.9861111111111113,
+              "seconds": 2.958333333333334,
+              "target": null,
+              "posture": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "jobId": "7dd4c36c",
+      "sourceArchive": "ai_video\\runtime\\archive\\scene-7dd4c36c-ed03-4d1a-93d5-cf1751163b7f.json",
+      "aiCalls": 0,
+      "mp4Regenerated": false,
+      "bundleBytes": 239024,
+      "seatContactValidation": {
+        "passed": true,
+        "status": "sampled",
+        "checks": [
+          {
+            "subject": "man",
+            "target": "stage",
+            "time": 0.0,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "stage",
+            "time": 0.20833333333333334,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "stage",
+            "time": 0.25,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "stage",
+            "time": 0.4583333333333333,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "stage",
+            "time": 0.5,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "stage",
+            "time": 3.7083333333333335,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "stage",
+            "time": 3.75,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "stage",
+            "time": 3.9583333333333335,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "stage",
+            "time": 4.0,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "stage",
+            "time": 7.458333333333333,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "stage",
+            "time": 7.5,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "stage",
+            "time": 11.208333333333334,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "stage",
+            "time": 11.25,
+            "status": "matched"
+          },
+          {
+            "subject": "man",
+            "target": "stage",
+            "time": 14.958333333333334,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "stage",
+            "time": 0.0,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "stage",
+            "time": 0.20833333333333334,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "stage",
+            "time": 0.25,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "stage",
+            "time": 0.4583333333333333,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "stage",
+            "time": 0.5,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "stage",
+            "time": 3.7083333333333335,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "stage",
+            "time": 3.75,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "stage",
+            "time": 3.9583333333333335,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "stage",
+            "time": 4.0,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "stage",
+            "time": 7.458333333333333,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "stage",
+            "time": 7.5,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "stage",
+            "time": 11.208333333333334,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "stage",
+            "time": 11.25,
+            "status": "matched"
+          },
+          {
+            "subject": "woman",
+            "target": "stage",
+            "time": 14.958333333333334,
+            "status": "matched"
+          }
+        ],
+        "issues": [],
+        "evidence": "execution_sampler",
+        "aiCalls": 0
+      },
+      "cameraFocusBefore": [
+        [
+          "man",
+          "woman",
+          "mic"
+        ],
+        [
+          "man"
+        ],
+        [
+          "woman",
+          "man"
+        ]
+      ],
+      "cameraFocusAfter": [
+        [
+          "man",
+          "woman",
+          "mic"
+        ],
+        [
+          "man"
+        ],
+        [
+          "woman",
+          "man"
+        ]
+      ],
+      "cameraLockIntervals": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          2
+        ]
+      ],
+      "samples": [
+        {
+          "time": 0,
+          "objects": [
+            {
+              "id": "man",
+              "position": [
+                3.1,
+                0.0,
+                0.21000000000000002
+              ],
+              "yaw": 0,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null,
+              "vocal_action": "speak",
+              "vocal_phase": 0.0,
+              "vocal_seconds": 0
+            },
+            {
+              "id": "woman",
+              "position": [
+                2,
+                0,
+                0.21000000000000002
+              ],
+              "yaw": 180,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null
+            }
+          ]
+        },
+        {
+          "time": 3.75,
+          "objects": [
+            {
+              "id": "man",
+              "position": [
+                3.1,
+                0.0,
+                0.21000000000000002
+              ],
+              "yaw": 0,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null,
+              "vocal_action": "speak",
+              "vocal_phase": 0.5,
+              "vocal_seconds": 3.75
+            },
+            {
+              "id": "woman",
+              "position": [
+                2,
+                0,
+                0.21000000000000002
+              ],
+              "yaw": 180,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null
+            }
+          ]
+        },
+        {
+          "time": 7.5,
+          "objects": [
+            {
+              "id": "man",
+              "position": [
+                3.1,
+                0.0,
+                0.21000000000000002
+              ],
+              "yaw": 0,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null,
+              "vocal_action": "speak",
+              "vocal_phase": 0.0,
+              "vocal_seconds": 0.0
+            },
+            {
+              "id": "woman",
+              "position": [
+                2.0,
+                0.0,
+                0.21000000000000002
+              ],
+              "yaw": 180.0,
+              "action": "walk",
+              "phase": 0.0,
+              "seconds": 0.0,
+              "target": "man",
+              "posture": null,
+              "vocal_action": "speak",
+              "vocal_phase": 0.0,
+              "vocal_seconds": 0.0
+            }
+          ]
+        },
+        {
+          "time": 11.25,
+          "objects": [
+            {
+              "id": "man",
+              "position": [
+                3.1,
+                0.0,
+                0.21000000000000002
+              ],
+              "yaw": 0,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null,
+              "vocal_action": "speak",
+              "vocal_phase": 0.5,
+              "vocal_seconds": 3.75
+            },
+            {
+              "id": "woman",
+              "position": [
+                1.5,
+                0.0,
+                0.21000000000000002
+              ],
+              "yaw": 225.0,
+              "action": "walk",
+              "phase": 0.5,
+              "seconds": 3.75,
+              "target": "man",
+              "posture": null,
+              "vocal_action": "speak",
+              "vocal_phase": 0.5,
+              "vocal_seconds": 3.75
+            }
+          ]
+        },
+        {
+          "time": 14.958333333333334,
+          "objects": [
+            {
+              "id": "man",
+              "position": [
+                3.1,
+                0.0,
+                0.21000000000000002
+              ],
+              "yaw": 0,
+              "action": "idle",
+              "phase": 1.0,
+              "seconds": 0.0,
+              "target": null,
+              "posture": null,
+              "vocal_action": "speak",
+              "vocal_phase": 0.9944444444444446,
+              "vocal_seconds": 7.458333333333334
+            },
+            {
+              "id": "woman",
+              "position": [
+                1.0000922496570643,
+                0.0,
+                0.21000000000000002
+              ],
+              "yaw": 269.9916975308642,
+              "action": "walk",
+              "phase": 0.9944444444444446,
+              "seconds": 7.458333333333334,
+              "target": "man",
+              "posture": null,
+              "vocal_action": "speak",
+              "vocal_phase": 0.9944444444444446,
+              "vocal_seconds": 7.458333333333334
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

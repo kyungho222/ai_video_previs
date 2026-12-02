@@ -8,12 +8,36 @@ def scene_visibility_roles(plan):
     primary.update(key for shot in plan.get('scenes',[]) for key in shot.get('camera',{}).get('focus',[]) if key in ids)
     primary.update(t['subject'] for t in plan.get('tracks',[]) if t.get('action') not in (None,'idle'))
     primary.update(t['target'] for t in plan.get('tracks',[]) if t.get('target') in ids)
-    return {'primary':sorted(primary & ids), 'secondary':sorted(ids-primary)}
+    primary.update((s.get('initialState') or {}).get('facingTarget') for s in plan['subjects']
+                   if (s.get('initialState') or {}).get('facingTarget') in ids)
+    # The bundled runtime already contains scene_props helpers; local tests import the same implementation.
+    classify=globals().get('scene_environment_type')
+    if classify is None:
+        from .scene_props import scene_environment_type as classify
+    reasons={}
+    def protect(ident,reason):
+        if ident in ids:reasons.setdefault(ident,set()).add(reason)
+    for ident in primary:protect(ident,'primary_or_interaction')
+    for subject in plan['subjects']:
+        if subject.get('kind')=='prop' and classify(subject.get('label')):
+            protect(subject['id'],'structural_environment')
+    constrained=set()
+    for link in plan.get('initialOwnership',[]):
+        for ident in (link.get('prop'),link.get('owner')):
+            if ident in ids:constrained.add(ident)
+            protect(ident,'initial_ownership')
+    for relation in (plan.get('spatialContext') or {}).get('relations',[]):
+        for ident in (relation.get('subject'),relation.get('target')):
+            if ident in ids:constrained.add(ident)
+            protect(ident,'support_relation' if relation.get('kind')=='supported_by' else 'spatial_relation')
+    return {'primary':sorted(primary & ids), 'secondary':sorted(ids-primary),
+            'protected':sorted(reasons),'placementProtected':sorted(constrained | (primary & ids)),
+            'protectionReasons':{key:sorted(value) for key,value in sorted(reasons.items())}}
 
 
 def secondary_occlusion_candidates(plan, report, fps, object_names):
     roles=scene_visibility_roles(plan)
-    secondary=set(roles['secondary']); primary=set(roles['primary'])
+    secondary=set(roles['secondary'])-set(roles['protected']); primary=set(roles['primary'])
     if not report.get('checked') or type(fps) not in (int,float) or not _visibility_math.isfinite(fps) or fps<=0:
         return []
     found={}
@@ -36,3 +60,87 @@ def secondary_occlusion_candidates(plan, report, fps, object_names):
                 found[ident]={'id':ident,'occluder':name,'blockedFrames':count,'testedFrames':tested,
                               'longestRun':longest,'reason':'repeated_primary_body_occlusion'}
     return [found[key] for key in sorted(found)]
+
+
+def surface_xy_hull(points):
+    """Convex footprint from evaluated mesh corners, including rotated surfaces."""
+    points=sorted(set((float(p[0]),float(p[1])) for p in points))
+    if len(points)<=2:return [list(p) for p in points]
+    def cross(o,a,b):return (a[0]-o[0])*(b[1]-o[1])-(a[1]-o[1])*(b[0]-o[0])
+    lower=[];upper=[]
+    for p in points:
+        while len(lower)>=2 and cross(lower[-2],lower[-1],p)<=0:lower.pop()
+        lower.append(p)
+    for p in reversed(points):
+        while len(upper)>=2 and cross(upper[-2],upper[-1],p)<=0:upper.pop()
+        upper.append(p)
+    return [list(p) for p in lower[:-1]+upper[:-1]]
+
+
+def _surface_contains(point,footprint,tolerance=.02):
+    if len(footprint)<3:return False
+    signs=[]
+    for a,b in zip(footprint,footprint[1:]+footprint[:1]):
+        edge=_visibility_math.dist(a,b)
+        value=(b[0]-a[0])*(point[1]-a[1])-(b[1]-a[1])*(point[0]-a[0])
+        if abs(value)>tolerance*max(edge,1e-9):signs.append(value>0)
+    return not signs or all(signs) or not any(signs)
+
+
+def validate_environment_execution(plan, frames):
+    """Check final measured visibility and support contact; missing evidence never proves success."""
+    roles=scene_visibility_roles(plan);checks=[]
+    relations=(plan.get('spatialContext') or {}).get('relations',[])
+    declarations={s['id']:s for s in plan['subjects']}
+    if not frames and (roles['protected'] or relations):
+        return {'passed':False,'status':'unverified','checks':[],'issues':[{'reason':'environment_measurements_missing'}]}
+    for frame in frames:
+        objects={s['id']:s for s in frame.get('subjects',[])}
+        time=frame.get('time',0)
+        for ident in roles['protected']:
+            obj=objects.get(ident)
+            checks.append({'kind':'protected_visibility','subject':ident,'time':time,
+                           'status':'observed' if obj and obj.get('rendered') is True else 'missing' if obj else 'unverified'})
+        for relation in relations:
+            if relation.get('scope')=='initial' and time>1/24:continue
+            actor=objects.get(relation['subject']);target=objects.get(relation['target'])
+            if relation.get('kind') in ('left_of','right_of','behind','in_front_of'):
+                position=(actor or {}).get('worldPosition');destination=(target or {}).get('worldPosition')
+                status='unverified'
+                if position and destination:
+                    axis=0 if relation['kind'] in ('left_of','right_of') else 1
+                    angle=0;reference=relation.get('referenceFrame','world')
+                    if reference=='screen':angle=plan['scenes'][0]['camera']['azimuth']
+                    elif reference=='object':angle=(target or {}).get('worldYaw',0)
+                    angle=_visibility_math.radians(angle)
+                    if reference=='screen':
+                        direction=[-_visibility_math.cos(angle),_visibility_math.sin(angle)] if axis==0 else [_visibility_math.sin(angle),_visibility_math.cos(angle)]
+                    elif reference=='object':
+                        direction=[_visibility_math.cos(angle),_visibility_math.sin(angle)] if axis==0 else [-_visibility_math.sin(angle),_visibility_math.cos(angle)]
+                    else:direction=[1,0] if axis==0 else [0,1]
+                    separation=sum((position[i]-destination[i])*direction[i] for i in range(2))
+                    sign=-1 if relation['kind'] in ('left_of','behind') else 1
+                    status='observed' if separation*sign>1e-5 else 'missing'
+                checks.append({'kind':'spatial_relation','subject':relation['subject'],'target':relation['target'],
+                               'relation':relation['kind'],'time':time,'status':status})
+                continue
+            if relation.get('kind')!='supported_by':continue
+            state=(actor or {}).get('state') or {}
+            if state.get('action') in ('jump','fly','fall','lie_down') or state.get('posture') in ('fall','lie_down'):
+                continue
+            surface=(target or {}).get('supportSurface')
+            point=(actor or {}).get('worldPosition')
+            if declarations.get(relation['subject'],{}).get('kind')=='prop' and point:
+                base=(actor or {}).get('worldBounds',{}).get('min')
+                point=[*point[:2],base[2]] if base else None
+            if state.get('action')=='sit' or state.get('posture')=='sit':point=(actor or {}).get('joints',{}).get('Pelvis')
+            status='unverified';distance=None
+            if point and surface and surface.get('planar',True) and surface.get('horizontal',True) and surface.get('height') is not None:
+                distance=abs(point[2]-surface['height'])
+                status='observed' if (target.get('rendered') is True and distance<=.06
+                    and _surface_contains(point,surface.get('footprint',[]))) else 'missing'
+            checks.append({'kind':'support_contact','subject':relation['subject'],'target':relation['target'],
+                           'time':time,'status':status,'verticalError':distance})
+    issues=[c for c in checks if c['status']!='observed']
+    return {'passed':not issues,'status':'sampled' if checks else 'not_applicable',
+            'checks':checks,'issues':issues,'evidence':'evaluated_blender_geometry'}

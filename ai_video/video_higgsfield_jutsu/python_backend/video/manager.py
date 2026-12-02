@@ -397,6 +397,12 @@ class VideoManager:
                 if job["state"] == "completed" and asset and not expired
                 else None
             ),
+            'downloadUrl': f'/api/video/jobs/{job["id"]}/video?download=1'
+                if job['state'] == 'completed' and asset and not expired else None,
+            'gifUrl': f'/api/video/jobs/{job["id"]}/gif'
+                if job['state'] == 'completed' and asset and not expired else None,
+            'fileName': f'video-{job["id"]}.mp4',
+            'gifFileName': f'video-{job["id"]}.gif',
         }
 
     def ensure(self, job):

@@ -1,8 +1,11 @@
 """Common semantic adapter entry points and Python execution preparation."""
+import json
 from ..scene_correction import correct_scene
 from ..scene_relations import RelationError
 from ..scene_contract import validate_scene
-from ..common_scene_adapter import prepare_scene_execution
+from ..scene_state import resolve_initial_states, resolve_scene_state
+from ..scene_direction import camera_target_diagnostics
+from ..common_scene_adapter import prepare_scene_execution, retain_spatial_context
 from ..scene_adapter_completion import adapt_with_completion
 
 def prepare_execution(design, job, emit):
@@ -17,12 +20,19 @@ def prepare_execution(design, job, emit):
         job['relationQuality'] = {'status': 'warning', 'error': str(error)}
         emit('log', '[previs-relations] 관계 보정 오류 · 기존 유효 장면으로 계속: ' + str(error))
         emit('checkpoint', None)
-        fallback, correction = correct_scene(design)
+        fallback, correction = correct_scene(retain_spatial_context(design,
+            (job.get('sceneDirection') or {}).get('relations') or []))
+        # A rejected unrelated relation must not skip known support/root handling.
+        supports=[r for r in (fallback.get('spatialContext') or {}).get('relations',[])
+                  if r.get('kind')=='supported_by']
+        fallback, support_state = resolve_scene_state(fallback, supports)
+        fallback, initial = resolve_initial_states(fallback)
         prepared = {'execution':fallback, 'objects':{}, 'beforeCorrection':design,
                     'correction':correction, 'relationQuality':job['relationQuality'],
-                    'sceneState':{'warnings':[{'stage':'relations','message':str(error)}]},
+                    'sceneState':{**support_state, 'initialStates':initial,
+                        'warnings':[{'stage':'relations','message':str(error)}, *support_state['warnings'], *initial['warnings']]},
                     'version':1, 'conventions':{},
-                    'unresolved':[{'stage':'relations','message':str(error)}]}
+                    'unresolved':[{'stage':'relations','message':str(error)}, *initial['warnings']]}
     design = prepared['execution']
     if job.get('baseSnapshot'):
         from ..scene_revision import revision_diagnostics
@@ -37,7 +47,30 @@ def prepare_execution(design, job, emit):
     job['serverSceneCorrection'] = prepared['correction']
     job['relationQuality'] = prepared['relationQuality']
     job['sceneState'] = prepared['sceneState']
+    support_validation=job['sceneState'].get('supportValidation') or {}
+    if design.get('spatialContext',{}).get('relations') or correction_has_environment(prepared['correction']):
+        from ..resources.scene_visibility_policy import scene_visibility_roles
+        emit('log','[previs-environment] '+json.dumps({
+            'protection':scene_visibility_roles(design),'supportValidation':{
+                'passed':support_validation.get('passed'),'checkCount':len(support_validation.get('checks',[])),
+                'issues':support_validation.get('issues',[])},
+            'geometryChanges':[c for c in prepared['correction'].get('changes',[]) if c.get('environmentType')]},ensure_ascii=False))
+    initial = job['sceneState'].get('initialStates') or {}
+    if initial.get('subjects'):
+        emit('log', '[previs-initial-state] 최초 상태 적용 · 대상 ' + str(len(initial['subjects']))
+             + '개 · 방향 보정 ' + str(len(initial.get('changes',[])))
+             + '개 · 미확정 ' + str(len(initial.get('warnings',[]))) + '개 · AI 호출 0회')
+        if initial.get('warnings'):
+            emit('log', '[previs-initial-state-details] ' + json.dumps(initial['warnings'],ensure_ascii=False))
     job.setdefault('sceneAdapter', {}).update(version=prepared['version'],
         conventions=prepared['conventions'], unresolved=prepared['unresolved'], status='execution_ready')
+    camera_targets = camera_target_diagnostics(job.get('sceneDirection'), design, job.get('directionAdjustments') or [])
+    job['sceneAdapter']['cameraTargets'] = camera_targets
+    if camera_targets:
+        emit('log', '[previs-camera-targets] ' + json.dumps(camera_targets,ensure_ascii=False))
     design = validate_scene(design, job['duration'], scene_count)
     return design
+
+
+def correction_has_environment(correction):
+    return any(c.get('environmentType') for c in correction.get('changes',[]))

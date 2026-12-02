@@ -1,0 +1,411 @@
+{
+  "type": "object",
+  "properties": {
+    "description": {
+      "type": "string"
+    },
+    "subjects": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "human",
+              "quadruped",
+              "bird",
+              "prop"
+            ]
+          },
+          "shape": {
+            "type": "string",
+            "enum": [
+              "box",
+              "sphere",
+              "cylinder"
+            ]
+          },
+          "color": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 3,
+            "maxItems": 3
+          },
+          "size": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 3,
+            "maxItems": 3
+          },
+          "position": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 3,
+            "maxItems": 3
+          },
+          "yaw": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "kind",
+          "shape",
+          "color",
+          "size",
+          "position",
+          "yaw"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "maxItems": 24
+    },
+    "background": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "beats": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "card": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "purpose": {
+            "type": "string",
+            "enum": [
+              "performance",
+              "introduction",
+              "wait"
+            ]
+          },
+          "intent": {
+            "type": "string"
+          },
+          "weight": {
+            "type": "number",
+            "minimum": 0.001,
+            "maximum": 100
+          },
+          "seconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0.041666666666666664
+          },
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "subject": {
+                  "type": "string"
+                },
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "salute",
+                    "handshake",
+                    "push",
+                    "pull",
+                    "arms_up",
+                    "kick_left",
+                    "stomp_left",
+                    "step_side",
+                    "step_back",
+                    "foot_tap",
+                    "idle",
+                    "speak",
+                    "walk",
+                    "run",
+                    "wave",
+                    "wave_both",
+                    "hand_heart",
+                    "clap",
+                    "kick",
+                    "stomp",
+                    "dance",
+                    "raise_hand",
+                    "point",
+                    "reach",
+                    "hold",
+                    "slap",
+                    "turn",
+                    "crouch",
+                    "sit",
+                    "jump",
+                    "fall",
+                    "lie_down",
+                    "fly",
+                    "move"
+                  ]
+                },
+                "position": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                },
+                "yaw": {
+                  "type": "number"
+                },
+                "target": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "faceCamera": {
+                  "type": "boolean"
+                },
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "performer",
+                    "speaker",
+                    "observer"
+                  ]
+                }
+              },
+              "required": [
+                "subject",
+                "action",
+                "position",
+                "yaw",
+                "target",
+                "faceCamera",
+                "role"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 24
+          },
+          "camera": {
+            "type": "object",
+            "properties": {
+              "framing": {
+                "type": "string",
+                "enum": [
+                  "wide",
+                  "full",
+                  "medium",
+                  "close"
+                ]
+              },
+              "movement": {
+                "type": "string",
+                "enum": [
+                  "locked",
+                  "track",
+                  "orbit",
+                  "push",
+                  "pan"
+                ]
+              },
+              "azimuth": {
+                "type": "number"
+              },
+              "end_azimuth": {
+                "type": "number"
+              },
+              "elevation": {
+                "type": "number",
+                "minimum": -45,
+                "maximum": 70
+              },
+              "transition": {
+                "type": "string",
+                "enum": [
+                  "cut",
+                  "continuous"
+                ]
+              },
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "performers",
+                  "all"
+                ]
+              },
+              "directionEvidence": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "framing",
+              "movement",
+              "azimuth",
+              "end_azimuth",
+              "elevation",
+              "transition",
+              "scope",
+              "directionEvidence"
+            ],
+            "additionalProperties": false
+          },
+          "timingEvidence": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "card",
+          "purpose",
+          "intent",
+          "weight",
+          "seconds",
+          "actions",
+          "camera",
+          "timingEvidence"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "maxItems": 40
+    },
+    "relations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "subject": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "left_of",
+              "right_of",
+              "behind",
+              "in_front_of",
+              "supported_by",
+              "unsupported"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "initial",
+              "entire"
+            ]
+          },
+          "evidence": {
+            "type": "string"
+          },
+          "referenceFrame": {
+            "type": "string",
+            "enum": [
+              "screen",
+              "world",
+              "object"
+            ]
+          }
+        },
+        "required": [
+          "subject",
+          "target",
+          "kind",
+          "scope",
+          "evidence",
+          "referenceFrame"
+        ],
+        "additionalProperties": false
+      },
+      "maxItems": 48
+    },
+    "requirements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "camera",
+              "action",
+              "setting",
+              "appearance",
+              "dialogue"
+            ]
+          },
+          "sourceQuote": {
+            "type": "string"
+          },
+          "beats": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subjects": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "sourceQuote",
+          "beats",
+          "value",
+          "subjects"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "description",
+    "subjects",
+    "background",
+    "beats",
+    "relations",
+    "requirements"
+  ],
+  "additionalProperties": false
+}

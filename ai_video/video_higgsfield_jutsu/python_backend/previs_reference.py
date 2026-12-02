@@ -332,6 +332,260 @@ def execution_contract_prompt(contract, output_duration, *, compact=True, record
     return header + body
 
 
+def select_video_direction(contract, output_duration, *, video_reference=True):
+    """Project internal measurements into event-level model direction, not a dump.
+
+    The original contract remains the verification source. Sample indices and
+    numerical tests are diagnostics only; model-facing data contains no raw rig
+    transforms, bounds, lenses, hashes or mesh provenance.
+    """
+    verify_execution_contract(contract)
+    if type(output_duration) not in (int,float) or not math.isfinite(output_duration) or output_duration<=0:
+        raise ValueError('최종 영상 길이가 올바르지 않습니다.')
+    design, samples = contract['execution'], contract['samples']
+    scale = output_duration/contract['duration']
+    def seconds(value): return round(value*scale,6)
+    selected, changes, conflicts = set(), [], []
+    def nearest(time):
+        if not samples: return None
+        index=min(range(len(samples)),key=lambda i:abs(samples[i]['time']-time))
+        selected.add(index)
+        return index
+    def object_at(index, ident):
+        return next((o for o in samples[index].get('subjects',[]) if o['id']==ident),{}) if index is not None else {}
+    def pose(row, obj):
+        value={}
+        presence=obj.get('projectionPresence','unknown')
+        value['presence']=presence
+        box=obj.get('bbox')
+        if box and presence=='in_frame':
+            x,y=(box[0]+box[2])/2,(box[1]+box[3])/2
+            value['screen']=('left' if x<.33 else 'right' if x>.67 else 'center') + '/' + ('upper' if y<.33 else 'lower' if y>.67 else 'middle')
+        for key in ('posture',):
+            if key in obj.get('state',{}):value[key]=obj['state'][key]
+        if 'ownership' in obj:value['ownership']=deepcopy(obj['ownership'])
+        if 'contacts' in obj:
+            value['contact']=[{'target':c.get('target'),'state':'near' if c.get('distance',math.inf)<=.08 else 'separated'} for c in obj['contacts']]
+        ongoing=[]
+        for channel,action_key,target_key in (('movement','action','target'),('gesture','gesture_action','gesture_target'),('vocal','vocal_action','target')):
+            action=obj.get('state',{}).get(action_key)
+            target=obj.get('state',{}).get(target_key)
+            if not action or action in ('idle','sit','crouch','lie_down'):continue
+            represented=any(t['subject']==obj['id'] and t['action']==action and t.get('target')==target
+                and t['start']<=row['time']<t['end'] for t in design.get('tracks',[]))
+            if not represented:ongoing.append({'action':action,'target':target,'channel':channel})
+        if ongoing:value['ongoing']=ongoing
+        if 'worldYaw' in obj and 'worldPosition' in obj:
+            delta=[a-b for a,b in zip(row['camera']['position'],obj['worldPosition'])]
+            length=math.hypot(*delta[:2]);angle=math.radians(obj['worldYaw'])
+            if length>1e-6:
+                dot=(-math.sin(angle)*delta[0]+math.cos(angle)*delta[1])/length
+                side=math.cos(angle)*delta[0]+math.sin(angle)*delta[1]
+                value['facingCamera']='front' if dot>.7 else 'back' if dot<-.7 else 'right profile' if side>0 else 'left profile'
+        return value
+    def travel(a,b,row):
+        if not a or not b:return 'unmeasured'
+        delta=[b[i]-a[i] for i in range(3)]
+        if math.sqrt(sum(v*v for v in delta))<1e-4:return 'stationary'
+        forward=[a[i]-row['camera']['position'][i] for i in range(2)]
+        length=math.hypot(*forward)
+        if length<1e-6:return 'follow source path'
+        forward=[v/length for v in forward]
+        lateral=delta[0]*forward[1]-delta[1]*forward[0]
+        depth=delta[0]*forward[0]+delta[1]*forward[1]
+        if abs(delta[2])>max(abs(lateral),abs(depth)):return 'upward' if delta[2]>0 else 'downward'
+        return ('screen-right' if lateral>0 else 'screen-left') if abs(lateral)>=abs(depth) else ('away from camera' if depth>0 else 'toward camera')
+    first=0 if samples and samples[0]['time']<=1e-6 else None
+    if first is not None:selected.add(first)
+    opening=[]
+    for subject in design['subjects']:
+        obj=object_at(first,subject['id'])
+        opening.append({'id':subject['id'],'kind':subject['kind'],'label':subject['label'],
+            **(pose(samples[first],obj) if obj else {}),'evidence':'measured' if obj else 'unmeasured'})
+    layout={}
+    if first is not None:
+        visible=[o for o in samples[first]['subjects'] if o.get('projectionPresence')=='in_frame' and o.get('bbox')]
+        groups=[];last_x=None
+        for obj in sorted(visible,key=lambda o:(o['bbox'][0]+o['bbox'][2])/2):
+            x=(obj['bbox'][0]+obj['bbox'][2])/2
+            if last_x is None or x-last_x>.05:groups.append([])
+            groups[-1].append(obj['id']);last_x=x
+        if len(visible)>1:
+            layout['leftToRight']=groups
+            camera_position=samples[first]['camera']['position']
+            positioned=[o for o in visible if o.get('worldPosition')]
+            layout['nearToFar']=[o['id'] for o in sorted(positioned,key=lambda o:sum((a-b)**2 for a,b in zip(o['worldPosition'],camera_position)))]
+            layout['evidence']='projected placement and measured depth; not proof of occlusion'
+    actions=[]
+    for index,track in enumerate(design.get('tracks',[])):
+        start,end=nearest(track['start']),nearest(track['end'])
+        action={'object':track['subject'],'action':track['action'],'time':[seconds(track['start']),seconds(track['end'])]}
+        if track.get('target'):action['target']=track['target']
+        if track.get('channel'):action['channel']=track['channel']
+        witnessed=[]
+        for row in samples:
+            if not track['start']<=row['time']<track['end']:continue
+            state=next((o.get('state',{}) for o in row['subjects'] if o['id']==track['subject']),{})
+            if track['action'] in {state.get('action'),state.get('gesture_action'),state.get('vocal_action'),state.get('posture')}:
+                witnessed.append(row['time'])
+        action['evidence']='sampled execution state; detailed realization not certified' if witnessed else 'execution track; realization unverified'
+        # Independent gesture/vocal channels never acquire root travel.
+        if track.get('channel') not in ('gesture','vocal','posture') and start is not None and end is not None:
+            a,b=object_at(start,track['subject']),object_at(end,track['subject'])
+            direction=travel(a.get('worldPosition'),b.get('worldPosition'),samples[start])
+            if direction!='stationary':action['travel']=direction
+            if not video_reference and b:action['destination']=pose(samples[end],b)
+        actions.append(action)
+    previous, moving, headings, facing_yaws = {}, {}, {}, {}
+    for index,row in enumerate(samples):
+        for obj in row.get('subjects',[]):
+            ident=obj['id'];state={}
+            if 'posture' in obj.get('state',{}):state['posture']=obj['state']['posture']
+            if 'ownership' in obj:state['ownership']=deepcopy(obj['ownership'])
+            if 'rendered' in obj:state['rendered']=obj['rendered']
+            if 'projectionPresence' in obj:state['presence']=obj['projectionPresence']
+            if 'contacts' in obj:
+                state['contact']=[{'target':c.get('target'),'state':'near' if c.get('distance',math.inf)<=.08 else 'separated'} for c in obj['contacts']]
+            before=previous.get(ident)
+            if before:
+                old_state=before['state']
+                changed={k:v for k,v in state.items() if k not in old_state or old_state[k]!=v}
+                if 'contact' in old_state and 'contact' not in state:
+                    actual=obj.get('state',{})
+                    if actual and (actual.get('gesture_action') or actual.get('action')) not in ('hold','handshake'):
+                        changed['contact']=[]
+                if changed:
+                    selected.add(index);changes.append({'time':seconds(row['time']),'object':ident,'kind':'state_change','state':changed})
+                a,b=before['object'].get('worldPosition'),obj.get('worldPosition')
+                if a and b:
+                    delta=[b[i]-a[i] for i in range(3)];length=math.sqrt(sum(v*v for v in delta))
+                    active=length>1e-4
+                    if ident in moving and moving[ident]!=active:
+                        selected.add(index);changes.append({'time':seconds(row['time']),'object':ident,
+                            'kind':'travel_start' if active else 'travel_stop'})
+                    if active:
+                        heading=[v/length for v in delta];prior=headings.get(ident)
+                        if prior and sum(x*y for x,y in zip(prior,heading))<math.cos(math.radians(30)):
+                            selected.add(index);changes.append({'time':seconds(row['time']),'object':ident,
+                                'kind':'travel_direction_change','direction':travel(a,b,row)})
+                            headings[ident]=heading
+                        elif prior is None:headings[ident]=heading
+                    moving[ident]=active
+                if 'worldYaw' in obj:
+                    initial=facing_yaws.setdefault(ident,obj['worldYaw'])
+                    if abs((obj['worldYaw']-initial+180)%360-180)>=30:
+                        selected.add(index);changes.append({'time':seconds(row['time']),'object':ident,
+                            'kind':'facing_change','state':{'facingCamera':pose(row,obj).get('facingCamera','unknown')},
+                            'turn':'counterclockwise' if (obj['worldYaw']-initial+180)%360-180>0 else 'clockwise'})
+                        facing_yaws[ident]=obj['worldYaw']
+            elif index>0:
+                selected.add(index);changes.append({'time':seconds(row['time']),'object':ident,
+                    'kind':'object_state_observed','state':pose(row,obj)})
+            previous[ident]={'state':state,'object':obj}
+    camera=[]
+    for index,shot in enumerate(design['scenes']):
+        rows=[(i,r) for i,r in enumerate(samples) if r['shot']==index]
+        if rows:selected.update((rows[0][0],rows[-1][0]))
+        setup=shot['camera']
+        item={'time':[seconds(shot['start']),seconds(shot['end'])],
+              'targets':setup['focus'],'framing':setup['framing'],'movement':setup['movement'],
+              'transition':setup.get('transition','continuous')}
+        if rows:
+            a=rows[0][1]['camera']
+            translated=any(any(abs(x-y)>.01 for x,y in zip(a['position'],r['camera']['position'])) for _,r in rows)
+            rotated=any(any(abs(x-y)>.01 for x,y in zip(a['rotation'],r['camera']['rotation'])) for _,r in rows)
+            item['measuredMotion']='moving' if translated or rotated else 'stationary in measured samples'
+            path_changes=[];heading=None
+            for (before_i,before),(after_i,after) in zip(rows,rows[1:]):
+                delta=[b-a for a,b in zip(before['camera']['position'],after['camera']['position'])]
+                length=math.sqrt(sum(v*v for v in delta))
+                if length>1e-4:
+                    current=[v/length for v in delta]
+                    if heading and sum(a*b for a,b in zip(heading,current))<math.cos(math.radians(30)):
+                        selected.add(after_i)
+                        path_changes.append({'time':seconds(after['time']),'view':'preserve source camera path bend'})
+                        heading=current
+                    elif heading is None:heading=current
+            if path_changes:item['pathChanges']=path_changes
+            target=setup['focus'][0] if setup['focus'] else None
+            azimuths=[];views=[]
+            for sample_index,row in rows:
+                obj=next((o for o in row['subjects'] if o['id']==target and o.get('worldPosition')),None)
+                if not obj:continue
+                delta=[a-b for a,b in zip(row['camera']['position'],obj['worldPosition'])]
+                azimuths.append(math.atan2(delta[1],delta[0]))
+                view=pose(row,obj).get('facingCamera','unknown')
+                rx,ry,_=row['camera']['rotation']
+                forward_z=-math.cos(ry)*math.cos(rx)
+                elevation='high angle' if forward_z<-.42 else 'low angle' if forward_z>.26 else 'eye level'
+                if not views or views[-1]['view']!=view or views[-1]['elevation']!=elevation:
+                    selected.add(sample_index)
+                    views.append({'time':seconds(row['time']),'view':view,'elevation':elevation})
+            speeds=[]
+            for (_,a),(_,b) in zip(rows,rows[1:]):
+                dt=b['time']-a['time']
+                if dt>1e-6:speeds.append(math.sqrt(sum((x-y)**2 for x,y in zip(a['camera']['position'],b['camera']['position'])))/dt)
+            if len(speeds)>=3 and max(speeds)>1e-4:
+                part=max(1,len(speeds)//3);start_speed=sum(speeds[:part])/part;end_speed=sum(speeds[-part:])/part
+                item['pace']='accelerates' if end_speed>max(start_speed*1.5,1e-4) else 'decelerates' if start_speed>max(end_speed*1.5,1e-4) else 'approximately steady'
+            sweep=sum((b-a+math.pi)%(2*math.pi)-math.pi for a,b in zip(azimuths,azimuths[1:]))
+            if translated and abs(sweep)>math.radians(15):
+                item['viewpointSweep']={'direction':'counterclockwise' if sweep>0 else 'clockwise',
+                    'convention':'viewed from above the subjects',
+                    'extent':'full orbit' if abs(sweep)>=math.radians(300) else 'half orbit' if abs(sweep)>=math.radians(150) else 'partial arc'}
+            if views:item['views']=views
+            if setup.get('end_azimuth')!=setup.get('azimuth') and 'viewpointSweep' not in item:
+                item['unverifiedIntent']='planned view change; measured sweep direction is not confirmed'
+            if setup['movement']=='locked' and (translated or rotated):
+                conflicts.append({'kind':'camera_intent_execution_conflict','time':item['time'],
+                    'intent':'locked','execution':'camera moved; retain actual reference and require review'})
+        else:item['evidence']='unmeasured'
+        camera.append(item)
+    def requirement(row):
+        value={k:deepcopy(row[k]) for k in ('kind','value','subjects','target') if row.get(k) is not None}
+        if row.get('subject') and not value.get('subjects'):value['subjects']=[row['subject']]
+        track=row.get('track')
+        if type(track) is int and 0<=track<len(design.get('tracks',[])):
+            action=design['tracks'][track]
+            value.update(action=action['action'],time=[seconds(action['start']),seconds(action['end'])])
+        quote=row.get('sourceQuote')
+        if quote and (not row.get('value') or row.get('kind')=='action'):
+            value['detail']=quote
+        value['implementation']=row.get('validationStatus',row.get('status','unverified'))
+        return value
+    delegated,unresolved=[],[]
+    for row in contract.get('deferred',[]):
+        # Final presentation must be explicitly scoped, never inferred from a core failure.
+        (delegated if row.get('stage')=='final' else unresolved).append(requirement(row))
+    unresolved += conflicts
+    data={'opening':opening,'openingLayout':layout,'actions':actions,'camera':camera,'changes':changes,
+        'continuity':'States persist until an explicit change. Preserve simultaneous channels, action order, prop ownership and contact/release; source video governs continuous paths and actual visibility.' if video_reference else
+                     'States persist between listed events. Preserve action order, simultaneous channels, relative staging and prop ownership/contact transitions.',
+        'delegatedDetails':delegated,'unresolvedCore':unresolved}
+    from collections import Counter
+    expected=Counter((t['subject'],t['action'],seconds(t['start']),seconds(t['end']),t.get('target'),t.get('channel')) for t in design.get('tracks',[]))
+    actual=Counter((t['object'],t['action'],*t['time'],t.get('target'),t.get('channel')) for t in actions)
+    errors=[]
+    if expected!=actual:errors.append('action_subject_target_time_channel_mismatch')
+    if [o['id'] for o in opening]!=[s['id'] for s in design['subjects']]:errors.append('opening_object_coverage_mismatch')
+    if len(camera)!=len(design['scenes']):errors.append('camera_shot_coverage_mismatch')
+    coverage={'status':'preserved' if not errors else 'incomplete','errors':errors,'actions':list(range(len(actions))),
+        'cameraShots':list(range(len(camera))),'openingObjects':[s['id'] for s in design['subjects']],
+        'stateChanges':len(changes), 'meaning':'input event representation preserved; not proof of final video compliance'}
+    return {'data':data,'coverage':coverage,'diagnostics':{
+        'originalContractCharacters':len(_contract_json(contract)),
+        'originalContractBytes':len(_contract_json(contract).encode('utf-8')),'totalSamples':len(samples),
+        'selectedSamples':len(selected),'selectedSampleIndices':sorted(selected),'stateChanges':len(changes),
+        'selectedActions':len(actions),'selectedCameraShots':len(camera),
+        'cameraViewChanges':sum(max(0,len(c.get('views',[]))-1) for c in camera),
+        'evidenceStatus':'measured_samples' if first is not None else 'unverified',
+        'conflicts':conflicts,
+        'excludedInternalData':[
+            {'fields':['sha256','sourceRevision','nativeObjectIds'],'reason':'internal integrity/provenance only'},
+            {'fields':['worldPosition','worldYaw','worldBounds','lens','rotation'],'reason':'no supported hard geometry control; converted to direction/state descriptors'},
+            {'fields':['repeated measured samples'],'reason':'retain critical transitions and continuous reference paths'}]}}
+
+
 def opening_contract_prompt(contract):
     if not contract:
         return ''

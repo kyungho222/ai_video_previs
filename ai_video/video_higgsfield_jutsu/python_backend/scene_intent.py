@@ -47,6 +47,24 @@ def prepare_authored_direction(value, request):
     result, changes = deepcopy(value), []
     if not isinstance(result, dict):
         return result, changes
+    # Reuse an unambiguous source-linked camera requirement when the optional focus is omitted.
+    # Explicit camera choices are never replaced by action subjects or requirement conflicts.
+    beats = _rows(result.get('beats'))
+    ids = {s.get('id') for s in _rows(result.get('subjects')) if isinstance(s,dict)}
+    for requirement in _rows(result.get('requirements')):
+        if not isinstance(requirement,dict) or requirement.get('kind')!='camera' or requirement.get('value')!='close':
+            continue
+        subjects = requirement.get('subjects')
+        if (not isinstance(subjects,list) or len(subjects)!=1 or not isinstance(subjects[0],str)
+                or subjects[0] not in ids or not source_quote_match(requirement.get('sourceQuote'),request)):
+            continue
+        for index in _rows(requirement.get('beats')):
+            if type(index) is int and 0<=index<len(beats) and isinstance(beats[index],dict):
+                camera=beats[index].get('camera')
+                if isinstance(camera,dict) and camera.get('focus') is None:
+                    camera['focus']=subjects[:]
+                    changes.append({'beat':index,'reason':'source_camera_subjects','source':'user',
+                        'sourceQuote':requirement['sourceQuote'],'after':subjects[:]})
     headings = {s['id']: s.get('yaw', 0) for s in _rows(result.get('subjects'))
                 if isinstance(s, dict) and isinstance(s.get('id'), str)}
     for i, beat in enumerate(_rows(result.get('beats'))):
@@ -75,20 +93,27 @@ def prepare_authored_direction(value, request):
                 camera['directionEvidence'] = orbit_quote
                 changes.append({'beat': i, 'reason': 'source_camera_movement', 'source': 'user', 'sourceQuote': orbit_quote})
             if not source_quote_match(camera.get('directionEvidence'), request):
-                primary = next((a.get('subject') for a in actions if a.get('role') in ('speaker', 'performer') and isinstance(a.get('subject'), str)), None)
+                # Unverified evidence must not authorize a world-angle override downstream.
+                camera['directionEvidence'] = None
+            if not source_quote_match(camera.get('directionEvidence'), request):
+                focus = camera.get('focus')
+                primary = (focus[0] if isinstance(focus,list) and focus and isinstance(focus[0],str) else
+                           next((a.get('subject') for a in actions if a.get('role') in ('speaker', 'performer') and isinstance(a.get('subject'), str)), None))
                 yaw = headings.get(primary, 0)
                 front = -yaw if type(yaw) in (int, float) and math.isfinite(yaw) else 0
                 before = {k: camera.get(k) for k in ('azimuth', 'end_azimuth', 'movement')}
                 camera.update(azimuth=front, end_azimuth=front)
                 if camera.get('movement') == 'orbit':
                     camera['movement'] = 'locked'
-                end_yaw = next((a.get('yaw') for a in actions if a.get('subject') == primary), yaw)
+                end_yaw = next((a.get('yaw') for a in actions if a.get('subject') == primary
+                                and a.get('bodyPart')!='head'), yaw)
                 if type(end_yaw) in (int, float) and type(yaw) in (int, float) and abs(end_yaw - yaw) > 1e-6:
                     changes.append({'beat': i, 'subject': primary, 'reason': 'front_start_only_for_turn', 'source': 'default'})
                 if any(camera.get(k) != v for k, v in before.items()):
                     changes.append({'beat': i, 'reason': 'default_front_camera', 'source': 'default', 'before': before})
         turns = [a for a in _rows(beat.get('actions')) if isinstance(a, dict)
-                 and a.get('action') == 'turn' and a.get('role') in ('performer', 'speaker')]
+                 and a.get('action') == 'turn' and a.get('bodyPart')!='head'
+                 and a.get('role') in ('performer', 'speaker')]
         for action in _rows(beat.get('actions')):
             if isinstance(action, dict) and isinstance(action.get('subject'), str):
                 # A fixed world yaw cannot express facing a moving camera.
@@ -98,7 +123,8 @@ def prepare_authored_direction(value, request):
                         and action in turns and (len(turns) == 1 or action.get('target') == 'camera')):
                     action['faceCamera'] = True
                     changes.append({'beat': i, 'subject': action['subject'], 'reason': 'camera_relative_facing', 'source': 'user'})
-                headings[action['subject']] = action.get('yaw', headings.get(action['subject'], 0))
+                if action.get('bodyPart')!='head':
+                    headings[action['subject']] = action.get('yaw', headings.get(action['subject'], 0))
     # Source-linked constraints take precedence over generated defaults. Conflicting
     # explicit constraints remain visible in the later report rather than disappearing.
     beats = _rows(result.get('beats'))
@@ -145,7 +171,9 @@ def assess_intent(direction, design, runtime, request):
             continue
         covered = sum(max(0, min(track['end'], s['end']) - max(track['start'], s['start']))
                       for s in scenes if actor in s.get('camera', {}).get('focus', []))
-        if covered < track['end'] - track['start'] - 1 / 24:
+        expected_coverage = sum(max(0, min(track['end'], s['end']) - max(track['start'], s['start']))
+                                for s in expected['scenes'] if actor in s.get('camera',{}).get('focus',[]))
+        if covered < expected_coverage - 1 / 24:
             issues.append({'kind': 'action_off_camera', 'subject': actor,
                            'start': track['start'], 'end': track['end']})
     for i, shot in enumerate(expected['scenes']):

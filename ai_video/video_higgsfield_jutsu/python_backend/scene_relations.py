@@ -3,6 +3,7 @@ from copy import deepcopy
 import math
 import re
 from .resources.scene_props import CATALOG, scene_prop_parts
+from .resources.scene_motion import initial_posture_action
 
 class RelationError(ValueError):
     pass
@@ -10,10 +11,186 @@ class RelationError(ValueError):
 _RELATIONS = {'left_of': (0, -1), 'right_of': (0, 1), 'behind': (1, -1), 'in_front_of': (1, 1)}
 
 
+def prioritize_relations(design, relations, request):
+    """Only source-supported directional constraints may relocate authored staging."""
+    directions={'left_of':r'왼|좌측|left','right_of':r'오른|우측|right',
+        'behind':r'뒤|후방|behind','in_front_of':r'앞|전방|in front'}
+    kept=[];rows=[];suppressed=[];distances=[]
+    for relation in deepcopy(relations):
+        evidence=relation.get('evidence') or ''
+        quoted=bool(evidence and evidence in request)
+        kind=relation.get('kind');pattern=directions.get(kind)
+        opposites={'left_of':'right_of','right_of':'left_of','behind':'in_front_of','in_front_of':'behind'}
+        opposite=opposites.get(kind)
+        if quoted and pattern and not re.search(pattern,evidence,re.I) and re.search(directions[opposite],evidence,re.I):
+            relation['kind']=kind=opposite;pattern=directions[kind]
+        explicit=quoted and (pattern is None or bool(re.search(pattern,evidence,re.I)))
+        entry={'relation':deepcopy(relation),'priority':'explicit' if explicit else 'inferred',
+               'sourceMatched':quoted}
+        rows.append(entry)
+        if pattern and not explicit:
+            suppressed.append({**entry,'reason':'inferred_direction_cannot_relocate_authored_positions'})
+        else:kept.append(relation)
+        match=re.search(r'(\d+(?:\.\d+)?)\s*(?:m\b|미터)',evidence,re.I) if quoted else None
+        if match and pattern and relation.get('subject')!=relation.get('target'):
+            distance=float(match[1])
+            if 0<distance<=50:
+                distances.append({'subject':relation['subject'],'target':relation['target'],
+                    'kind':'distance','scope':'initial','referenceFrame':'world','distance':distance,'evidence':evidence})
+    # New structured distance relations never rely on scene-specific wording.
+    distances.extend(r for r in kept if r.get('kind')=='distance' and isinstance(r.get('distance'),(int,float)))
+    kept=[r for r in kept if r.get('kind')!='distance']
+    return kept,{'status':'classified','relations':rows,'suppressed':suppressed,'distances':distances}
+
+
+def prepare_initial_ownership(design,relations,request):
+    result=deepcopy(design);objects={s['id']:s for s in result['subjects']}
+    links=[];remaining=[];changes=[];warnings=[]
+    for link in result.get('initialOwnership',[]):
+        evidence=link.get('evidence') or ''
+        if (link.get('prop') in objects and objects[link['prop']]['kind']=='prop'
+                and link.get('owner') in objects and objects[link['owner']]['kind']=='human'
+                and evidence and evidence in request):links.append(deepcopy(link))
+        else:warnings.append({'stage':'initial_ownership','reason':'unconfirmed_ownership_evidence','link':deepcopy(link)})
+    for r in deepcopy(relations):
+        prop=objects.get(r.get('subject'),{});owner=objects.get(r.get('target'),{});e=r.get('evidence') or ''
+        holding=bool(e and e in request and re.search(r'들고|쥐고|잡고|\bhold(?:s|ing)?\b|\bcarrying\b',e,re.I))
+        hand=('left' if re.search(r'왼손|left hand',e,re.I) else 'right' if re.search(r'오른손|right hand',e,re.I) else None)
+        if r.get('kind')=='supported_by' and prop.get('kind')=='prop' and owner.get('kind')=='human' and holding and hand:
+            link={'prop':prop['id'],'owner':owner['id'],'hand':hand,'evidence':e}
+            if not any(l['prop']==link['prop'] for l in links):links.append(link)
+            changes.append({'before':r,'after':link,'reason':'initial_hand_ownership_not_support_plane'})
+        else:remaining.append(r)
+    if links or 'initialOwnership' in result:result['initialOwnership']=links
+    return result,remaining,{'changes':changes,'warnings':warnings}
+
+
+def apply_initial_distances(design,distances,limits=None):
+    result=deepcopy(design);objects={s['id']:s for s in result['subjects']};changes=[]
+    for r in distances:
+        a,b=objects.get(r['subject']),objects.get(r['target'])
+        if not a or not b:continue
+        dx,dy=a['position'][0]-b['position'][0],a['position'][1]-b['position'][1]
+        current=math.hypot(dx,dy);desired=r['distance']
+        if abs(current-desired)<1e-4:continue
+        if current<1e-6:raise RelationError('거리 보정의 방향이 불명확합니다.')
+        delta=[dx*(desired/current-1),dy*(desired/current-1)]
+        policy=(limits or {}).get(a['id'],{})
+        if policy.get('locked'):raise RelationError('명시된 거리와 고정 위치가 충돌합니다.')
+        if policy.get('maxTranslation') is not None and math.hypot(*delta)>policy['maxTranslation']:
+            raise RelationError('거리 보정이 허용 이동 범위를 초과합니다.')
+        before=a['position'][:];a['position'][:2]=[v+d for v,d in zip(a['position'][:2],delta)]
+        changes.append({'subject':a['id'],'target':b['id'],'before':before,'after':a['position'][:],
+                        'reason':'explicit_initial_distance'})
+    return result,changes
+
+
+def recalculate_relative_execution(design,request):
+    """Recompute target-relative paths after placement; absolute paths are untouched."""
+    from .resources.scene_motion import sample_track
+    result=deepcopy(design);objects={s['id']:s for s in result['subjects']};changes=[];warnings=[]
+    for t in result['tracks'][:]:
+        if t['action'] not in ('walk','run','move') or t.get('target') not in objects:continue
+        motion=t.get('motion')
+        if isinstance(motion,dict) and motion.get('reference')=='absolute':continue
+        if not isinstance(motion,dict):
+            intent=' '.join(s['description'] for s in result['scenes'] if s.get('sourceBeat')==t.get('sourceBeat'))
+            evidence=[v.strip() for v in re.split(r'[\n.!?]+',request) if re.search(r'다가|접근|approach|closer',v,re.I)]
+            if len(evidence)!=1 or not re.search(r'closer|approach|다가|접근',intent,re.I):continue
+            quote=evidence[0];step=re.search(r'한\s*걸음|one\s+step',quote,re.I)
+            amount=re.search(r'(\d+(?:\.\d+)?)\s*(?:m\b|미터)',quote,re.I)
+            motion={'reference':'target','distance':.6 if step else float(amount[1]) if amount else None,'evidence':quote}
+        if motion.get('reference')!='target':continue
+        origin=sample_track(result,t['subject'],t['start'])['position']
+        target=sample_track(result,t['target'],t['start'])['position']
+        actor=objects[t['subject']];partner=objects[t['target']]
+        dx,dy=target[0]-origin[0],target[1]-origin[1];distance=math.hypot(dx,dy)
+        clearance=max(.2,(actor['size'][0]+partner['size'][0])*.25+.15)
+        available=max(0,distance-clearance)
+        amount=motion.get('distance');amount=available if amount is None else min(available,max(0,amount))
+        endpoint=[origin[0]+dx*amount/max(distance,1e-9),origin[1]+dy*amount/max(distance,1e-9),origin[2]]
+        before=deepcopy(t);end=t['end']
+        t.update(position=endpoint,motion=deepcopy(motion))
+        # Reserve the remainder for a completed stop, without delaying concurrent speech.
+        stop=min(end-1/24,t['start']+max(.25,amount/(1.6 if t['action']=='run' else .9)))
+        if stop-t['start']>=1/24:
+            t['end']=stop
+            hold={**deepcopy(t),'action':'idle','start':stop,'end':end,'position':endpoint[:],
+                  'channel':'movement','motion':None}
+            result['tracks'].append(hold)
+        changes.append({'subject':t['subject'],'target':t['target'],'before':before,'after':deepcopy(t),
+                        'clearance':clearance,'reason':'target_relative_destination_and_stop'})
+        if amount<1e-6:warnings.append({'stage':'movement','subject':t['subject'],'reason':'no_clear_approach_distance'})
+    result['tracks'].sort(key=lambda t:t['start'])
+    return result,{'status':'performed' if changes else 'not_needed','changes':changes,'warnings':warnings}
+
+
+def connect_legacy_gaze(design,request):
+    """Bounded recovery: source explicitly locks the lower body and says head-turn.
+
+    Targets must already be structured IDs. Never infer gaze from target alone.
+    """
+    result=deepcopy(design);changes=[]
+    locked=bool(re.search(r'(?:하체|몸|body).{0,30}(?:방향|direction).{0,20}(?:변경하지|유지|fixed|unchanged)',request,re.I))
+    head_source=bool(re.search(r'고개.{0,30}돌|머리.{0,30}돌|turn.{0,20}head',request,re.I))
+    if not locked or not head_source:return result,changes
+    objects={s['id']:s for s in result['subjects']}
+    for s in result['subjects']:
+        initial=s.get('initialState') or {}
+        if initial.get('posture')=='sitting' and initial.get('facingTarget'):
+            initial['facingPart']='head'
+            changes.append({'subject':s['id'],'reason':'source_locked_body_initial_look_is_head'})
+    for t in result['tracks']:
+        intent=' '.join(s['description'] for s in result['scenes'] if s.get('sourceBeat')==t.get('sourceBeat'))
+        if (t.get('tracking') is None and t['action'] in ('idle','speak') and t.get('target') in objects
+                and objects[t['target']]['kind']=='human' and re.search(r'head|고개|머리',intent,re.I)):
+            t.update(bodyPart='head',tracking='continuous')
+            changes.append({'subject':t['subject'],'target':t['target'],'reason':'source_head_turn_uses_structured_target'})
+    return result,changes
+
+
 def prepare_initial_contacts(design, relations, request):
     """Resolve unambiguous already-seated starts without inventing spatial relations."""
     result, kept, changes = deepcopy(design), deepcopy(relations), []
     people = [s for s in result.get('subjects', []) if s.get('kind') == 'human']
+    # A unique declared seat is sufficient evidence; reuse the existing sit solver.
+    objects={s['id']:s for s in result.get('subjects',[])}
+    added=False
+    for actor in people:
+        if initial_posture_action(actor)!='sit':continue
+        initial=[t for t in result.get('tracks',[]) if t['subject']==actor['id'] and t['start']==0]
+        if any(t['action'] in ('sit','walk','run','move','jump','fly','lie_down') for t in initial):continue
+        seats=list(dict.fromkeys(r.get('target') for r in kept if r.get('subject')==actor['id']
+            and r.get('kind')=='supported_by' and r.get('target') in objects
+            and any(scene_prop_parts(objects[r['target']].get('label'))==CATALOG[k][1]
+                    for k in ('chair','bench','sofa','bed'))))
+        if len(seats)!=1:continue
+        end=min((t['end'] for t in initial),default=result['scenes'][0]['end'])
+        result['tracks'].append({'subject':actor['id'],'action':'sit','channel':'posture',
+            'start':0,'end':end,'position':actor['position'][:],'yaw':actor['yaw'],
+            'target':seats[0],'initialPosture':True})
+        changes.append({'subject':actor['id'],'target':seats[0],'reason':'initial_state_uses_declared_seat'})
+        added=True
+    if added:
+        from .scene_correction import correct_scene
+        result,repair=correct_scene(result)
+        changes.extend(repair['changes'])
+        result['tracks'].sort(key=lambda t:t['start'])
+        people=[s for s in result['subjects'] if s['kind']=='human']
+    # Structured initial poses identify actors directly; no cast-size heuristic is needed.
+    for actor in people:
+        posture = initial_posture_action(actor)
+        initial_tracks = [t for t in result.get('tracks',[]) if t['subject']==actor['id']
+                          and t['start']==0 and t['action']==posture]
+        if posture and len(initial_tracks)==1:
+            track=initial_tracks[0]
+            before=actor['position'][:]
+            actor['position']=track['position'][:]
+            track['initialPosture']=True
+            changes.append({'subject':actor['id'],'field':'initialPosture','before':before,
+                            'after':actor['position'][:],'reason':'structured_initial_posture'})
+    if changes or any((p.get('initialState') or {}).get('posture') is not None for p in people):
+        return result, kept, {'changes':changes}
     # With several people, an unqualified sentence does not identify who sits.
     if len(people) != 1:
         return result, kept, {'changes': changes}
@@ -79,6 +256,7 @@ def build_dependency_graph(design, relations):
             add(relation.get('target'), relation.get('subject'))
     for track in design.get('tracks', []):
         add(track.get('target'), track.get('subject'))
+    for link in design.get('initialOwnership',[]):add(link['owner'],link['prop'])
     cameras = {str(i): list(scene.get('camera', {}).get('focus') or [])
                for i, scene in enumerate(design.get('scenes', []))}
     return {'objects': objects, 'cameras': cameras}
@@ -170,6 +348,30 @@ def reconcile_relations(design, relations, *, limits=None):
     if not report['corrections']:
         report['dependencyCorrections'] = []
         return adjusted, report
+    # An occupied initial seat and its actor form one placement unit. Carry the
+    # seat's offset with the corrected actor before rerunning the existing sit fit.
+    originals={s['id']:s for s in design['subjects']}
+    objects={s['id']:s for s in adjusted['subjects']}
+    for seat in adjusted['subjects']:
+        occupants=list(dict.fromkeys(t['subject'] for t in adjusted['tracks'] if t['action']=='sit'
+            and t.get('initialPosture') and t.get('target')==seat['id']))
+        if not occupants:continue
+        offsets=[[objects[a]['position'][i]-originals[a]['position'][i] for i in range(2)] for a in occupants]
+        if any(math.dist(offsets[0],d)>1e-6 for d in offsets[1:]):
+            raise RelationError('공유 좌석의 초기 착석 위치 보정이 서로 충돌합니다.')
+        delta=offsets[0]
+        if any(abs(v)>1e-6 for v in delta):
+            desired=[v+d for v,d in zip(originals[seat['id']]['position'][:2],delta)]
+            displacement=[v-p for v,p in zip(desired,seat['position'][:2])]
+            policy=(limits or {}).get(seat['id'],{})
+            maximum=policy.get('maxTranslation')
+            if ((policy.get('locked') and math.dist(desired,originals[seat['id']]['position'][:2])>1e-6)
+                    or (maximum is not None and math.dist(desired,originals[seat['id']]['position'][:2])>maximum+1e-6)):
+                raise RelationError('초기 착석 보정이 좌석의 허용 이동 범위를 초과합니다.')
+            for row in [seat]+[t for t in adjusted['tracks'] if t['subject']==seat['id']]:
+                row['position'][:2]=[v+d for v,d in zip(row['position'][:2],displacement)]
+            report.setdefault('seatCorrections',[]).append({'subject':seat['id'],'occupants':occupants,
+                'offset':delta,'reason':'occupied_initial_seat_follows_placement'})
     dependent, dependent_report = correct_scene(adjusted)
     _, recheck = apply_relations(dependent, relations, limits=limits)
     if recheck['corrections']:

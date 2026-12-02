@@ -27,6 +27,7 @@ from .asset_analysis_contract import build_asset_analysis_contract, asset_mappin
 from .asset_object_bindings import (asset_key, binding_scope as make_binding_scope, explicit_bindings,
     capture_bindings, mapping_from_bindings, apply_confirmed_links)
 from .character_asset_policy import SINGLE_CHARACTER_RULE, single_character_parts
+from .video.policy import ASSET_AUTHORITY_RULES
 
 GUIDE_VERSION = "spatial-guides-v6-persistent-object-bindings"
 GUIDE_GENERATION_ATTEMPTS = 3
@@ -1987,6 +1988,7 @@ class SpatialGuideBuilder:
                         )
                     prompt = (
                         (SINGLE_CHARACTER_RULE+' ' if self.character_layout=='single' else '') +
+                        ASSET_AUTHORITY_RULES + ' ' +
                         "Edit Image 1 as an exact camera-layout reconstruction at this SINGLE instant. "
                         "Resolve input conflicts by these separate authorities, before considering scene descriptions: "
                         "1. ASSET APPEARANCE: The numbered asset references are authoritative for identity, face, hair, clothing, anatomy and materials. "

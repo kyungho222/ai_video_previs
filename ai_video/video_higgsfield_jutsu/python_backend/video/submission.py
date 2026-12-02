@@ -1,8 +1,10 @@
 """Upload finalized references and submit once after the persistent submission guard."""
 import asyncio
+import json
+import logging
 from .errors import PromptLengthError
 from ..reference_audio import upload_reference_audio
-from .prompts import PROMPT_POLICY_VERSION
+from .prompts import PROMPT_POLICY_VERSION, verify_delivery_prompt
 from ..previs_timeline import bind_source_identity
 from .results import LostLease
 from dataclasses import dataclass
@@ -55,19 +57,23 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         try:
             verify_execution_contract(contract)
             verify_execution_source(contract, source_scene_reference(self.service, job['source']) or {}, metadata['sourceIdentity'])
-            fixed = execution_contract_prompt(contract, options['duration'])
+            fixed = execution_contract_prompt(contract, options['duration']) if not metadata.get('deliveryDirection') else None
             # Accept the exact previous serialization for already-prepared jobs;
             # both variants decode to the same hash-pinned execution facts.
-            variants = {fixed, execution_contract_prompt(contract, options['duration'], compact=False),
-                        execution_contract_prompt(contract, options['duration'], record_tables=False)}
-            if sum(prepared['prompt'].count(value) for value in variants) != 1:
-                raise ValueError('최종 입력의 확정 연출 정보가 누락·변경 또는 중복됐습니다.')
+            if metadata.get('deliveryDirection'):
+                verify_delivery_prompt(contract,metadata['deliveryDirection'],prepared['prompt'])
+            else:
+                variants = {fixed, execution_contract_prompt(contract, options['duration'], compact=False),
+                            execution_contract_prompt(contract, options['duration'], record_tables=False)}
+                if sum(prepared['prompt'].count(value) for value in variants) != 1:
+                    raise ValueError('최종 입력의 확정 연출 정보가 누락·변경 또는 중복됐습니다.')
         except ValueError as error:
             raise VideoError(str(error)) from None
     reference_url = await client.upload(model_reference, options["region"]) if sends_video else None
-    ratio = "adaptive"
+    ratio = options.get('aspect') or "adaptive"
     if (
-        (comparison or mode == "images" or spatial and spatial_input == "references")
+        not options.get('aspect')
+        and (comparison or mode == "images" or spatial and spatial_input == "references")
         and metadata.get("width")
         and metadata.get("height")
     ):
@@ -126,6 +132,12 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         delivery['modelReferenceSha256'] = (metadata['sourceIdentity'].get('sha256') if model_reference == reference else
             (await asyncio.to_thread(bind_source_identity, job['source'], model_reference))['sha256'])
     metadata['referenceDelivery'] = delivery
+    if metadata.get('deliveryDirection'):
+        metadata['deliveryDiagnostics']={**metadata.get('deliveryDiagnostics',{}),
+            'actualMedia':{'payloadStatus':'prepared','types':media_types,'referenceVideoSent':delivery['referenceVideoSent'],
+                           'imageCount':delivery['imageCount'],'startingImageCount':delivery['startingImageCount']}}
+        logging.getLogger('uvicorn.error').debug('[video-delivery-media] job=%s media=%s',job_id,
+            json.dumps(metadata['deliveryDiagnostics']['actualMedia'],ensure_ascii=False))
     update(
         metadata={
             **metadata,
@@ -148,6 +160,8 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     if contract:
         try:
             verify_execution_source(contract, source_scene_reference(self.service, job['source']) or {}, metadata['sourceIdentity'])
+            if metadata.get('deliveryDirection'):
+                verify_delivery_prompt(contract,metadata['deliveryDirection'],prepared['prompt'])
         except ValueError as error:
             raise VideoError(str(error)) from None
     # Commit this phase before the paid video request. A crash here must not resubmit.
@@ -175,6 +189,8 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     )
     delivery['payloadStatus'] = 'accepted'
     delivery['acceptedTaskId'] = task_id
+    if metadata.get('deliveryDirection'):
+        metadata['deliveryDiagnostics']['actualMedia']['payloadStatus']='accepted'
     update(provider_id=task_id, state="running", message="영상 생성 중입니다.", metadata={**metadata, 'referenceDelivery': delivery})
     job = self.store.get(job_id)
     return job

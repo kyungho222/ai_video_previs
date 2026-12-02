@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import time
+from copy import deepcopy
 
 import httpx
 from ..creative_policy import KOREAN_ATMOSPHERE_RULE
@@ -15,6 +16,7 @@ from .policy import (
     CAMERA_GUIDE_RULES,
     INDEPENDENT_REACTION_RULES,
     ASSET_REBUILD_RULES,
+    ASSET_AUTHORITY_RULES,
     CONTINUITY_RULES,
     MOTION_RULES,
     SPEECH_LANGUAGE_RULES,
@@ -411,9 +413,225 @@ async def optimize_video_prompt(
 
 
 
+def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_prompt='', cast=(),
+                          voice_plan=None, asset_files=(), bundle=None, reference_mode='video',
+                          spatial_input='references', presentation='', audio_rule='', vocal_cues=None,
+                          supports_reference_edit=False, requirements=(), object_links=None):
+    """Assemble selected direction once; all integrity/provenance stays internal."""
+    from ..previs_reference import select_video_direction, _contract_json
+    from .policy import PREVIS_VIDEO_EDIT_RULES
+    started=time.monotonic()
+    sends_video=reference_mode in ('video','spatial_motion')
+    selected=select_video_direction(contract,output_duration,video_reference=sends_video)
+    data=selected['data'];dedup=[];conflicts=list(selected['diagnostics']['conflicts'])
+    sections=[]
+    def add(name,value,protected=True):
+        text=value if isinstance(value,str) else json.dumps(value,ensure_ascii=False,separators=(',',':'))
+        if text:
+            sections.append({'name':name,'text':name.upper().replace('_',' ')+'\n'+text,'protected':protected})
+    references=[]
+    if sends_video:references.append('Video 1 is the confirmed executed staging, paths, action order and camera reference. Preserve its actual structure; improve appearance and fine performance. It is not a new storyboard prompt.')
+    else:references.append('Use the listed execution events and state relations for structure. No motion reference video is supplied.')
+    asset_images=not reference_mode.startswith('spatial') or spatial_input=='references'
+    if bundle:
+        guide_count=len(bundle.get('guides',[]))
+        if guide_count!=1 or (bundle.get('guides') or [{}])[0].get('time')!=0:
+            conflicts.append({'kind':'opening_guide_not_single_time_zero'})
+        if spatial_input=='references':
+            references.append(f'Image {len(asset_files)+1} is the opening composition only; retain its visibility, pose and framing. Do not repeat it as a later reset.')
+        else:references.append('The single starting image anchors only the opening visibility, pose and composition.')
+    references.append(f'Output {output_duration}s. All listed times are output seconds, scaled once. Image panels are appearance views, not extra actors.')
+    references.append(f"The confirmed scene contains {sum(s['kind']=='human' for s in contract['execution']['subjects'])} human objects, including hidden/offscreen ones. Unresolved cast references belong to these existing slots; never add a person to resolve an assignment.")
+    references.append('IDs, area headings and state labels are production instructions, never on-screen text.')
+    add('references','\n'.join(references))
+    profiles={c.get('character_id'):c for c in (voice_plan or {}).get('characters',[])}
+    bindings={b['characterId']:b for b in contract.get('bindings',[])}
+    cast_ids={};cast_rows=[];used_assets=set()
+    for index,actor in enumerate(cast,1):
+        binding=bindings.get(actor['character_id'],{});objects=binding.get('objectIds',[])
+        ident=objects[0] if len(objects)==1 else 'unresolved_cast_'+str(index)
+        cast_ids[actor['character_id']]=ident
+        row={'id':ident,'label':actor.get('label',''),'appearance':actor.get('appearance','')}
+        if len(objects)!=1:
+            row['executionLink']='unresolved existing slot; this is not an additional actor'
+            conflicts.append({'kind':'character_execution_link_unresolved','cast':ident})
+        images=[]
+        for reference in actor.get('asset_refs',[]):
+            used_assets.add(reference['asset_id'])
+            matches=[i for i,a in enumerate(asset_files,1) if a.get('id')==reference['asset_id']
+                     and (not reference.get('bbox') or a.get('bbox')==reference['bbox'])]
+            if asset_images and len(matches)==1:images.append(matches[0])
+            elif asset_images:conflicts.append({'kind':'asset_image_link_unresolved','cast':ident})
+        if images:row['images']=list(dict.fromkeys(images))
+        profile=profiles.get(actor['character_id'],actor)
+        row['voice']={key:profile[key] for key in ('voice_language','voice_description') if key in profile}
+        cast_rows.append(row)
+    known_ids={s['id'] for s in contract['execution']['subjects']}
+    for entity in (bundle or {}).get('mapping',{}).get('entities',[]):
+        roots=list(dict.fromkeys((object_links or {}).get(i,i) for i in entity.get('sourceObjectIds',[])))
+        if len(roots)!=1 or roots[0] not in known_ids or any(c.get('id')==roots[0] for c in cast_rows):continue
+        parts=(bundle or {}).get('assetParts',[])
+        refs=[parts[i-1] for i in entity.get('assetIndices',[]) if 0<i<=len(parts)]
+        images=[]
+        for reference in refs:
+            matches=[i for i,asset in enumerate(asset_files,1)
+                if asset.get('sourceIndex',i)==reference.get('sourceIndex')
+                and asset.get('bbox')==reference.get('bbox')]
+            if len(matches)==1:images.append(matches[0])
+            else:conflicts.append({'kind':'prop_image_link_unresolved','object':roots[0]})
+        row={'id':roots[0],'label':entity.get('label',''),'appearance':entity.get('appearance','')}
+        if asset_images and images:row['images']=list(dict.fromkeys(images))
+        cast_rows.append(row)
+        used_assets.update(asset_files[i-1].get('id') for i in images)
+    for index,asset in enumerate(asset_files,1):
+        if asset.get('id') in used_assets:continue
+        # Unlinked references are identified as references, never invented actors.
+        row={'referenceRole':asset.get('role','other'),'label':asset.get('label') or asset.get('name','')}
+        if asset_images:row['image']=index
+        cast_rows.append(row)
+    add('cast_assets',cast_rows)
+    add('opening',{'objects':data['opening'],'relations':data['openingLayout']})
+    add('key_actions',data['actions'])
+    add('camera',data['camera'])
+    continuity={'rule':data['continuity'],'changes':data['changes']}
+    if data['unresolvedCore']:continuity['unresolvedCore']=data['unresolvedCore']
+    for old in (voice_plan or {}).get('actions',[]):
+        actor=cast_ids.get(old.get('character_id'))
+        item={'implementation':'unverified performance intent','object':actor or 'unresolved existing actor'}
+        for key in ('start','end','description','vocal_mode'):
+            if key in old:item[key]=deepcopy(old[key])
+        if old.get('target_ids'):
+            item['targets']=[cast_ids.get(i,i if i in known_ids else 'unresolved target') for i in old['target_ids']]
+        # Existing generated voice plans normally have no actions. Preserve
+        # unique older plans as core intent, never silently delegate or drop it.
+        if item not in continuity.setdefault('unresolvedCore',[]):continuity['unresolvedCore'].append(item)
+        dedup.append({'kind':'legacy_unique_performance_intent_retained'})
+    add('state_continuity',continuity)
+    # Quote/lyric extraction is lexical preservation, not action interpretation.
+    # Preserve repeated lines inside a script; dedup only its identical source copy.
+    scripts=[];seen_scripts=set();retained=[];seen_latest=set()
+    norm=lambda s:' '.join(s.split())
+    quote=re.compile(r'“([^”]+)”|"([^"\n]+)"|‘([^’]+)’',re.S)
+    literals=[]
+    for source_name,text in (('latest',user_prompt),('original',scene_prompt)):
+        for block in re.split(r'\n[ \t]*\n',text or ''):
+            if not block.strip():continue
+            key=norm(block)
+            if source_name=='original' and any(key in existing for existing in seen_latest):
+                dedup.append({'kind':'original_request_duplicate','characters':len(block)});continue
+            if source_name=='latest':seen_latest.add(key)
+            scripted=bool(quote.search(block) or re.search(r'(?im)^\s*(?:가사|lyrics|대사|dialogue|script)\s*[:：]',block))
+            if scripted:
+                if source_name=='original' and key in seen_scripts:
+                    dedup.append({'kind':'script_source_duplicate','characters':len(block)});continue
+                scripts.append(block);seen_scripts.add(key)
+                literals.extend(next(group for group in match.groups() if group is not None) for match in quote.finditer(block))
+                if re.search(r'(?im)^\s*(?:가사|lyrics|대사|dialogue|script)\s*[:：]',block):literals.append(block)
+            else:retained.append((source_name,block))
+    cues=[]
+    for row in [*((voice_plan or {}).get('dialogues') or []),*((vocal_cues or {}).get('cues') or [])]:
+        item={k:deepcopy(row[k]) for k in ('text','start','end','delivery') if k in row}
+        speakers=row.get('speaker_ids',[])
+        item['speakers']=[cast_ids.get(i,i if i in known_ids else 'unresolved existing actor') for i in speakers]
+        if not item['speakers']:
+            item['speakers']=['unresolved existing actor']
+            conflicts.append({'kind':'vocal_speaker_unresolved'})
+        if item.get('text'):
+            literals.append(item['text'])
+            if item not in cues:cues.append(item)
+    voice='Exact wording below is dialogue/lyrics/on-screen wording only as explicitly requested; do not turn other quoted terms into speech. Keep speaker labels, order and repeated lines.\n'
+    if cues:
+        wordings=list(dict.fromkeys(c['text'] for c in cues))
+        cue_rows=[{**{k:v for k,v in c.items() if k!='text'},'wording':wordings.index(c['text'])+1} for c in cues]
+        voice+='ASSIGNED CUES\n'+json.dumps(cue_rows,ensure_ascii=False,separators=(',',':'))+'\n'
+        for index,text in enumerate(wordings,1):voice+=f'EXACT WORDING {index}\n'+text+'\n'
+        def cue_reference(match):
+            text=next(g for g in match.groups() if g is not None)
+            return '[wording '+str(wordings.index(text)+1)+']' if text in wordings else match.group(0)
+        scripts=[quote.sub(cue_reference,block) for block in scripts]
+        for index,text in enumerate(wordings,1):
+            scripts=[re.sub(r'(?m)^'+re.escape(text)+r'$', '[wording '+str(index)+']',block) for block in scripts]
+        dedup.append({'kind':'structured_cue_wording_shared_with_script','count':len(wordings)})
+    if scripts:voice+='\n\n'.join(scripts)
+    if audio_rule:voice+='\n'+audio_rule
+    if cues or scripts or audio_rule:add('voice_dialogue',voice)
+    if data['delegatedDetails']:add('delegated_details',data['delegatedDetails'])
+    # Structured source provenance may certify exact duplicate text, not vague
+    # semantic similarity. Unprovable prose stays available to the existing AI.
+    supplied='\n'.join(s['text'] for s in sections)
+    remaining=[]
+    remaining_keys=set()
+    for source_name,block in retained:
+        if block in supplied:
+            dedup.append({'kind':'proven_requirement_text_duplicate','characters':len(block)})
+        elif source_name=='latest' or norm(block) not in remaining_keys:
+            remaining.append(('LATEST USER REQUEST\n' if source_name=='latest' else 'UNIQUE ORIGINAL CONTEXT\n')+block)
+            remaining_keys.add(norm(block))
+    requirement_trace=[]
+    deferred_ids={r.get('id') for r in contract.get('deferred',[])}
+    for requirement in requirements:
+        quote_text=requirement.get('sourceQuote')
+        meaning=quote_text or requirement.get('value')
+        if requirement.get('id') in deferred_ids:
+            via='explicit_delegation_or_unresolved_core'
+        elif isinstance(meaning,str) and meaning and meaning in (user_prompt+'\n'+scene_prompt):
+            via='retained_user_context_or_script'
+        elif isinstance(meaning,str) and meaning and meaning in supplied:
+            via='selected_structured_direction'
+        elif meaning:
+            # No safe semantic equivalence was proven: retain the unique detail.
+            remaining.append(meaning if isinstance(meaning,str) else json.dumps(meaning,ensure_ascii=False))
+            via='unique_requirement_detail_retained'
+        else:
+            conflicts.append({'kind':'requirement_meaning_unavailable'})
+            via='unverified'
+        requirement_trace.append({'id':requirement.get('id'),'via':via})
+    if remaining:
+        add('user_context','Latest explicit user intent / unique original context. A conflict with the confirmed structure needs review; do not silently redesign.\n'+'\n\n'.join(remaining),False)
+    # All semantic core failures remain in the core area, not appearance delegation.
+    if conflicts:add('unresolved_conflicts',conflicts)
+    policies=[MOTION_RULES,INDEPENDENT_REACTION_RULES,CONTINUITY_RULES,SPEECH_LANGUAGE_RULES,
+              ASSET_REBUILD_RULES,KOREAN_ATMOSPHERE_RULE,presentation]
+    if sends_video and supports_reference_edit:policies.insert(0,PREVIS_VIDEO_EDIT_RULES)
+    policies=list(dict.fromkeys(p for p in policies if p))
+    add('common_policies','\n'.join(policies))
+    prompt='\n\n'.join(s['text'] for s in sections)
+    dedup.extend([{'kind':'legacy_raw_contract_spatial_and_cast_append_replaced','reason':'one owner area for each direction fact'},
+                  {'kind':'initial_sample_duplicate_removed','reason':'opening is represented once; later changes only'}])
+    diagnostics={**selected['diagnostics'],'semanticDeduplication':dedup,
+        'sectionCharacters':{s['name']:len(s['text']) for s in sections},'finalCharacters':len(prompt),
+        'assemblySeconds':round(time.monotonic()-started,6),'lengthCorrectionAICalls':0,
+        'conflicts':conflicts,'proseSemanticReview':'unique unproven prose retained; no regex-only interpretation'}
+    diagnostics['requirementCoverage']=requirement_trace
+    record={'version':1,'sourceContractSha256':contract['sha256'],'sections':sections,'prompt':prompt,
+        'selectedDirection':data,
+        'requiredLiterals':list(dict.fromkeys(literals)),'coverage':selected['coverage'],'diagnostics':diagnostics}
+    record['sha256']=hashlib.sha256(_contract_json(record).encode()).hexdigest()
+    return record
+
+
+def verify_delivery_prompt(contract, delivery, prompt):
+    from ..previs_reference import verify_execution_contract, _contract_json
+    verify_execution_contract(contract)
+    if delivery.get('sourceContractSha256')!=contract['sha256']:
+        raise ValueError('전달용 연출과 확정 프리비즈 원본이 다릅니다.')
+    body={k:v for k,v in delivery.items() if k!='sha256'}
+    if hashlib.sha256(_contract_json(body).encode()).hexdigest()!=delivery.get('sha256'):
+        raise ValueError('선별된 전달 연출 정보가 변경됐습니다.')
+    if any(prompt.count(s['text'])!=1 for s in delivery['sections'] if s['protected']):
+        raise ValueError('선별된 필수 연출 영역이 누락·변경 또는 중복됐습니다.')
+    if any(text not in prompt for text in delivery.get('requiredLiterals',[])):
+        raise ValueError('사용자 대사·가사 또는 지정 문구의 원문이 변경됐습니다.')
+    if len(delivery['coverage']['actions'])!=len(contract['execution'].get('tracks',[])):
+        raise ValueError('핵심 행동의 전달 범위가 원본과 다릅니다.')
+    if delivery['coverage']['status']!='preserved':
+        raise ValueError('필수 연출의 선별 검증을 통과하지 못했습니다.')
+    return delivery['coverage']
+
+
 async def fit_video_prompt(prompt, *, request, model, max_length, required_texts=(),
                            context=None, cached=None, save=None, check_owner=None, progress=None,
-                           protected_sections=()):
+                           protected_sections=(), minimal_context=False):
     """Apply the provider limit after all scene and reference sections are assembled."""
     fingerprint = hashlib.sha256(json.dumps({
         "prompt": prompt, "model": model, "limit": max_length,
@@ -427,7 +645,8 @@ async def fit_video_prompt(prompt, *, request, model, max_length, required_texts
     if record.get("status") == "ready":
         return record
     fixed_sections = [section for section in (MOTION_RULES, INDEPENDENT_REACTION_RULES,
-                      CONTINUITY_RULES, SCENE_FLOW_RULES, SPEECH_LANGUAGE_RULES, KOREAN_ATMOSPHERE_RULE)
+                      CONTINUITY_RULES, SCENE_FLOW_RULES, SPEECH_LANGUAGE_RULES, KOREAN_ATMOSPHERE_RULE,
+                      ASSET_AUTHORITY_RULES)
                       if section in prompt]
     presentation = (context or {}).get("generationRules", "")
     if presentation and presentation in prompt:
@@ -440,7 +659,8 @@ async def fit_video_prompt(prompt, *, request, model, max_length, required_texts
     fixed_sections = [s for s in fixed_sections if not any(s != other and s in other for other in fixed_sections)]
     fixed_length = len('\n\n'.join(fixed_sections))
     record['fixedSections'] = [{'index':index, 'characters':len(section),
-        'kind':'confirmed_execution' if section in protected_sections else 'policy'}
+        'kind':'protected' if section in protected_sections else 'policy',
+        'section':section.split('\n',1)[0][:60]}
         for index,section in enumerate(fixed_sections)]
     record['fixedCharacters'] = fixed_length
     if protected_sections and fixed_length >= max_length:
@@ -455,6 +675,12 @@ async def fit_video_prompt(prompt, *, request, model, max_length, required_texts
         editable_prompt = editable_prompt.replace(section, '')
     editable_required = [value for value in required_texts
                          if not any(value in section for section in fixed_sections)]
+    if minimal_context:
+        # Scene/identity/voice/policies already have one owner in immutable areas.
+        # Only unique prose reaches length correction; don't resend its literals
+        # as requiredTexts or duplicate the cast and policy in context.
+        context={'scope':'unique user context only; fixed selected direction is appended by Python'}
+        editable_required=[value for value in editable_required if value not in editable_prompt]
     while request is not None and len(record["attempts"]) < 3:
         if check_owner:
             check_owner()

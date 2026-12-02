@@ -134,6 +134,10 @@ def normalize_scene(value):
             raise CanonicalSceneError('연출 구간은 JSON 객체여야 합니다.')
         camera = beat.get('camera')
         if isinstance(camera, dict):
+            if 'timingEvidence' in camera and camera['timingEvidence'] is None:
+                camera.pop('timingEvidence')
+                changes.append({'path':f'beats[{index}].camera.timingEvidence','before':None,
+                                'reason':'empty_misnested_timing_evidence'})
             aliases = {'movement': {'static':'locked', 'fixed':'locked', 'tracking':'track',
                                     'orbiting':'orbit', 'panning':'pan', 'push_in':'push'},
                        'framing': {'close_up':'close', 'closeup':'close', 'medium_shot':'medium',
@@ -179,11 +183,11 @@ def normalize_scene(value):
         actions = beat.get('actions', [])
         roots = {}
         for action in actions:
-            if action_channel(action.get('action')) in ('movement', 'posture'):
+            if action_channel(action.get('action'),action.get('bodyPart')) in ('movement', 'posture'):
                 roots.setdefault(action.get('subject'), []).append(action)
         for action_index, action in enumerate(actions):
             candidates = roots.get(action.get('subject'), [])
-            if action_channel(action.get('action')) not in ('gesture', 'vocal') or len(candidates) != 1:
+            if action_channel(action.get('action'),action.get('bodyPart')) not in ('gesture', 'vocal') or len(candidates) != 1:
                 continue
             root = candidates[0]
             if not isinstance(root.get('position'), list) or type(root.get('yaw')) not in (int, float):
@@ -204,7 +208,7 @@ def normalize_scene(value):
                 and action.get('target') is None and any(
                     other is not action and other.get('subject') == action.get('subject')
                     and other.get('action') != 'idle'
-                    and action_channel(other.get('action')) in ('movement', 'posture')
+                    and action_channel(other.get('action'),other.get('bodyPart')) in ('movement', 'posture')
                     and other.get('position') == action.get('position')
                     and other.get('yaw') == action.get('yaw')
                     for other in actions))

@@ -18,10 +18,13 @@ for _key in ('start', 'end'):
 _action['properties']['role'] = {'type': 'string', 'enum': ['performer', 'speaker', 'observer']}
 _action['required'].append('role')
 _camera = deepcopy(CAMERA)
+_camera['properties'].pop('directionPolicy', None)
 del _camera['properties']['focus']
 _camera['properties']['scope'] = {'type': 'string', 'enum': ['performers', 'all']}
 _camera['required'] = [k for k in _camera['properties'] if k != 'transition']
 _camera['properties']['directionEvidence'] = {'type': ['string', 'null']}
+# Explicit filming subjects are independent of action.target. Null/missing keeps legacy derivation.
+_camera['properties']['focus'] = {**deepcopy(CAMERA['properties']['focus']), 'type':['array','null']}
 DIRECTION_SCHEMA = obj({
     'description': {'type': 'string'},
     'subjects': deepcopy(SCENE_SCHEMA['properties']['subjects']),
@@ -57,6 +60,10 @@ DIRECTION_SCHEMA['properties']['requirements']['items']['properties'].update({
     'value': {'type': ['string', 'null']}, 'subjects': array({'type': 'string'}),
 })
 DIRECTION_SCHEMA['properties']['beats']['items']['properties']['timingEvidence'] = {'type': ['string', 'null']}
+DIRECTION_SCHEMA['properties']['initialOwnership']=deepcopy(SCENE_SCHEMA['properties']['initialOwnership'])
+DIRECTION_SCHEMA['properties']['subjects']['items']['properties'].pop('geometryLocked',None)
+DIRECTION_SCHEMA['properties']['relations']['items']['properties']['distance']={'type':['number','null'],'minimum':0}
+DIRECTION_SCHEMA['properties']['relations']['items']['properties']['kind']['enum'].append('distance')
 
 
 def direction_wire_schema():
@@ -80,7 +87,7 @@ def sequential_root_actors(beat):
         return set()
     counts = {}
     for action in beat.get('actions', []):
-        if isinstance(action, dict) and action_channel(action.get('action')) in ('movement','posture'):
+        if isinstance(action, dict) and action_channel(action.get('action'),action.get('bodyPart')) in ('movement','posture'):
             actor = action.get('subject')
             if isinstance(actor, str):
                 counts[actor] = counts.get(actor, 0) + 1
@@ -117,6 +124,13 @@ def compile_direction(value, duration, titles=(), *, adjustments=None):
             cards.append(card)
         if not isinstance(beat.get('intent'), str) or not beat['intent'].strip():
             fail(path + '.intent', 'nonempty intent required')
+        camera = beat.get('camera')
+        focus = camera.get('focus') if isinstance(camera,dict) else None
+        if isinstance(focus,list):
+            if any(isinstance(ident,str) and ident not in ids for ident in focus):
+                fail(path + '.camera.focus', 'unknown camera subject; focus must reference scene object IDs')
+            if all(isinstance(ident,str) for ident in focus) and len(set(focus))!=len(focus):
+                fail(path + '.camera.focus', 'camera subjects must be unique')
         actors = set()
         actor_roots = {}
         sequential = sequential_root_actors(beat)
@@ -129,10 +143,12 @@ def compile_direction(value, duration, titles=(), *, adjustments=None):
             if isinstance(actor, str):
                 if actor not in ids:
                     fail(p + '.subject', 'unknown subject: ' + actor)
-                channel = action_channel(action.get('action'))
+                channel = action_channel(action.get('action'),action.get('bodyPart'))
                 root = (action.get('position'), action.get('yaw'))
                 ordered_root = actor in sequential and channel in ('movement', 'posture')
-                if actor in actor_roots and root != actor_roots[actor] and not ordered_root:
+                if channel=='gaze':
+                    pass  # Head yaw is not a root heading or translation command.
+                elif actor in actor_roots and root != actor_roots[actor] and not ordered_root:
                     fail(p + '.position', 'simultaneous channels require the same root position and yaw')
                 else:
                     actor_roots[actor] = root
@@ -281,25 +297,28 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
                     partners.append(b)
                 elif b in performers and a in displays:
                     partners.append(a)
-        focus = list(dict.fromkeys((cast if raw_camera.get('scope') == 'all' else []) + performers + partners))
+        explicit_focus = raw_camera.get('focus')
+        focus = (explicit_focus[:] if isinstance(explicit_focus,list) else
+                 list(dict.fromkeys((cast if raw_camera.get('scope') == 'all' else []) + performers + partners)))
         if not focus:
             # A stationary/wait beat still needs a camera; never invent a speaker.
             focus = cast or [s['id'] for s in subjects if isinstance(s, dict) and isinstance(s.get('id'), str)]
         sequential = sequential_root_actors(beat)
-        root_counts = {actor: sum(a.get('subject') == actor and action_channel(a.get('action')) in ('movement', 'posture') for a in actions)
+        root_counts = {actor: sum(a.get('subject') == actor and action_channel(a.get('action'),a.get('bodyPart')) in ('movement', 'posture') for a in actions)
                        for actor in sequential}
         root_indices = dict.fromkeys(sequential, 0)
         for action in actions:
             start, finish = cursor, end
             actor = action.get('subject')
-            if actor in sequential and action_channel(action.get('action')) in ('movement', 'posture'):
+            if actor in sequential and action_channel(action.get('action'),action.get('bodyPart')) in ('movement', 'posture'):
                 slot = root_indices[actor]
                 start, finish = cursor + span * slot / root_counts[actor], cursor + span * (slot + 1) / root_counts[actor]
                 root_indices[actor] += 1
             tracks.append({**{k: deepcopy(v) for k, v in action.items() if k in SCENE_SCHEMA['properties']['tracks']['items']['properties']},
-                           'start': start, 'end': finish, 'sourceBeat': source_index, 'channel': action_channel(action.get('action'))})
+                           'start': start, 'end': finish, 'sourceBeat': source_index, 'channel': action_channel(action.get('action'),action.get('bodyPart'))})
         camera = {k: deepcopy(v) for k, v in raw_camera.items() if k in CAMERA['properties'] and k != 'focus'}
         camera['focus'] = focus
+        camera['directionPolicy'] = camera_execution_policy(raw_camera, focus)
         card = beat.get('card')
         title = titles[card] if type(card) is int and 0 <= card < len(titles) else f'구간 {index + 1}'
         description = beat.get('intent')
@@ -310,8 +329,12 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
             intro_setup = intro.get('camera') if isinstance(intro.get('camera'), dict) else {}
             intro_camera = {k: deepcopy(v) for k, v in intro_setup.items() if k in CAMERA['properties'] and k != 'focus'}
             intro_ids = [a['subject'] for a in intro.get('actions', []) if isinstance(a, dict) and isinstance(a.get('subject'), str)]
-            intro_camera['focus'] = cast if intro_setup.get('scope') == 'all' else list(dict.fromkeys(intro_ids)) or cast
-            intro_camera['focus'] = list(dict.fromkeys(intro_camera['focus'] + performers + partners))
+            if isinstance(intro_setup.get('focus'),list):
+                intro_camera['focus'] = intro_setup['focus'][:]
+            else:
+                intro_camera['focus'] = cast if intro_setup.get('scope') == 'all' else list(dict.fromkeys(intro_ids)) or cast
+                intro_camera['focus'] = list(dict.fromkeys(intro_camera['focus'] + performers + partners))
+            intro_camera['directionPolicy'] = camera_execution_policy(intro_setup, intro_camera['focus'])
             intro_titles = [titles[b['card']] for b in introductions if type(b.get('card')) is int and 0 <= b['card'] < len(titles)]
             intro_title = ' / '.join(dict.fromkeys(intro_titles))[:120] or '도입'
             intro_description = '\n'.join(str(b.get('intent') or '') for b in introductions)
@@ -327,4 +350,49 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
         scenes.append({'title': title, 'description': description, 'start': shot_start, 'end': end, 'camera': camera, 'sourceBeat': source_index})
         cursor = end
     return {'description': source.get('description'), 'subjects': deepcopy(subjects),
+            **({'initialOwnership':deepcopy(source['initialOwnership'])} if source.get('initialOwnership') else {}),
             'background': deepcopy(source.get('background')), 'tracks': tracks, 'scenes': scenes}
+
+
+def camera_execution_policy(camera, focus):
+    """Compile semantic direction separately from world azimuth; no AI fields added."""
+    evidence = str(camera.get('directionEvidence') or '')
+    occlusion = bool(re.search(r'의도.*가림|가려.*촬영|어깨\s*너머|over.the.shoulder|deliberate\s+occlusion|intentionally\s+occlud', evidence, re.I))
+    numeric = bool(re.search(r'방위각|azimuth|월드|world|(?:-?\d+(?:\.\d+)?)\s*(?:도|degrees?|°)', evidence, re.I))
+    views=[]
+    for view,pattern in [('front',r'정면|front\s+view'),('back',r'후면|뒷모습|뒤통수|등\s*뒤|rear\s+view|back\s+view|from\s+behind'),
+                         ('side',r'측면|옆모습|side\s+view|profile')]:
+        for match in re.finditer(pattern,evidence,re.I):
+            following=evidence[match.end():match.end()+14]
+            preceding=evidence[max(0,match.start()-12):match.start()]
+            if re.search(r'금지|아닌|아니라|제외|하지\s*않',following) or re.search(r'no\s+$|not\s+$|without\s+$',preceding,re.I):continue
+            views.append((match.start(),view))
+    view=max(views,default=(-1,'front'))[1]
+    relative=bool(re.search(r'(?:인물|객체|대상)\s*기준|(?:subject|object)[ -]relative',evidence,re.I))
+    if numeric and relative and not occlusion:
+        return {'reference':'subject','view':'any','allowOcclusion':False,'offset':camera['azimuth']}
+    if numeric or occlusion or camera.get('movement')=='orbit':
+        return {'reference':'world','view':'any','allowOcclusion':occlusion}
+    return {'reference':'subject' if len(focus)==1 else 'group', 'view':view, 'allowOcclusion':False}
+
+
+def camera_target_diagnostics(direction, design, adjustments=()):
+    """Expose selection provenance without changing the camera or choreography."""
+    beats = direction.get('beats',[]) if isinstance(direction,dict) else []
+    rows=[]
+    for index,shot in enumerate(design.get('scenes',[])):
+        origin=shot.get('sourceBeat')
+        beat=beats[origin] if type(origin) is int and 0<=origin<len(beats) else {}
+        camera=beat.get('camera') or {}
+        actions=beat.get('actions') or []
+        actors=list(dict.fromkeys(a['subject'] for a in actions if isinstance(a.get('subject'),str)))
+        targets=list(dict.fromkeys(a['target'] for a in actions if isinstance(a.get('target'),str)))
+        focus=shot.get('camera',{}).get('focus',[])[:]
+        source=('source_requirement' if any(a.get('beat')==origin and a.get('reason')=='source_camera_subjects'
+                                          for a in adjustments) else
+                'explicit' if isinstance(camera.get('focus'),list) else 'legacy_derived')
+        rows.append({'shot':index,'sourceBeat':origin,'start':shot['start'],'end':shot['end'],
+                     'source':source,
+                     'focus':focus,'actionSubjects':actors,'actionTargets':targets,
+                     'offCameraSubjects':[ident for ident in actors if ident not in focus]})
+    return rows

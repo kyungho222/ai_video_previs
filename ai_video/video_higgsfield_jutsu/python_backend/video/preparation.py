@@ -28,6 +28,9 @@ from .prompts import (
     optimize_video_prompt,
     reference_prompt_overhead,
     fit_video_prompt,
+    build_delivery_prompt,
+    verify_delivery_prompt,
+    build_reference_prompt,
 )
 from ..camera_reference import scene_project_id, prepare_camera_reference, source_scene_reference
 from ..media_archive import ArchiveError
@@ -122,13 +125,15 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
     if confirmed:
         # A later-intent restaging exemption cannot change an approved executed structure.
         scene_flow = None
-        early_core = execution_contract_prompt(confirmed, options['duration'])
-        early_edit = PREVIS_VIDEO_EDIT_RULES if sends_video and getattr(client,'supports_reference_edit',False) else ''
-        early_sections = [s for s in (early_core, early_edit, MOTION_RULES,
-            INDEPENDENT_REACTION_RULES, CONTINUITY_RULES, SPEECH_LANGUAGE_RULES,
-            KOREAN_ATMOSPHERE_RULE, presentation) if s]
+        early_delivery=build_delivery_prompt(confirmed,output_duration=options['duration'],
+            user_prompt=options['prompt'],scene_prompt=options.get('scenePrompt',''),
+            reference_mode=mode,spatial_input=spatial_input,presentation=presentation,
+            supports_reference_edit=getattr(client,'supports_reference_edit',False))
+        early_sections=[s['text'] for s in early_delivery['sections'] if s['protected']]
         early_prompt = '\n\n'.join(dict.fromkeys(early_sections))
-        if len(early_prompt) >= capabilities.prompt_limit:
+        metadata['deliveryPreflight']={'diagnostics':early_delivery['diagnostics'],
+            'requiredCharacters':len(early_prompt),'limit':capabilities.prompt_limit,'mediaStatus':'not_submitted'}
+        if len(early_prompt) > capabilities.prompt_limit:
             def save_early_budget(record):
                 metadata['promptConsolidation'] = record
                 update(metadata=metadata)
@@ -136,7 +141,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
             # requests on an input already impossible to submit.
             await fit_video_prompt(early_prompt, request=None, model=review_model,
                 max_length=capabilities.prompt_limit, context={'generationRules':presentation},
-                save=save_early_budget, protected_sections=tuple(s for s in (early_core,early_edit) if s))
+                save=save_early_budget, protected_sections=tuple(early_sections),minimal_context=True)
     metadata['directionCompliance'] = {'status': 'unverified', 'reason': 'final_video_not_reviewed'}
     try:
         scenes = scenario_frames(source_scene_reference(self.service, job["source"]))
@@ -342,6 +347,14 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
             raise VideoError(str(error)) from None
         confirmed = linked
         metadata['executionContract'] = confirmed
+        if not comparison:
+            return await _prepare_selected_submission(self,job,owner,reference,folder,update,
+                metadata=metadata,contract=confirmed,direction=direction,asset_files=asset_files,
+                bundle=bundle,guide_directory=guide_directory,mode=mode,spatial=spatial,
+                spatial_input=spatial_input,model_reference=model_reference,scene_prompt=scene_prompt,
+                generation_prompt=generation_prompt,character_context=character_context,
+                presentation=presentation,client=client,review_model=review_model,
+                request=optimize_request if api_key else None,check_owner=direction_owner_check)
         camera_transcript = execution_contract_prompt(confirmed, options['duration'])
         metadata['promptTimeline'] = {'status': 'ready', 'method': 'python_confirmed_execution',
                                       'contractSha256': confirmed['sha256'], 'aiCalls': 0,
@@ -559,3 +572,97 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         scene_prompt=scene_prompt,
         metadata=metadata,
     ))
+
+
+async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,metadata,contract,
+        direction,asset_files,bundle,guide_directory,mode,spatial,spatial_input,model_reference,
+        scene_prompt,generation_prompt,character_context,presentation,client,review_model,request,check_owner):
+    """Native execution delivery replaces the legacy chain of repeated appends."""
+    options=job['options'];sends_video=mode in ('video','spatial_motion')
+    vocal=vocal_overlap_contract(direction['cast'],options['prompt'],character_context,options['duration'],
+        source_duration=metadata.get('previsTranscript',{}).get('sourceDuration'))
+    audio_mode=options.get('audioMode')
+    audio_rule=VOICE_ONLY if audio_mode=='bgm' else ('Audio: generate background music and the requested voices. Keep speech intelligible.' if audio_mode else '')
+    delivery=build_delivery_prompt(contract,output_duration=options['duration'],
+        user_prompt=generation_prompt,scene_prompt=scene_prompt,cast=direction['cast'],voice_plan=direction['plan'],
+        asset_files=asset_files,bundle=bundle,reference_mode=mode,spatial_input=spatial_input,
+        presentation=presentation,audio_rule=audio_rule,vocal_cues=vocal,
+        supports_reference_edit=getattr(client,'supports_reference_edit',False),
+        requirements=((source_scene_reference(self.service,job['source']) or {}).get('intentQuality') or {}).get('requirements',[]),
+        object_links=metadata.get('executionObjectLinks'))
+    metadata['deliveryDirection']=delivery
+    metadata['vocalOverlap']=vocal
+    metadata['executionPolicyVersion']='selected-execution-v1'
+    metadata['promptTimeline']={'status':'ready','method':'python_selected_direction',
+        'contractSha256':contract['sha256'],'aiCalls':0,'encoding':'selected_events',
+        'characters':len(delivery['prompt'])}
+    # Same-input deterministic replay of the old assembly: diagnostic only,
+    # never transmitted or used for a second generation/review request.
+    legacy=build_reference_prompt(generation_prompt,
+        [{'role':a['role']} for a in asset_files] if not spatial or spatial_input=='references' else [],
+        scene_prompt=scene_prompt,duration=options['duration'],reference_mode='images' if spatial else mode)
+    if spatial:legacy=bind_spatial_prompt(legacy,bundle,len(asset_files),spatial_input,sends_video)
+    if direction['cast']:legacy=preserve_character_direction(legacy,direction_prompt(direction['cast'],direction['plan']),None)
+    legacy=preserve_timeline(legacy,execution_contract_prompt(contract,options['duration']),None)
+    legacy=attach_presentation_rules(legacy,presentation)
+    legacy=KOREAN_ATMOSPHERE_RULE+'\n\n'+legacy
+    if audio_rule:legacy=audio_rule+'\n\n'+legacy
+    if sends_video and getattr(client,'supports_reference_edit',False):legacy=PREVIS_VIDEO_EDIT_RULES+'\n\n'+legacy
+    diagnostics={**delivery['diagnostics'],'comparison':{'sameExecutionContract':contract['sha256'],
+        'legacyAssembledCharacters':len(legacy),'selectedAssembledCharacters':len(delivery['prompt']),
+        'kind':'deterministic same-input prompt replay; no second provider request',
+        'finalVideoFidelity':'not_assessed','legacyAICalls':None,'legacyTokens':None},
+        'requiredDirectionPreservation':delivery['coverage'],
+        'supportedGeometryControls':[],'controlAuthority':'generative reference and event text; no hard 3D controller',
+        'actualMedia':{'payloadStatus':'not_prepared','referenceVideoSent':False}}
+    metadata['deliveryDiagnostics']=diagnostics
+    metadata['submittedPrompt']=delivery['prompt']
+    update(metadata=metadata,message='핵심 연출을 선별하고 중복된 전달 정보를 통합했습니다.')
+    protected=tuple(s['text'] for s in delivery['sections'] if s['protected'])
+    review_images=list(asset_files) if not spatial or spatial_input=='references' else []
+    if spatial:
+        review_images += [{'path':guide_directory/g['name'],'role':'composition','label':'confirmed opening'} for g in bundle['guides']]
+    prompt,input_report=await validate_video_request(request,model=review_model,prompt=delivery['prompt'],
+        user_prompt='',scene_prompt='',images=review_images,reference=model_reference if sends_video else None,
+        reference_rules=protected,directory=folder/'validation'/owner,prompt_limit=client.capabilities.prompt_limit,
+        defer_length_check=True,cached=metadata.get('inputValidation'),progress=lambda message:update(message=message))
+    correction_calls=0;correction_usage=[]
+    async def length_request(path,body):
+        nonlocal correction_calls
+        correction_calls+=1
+        response=await request(path,body)
+        if isinstance(response.get('usage'),dict):
+            correction_usage.append({k:response['usage'][k] for k in ('input_tokens','output_tokens','total_tokens') if k in response['usage']})
+        return response
+    def save(record):
+        metadata['promptConsolidation']=record
+        metadata['deliveryDiagnostics']={**diagnostics,'lengthCorrectionAICalls':correction_calls,
+            'lengthCorrectionUsage':correction_usage,'inputConsistencyIssues':input_report.get('issues',[])}
+        update(metadata=metadata)
+    fitted=await fit_video_prompt(prompt,request=length_request if request else None,model=review_model,
+        max_length=client.capabilities.prompt_limit,required_texts=delivery['requiredLiterals'],
+        protected_sections=protected,minimal_context=True,cached=metadata.get('promptConsolidation'),
+        save=save,check_owner=check_owner,progress=lambda message:update(message=message))
+    verify_delivery_prompt(contract,delivery,fitted['prompt'])
+    prepared={'prompt':fitted['prompt'],'optimization':{'status':'python_selected_direction','aiCalls':0}}
+    input_report['resolvedPrompt']=prepared['prompt']
+    metadata.update(promptConsolidation=fitted,inputValidation=input_report,submittedPrompt=prepared['prompt'],
+        promptPolicyVersion=PROMPT_POLICY_VERSION,promptOptimization=prepared['optimization'])
+    metadata['deliveryDiagnostics']={**diagnostics,'finalCharacters':len(prepared['prompt']),
+        'lengthCorrectionAICalls':correction_calls,'lengthCorrectionUsage':correction_usage,
+        'inputConsistencyIssues':input_report.get('issues',[]),'fullInputPrompt':prepared['prompt']}
+    metadata['promptBudget']={'limit':client.capabilities.prompt_limit,'scope':'selected_delivery',
+        'sections':diagnostics['sectionCharacters'],'final':len(prepared['prompt'])}
+    try:metadata['voiceDiagnostics']=build_voice_diagnostics(job['id'],options,direction,prepared['prompt'])
+    except Exception:pass
+    from ..store import redact
+    logging.getLogger('uvicorn.error').debug('[video-delivery] job=%s details=%s',job['id'],json.dumps(redact(metadata['deliveryDiagnostics']),ensure_ascii=False))
+    logging.getLogger('uvicorn.error').info('[작업 %s] 전달 정보 선별 · 표본 %s/%s · 상태 변경 %s · %s/%s자 · 길이 보정 AI %s회',
+        job['id'],diagnostics['selectedSamples'],diagnostics['totalSamples'],diagnostics['stateChanges'],
+        len(prepared['prompt']),client.capabilities.prompt_limit,correction_calls)
+    update(metadata=metadata,message='선별된 연출과 참조 미디어로 영상 생성을 준비합니다.')
+    return await submit_prepared(self,job,owner,reference,update,SubmissionInputs(prepared=prepared,
+        model_reference=model_reference,sends_video=sends_video,comparison=None,mode=mode,spatial=spatial,
+        spatial_input=spatial_input,separated=False,asset_files=asset_files,bundle=bundle,
+        guide_directory=guide_directory,capabilities=client.capabilities,generation_prompt=generation_prompt,
+        scene_prompt=scene_prompt,metadata=metadata))

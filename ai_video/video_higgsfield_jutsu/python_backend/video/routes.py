@@ -40,6 +40,11 @@ def create_video_router(service):
     router = APIRouter(route_class=LimitedUploadRoute)
     router.manager = manager
     router.include_router(create_previs_upload_router(manager.previs))
+    from ..stylesheet_routes import create_stylesheet_router
+    stylesheet_router = create_stylesheet_router(service.config, manager.assets)
+    router.include_router(stylesheet_router)
+    from .gif_export import GifExports
+    gif_exports = GifExports()
 
     def default_region(capabilities):
         preferred = service.config.get("VIDEO_REGION") or service.config.get("WAN_REGION")
@@ -207,6 +212,14 @@ def create_video_router(service):
             raise HTTPException(400, detail="JSON 요청 형식을 확인하세요.") from None
         if not isinstance(body, dict):
             raise HTTPException(400, detail="영상 생성 설정을 입력하세요.")
+        from .request_defaults import inherit_video_request
+        body, resolved_source, previous_job, request_defaults = inherit_video_request(
+            body, manager, service, read_reference=source_scene_reference)
+        from ..stylesheet_assets import normalize_stylesheet_selection, StylesheetError
+        try:
+            sheet_selection = normalize_stylesheet_selection(body)
+        except StylesheetError as error:
+            raise HTTPException(error.status, detail=str(error)) from None
         request_id = body.get("requestId")
         if type(body.get('allowUnverifiedGuides', False)) is not bool:
             raise HTTPException(400, detail='가이드 강제 진행 옵션은 boolean이어야 합니다.')
@@ -231,8 +244,6 @@ def create_video_router(service):
                 400, detail="영상 길이(양의 정수), 해상도, API 키 리전을 확인하세요."
             )
         source = body.get("source")
-        resolved_source = manager.source(source)
-        previous_job = manager.store.get(request_id)
         try:
             work_metadata = request_work_metadata(body)
         except ValueError as error:
@@ -275,6 +286,25 @@ def create_video_router(service):
             raise HTTPException(503, detail="선택한 영상모델의 API 인증이 필요합니다.")
         try:
             resolved_assets = manager.assets.resolve(body.get("assets", []))
+            sheet_request = {'category': sheet_selection} if sheet_selection else None
+            if sheet_request:
+                # A retry of an already accepted request must reuse its registered images.
+                if previous_job:
+                    previous_selection = previous_job['options'].get('stylesheetSelection') or {}
+                    if previous_selection.get('category') != sheet_selection:
+                        raise StylesheetError('기존 요청 ID의 디자인시트 선택은 변경할 수 없습니다.', 409)
+                    sheet_request = previous_selection
+                    sheet_assets = manager.assets.resolve(previous_job['options'].get('stylesheetAssetIds', []))
+                else:
+                    if len([a for a in resolved_assets if a['role'] != 'audio']) + len(sheet_selection) > 10:
+                        raise StylesheetError('참고 이미지와 디자인시트는 합계 10개까지 추가할 수 있습니다.')
+                    async with stylesheet_router.import_slots:
+                        sheet_assets = await asyncio.to_thread(
+                            stylesheet_router.catalog.import_selection, sheet_selection)
+                resolved_assets = manager.assets.resolve(
+                    [a['id'] for a in resolved_assets] + [a['id'] for a in sheet_assets])
+        except StylesheetError as error:
+            raise HTTPException(error.status, detail=str(error)) from None
         except AssetError as error:
             raise HTTPException(400, detail=str(error)) from None
         except FileNotFoundError:
@@ -301,6 +331,8 @@ def create_video_router(service):
             "region": region,
             "allowUnverifiedGuides": body.get('allowUnverifiedGuides', False),
         }
+        if body.get('aspect'):
+            options['aspect'] = body['aspect']
         if previous_job is None or "provider" in previous_job["options"]:
             options.update(provider=provider, model=capabilities.model)
         if previous_job is None or "chatModel" in previous_job["options"]:
@@ -490,6 +522,9 @@ def create_video_router(service):
             raise HTTPException(400, detail=str(error)) from None
         if assets:
             options["assets"] = assets
+        if sheet_request:
+            options['stylesheetSelection'] = sheet_request
+            options['stylesheetAssetIds'] = [a['id'] for a in sheet_assets]
         options['assetGroups']={role:[asset['id'] for asset in items] for role,items in asset_groups.items()}
         if audio_assets:
             options["audioAssets"] = audio_assets
@@ -506,6 +541,7 @@ def create_video_router(service):
         try:
             initial_metadata = {"ai_usage":prompt_filter.get("ai_usage",[])}
             if previous_job is None:
+                initial_metadata['requestDefaults'] = request_defaults
                 initial_metadata["promptFilter"] = prompt_filter
                 initial_metadata["sourceIdentity"] = await asyncio.to_thread(
                     bind_source_identity, source, resolved_source.get("path"),
@@ -516,7 +552,7 @@ def create_video_router(service):
         manager.ensure(job)
         logger.info("[요청 %s] [작업 %s] 영상 생성 요청 처리 완료 · 상태 %s",
                     request.state.pipeline_id, job["id"], job["state"])
-        return manager.public(job)
+        return {**manager.public(job), 'requestId': request_id}
 
     @router.get("/api/video/jobs")
     async def jobs():
@@ -578,10 +614,11 @@ def create_video_router(service):
         manager.ensure(row)
         return manager.public(row)
 
-    @router.get("/api/video/jobs/{job_id}/video")
-    async def video(job_id: str):
+    def completed_video_file(job_id):
+        if not re.fullmatch(UUID, job_id):
+            raise HTTPException(404, detail="완료된 영상이 없습니다.")
         row = manager.store.get(job_id)
-        if not row or row["state"] != "completed" or not re.fullmatch(UUID, job_id):
+        if not row or row["state"] != "completed":
             raise HTTPException(404, detail="완료된 영상이 없습니다.")
         asset = manager.result_asset(row)
         if not asset:
@@ -592,7 +629,25 @@ def create_video_router(service):
             raise HTTPException(410, detail=str(error)) from None
         except FileNotFoundError:
             raise HTTPException(404, detail="저장된 영상이 없습니다.") from None
-        return FileResponse(path, media_type="video/mp4", headers={"cache-control": "no-store"})
+        return row, path
+
+    @router.get("/api/video/jobs/{job_id}/video")
+    async def video(job_id: str, download: bool = False):
+        _, path = completed_video_file(job_id)
+        return FileResponse(path, media_type="video/mp4", filename=f'video-{job_id}.mp4' if download else None,
+                            headers={"cache-control": "no-store"})
+
+    @router.get('/api/video/jobs/{job_id}/gif')
+    async def gif(job_id: str, download: bool = True):
+        row, source = completed_video_file(job_id)
+        try:
+            path = await gif_exports.get(source, manager.root / 'runtime/wan' / job_id / 'exports')
+        except FileNotFoundError:
+            raise HTTPException(404, detail='변환할 원본 영상이 없습니다.') from None
+        except VideoError as error:
+            raise HTTPException(error.status_code or 422, detail=str(error)) from None
+        return FileResponse(path, media_type='image/gif', filename=f'video-{job_id}.gif' if download else None,
+                            headers={'cache-control': 'no-store'})
 
     from fastapi.routing import APIRoute
 

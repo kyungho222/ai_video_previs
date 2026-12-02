@@ -80,6 +80,14 @@ class MediaArchive:
         if row:
             return {"key": key, "relative": row[0], "savedAt": row[1], "expiresAt": row[2]}
 
+    def forget_paths(self, paths):
+        """Remove archive registrations only after the registered file is gone."""
+        with self.db() as db:
+            for relative in paths:
+                registered = db.execute('SELECT 1 FROM media_assets WHERE path=?', (relative,)).fetchone()
+                if registered and not self.safe_path(relative).exists():
+                    db.execute('DELETE FROM media_assets WHERE path=?', (relative,))
+
     def track(self, key, path, *, created=None, reuse_path=False):
         if Path(path).is_symlink():
             raise ArchiveError("저장 파일 경로가 올바르지 않습니다.")

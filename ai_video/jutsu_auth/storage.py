@@ -18,6 +18,8 @@ class OAuthStorage:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
+            # Serialize schema migration across workers sharing this OAuth file.
+            db.execute('BEGIN IMMEDIATE')
             db.execute(
                 "CREATE TABLE IF NOT EXISTS credentials (name TEXT PRIMARY KEY, value TEXT NOT NULL)"
             )
@@ -25,6 +27,19 @@ class OAuthStorage:
                 "CREATE TABLE IF NOT EXISTS pending (state TEXT PRIMARY KEY, expires REAL, code TEXT, answered INTEGER DEFAULT 0)"
             )
             db.execute('CREATE TABLE IF NOT EXISTS auth_events (id TEXT PRIMARY KEY, completed REAL, value TEXT)')
+            columns={row[1] for row in db.execute('PRAGMA table_info(auth_events)')}
+            legacy={'id','event','started','completed','duration','success','reason'}
+            if 'value' not in columns and legacy <= columns:
+                backup='auth_events_legacy_'+uuid4().hex
+                db.execute('ALTER TABLE auth_events RENAME TO '+backup)
+                db.execute('CREATE TABLE auth_events (id TEXT PRIMARY KEY, completed REAL, value TEXT)')
+                rows=db.execute('SELECT id,event,started,completed,duration,success,reason FROM '+backup).fetchall()
+                for ident,event,started,completed,duration,success,reason in rows:
+                    value={'event':event,'startedAt':started,'completedAt':completed,
+                           'durationMs':round((completed-started)*1000),'success':bool(success),'reason':reason}
+                    db.execute('INSERT INTO auth_events(id,completed,value) VALUES (?,?,?)',
+                               (ident,completed,json.dumps(value)))
+                logging.getLogger('uvicorn.error').info('[previs-auth] 인증 이벤트 저장 형식 이관 완료 · %s건 · 토큰 유지',len(rows))
         if os.name != "nt":
             self.path.chmod(0o600)
 

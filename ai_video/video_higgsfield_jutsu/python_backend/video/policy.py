@@ -8,8 +8,11 @@ CAMERA_GUIDE_RULES = 'Camera/staging markers define camera and body paths only. 
 
 INDEPENDENT_REACTION_RULES = 'Characters react independently and causally. Preserve explicit synchronization, stillness and event counts; never repeat an action without a request.'
 
+ASSET_AUTHORITY_RULES = 'ASSET PRIORITY: Assigned uploaded assets are authoritative for character identity, appearance, props and environment. If scene text, an older concept or inferred descriptions conflict with an assigned asset, use that asset for those attributes, including the background location and furnishings. Do not replace an uploaded background with a conflicting text-only setting. Preserve actions, dialogue, timing, camera geometry and explicit scene transitions; apply each asset only to its assigned role and scene, without inventing unseen details.'
+
 ASSET_REBUILD_RULES = 'Replace proxy characters, backgrounds and props completely with their matching assets. Keep identity, anatomy, wardrobe, style and object count through all viewpoints; no mixed proxy shapes.'
 ASSET_REBUILD_RULES += ' '+SINGLE_CHARACTER_RULE
+ASSET_REBUILD_RULES += ' '+ASSET_AUTHORITY_RULES
 
 CONTINUITY_RULES = 'Maintain connected space, persistent objects, contact states, travel direction and camera momentum across action beats. Reach the final composition through continuous motion, not a pose reset or abrupt snap. Honor explicit cuts/time jumps.'
 

@@ -35,7 +35,43 @@ Use kind=unsupported for required relations that cannot be represented faithfull
 Use stable ASCII subject IDs across every scene and revision. Human sizes are scale factors
 relative to a 1.94m human; quadruped/bird sizes scale a 1m proxy; prop sizes are metres.
 Positions are world metres, Z up, ground z=0; subject front is +Y, yaw is degrees around Z.
+Each subject has initialState={{posture,facingTarget,facingPart}}. Use posture=standing/sitting/crouching/lying_down
+for the requested initial pose, or null when unspecified. facingTarget is the stable ID of the
+object the subject initially faces, or null. For mutual facing, set each subject's facingTarget
+to the other subject. Do NOT calculate facing angles: with facingTarget use yaw=0 as a placeholder;
+Python computes the initial heading from actual positions AFTER placement/support corrections.
+An already-seated/lying subject starts in that pose at time 0; do not add a preparation beat.
+When an initially seated subject uses a seat, include sit targeting that seat in the first beat;
+Python applies its completed initial pose immediately, alongside any gesture or speech.
+Keep inherited action yaw=0 until an explicit later heading change; use turn for a later turn.
+Initial facing sets the starting state, not continuous target tracking. Preserve explicit camera intent.
+facingPart=head is an initial head-only look; body/null uses the existing whole-body initial direction.
+An already seated person whose lower body stays fixed keeps the seat/body direction and uses head gaze.
+For turn actions set bodyPart=head for head-only looks, body for whole-body turns; null keeps legacy body turns.
+Set tracking=once to face the target's position at the action start and retain that direction;
+continuous follows the target only during that action interval, then holds the ending direction.
+During speak/idle/walk, explicit tracking=once/continuous with target consumes independent gaze:
+bodyPart=head (or null) preserves the body; bodyPart=body explicitly tracks with the body.
+Never infer gaze from an action target alone. Other actions use tracking=null when gaze is unspecified.
+Head turns can accompany movement, gestures and speak;
+they never change body/root position, seat contact or camera.focus. Keep neck turns within a natural range.
+idle means retain the previous root position, height and heading; never use it as movement.
 Props such as furniture are subjects of kind prop. Shapes are blocking geometry only.
+User-specified distance/position/direction overrides inferred staging. Do not invent left_of/right_of
+from mutual facing or separation. Use kind=distance with distance in metres and exact evidence for explicit separation.
+Use initialOwnership=[{{prop,owner,hand,evidence}}] for props already held at time zero; [] otherwise.
+hand is left/right as requested; evidence is the exact user quote. Holding a prop is NOT supported_by a human.
+Keep possession during speech/movement/cuts. Use existing hold with ownership=release/transfer for an explicit
+release/handover, otherwise ownership=null/keep. Action hand selects left/right, null preserves the default.
+Actions have motion=null unless movement needs a reference: {{reference:absolute/target,distance,evidence}}.
+absolute preserves an explicitly authored destination. target approaches the actual target after placement;
+distance is requested travel in metres (one ordinary step .6m), or null for safe clearance. Do not cross the target.
+Express approach then stop before the next sustained action. Python preserves a stop within the beat if needed.
+Environment sizes use [width,depth,height]: floor/road/terrain/ceiling have broad XY and thin Z;
+walls have broad XZ and thin Y. Keep explicitly unusual orientations in the object label.
+An interior/room is open environment blocking, never one solid enclosing foreground cube.
+Preserve intended surface extents, world placement and support relationships; do not hide required
+surfaces to resolve occlusion. Python corrects unambiguous axis errors before resolving supports.
 Each action's position/yaw are the END ROOT/FEET position/yaw, never a hand or held prop location.
 Stationary reach/hold/point gestures keep the actor root on its established support; animate the prop separately.
 Gesture and vocal channels never translate or rotate the actor root. Use an explicit movement/posture action for root changes.
@@ -76,13 +112,20 @@ Include all named performers, sequential acts, required props,
 framing and transition instructions. Use [] only when there are no explicit requirements.
 Never combine successive camera framings or actor actions into one beat, even within one card. Do not write
 start/end times; Python assigns contiguous intervals starting at 0 within the requested duration.
-camera.scope=performers follows the actors/objects in that beat's actions and their target partners;
-scope=all includes the whole cast. There is no independent focus list. An introductory group shot
-uses scope=all while the first requested action is already happening. A group finale includes
-all participating actions and scope=all. intent preserves dialogue and detailed performance intent;
+camera.focus is the ordered list of stable subject IDs to FILM, independent of action subjects/targets.
+For an individual close-up include ONLY that individual, even during dialogue or interaction.
+For a reaction shot film the reacting subject; the off-camera speaker/action continues unchanged.
+For a group shot list all intended filmed subjects. Keep the same ordered focus list and camera setup
+across speaker/action changes when a fixed group camera is requested. Do not add interaction partners,
+observers or context props to an explicit focus list unless they belong in the requested shot.
+Use focus=null only when filming subjects are unspecified. Only then Python falls back to scope:
+performers derives actors/partners; all includes the whole cast. Never change action.target to select
+a camera subject. An introductory shot may have its own focus while the first action already happens.
+intent preserves dialogue and detailed performance intent;
 do not put unimplemented camera changes or additional actions only in prose: encode them as beats.
-Camera smoothing preserves movement continuity only; it must not hide required actors or actions.
-Camera subjects are derived by Python from each beat. close crops to upper/head geometry, medium to upper body,
+Camera smoothing preserves movement continuity only; keep required filmed subjects visible and
+keep off-camera actions executing rather than removing them or widening the shot.
+Python executes the selected camera subjects. close crops to upper/head geometry, medium to upper body,
 full frames whole subjects, wide leaves more space. Python measures actual animated geometry.
 locked fixes camera for the interval, track follows subjects, orbit interpolates azimuth toward
 end_azimuth, pan keeps camera position fixed and rotates to follow moving focus subjects,
@@ -99,5 +142,6 @@ intervals for continuous shots. camera.transition controls entry into each shot:
 immediately, continuous moves smoothly. Honor explicit cut/fixed-shot-switch requests with cut;
 use continuous for explicit continuous movement or when unspecified. locked concerns only
 movement WITHIN a shot; it does not prohibit a cut at the start of the shot. Keep all required
-interaction partners in focus. Do not change duration/aspect; those are server-owned inputs.
+interaction partners executing even when off-camera; never enlarge explicit camera.focus to include them.
+Do not change duration/aspect; those are server-owned inputs.
 """
