@@ -87,9 +87,11 @@ class StylesheetCatalog:
                 cursorclass=pymysql.cursors.DictCursor)
             with connection.cursor() as cursor:
                 cursor.execute('START TRANSACTION READ ONLY')
-                # The console has no authenticated member context: expose shared sheets only.
-                where = "is_use='T' AND is_deleted='F' AND user_id='0'"
-                params = []
+                # Shared sheets and the explicitly published administrator host
+                # are available without a member context. Other member sheets
+                # retain their existing scope; active/non-deleted is mandatory.
+                where = "is_use='T' AND is_deleted='F' AND (user_id='0' OR host=%s)"
+                params = ['admin.chatty.kr']
                 if ident is not None:
                     where += ' AND id=%s'
                     params.append(ident)
