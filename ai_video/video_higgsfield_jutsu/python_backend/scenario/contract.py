@@ -28,10 +28,10 @@ OUTPUT_SETTING = re.compile(
     re.IGNORECASE,
 )
 
-def clean_scene_output(text):
-    text = OUTPUT_SETTING.sub("", " ".join(text.split()))
-    text = re.sub(r"(?:\s*[,·;])+\s*(?=[.!?]|$)", "", text)
-    return text.strip()
+def clean_scene_output(text, *, title=False):
+    # Prompts include authored dialogue: never normalize its internal whitespace
+    # or remove words that happen to resemble output settings.
+    return " ".join(text.split()) if title else text.strip()
 
 SCENARIO_REQUEST = {
     "required": True,

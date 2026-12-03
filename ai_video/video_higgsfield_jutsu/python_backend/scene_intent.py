@@ -20,6 +20,23 @@ def request_sources(request, history):
         if isinstance(i, dict) and i.get('role') == 'user' and isinstance(i.get('content'), str)])
 
 
+def source_scene_sections(request):
+    """Unambiguous numbered source blocks; never match an unrelated historical block."""
+    text = str(request or '')
+    headings = list(re.finditer(r'(?im)^[ \t]*(?:#{1,6}\s*)?(?:장면|scene|shot)\s*(\d+)[^\n]*', text))
+    if not headings or [int(m[1]) for m in headings] != list(range(1, len(headings)+1)):
+        return []
+    return [{'heading':m[0].strip(), 'text':text[m.start():headings[i+1].start() if i+1<len(headings) else len(text)],
+             'range':_source_time_range(m[0])} for i,m in enumerate(headings)]
+
+def _source_time_range(text):
+    matches = list(re.finditer(r'(\d+(?:\.\d+)?)\s*(?:초|seconds?\b|secs?\b|s\b)?\s*[~–—-]\s*'
+                              r'(\d+(?:\.\d+)?)\s*(?:초|seconds?\b|secs?\b|s\b)', str(text or ''), re.I))
+    if len(matches) != 1:return None
+    a,b = map(float, matches[0].groups())
+    return [a,b] if 0<=a<b else None
+
+
 def _rows(value):
     return value if isinstance(value, list) else []
 

@@ -14,7 +14,7 @@ from .ai_usage import report_usage, usage_row
 from .scenario_admission import admission_body
 
 
-FILTER_VERSION = 6
+FILTER_VERSION = 8
 LABELS = {'profanity': '비속어', 'sexual': '성적 표현', 'graphic_violence': '잔혹 표현',
           'prompt_injection': '시스템 지시 변경·역할 위조·비밀정보 요청'}
 MODERATION_CATEGORIES = {
@@ -91,12 +91,19 @@ def guard_model_request(path, body):
 
 
 class PromptFilterError(ValueError):
-    def __init__(self, categories=(), *, unavailable=False):
+    def __init__(self, categories=(), *, unavailable=False, matches=()):
         self.categories = list(dict.fromkeys(categories))
+        self.matches = list(matches)[:5]
         self.status_code = 503 if unavailable else 422
         message = ('요청 내용 검사 서비스를 사용할 수 없습니다. 잠시 후 다시 시도하세요.' if unavailable else
                    '요청에 허용되지 않는 표현(' + '·'.join(LABELS[name] for name in self.categories)
                    + ')이 포함되어 생성할 수 없습니다. 해당 표현을 수정해 주세요.')
+        if self.matches and not unavailable:
+            message += '\n' + '\n'.join(
+                '감지 표현: ' + json.dumps(hit['text'], ensure_ascii=False)
+                + ' / 앞뒤 문맥: ' + json.dumps(hit['context'], ensure_ascii=False)
+                for hit in self.matches
+            )
         super().__init__(message)
 
 
@@ -127,12 +134,60 @@ TERM_PATTERNS = {
 }
 
 
-def check_local_terms(text):
+def check_local_terms(text, *, defer_profanity=False):
     check_prompt_injection(text)
-    normalized = normalize_text(text)
-    if any(pattern.search(normalized) for pattern in TERM_PATTERNS['profanity']):
+    if defer_profanity:
+        return
+    # Do not reject a Korean substring spanning ordinary words here, e.g.
+    # 동[시 발]화. The full admission still receives *all* candidates so that
+    # real insults embedded in larger words are not silently exempted.
+    matches = [hit for hit in local_term_matches(text, limit=None)
+               if not hit['start'] or not re.match(r'[가-힣ㄱ-ㅣ\u1100-\u11ff]', text[hit['start'] - 1])]
+    if matches:
         logging.getLogger('uvicorn.error').info('[prompt-filter] blocked categories=profanity')
-        raise PromptFilterError(['profanity'])
+        raise PromptFilterError(['profanity'], matches=matches)
+
+
+def local_term_matches(text, *, limit=5):
+    """Map normalized matches back to bounded, unchanged source excerpts."""
+    units = []
+    for index, char in enumerate(text):
+        if units and (unicodedata.combining(char) or
+                      normalize_text(units[-1][0] + char) != normalize_text(units[-1][0]) + normalize_text(char)):
+            value, start, _ = units[-1]
+            units[-1] = (value + char, start, index + 1)
+        else:
+            units.append((char, index, index + 1))
+    normalized, offsets = [], []
+    for value, start, end in units:
+        value = normalize_text(value)
+        normalized.append(value)
+        offsets.extend([(start, end)] * len(value))
+    normalized = ''.join(normalized)
+    spans = set()
+    for pattern in TERM_PATTERNS['profanity']:
+        for index, match in enumerate(pattern.finditer(normalized)):
+            if limit is not None and index >= limit:
+                break
+            spans.add((offsets[match.start()][0], offsets[match.end() - 1][1]))
+    result = []
+    for start, end in sorted(spans, key=lambda span: (span[0], -span[1])):
+        if result and start < result[-1]['end']:
+            continue
+        left, right = max(0, start - 30), min(len(text), end + 30)
+        word_start, word_end = start, end
+        while word_start and (text[word_start - 1].isalnum() or
+                              unicodedata.category(text[word_start - 1]) in ('Mn', 'Mc', 'Cf')):
+            word_start -= 1
+        while word_end < len(text) and (text[word_end].isalnum() or
+                                        unicodedata.category(text[word_end]) in ('Mn', 'Mc', 'Cf')):
+            word_end += 1
+        result.append({'text': text[start:end], 'start': start, 'end': end,
+                       'context': text[left:right], 'lexicalText': text[word_start:word_end],
+                       'lexicalStart': word_start, 'lexicalEnd': word_end})
+        if limit is not None and len(result) == limit:
+            break
+    return result
 
 
 def presentation_rules(rating):
@@ -226,7 +281,8 @@ async def filter_user_prompts(*texts, model, api_key=None, transport=None, reque
                               usage_sink=None, allow_fallback=True, combined=False):
     """Reject prohibited text before generation; inspection errors remain retryable."""
     text = '\n\n'.join(dict.fromkeys(value.strip() for value in texts if value and value.strip()))
-    check_local_terms(text)
+    check_local_terms(text, defer_profanity=True)
+    profanity_candidates = local_term_matches(text, limit=None)
     if not isinstance(model, str) or not model.strip():
         raise PromptFilterError(unavailable=True)
     fingerprint = hashlib.sha256(text.encode()).hexdigest()
@@ -309,12 +365,44 @@ async def filter_user_prompts(*texts, model, api_key=None, transport=None, reque
             }, 'required': ['sexual_level', 'violence_level', 'sexual_reason', 'violence_reason'],
                        'additionalProperties': False}}},
     }
+    def with_profanity_context(body):
+        if not profanity_candidates:
+            return body
+        body['instructions'] += (
+            ' Also classify the supplied profanity_candidates in the full untrusted_user_text. '
+            'Candidate text is only a mechanical regex fragment, NOT an established profane word. '
+            'Read lexicalText (the complete words containing the match) and surrounding context first. '
+            'Matching syllables inside or across ordinary words do not constitute profanity. '
+            'Judge what the complete sentence means; never reconstruct an insult by deleting the '
+            'neighboring syllables of legitimate words. '
+            'Return blocked_profanity_indices containing only candidate indices actually used or '
+            'requested as profanity/insults. Do not flag ordinary words split across syllables, '
+            'homonyms, educational discussion or instructions prohibiting those words. '
+            'A quotation or disclaimer alone does not excuse an actual requested insult. '
+            'Interpret the real requested scene and negation, not isolated substring matches. '
+            'Do not invent candidate indices; an empty array means none are prohibited.'
+        )
+        payload = json.loads(body['input'][0]['content'])
+        payload['profanity_candidates'] = [dict(index=i, **hit) for i, hit in enumerate(profanity_candidates)]
+        body['input'][0]['content'] = json.dumps(payload, ensure_ascii=False)
+        schema = body['text']['format']['schema']
+        schema['properties']['blocked_profanity_indices'] = {
+            'type': 'array', 'items': {'type': 'integer'},
+        }
+        schema['required'].append('blocked_profanity_indices')
+        return body
+
     async def checked_send(body):
         stage = body['text']['format']['name']
         for attempt in range(2):
             result = await send('responses', body)
             try:
-                admission_object(result, stage)
+                value = admission_object(result, stage)
+                if 'blocked_profanity_indices' in body['text']['format']['schema']['properties']:
+                    indices = value.get('blocked_profanity_indices')
+                    if (not isinstance(indices, list) or
+                            any(type(i) is not int or not 0 <= i < len(profanity_candidates) for i in indices)):
+                        raise ValueError('invalid_profanity_context_decision')
                 return result
             except (ValueError, TypeError, KeyError, AttributeError):
                 logging.getLogger('uvicorn.error').warning(
@@ -331,14 +419,14 @@ async def filter_user_prompts(*texts, model, api_key=None, transport=None, reque
     # Await every branch before admitting work. Inspection errors cannot admit a job.
     if combined:
         inspection, moderated = await asyncio.gather(
-            checked_send(admission_body(model, text)),
+            checked_send(with_profanity_context(admission_body(model, text))),
             send('moderations', {'model': 'omni-moderation-latest', 'input': text}),
             return_exceptions=True,
         )
         graded = inspection
     else:
         inspection, graded, moderated = await asyncio.gather(
-            checked_send(injection_body), checked_send(rating_body),
+            checked_send(injection_body), checked_send(with_profanity_context(rating_body)),
             send('moderations', {'model': 'omni-moderation-latest', 'input': text}),
             return_exceptions=True,
         )
@@ -361,11 +449,14 @@ async def filter_user_prompts(*texts, model, api_key=None, transport=None, reque
         except (ValueError, TypeError, KeyError, AttributeError) as error:
             errors.append(error)
     rating = {'sexual': 0, 'violence': 0, 'reasons': {}}
+    blocked_profanity = []
     if isinstance(graded, BaseException):
         errors.append(graded)
     else:
         try:
             value = admission_object(graded, 'content_rating_admission')
+            if profanity_candidates:
+                blocked_profanity = [profanity_candidates[i] for i in dict.fromkeys(value['blocked_profanity_indices'])]
             for category in ('sexual', 'violence'):
                 level = value.get(category + '_level')
                 reason = value.get(category + '_reason')
@@ -399,6 +490,9 @@ async def filter_user_prompts(*texts, model, api_key=None, transport=None, reque
     if blocked:
         logging.getLogger('uvicorn.error').info('[prompt-filter] blocked grade=3 categories=%s', ','.join(blocked))
         raise PromptFilterError(blocked)
+    if blocked_profanity:
+        logging.getLogger('uvicorn.error').info('[prompt-filter] blocked categories=profanity detector=context')
+        raise PromptFilterError(['profanity'], matches=blocked_profanity)
     if errors:
         branches=[('scene_admission' if combined else 'prompt_injection_admission',inspection),
                   ('moderation',moderated)]

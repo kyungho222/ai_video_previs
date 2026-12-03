@@ -231,7 +231,7 @@ def create_video_router(service):
         if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 8000:
             raise HTTPException(400, detail="영상 지시를 1~8000자로 입력하세요.")
         try:
-            check_local_terms(prompt)
+            check_local_terms(prompt, defer_profanity=True)
         except PromptFilterError as error:
             raise HTTPException(error.status_code, detail=str(error)) from None
         if (

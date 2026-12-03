@@ -44,6 +44,7 @@ def placement_basis(design):
     xs = [p[0]*right[0]+p[1]*right[1] for p in points]
     ys = [p[0]*depth[0]+p[1]*depth[1] for p in points]
     return {'right':right, 'depth':depth, 'center':(min(xs)+max(xs))/2,
+            'centerDepth':(min(ys)+max(ys))/2, 'depthSpan':max(4,max(ys)-min(ys)+2),
             'rear':min(ys)-3, 'width':max(6, max(xs)-min(xs)+4),
             'yaw':-math.degrees(angle)}
 
@@ -54,8 +55,8 @@ def prop_position(key, index, design):
     y = basis['rear'] - (index // 5) * 1.5
     z = 0
     if key == 'stage':
-        # Top of the catalog platform is .42 of its local unit box.
-        x, y, z = basis['center'], basis['rear'] + 3, -.42 * default_prop_spec(key)[0][2]
+        # Object positions use a base anchor; occupants are placed on the real top.
+        x, y, z = basis['center'], basis['centerDepth'], 0
     elif key in ('blackboard','display','window','graffiti'):
         z = .8
     return [x*basis['right'][0]+y*basis['depth'][0],

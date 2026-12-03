@@ -49,7 +49,7 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
             raise ValueError("Invalid scene count")
         normalized = []
         for scene in scenes:
-            title = clean_scene_output(scene["title"])
+            title = clean_scene_output(scene["title"], title=True)
             prompt = clean_scene_output(scene["prompt"])
             if not 1 <= len(title) <= 120 or not 1 <= len(prompt) <= 4000:
                 raise ValueError("Invalid scene length")

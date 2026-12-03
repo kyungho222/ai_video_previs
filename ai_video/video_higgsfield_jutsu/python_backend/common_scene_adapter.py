@@ -88,8 +88,30 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     # from historical nouns or reapply superseded source constraints.
     effective_request=request if revision_request is None else revision_request
     execution, objects=merge_requested_props(effective_request,design)
+    # Newly generated ground supports must use the same support resolver as authored ones.
+    from .scene_intent import source_scene_sections
+    from .scene_state import _support_contains
     import re
-    from .resources.scene_props import CATALOG,scene_prop_parts
+    from .resources.scene_props import CATALOG,scene_prop_parts,scene_prop_key,scene_environment_type
+    sections=source_scene_sections(effective_request)
+    initial=sections[0]['text'] if sections else effective_request
+    people=[s for s in execution['subjects'] if s['kind']=='human']
+    relations=deepcopy(relations)
+    generated={r['id'] for r in objects['added']}
+    for support in execution['subjects']:
+        if support['id'] not in generated or scene_environment_type(support.get('label')) not in ('stage','floor','road','terrain'):continue
+        key=scene_prop_key(support.get('label'));aliases=CATALOG[key][0] if key else (support.get('label',''),)
+        quotes=[line.strip() for line in initial.splitlines()
+                if any(re.search(re.escape(alias)+r'\s*(?:중앙|위|바닥)?\s*(?:에서|에|위)',line,re.I) or
+                       re.search(r'\bon\s+(?:the\s+)?'+re.escape(alias)+r'\b',line,re.I) for alias in aliases if alias)
+                and re.search(r'서\s*있|서서|앉|\bstand(?:s|ing)?\b|\bsit(?:s|ting)?\b',line,re.I)]
+        for actor in people:
+            collective=next((q for q in quotes if re.search(r'모두|all\b',q,re.I) or
+                (len(people)==2 and re.search(r'두\s*사람|두\s*명|남녀|both\b',q,re.I))),None)
+            if not collective or not 0<=actor['position'][2]<=.06 or not _support_contains(support,actor['position']):continue
+            if any(r.get('subject')==actor['id'] and r.get('kind') in ('supported_by','inside','attached_to','rides_with','moves_with') for r in relations):continue
+            relations.append({'subject':actor['id'],'target':support['id'],'kind':'supported_by','scope':'entire',
+                              'referenceFrame':'world','evidence':collective})
     for subject in execution['subjects']:
         if subject['kind']=='prop' and scene_prop_parts(subject.get('label'))==CATALOG['table'][1]:
             if any(re.search(r'(?:높이|height|크기|dimensions)',line,re.I) and

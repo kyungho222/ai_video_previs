@@ -141,6 +141,10 @@ def merge_requested_props(text, design):
             suffix += 1
         position, yaw = prop_position(key, len(added), result)
         size, color = default_prop_spec(key)
+        if key == 'stage':
+            from .prop_layout import placement_basis
+            basis=placement_basis(result)
+            size[:2]=[min(20,max(size[0],basis['width'])),min(20,max(size[1],basis['depthSpan']))]
         subjects.append({'id': ident, 'label': label, 'kind': 'prop', 'shape': 'box',
                          'color': color, 'size': size, 'position': position, 'yaw': yaw})
         ids.add(ident)

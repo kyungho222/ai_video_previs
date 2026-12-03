@@ -1,6 +1,7 @@
 """Persist scenario context for later previs requests."""
 
 import json
+import re
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -31,11 +32,13 @@ class ScenarioSessions:
 def scenario_prompt(record):
     sections = [
         "아래 장면 순서대로 숏폼 프리비즈를 만들어 주세요.",
-        "제목: " + record["title"],
-        "개요: " + record["summary"],
     ]
-    sections.extend(
-        f"{index}. {scene['title']}\n{scene['prompt']}"
-        for index, scene in enumerate(record["scenes"], 1)
-    )
+    sections.extend(label+record[key] for label,key in (('제목: ','title'),('개요: ','summary')) if record[key])
+    for index, scene in enumerate(record['scenes'], 1):
+        title=scene['title'].strip()
+        # Strip only leading scene numbering on the delivery copy.
+        prefix=r'^(?:(?:장면|scene|shot|카드|card)\s*\d+\s*[.:：)\-]?\s*|\d+\s*[.)]\s+)'
+        while re.match(prefix,title,re.I):title=re.sub(prefix,'',title,count=1,flags=re.I)
+        heading=f'장면 {index}'+('. '+title if title else '')
+        sections.append(heading+'\n'+scene['prompt'])
     return "\n\n".join(sections)

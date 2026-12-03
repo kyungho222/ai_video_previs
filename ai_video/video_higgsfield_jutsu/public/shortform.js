@@ -1,3 +1,14 @@
+export function scenarioPrompt({title, summary, cards}) {
+  const directions = cards.map((scene, index) => {
+    let heading = scene.title.trim();
+    const prefix = /^(?:(?:장면|scene|shot|카드|card)\s*\d+\s*[.:：)\-]?\s*|\d+\s*[.)]\s+)/i;
+    while (prefix.test(heading)) heading = heading.replace(prefix, '');
+    return '장면 ' + (index + 1) + (heading ? '. ' + heading : '') + '\n' + scene.prompt;
+  }).join('\n\n');
+  return ['아래 장면 순서대로 숏폼 프리비즈를 만들어 주세요.',
+    title && '제목: ' + title, summary && '개요: ' + summary, directions].filter(Boolean).join('\n\n');
+}
+
 export function initShortform({request, getWorkSettings, setPrevisBusy, prepareScenario}) {
   const find = id => document.getElementById('sf-' + id);
   const fields = find('fields');
@@ -149,10 +160,8 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
     const summary = find('summary').value.trim();
     const cards = scenario();
     const sceneTitles = cards.map((scene, index) => scene.title || '장면 ' + (index + 1));
-    const directions = cards.map((scene, index) =>
-      (index + 1) + '. ' + [sceneTitles[index], scene.prompt].filter(Boolean).join('\n')).join('\n\n');
-    const prompt = ['아래 장면 순서대로 숏폼 프리비즈를 만들어 주세요.',
-      title && '제목: ' + title, summary && '개요: ' + summary, directions].filter(Boolean).join('\n\n');
+    const prompt = scenarioPrompt({title, summary,
+      cards: cards.map((scene, index) => ({title: sceneTitles[index], prompt: scene.prompt}))});
     if (prompt.length > 8000) {
       find('status').textContent = '제목과 장면 내용을 줄여 전체 요청을 8,000자 이내로 작성하세요.';
       return;
