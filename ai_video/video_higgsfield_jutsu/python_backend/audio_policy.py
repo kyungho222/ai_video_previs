@@ -21,7 +21,7 @@ def resolve_audio_mix_mode(mode=None, prompt=''):
     return 'sequential'
 
 
-def vocal_overlap_contract(cast, request, context, duration, *, source_duration=None):
+def vocal_overlap_contract(cast, request, context, duration, *, source_duration=None, execution_contract=None):
     """Recover explicit vocal cues without assigning guessed speakers or times."""
     aliases = {}
     for actor in cast:
@@ -78,6 +78,51 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 visit(child, depth + 1, scale)
 
     visit(context)
+    performances,ensembles=[],[]
+    if execution_contract:
+        from .previs_reference import verify_execution_contract
+        verify_execution_contract(execution_contract)
+        tracks=execution_contract['execution'].get('tracks',[])
+        scale=duration/execution_contract['duration']
+        sections=re.split(r'(?im)^(?:#{1,6}\s*)?(?=(?:장면|씬|scene|shot)\s*\d+)',request or '')
+        blocks=sections[1:]
+        joint=re.compile(r'함께[^\n.!?]*(?:부르|노래|랩|발성|외치|말|보컬)|동시[^\n.!?]*(?:노래|랩|발성|목소리)|(?:sing|rap|perform|chant)[^\n.!?]*together|화음[^\n.!?]*(?:맞추|쌓|부르)|unison|harmoniz',re.I)
+        negative=re.compile(r'않|하지\s*말|금지|(?:^|\s)안\s+|\b(?:never|not|no)\b',re.I)
+        def shared(text):return any(joint.search(line) and not negative.search(line) for line in text.splitlines())
+        for index,track in enumerate(tracks):
+            if track.get('channel')!='vocal':continue
+            owners=[a for a in cast if track['subject'] in a.get('source_object_ids',[])]
+            if len(owners)!=1:
+                unresolved.append({'kind':'vocal_execution_owner_unresolved','subject':track['subject']});continue
+            beat=track.get('sourceBeat')
+            scenes=execution_contract['execution'].get('scenes',[])
+            beat_ids={s.get('sourceBeat') for s in scenes if type(s.get('sourceBeat')) is int}
+            authored='\n'.join(str(s.get('description','')) for s in scenes if s.get('sourceBeat')==beat)
+            aligned=len(blocks)==len(beat_ids) and type(beat) is int and 0<=beat<len(blocks)
+            text=blocks[beat] if aligned else (authored or request or '')
+            mode='rap' if re.search(r'랩|\brap(?:ping)?\b',text,re.I) else ('singing' if re.search(r'노래|부르|멜로디|후렴|화음|\bsing(?:ing)?\b|harmony',text,re.I) else 'vocal')
+            performance={'subject':track['subject'],'character_id':owners[0]['character_id'],
+                'start':round(track['start']*scale,6),'end':round(track['end']*scale,6),'mode':mode,
+                'sourceBeat':beat,'explicitJoint':shared(text) and shared(request or '')}
+            languages={'한국어':'ko','영어':'en','일본어':'ja','중국어':'zh','스페인어':'es','프랑스어':'fr',
+                       'korean':'ko','english':'en','japanese':'ja','chinese':'zh','spanish':'es','french':'fr'}
+            def explicit_language(value):
+                value='\n'.join(line for line in value.splitlines() if not negative.search(line))
+                matches=re.findall(r'(한국어|영어|일본어|중국어|스페인어|프랑스어)로|\bin\s+(Korean|English|Japanese|Chinese|Spanish|French)\b',value,re.I)
+                return {languages[(a or b).lower()] for a,b in matches}
+            chosen=explicit_language(text) or explicit_language(sections[0])
+            # A conflicting or ambiguous language request remains in the original prose.
+            if len(chosen)==1:performance['language']=next(iter(chosen))
+            performances.append(performance)
+        for a in performances:
+            if not a['explicitJoint']:continue
+            for b in performances:
+                if b['subject']==a['subject'] or not b['explicitJoint'] or b['sourceBeat']!=a['sourceBeat']:continue
+                start,end=max(a['start'],b['start']),min(a['end'],b['end'])
+                if start>=end:continue
+                row=next((e for e in ensembles if e['start']==start and e['end']==end),None)
+                if row is None:row={'speaker_ids':[],'start':start,'end':end};ensembles.append(row)
+                row['speaker_ids']=list(dict.fromkeys(row['speaker_ids']+[a['character_id'],b['character_id']]))
     # Shared dialogue labels are explicit cast-wide instructions; never infer
     # that any two independently named people must speak together.
     groups = {'두 사람': 2, '세 사람': 3, '두 명': 2, '세 명': 3}
@@ -95,7 +140,8 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                   'not one narrator. Preserve overlapping time ranges, exact words and solo turns. '
                   'Untimed cues keep their original script position; do not invent timing.\n'
                   + json.dumps(cues, ensure_ascii=False, separators=(',', ':')))
-    return {'cues': cues, 'unresolved': unresolved, 'prompt': prompt, 'additionalAiCalls': 0}
+    return {'cues': cues, 'performances':performances,'ensembles':ensembles,
+            'unresolved': unresolved, 'prompt': prompt, 'additionalAiCalls': 0}
 
 VOICE_PERFORMANCE_RULES = (
     "VOICE DELIVERY: Default to brisk, natural conversational pacing, crisp consonants and short pauses. "

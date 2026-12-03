@@ -363,6 +363,8 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
             value['screen']=('left' if x<.33 else 'right' if x>.67 else 'center') + '/' + ('upper' if y<.33 else 'lower' if y>.67 else 'middle')
         for key in ('posture',):
             if key in obj.get('state',{}):value[key]=obj['state'][key]
+        for key in ('gazeTarget','headYaw','tracking'):
+            if key in obj.get('state',{}):value[key]=deepcopy(obj['state'][key])
         if 'ownership' in obj:value['ownership']=deepcopy(obj['ownership'])
         if 'contacts' in obj:
             value['contact']=[{'target':c.get('target'),'state':'near' if c.get('distance',math.inf)<=.08 else 'separated'} for c in obj['contacts']]
@@ -422,25 +424,32 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
         action={'object':track['subject'],'action':track['action'],'time':[seconds(track['start']),seconds(track['end'])]}
         if track.get('target'):action['target']=track['target']
         if track.get('channel'):action['channel']=track['channel']
+        for key in ('hand','bodyPart','tracking','ownership','motion'):
+            if track.get(key) is not None:
+                action[key]=deepcopy(track[key])
+                if key=='motion' and isinstance(action[key],dict):action[key].pop('evidence',None)
         witnessed=[]
         for row in samples:
             if not track['start']<=row['time']<track['end']:continue
             state=next((o.get('state',{}) for o in row['subjects'] if o['id']==track['subject']),{})
             if track['action'] in {state.get('action'),state.get('gesture_action'),state.get('vocal_action'),state.get('posture')}:
                 witnessed.append(row['time'])
-        action['evidence']='sampled execution state; detailed realization not certified' if witnessed else 'execution track; realization unverified'
+        if not witnessed:action['evidence']='execution track; realization unverified'
         # Independent gesture/vocal channels never acquire root travel.
         if track.get('channel') not in ('gesture','vocal','posture') and start is not None and end is not None:
             a,b=object_at(start,track['subject']),object_at(end,track['subject'])
             direction=travel(a.get('worldPosition'),b.get('worldPosition'),samples[start])
             if direction!='stationary':action['travel']=direction
-            if not video_reference and b:action['destination']=pose(samples[end],b)
+            if not video_reference and b and direction!='stationary':action['destination']=pose(samples[end],b)
         actions.append(action)
     previous, moving, headings, facing_yaws = {}, {}, {}, {}
     for index,row in enumerate(samples):
         for obj in row.get('subjects',[]):
             ident=obj['id'];state={}
             if 'posture' in obj.get('state',{}):state['posture']=obj['state']['posture']
+            for key in ('gazeTarget','headYaw','tracking'):
+                if key in obj.get('state',{}):state[key]=deepcopy(obj['state'][key])
+            if 'worldYaw' in obj:state['facingDegrees']=obj['worldYaw']
             if 'ownership' in obj:state['ownership']=deepcopy(obj['ownership'])
             if 'rendered' in obj:state['rendered']=obj['rendered']
             if 'projectionPresence' in obj:state['presence']=obj['projectionPresence']
@@ -492,6 +501,10 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
               'transition':setup.get('transition','continuous')}
         if rows:
             a=rows[0][1]['camera']
+            if not video_reference:
+                # Text-only delivery cannot refer to a motion video that is not sent.
+                origin=(samples[first]['subjects'][0].get('worldPosition',[0,0,0]) if first is not None and samples[first]['subjects'] else [0,0,0])
+                item['measuredPath']=[[seconds(r['time']),*[round(x-y,6) for x,y in zip(r['camera']['position'],origin)]] for _,r in rows]
             translated=any(any(abs(x-y)>.01 for x,y in zip(a['position'],r['camera']['position'])) for _,r in rows)
             rotated=any(any(abs(x-y)>.01 for x,y in zip(a['rotation'],r['camera']['rotation'])) for _,r in rows)
             item['measuredMotion']='moving' if translated or rotated else 'stationary in measured samples'
@@ -562,6 +575,35 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
         'continuity':'States persist until an explicit change. Preserve simultaneous channels, action order, prop ownership and contact/release; source video governs continuous paths and actual visibility.' if video_reference else
                      'States persist between listed events. Preserve action order, simultaneous channels, relative staging and prop ownership/contact transitions.',
         'delegatedDetails':delegated,'unresolvedCore':unresolved}
+    data['ownership']=[{k:deepcopy(r[k]) for k in ('prop','owner','hand') if k in r} for r in design.get('initialOwnership',[])]
+    if not video_reference:
+        origin=(samples[first]['subjects'][0].get('worldPosition',[0,0,0]) if first is not None and samples[first]['subjects'] else [0,0,0])
+        geometry=[];paths=[]
+        for subject in design['subjects']:
+            ident=subject['id'];obj=object_at(first,ident);entry={'object':ident}
+            if 'worldPosition' in obj:entry['relativePosition']=[round(x-y,6) for x,y in zip(obj['worldPosition'],origin)]
+            if 'worldYaw' in obj:entry['facingDegrees']=obj['worldYaw']
+            bounds=obj.get('worldBounds')
+            if bounds:entry['extent']=[round(b-a,6) for a,b in zip(bounds['min'],bounds['max'])]
+            box=obj.get('bbox')
+            if box:entry['screenExtent']=[round(box[2]-box[0],6),round(box[3]-box[1],6)]
+            geometry.append(entry)
+            grip=next((r for r in design.get('initialOwnership',[]) if r.get('prop')==ident and r.get('hand') in ('left','right','both')),None)
+            owned=grip and all(grip['owner'] in next((o.get('ownership',[]) for o in r['subjects'] if o['id']==ident),[]) for r in samples)
+            if owned:
+                entry['path']='follows owner hand throughout; see ownership'
+                continue
+            points=[]
+            for r in samples:
+                actual=next((o for o in r['subjects'] if o['id']==ident),{})
+                if 'worldPosition' in actual:
+                    points.append([seconds(r['time']),*[round(x-y,6) for x,y in zip(actual['worldPosition'],origin)]])
+            if points and any(p[1:]!=points[0][1:] for p in points[1:]):
+                # Collapse only exact stationary runs; keep both boundary times.
+                compact=[p for i,p in enumerate(points) if i in (0,len(points)-1) or p[1:]!=points[i-1][1:] or p[1:]!=points[i+1][1:]]
+                paths.append({'object':ident,'points':compact})
+        data['spatialContinuity']={'unit':'metres','axes':'Blender XYZ, +Z up; common origin at first measured object; camera paths use same origin',
+            'extentMeaning':'measured proxy extent, preserve relative scale, not final anatomy','opening':geometry,'paths':paths}
     from collections import Counter
     expected=Counter((t['subject'],t['action'],seconds(t['start']),seconds(t['end']),t.get('target'),t.get('channel')) for t in design.get('tracks',[]))
     actual=Counter((t['object'],t['action'],*t['time'],t.get('target'),t.get('channel')) for t in actions)

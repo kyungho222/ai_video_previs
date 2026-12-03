@@ -30,21 +30,8 @@ def prepare_execution_links(design,*,relations,request,duration):
             report['changes'].append({'field':'executionLinks.duration','before':old,'after':duration,'reason':'execution_link_retiming'})
         result,refresh=refresh_execution_links(result);report['changes'].extend(refresh['changes'])
         return result,report
+    normalize_object_sizes(result,request,report['changes'])
     objects={s['id']:s for s in result['subjects']}
-    for actor in objects.values():
-        if actor['kind']=='human':
-            heights=[]
-            for line in request.splitlines():
-                if not _is_clause_subject(line,actor):continue
-                match=re.search(r'(?:키(?:는|가)?|신장|height(?: is)?)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(cm|센티미터|m|미터)',line,re.I)
-                if match:heights.append(float(match[1])*(.01 if match[2].lower() in ('cm','센티미터') else 1))
-            if heights and max(heights)==min(heights):
-                before=actor['size'][:];actor['size']=[heights[0]/1.94]*3;actor['sizeMode']='scale'
-                report['changes'].append({'subject':actor['id'],'field':'size','before':before,'after':actor['size'][:],'reason':'source_explicit_height_units'})
-        if actor['kind']=='human' and actor.get('sizeMode')=='dimensions':
-            before=actor['size'][:];actor['size']=[actor['size'][2]/1.94]*3;actor['sizeMode']='scale'
-            report['changes'].append({'subject':actor['id'],'field':'size','before':before,'after':actor['size'][:],'reason':'authored_height_metres_to_rig_scale'})
-            report['changes'].append({'subject':actor['id'],'field':'sizeMode','before':'dimensions','after':'scale','reason':'explicit_dimension_conversion'})
     links={'attachments':[],'contacts':[],'requirements':[],'duration':duration};result['executionLinks']=links
     sections=re.split(r'(?:장면|scene)\s*\d+[^\n]*\n',request,flags=re.I)[1:]
     candidates=[]
@@ -52,6 +39,9 @@ def prepare_execution_links(design,*,relations,request,duration):
         a,b=objects.get(relation.get('subject')),objects.get(relation.get('target'))
         if not a or not b:continue
         kind=relation.get('kind');kind='attached_to' if kind=='moves_with' else kind;anchors=scene_anchor_definitions(b)
+        if relation.get('kind')=='moves_with' and any(o['prop']==a['id'] and o['owner']==b['id'] for o in result.get('initialOwnership',[])):
+            report['changes'].append({'subject':a['id'],'before':deepcopy(relation),'after':None,'reason':'moves_with_uses_existing_grip_ownership'})
+            continue
         seated=(a.get('initialState') or {}).get('posture')=='sitting'
         evidence=relation.get('evidence','')
         clauses=[line for line in request.splitlines() if _mentions_entity(line,a)]
@@ -159,7 +149,7 @@ def prepare_execution_links(design,*,relations,request,duration):
             if actor['kind']=='human':links['requirements'].append({'kind':'preparation','subject':actor['id'],'target':None,'start':first_shot['start'],'end':first_shot['end']})
     for track in tracks:
         beat=track.get('sourceBeat');actor=objects[track['subject']]
-        if track['action']=='idle' and isinstance(beat,int) and beat<len(sections) and any(_mentions_entity(line,actor) and re.search(r'멈|정차|stop',line,re.I) for line in sections[beat].splitlines()):
+        if track['action']=='idle' and isinstance(beat,int) and beat<len(sections) and any(_is_clause_subject(line,actor) and re.search(r'멈|정차|stop',line,re.I) for line in sections[beat].splitlines()):
             req={'kind':'stop','subject':actor['id'],'target':None,'start':track['start'],'end':track['end']}
             if req not in links['requirements']:links['requirements'].append(req)
         if track.get('channel',action_channel(track['action']))=='gesture' and track.get('target') in parents and re.search(r'(?:정차|멈춘).*?(?:뒤|후)|after.*stop',request,re.I):
@@ -310,3 +300,50 @@ def _is_clause_subject(line,actor):
     # A referenced target is not the subject of a movement/size requirement.
     prefix=re.split(r'(?:은|는|이|가)(?=\s)|\b(?:moves?|walks?|runs?|is|has|drives?)\b',line,maxsplit=1,flags=re.I)[0]
     return _mentions_entity(prefix,actor)
+
+
+def normalize_object_sizes(design,request,changes):
+    """Resolve units against existing assets before support, ownership and camera planning."""
+    reference_heights={'human':1.94,'quadruped':1.17,'bird':1.17}
+    for obj in design['subjects']:
+        reference=reference_heights.get(obj['kind'])
+        if reference is None:continue  # Prop dimensions already use metres.
+        lines=[line for line in re.split(r'[\n;]+',request) if _is_clause_subject(line,obj)]
+        heights=[];scales=[]
+        for line in lines:
+            match=re.search(r'(?:키(?:는|가)?|신장|높이|height(?: is)?)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(cm|센티미터|m|미터)',line,re.I)
+            if match:heights.append(float(match[1])*(.01 if match[2].lower() in ('cm','센티미터') else 1))
+            match=re.search(r'(\d+(?:\.\d+)?)\s*(?:배(?:율|로|의)?|times(?:\s+(?:larger|scale))?)|(?:scale|배율)\s*[:=]?\s*(\d+(?:\.\d+)?)',line,re.I)
+            if match:scales.append(float(match[1] or match[2]))
+        before=obj['size'][:];mode=obj.get('sizeMode');reason=None;after=before
+        if heights and min(heights)==max(heights) and not scales:
+            after=[heights[0]/reference]*3;reason='source_explicit_height_units'
+        elif scales and min(scales)==max(scales) and not heights:
+            after=[scales[0]]*3;reason='source_explicit_asset_scale'
+        elif mode=='dimensions':
+            after=[before[2]/reference]*3;reason='authored_height_metres_to_rig_scale'
+        elif (mode=='scale' or mode is None and max(before)==min(before)) and not heights and not scales and not any(re.search(r'거인|소인|거대|아주\s*작|큰|작은|\b(?:giant|tiny|large|small|huge|miniature)\b',line,re.I) for line in lines):
+            after=[1.]*3;reason='unrequested_actor_scale_uses_asset_reference'
+        if reason:
+            obj['size']=after
+            if mode is not None or before!=after:obj['sizeMode']='scale'
+            if before!=after:changes.append({'subject':obj['id'],'field':'size','before':before,'after':after[:],'reason':reason})
+            if mode=='dimensions':changes.append({'subject':obj['id'],'field':'sizeMode','before':mode,'after':'scale','reason':'explicit_dimension_conversion'})
+
+
+def retain_physical_exceptions(design, request):
+    """Store explicit exceptions only; default physical pairs never expand model requirements."""
+    result=deepcopy(design);end=max(s['end'] for s in result['scenes']);beat=None
+    for line in request.splitlines():
+        heading=re.search(r'(?:장면|scene)\s*(\d+)',line,re.I)
+        if heading:beat=int(heading[1])-1
+        if re.search(r'허용하지|관통하지|금지|do not|must not|not allowed',line,re.I):continue
+        if not re.search(r'의도적으로.*관통|관통(?:을)?\s*허용|allow.*interpenetration|(?:ghost|유령).*통과',line,re.I):continue
+        actors=[s for s in result['subjects'] if _mentions_entity(line,s)]
+        if len(actors)!=2:continue
+        shot=next((s for s in result['scenes'] if s.get('sourceBeat')==beat),None) if beat is not None else None
+        begin,finish=(shot['start'],shot['end']) if shot else (0,end)
+        links=result.setdefault('executionLinks',{'attachments':[],'contacts':[],'requirements':[]})
+        row={'kind':'allow_intersection','subject':actors[0]['id'],'target':actors[1]['id'],'start':begin,'end':finish}
+        if row not in links['requirements']:links['requirements'].append(row)
+    return result

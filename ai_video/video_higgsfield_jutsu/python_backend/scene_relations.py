@@ -118,6 +118,9 @@ def recalculate_relative_execution(design,request):
             hold={**deepcopy(t),'action':'idle','start':stop,'end':end,'position':endpoint[:],
                   'channel':'movement','motion':None}
             result['tracks'].append(hold)
+            links=result.setdefault('executionLinks',{'attachments':[],'contacts':[],'requirements':[],'duration':max(s['end'] for s in result['scenes'])})
+            req={'kind':'stop','subject':t['subject'],'target':t['target'],'start':stop,'end':end}
+            if req not in links.setdefault('requirements',[]):links['requirements'].append(req)
         changes.append({'subject':t['subject'],'target':t['target'],'before':before,'after':deepcopy(t),
                         'clearance':clearance,'reason':'target_relative_destination_and_stop'})
         if amount<1e-6:warnings.append({'stage':'movement','subject':t['subject'],'reason':'no_clear_approach_distance'})

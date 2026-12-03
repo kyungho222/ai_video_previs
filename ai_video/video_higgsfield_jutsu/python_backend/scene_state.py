@@ -43,7 +43,8 @@ def resolve_initial_states(design):
                         continue
                     if track['action']=='turn' or abs(track['yaw']-before)>1e-6:
                         break
-                    track['yaw'] = actor['yaw']
+                    prior=deepcopy(track);track['yaw'] = actor['yaw']
+                    if prior!=track:report['changes'].append({'subject':actor['id'],'before':prior,'after':deepcopy(track),'reason':'initial_facing_from_corrected_positions'})
                 if abs(actor['yaw']-before)>1e-6:
                     report['changes'].append({'subject':actor['id'],'field':'yaw','before':before,
                         'after':actor['yaw'],'target':target_id,'reason':'initial_facing_from_corrected_positions'})
@@ -128,8 +129,10 @@ def resolve_scene_state(design, supports):
     def change(row, position, subject, field, reason):
         before = row['position'][:]
         if before != position:
+            prior=deepcopy(row)
             row['position'] = position
-            changes.append({'subject':subject, 'field':field,'before':before,'after':position[:],'reason':reason})
+            if 'action' in row:changes.append({'subject':subject,'before':prior,'after':deepcopy(row),'reason':reason})
+            else:changes.append({'subject':subject, 'field':field,'before':before,'after':position[:],'reason':reason})
     dependency_links={key:value[:] for key,value in links.items()}
     for relation in (result.get('spatialContext') or {}).get('relations',[]):
         if relation.get('kind')=='supported_by' and relation.get('subject') in objects and relation.get('target') in objects:

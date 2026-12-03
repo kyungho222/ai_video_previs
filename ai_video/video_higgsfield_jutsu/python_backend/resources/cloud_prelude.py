@@ -250,6 +250,54 @@ def _jutsu_render_size(width, height, max_side=640, max_pixels=230400):
     return x, y
 
 
+def _jutsu_render_animation(scene):
+    # Observe the existing render call without changing frames, FPS or handlers owned by others.
+    started = _jutsu_time.monotonic()
+    state = {"started": None, "completed": None, "frame_time": started, "write_time": started, "logged": None}
+    interval = max(1, int(scene.render.fps))
+    first, last = scene.frame_start, scene.frame_end
+
+    def before_frame(current, *args):
+        now = _jutsu_time.monotonic()
+        frame = int(current.frame_current)
+        state.update(started=frame, frame_time=now)
+        if frame == first or (frame - first) % interval == 0:
+            print("JUTSU_RENDER frame_start frame=" + str(frame) + " last_completed=" + str(state["completed"])
+                  + " elapsed_seconds=" + str(round(now - started, 3)), flush=True)
+
+    def after_frame(current, *args):
+        now = _jutsu_time.monotonic()
+        frame = int(current.frame_current)
+        seconds = now - state["frame_time"]
+        state.update(completed=frame, write_time=now)
+        if frame == first or frame == last or seconds >= 2 or state["logged"] is None or frame - state["logged"] >= interval:
+            state["logged"] = frame
+            print("JUTSU_RENDER frame_complete frame=" + str(frame) + " end=" + str(last)
+                  + " frame_seconds=" + str(round(seconds, 3))
+                  + " elapsed_seconds=" + str(round(now - started, 3)), flush=True)
+
+    registered = []
+    try:
+        for name, callback in (("render_pre", before_frame), ("render_write", after_frame)):
+            callbacks = getattr(_jutsu_bpy.app.handlers, name)
+            callbacks.append(callback)
+            registered.append((callbacks, callback))
+        _jutsu_bpy.ops.render.render(animation=True)
+        now = _jutsu_time.monotonic()
+        print("JUTSU_RENDER render_return last_completed=" + str(state["completed"])
+              + " post_write_seconds=" + str(round(now - state["write_time"], 3))
+              + " elapsed_seconds=" + str(round(now - started, 3)), flush=True)
+    except Exception as error:
+        print("JUTSU_RENDER render_error last_started=" + str(state["started"])
+              + " last_completed=" + str(state["completed"]) + " error_type=" + type(error).__name__
+              + " elapsed_seconds=" + str(round(_jutsu_time.monotonic() - started, 3)), flush=True)
+        raise
+    finally:
+        for callbacks, callback in registered:
+            if callback in callbacks:
+                callbacks.remove(callback)
+
+
 def render_previs(*, allow_quality_warnings=True):
     global _jutsu_rendered, _jutsu_render_result
     if _jutsu_rendered:
@@ -315,10 +363,13 @@ def render_previs(*, allow_quality_warnings=True):
     scene.render.filepath = str(target.path)
     render_started = _jutsu_time.monotonic()
     print("JUTSU_RENDER render_start settings=" + str(settings), flush=True)
-    _jutsu_bpy.ops.render.render(animation=True)
+    _jutsu_render_animation(scene)
     render_seconds = _jutsu_time.monotonic() - render_started
     print("JUTSU_RENDER render_complete seconds=" + str(round(render_seconds, 3)), flush=True)
+    publish_started = _jutsu_time.monotonic()
+    print("JUTSU_RENDER publish_start", flush=True)
     target.publish()
+    print("JUTSU_RENDER publish_complete seconds=" + str(round(_jutsu_time.monotonic() - publish_started, 3)), flush=True)
     print("JUTSU_RENDER published", flush=True)
     spatial_manifest = None
     try:

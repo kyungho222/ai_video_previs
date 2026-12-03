@@ -155,6 +155,8 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     execution,refreshed_links=refresh_execution_links(execution)
     from .scene_execution_links import enforce_motion_clearance
     execution,clearance=enforce_motion_clearance(execution,effective_request)
+    from .scene_execution_links import retain_physical_exceptions
+    execution=retain_physical_exceptions(execution,effective_request)
     correction['motionClearance']=clearance
     state['warnings'].extend(clearance['issues'])
     state['linkRecalculation']=refreshed_links

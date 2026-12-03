@@ -522,3 +522,35 @@ def _scene_position_heading(plan,subject_id,time,trail=()):
         return _scene_position_heading(plan,links[0]['parent'],time,(*trail,subject_id))+links[0]['yawOffset']
     tracks=[{**t,'target':None} for t in plan.get('_all_tracks',plan['tracks']) if t['subject']==subject_id and t.get('channel') not in ('gesture','vocal','gaze')]
     return _sample_single_track({**plan,'tracks':tracks},subject_id,time)['yaw']
+
+
+def physical_pair_relation(plan, first, second, time):
+    """Default physics is implicit; only authored interactions and exceptions are special."""
+    pair={first,second};links=plan.get('executionLinks') or {}
+    for row in links.get('requirements',[]):
+        if row['kind']=='allow_intersection' and {row['subject'],row.get('target')}==pair and row['start']<=time<row['end']:return 'exception'
+    for row in links.get('attachments',[]):
+        if {row['subject'],row['parent']}==pair and row['start']<=time<row['end']:return 'attachment'
+    for row in links.get('contacts',[]):
+        if {row['subject'],row['target']}==pair and row['start']<=time<row['end']:return 'contact'
+    for row in plan.get('initialOwnership',[]):
+        if {row['prop'],row['owner']}==pair and not any(t.get('target')==row['prop'] and t.get('ownership') in ('release','transfer') and t['start']<=time for t in plan.get('tracks',[])):return 'ownership'
+    for row in (plan.get('spatialContext') or {}).get('relations',[]):
+        if {row['subject'],row['target']}==pair and row['kind'] in ('supported_by','inside','attached_to','rides_with','moves_with'):return row['kind']
+    for row in plan.get('tracks',[]):
+        if {row['subject'],row.get('target')}==pair and row['start']<=time<row['end']:
+            if row['action']=='sit':return 'seat'
+            if row['action'] in ('hold','handshake','reach'):return 'contact'
+    return None
+
+
+def grip_hand(plan, prop, owner, time):
+    """The same declared grip anchor is used by execution and measured validation."""
+    hand=next((o['hand'] for o in plan.get('initialOwnership',[]) if o['prop']==prop and o['owner']==owner),None)
+    for t in sorted(plan.get('tracks',[]),key=lambda t:t['start']):
+        if t['start']>time:break
+        if t.get('target')!=prop:continue
+        if t.get('ownership') in ('release','transfer') or t['action']=='release':hand=None
+        elif t['subject']==owner and (t['action']=='hold' or t.get('ownership')=='grip'):hand=t.get('hand') or 'right'
+    if any(t['subject']==prop and t['action'] in ('move','fly','fall') and t['start']<=time for t in plan.get('tracks',[])):return None
+    return hand

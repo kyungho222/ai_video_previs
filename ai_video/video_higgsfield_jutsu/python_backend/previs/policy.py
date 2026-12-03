@@ -19,6 +19,11 @@ and performers in their requested order; later performers may wait for their own
 When a baseline is provided, the latest request is a revision: interpret questions about
 missing behavior as a request to correct it. Change the requested beats while
 preserving unrelated baseline details, and prioritize this revision over earlier text.
+Physical objects occupy their actual geometry. Unless explicitly requested otherwise, avoid
+interpenetration at initial placement, throughout motion and at destinations; supported objects
+contact their support surfaces. Preserve legitimate interior, seated, riding, ownership and
+contact relationships. Screen occlusion is not physical collision. Python applies these defaults;
+do not repeat them in per-object requirements. Record only explicit exceptions with exact evidence.
 Return relations separately from subjects for explicit or essential spatial relationships.
 Use kind=supported_by for standing/performing ON a floor, stage or platform.
 Being on a stage is a support relationship, not in_front_of. Root positions are feet/base
@@ -32,8 +37,9 @@ otherwise initial. evidence is the short user phrase supporting that relationshi
 Do not infer a screen-relative direction as a world direction when the camera changes.
 Preserve the initial camera reference as cameras change; do not reposition objects solely to preserve screen order in later shots.
 Use kind=unsupported for required relations that cannot be represented faithfully; never silently omit them.
-Use stable ASCII subject IDs across every scene and revision. Human sizes are scale factors
-relative to a 1.94m human (sizeMode=scale); use sizeMode=dimensions only for actual metre dimensions. Quadruped/bird sizes scale a 1m proxy; prop sizes are metres.
+Use stable ASCII subject IDs across every scene and revision. Without a requested size, actor size=[1,1,1], sizeMode=scale uses the default asset.
+Scale is a multiplier, never height in metres (human reference height 1.94m; quadruped/bird 1.17m).
+For requested actual sizes use sizeMode=dimensions in metres; Python converts using the asset reference. Preserve explicit giants/miniatures. Prop sizes are metres.
 Positions are world metres, Z up, ground z=0; subject front is +Y, yaw is degrees around Z.
 Each subject has initialState={{posture,facingTarget,facingPart}}. Use posture=standing/sitting/crouching/lying_down
 for the requested initial pose, or null when unspecified. facingTarget is the stable ID of the

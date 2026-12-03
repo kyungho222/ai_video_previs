@@ -80,7 +80,8 @@ def _known_person(subject):
 def extract_prompt_hints(text):
     """Collect literal evidence as hints; do not treat regex matches as verified relations."""
     text = str(text or '')
-    sentences = [part.strip() for part in re.split(r'[\n.!?]+', text) if part.strip()]
+    # A decimal distance is one piece of evidence; sentence punctuation is not.
+    sentences = [part.strip() for part in re.split(r'[\n!?]+|(?<!\d)\.|\.(?!\d)', text) if part.strip()]
     groups = {
         'environments': re.compile(r'교실|학교|거리|도로|무대|공연장|공원|사무실|집 안|실내|실외|바닷가|classroom|stage|street|outdoor|indoor', re.I),
         'relativePositions': re.compile(r'왼쪽|오른쪽|가운데|중앙|옆|뒤쪽|앞쪽|앞에|뒤에|사이|위에|아래|left|right|behind|between|in front', re.I),
@@ -92,7 +93,14 @@ def extract_prompt_hints(text):
     hints = {'people': [{'type': kind, 'number': number} for kind, number in extract_requested_people(text)],
              'objects': [{'type': key, 'text': word} for key, word in _mentions(text)]}
     for key, pattern in groups.items():
-        hints[key] = list(dict.fromkeys(sentence[:500] for sentence in sentences if pattern.search(sentence)))[:20]
+        hints[key]=[];seen=set()
+        for sentence in sentences:
+            if key=='actionTargets' and re.match(r'^(?:#+\s*)?(?:제목|title)\s*[:：]',sentence,re.I):continue
+            if not pattern.search(sentence):continue
+            identity=re.sub(r'\s+',' ',re.sub(r'^[-*•]\s+','',sentence[:500])).strip()
+            if identity in seen:continue
+            seen.add(identity);hints[key].append(sentence[:500])
+            if len(hints[key])==20:break
     return hints
 
 

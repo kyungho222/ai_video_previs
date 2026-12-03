@@ -36,4 +36,4 @@
 /job-transfer-*.zip
 
 # Local review artifacts
-review-artifacts/
+/review-artifacts/

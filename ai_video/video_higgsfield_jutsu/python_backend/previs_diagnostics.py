@@ -59,6 +59,7 @@ def build_previs_diagnostics(job):
             if isinstance(track, dict) and track.get('target') == 'camera'
         ]
     return {'canonicalNormalization': {'status': job.get('canonicalSceneStatus', 'not_started'),
+                                       'response': deepcopy(job.get('sceneDesignResponse')),
                                        'changes': deepcopy(job.get('normalizationChanges')),
                                        'errors': deepcopy(job.get('designValidation'))},
             'executionAudit':deepcopy(job.get('intentQuality')),

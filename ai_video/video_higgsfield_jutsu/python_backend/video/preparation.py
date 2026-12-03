@@ -28,9 +28,7 @@ from .prompts import (
     optimize_video_prompt,
     reference_prompt_overhead,
     fit_video_prompt,
-    build_delivery_prompt,
-    verify_delivery_prompt,
-    build_reference_prompt,
+    build_delivery_prompt, verify_delivery_prompt, build_reference_prompt,
 )
 from ..camera_reference import scene_project_id, prepare_camera_reference, source_scene_reference
 from ..media_archive import ArchiveError
@@ -285,6 +283,10 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         metadata['characterAssetLayout']='single'
         update(metadata=metadata)
     records = character_records(options.get("assets", []), bundle, parts=parts)
+    if confirmed:
+        from ..asset_object_bindings import resolve_character_links
+        records, metadata['characterLinkStatus'] = resolve_character_links(
+            records, confirmed['execution']['subjects'], metadata.get('executionObjectLinks'))
     cast = self.store.register_characters(records) if records else []
 
     def direction_owner_check():
@@ -345,9 +347,8 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
                 raise ValueError('확정된 캐릭터·에셋 연결이 변경됐습니다.')
         except ValueError as error:
             raise VideoError(str(error)) from None
-        confirmed = linked
-        metadata['executionContract'] = confirmed
         if not comparison:
+            metadata['executionAssetBindings'] = linked['bindings']
             return await _prepare_selected_submission(self,job,owner,reference,folder,update,
                 metadata=metadata,contract=confirmed,direction=direction,asset_files=asset_files,
                 bundle=bundle,guide_directory=guide_directory,mode=mode,spatial=spatial,
@@ -355,6 +356,8 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
                 generation_prompt=generation_prompt,character_context=character_context,
                 presentation=presentation,client=client,review_model=review_model,
                 request=optimize_request if api_key else None,check_owner=direction_owner_check)
+        confirmed = linked
+        metadata['executionContract'] = confirmed
         camera_transcript = execution_contract_prompt(confirmed, options['duration'])
         metadata['promptTimeline'] = {'status': 'ready', 'method': 'python_confirmed_execution',
                                       'contractSha256': confirmed['sha256'], 'aiCalls': 0,
@@ -580,7 +583,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
     """Native execution delivery replaces the legacy chain of repeated appends."""
     options=job['options'];sends_video=mode in ('video','spatial_motion')
     vocal=vocal_overlap_contract(direction['cast'],options['prompt'],character_context,options['duration'],
-        source_duration=metadata.get('previsTranscript',{}).get('sourceDuration'))
+        source_duration=metadata.get('previsTranscript',{}).get('sourceDuration'),execution_contract=contract)
     audio_mode=options.get('audioMode')
     audio_rule=VOICE_ONLY if audio_mode=='bgm' else ('Audio: generate background music and the requested voices. Keep speech intelligible.' if audio_mode else '')
     delivery=build_delivery_prompt(contract,output_duration=options['duration'],
@@ -589,7 +592,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
         presentation=presentation,audio_rule=audio_rule,vocal_cues=vocal,
         supports_reference_edit=getattr(client,'supports_reference_edit',False),
         requirements=((source_scene_reference(self.service,job['source']) or {}).get('intentQuality') or {}).get('requirements',[]),
-        object_links=metadata.get('executionObjectLinks'))
+        object_links=metadata.get('executionObjectLinks'),asset_bindings=metadata.get('executionAssetBindings'))
     metadata['deliveryDirection']=delivery
     metadata['vocalOverlap']=vocal
     metadata['executionPolicyVersion']='selected-execution-v1'
@@ -639,7 +642,16 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
         metadata['deliveryDiagnostics']={**diagnostics,'lengthCorrectionAICalls':correction_calls,
             'lengthCorrectionUsage':correction_usage,'inputConsistencyIssues':input_report.get('issues',[])}
         update(metadata=metadata)
-    fitted=await fit_video_prompt(prompt,request=length_request if request else None,model=review_model,
+    metadata['promptBudget']={'limit':client.capabilities.prompt_limit,'scope':'selected_delivery',
+        'sections':diagnostics['sectionCharacters'],'finalCandidate':len(prompt),
+        'excessCharacters':max(0,len(prompt)-client.capabilities.prompt_limit)}
+    if len(prompt)>client.capabilities.prompt_limit:
+        save({'status':'selected_delivery_exceeds_limit','promptCharacters':len(prompt),
+            'limit':client.capabilities.prompt_limit,'excessCharacters':len(prompt)-client.capabilities.prompt_limit,
+            'attempts':[],'sectionCharacters':diagnostics['sectionCharacters']})
+        raise PromptLengthError(f"최종 전달 프롬프트 {len(prompt)}자, 한도 {client.capabilities.prompt_limit}자, "
+            f"초과 {len(prompt)-client.capabilities.prompt_limit}자. 필수 연출은 삭제하지 않았습니다. promptBudget을 확인하세요.")
+    fitted=await fit_video_prompt(prompt,request=None,model=review_model,
         max_length=client.capabilities.prompt_limit,required_texts=delivery['requiredLiterals'],
         protected_sections=protected,minimal_context=True,cached=metadata.get('promptConsolidation'),
         save=save,check_owner=check_owner,progress=lambda message:update(message=message))
@@ -653,7 +665,9 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
         'inputConsistencyIssues':input_report.get('issues',[]),'fullInputPrompt':prepared['prompt']}
     metadata['promptBudget']={'limit':client.capabilities.prompt_limit,'scope':'selected_delivery',
         'sections':diagnostics['sectionCharacters'],'final':len(prepared['prompt'])}
-    try:metadata['voiceDiagnostics']=build_voice_diagnostics(job['id'],options,direction,prepared['prompt'])
+    try:
+        metadata['voiceDiagnostics']=build_voice_diagnostics(job['id'],options,direction,prepared['prompt'])
+        metadata['voiceDiagnostics']['directionTransfer']=diagnostics['audioDirectionStatus']
     except Exception:pass
     from ..store import redact
     logging.getLogger('uvicorn.error').debug('[video-delivery] job=%s details=%s',job['id'],json.dumps(redact(metadata['deliveryDiagnostics']),ensure_ascii=False))

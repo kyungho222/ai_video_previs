@@ -5,7 +5,7 @@ import re
 from .resources.scene_props import CATALOG, scene_prop_parts
 from .object_union import _mentions, REFERENCE_NOUNS
 from .scene_contract import action_channel
-from .resources.scene_motion import sample_track, human_pose, face_camera_yaw
+from .resources.scene_motion import sample_track, human_pose, face_camera_yaw, grip_hand
 
 
 def _history_rows(history):
@@ -156,7 +156,7 @@ def audit_execution_measurements(plan, runtime):
         row={'kind':kind,'status':status,**facts};checks.append(row)
         if status!='matched':issues.append(row)
     for subject in plan.get('subjects',[]):
-        if not any(s.get('id')==subject['id'] and s.get('worldPosition') is not None for row in frames for s in row['subjects']):
+        if not frames or any(not any(s.get('id')==subject['id'] and s.get('worldPosition') is not None for s in row['subjects']) for row in frames):
             record('required_measurement_missing','unverified',subject=subject['id'],field='worldPosition')
     for shot in plan.get('scenes',[]):
         policy=shot['camera'].get('directionPolicy') or {}
@@ -165,8 +165,8 @@ def audit_execution_measurements(plan, runtime):
             values=[s for row in frames if shot['start']<=row['time']<shot['end'] for s in row['subjects'] if s['id']==ident]
             angles=[s['faceAngle'] for s in values if type(s.get('faceAngle')) in (int,float)]
             record('face_direction' if angles else 'required_measurement_missing',
-                   'unverified' if len(angles)!=len(values) or not angles else 'matched' if max(angles)<=70 else 'mismatch',
-                   subject=ident,start=shot['start'],end=shot['end'],maximumAngle=max(angles,default=None))
+                   'unverified' if len(angles)!=len(values) or not angles else 'matched' if max(angles)<=30 else 'mismatch',
+                   subject=ident,start=shot['start'],end=shot['end'],maximumAngle=max(angles,default=None),allowedAngle=30)
     for track in plan.get('tracks',[]):
         values=[(row,s) for row in frames if track['start']<=row['time']<track['end'] for s in row['subjects'] if s['id']==track['subject']]
         if not values and track['action']!='idle':
@@ -185,12 +185,13 @@ def audit_execution_measurements(plan, runtime):
                     yaw_errors.append(abs((obj['worldYaw']-state['yaw']+180)%360-180))
             record('root_execution','unverified' if len(errors)!=len(values) else 'matched' if max(errors)<=.03 else 'mismatch',
                    subject=track['subject'],action=track['action'],sourceBeat=track.get('sourceBeat'),maximumPositionError=max(errors,default=None))
-            if yaw_errors:record('root_direction','matched' if max(yaw_errors)<=3 else 'mismatch',subject=track['subject'],maximumError=max(yaw_errors))
+            if not track.get('faceCamera'):record('root_direction','unverified' if len(yaw_errors)!=len(values) else 'matched' if max(yaw_errors)<=3 else 'mismatch',subject=track['subject'],maximumError=max(yaw_errors,default=None))
         if track.get('tracking') in ('once','continuous') and track.get('target') not in (None,'camera') and values:
-            comparisons=[]
+            comparisons=[];tested=0
             observations=values if track['tracking']=='continuous' else values[-1:]
             for row,obj in observations:
                 if track['tracking']=='continuous' and row['time']<track['start']+.35:continue
+                tested+=1
                 anchor=row if track['tracking']=='continuous' else values[0][0]
                 objects={s['id']:s for s in anchor['subjects']};a=objects.get(track['subject'],{});b=objects.get(track['target'],{})
                 origin=a.get('worldPosition');target=b.get('worldPosition')
@@ -199,7 +200,7 @@ def audit_execution_measurements(plan, runtime):
                 desired=face_camera_yaw(origin,target,yaw)
                 comparisons.append(abs((yaw-desired+180)%360-180))
             record('tracking_direction' if comparisons else 'required_measurement_missing',
-                   'unverified' if not comparisons else 'matched' if max(comparisons)<=12 else 'mismatch',
+                   'unverified' if not comparisons or len(comparisons)!=tested else 'matched' if max(comparisons)<=12 else 'mismatch',
                    subject=track['subject'],target=track['target'],tracking=track['tracking'],maximumError=max(comparisons,default=None))
         if track['action']=='point':
             rows=[r for r in (runtime.get('pointingDiagnostics') or {}).get(track['subject'],[]) if track['start']<=((r['frame']-1)/24)<track['end']]
@@ -212,15 +213,27 @@ def audit_execution_measurements(plan, runtime):
         until=min(releases,default=float('inf'))
         values=[s for row in frames if row['time']<until for s in row['subjects'] if s['id']==link['prop']]
         observed=[s for s in values if isinstance(s.get('ownership'),list)]
-        record('ownership' if observed else 'required_measurement_missing','unverified' if len(observed)!=len(values) or not values else
-               'matched' if all(link['owner'] in s['ownership'] for s in observed) else 'mismatch',
-               subject=link['prop'],owner=link['owner'],hand=link['hand'],measuredSamples=len(observed))
+        errors=[]
+        for row in frames:
+            if row['time']>=until:continue
+            objects={s['id']:s for s in row['subjects']};child=objects.get(link['prop'],{});owner=objects.get(link['owner'],{})
+            error=_grip_error(child,owner,link['hand'])
+            if error is not None:errors.append(error)
+        record('ownership' if observed else 'required_measurement_missing','unverified' if len(observed)!=len(values) or not values or len(errors)!=len(values) else
+               'matched' if all(link['owner'] in s['ownership'] for s in observed) and max(errors)<=.08 else 'mismatch',
+               subject=link['prop'],owner=link['owner'],hand=link['hand'],measuredSamples=len(observed),maximumError=max(errors,default=None))
     execution_links=plan.get('executionLinks') or {}
     for link in execution_links.get('attachments',[]):
         errors=[];seat_errors=[];tested=0
         for row in frames:
             if not link['start']<=row['time']<link['end']:continue
             tested+=1;objects={s['id']:s for s in row['subjects']};child=objects.get(link['subject'],{});parent=objects.get(link['parent'],{})
+            hand=grip_hand(plan,link['subject'],link['parent'],row['time'])
+            redundant=any(r['subject']==link['subject'] and r['target']==link['parent'] and r['kind']=='moves_with' for r in (plan.get('spatialContext') or {}).get('relations',[]))
+            if hand and redundant:
+                error=_grip_error(child,parent,hand)
+                if error is not None:errors.append(error)
+                continue
             if child.get('worldPosition') is None or parent.get('worldPosition') is None or parent.get('worldYaw') is None:continue
             from .resources.scene_motion import _scene_rotate_xy
             expected=[a+b for a,b in zip(parent['worldPosition'],_scene_rotate_xy(link['offset'],parent['worldYaw']))]
@@ -228,7 +241,7 @@ def audit_execution_measurements(plan, runtime):
             seat=(parent.get('anchors') or {}).get('seat');pelvis=(child.get('joints') or {}).get('Pelvis')
             if seat and pelvis:seat_errors.append(math.dist(seat,pelvis))
         record('parent_motion','unverified' if len(errors)!=tested or not tested else 'matched' if max(errors)<=.03 else 'mismatch',subject=link['subject'],target=link['parent'],maximumError=max(errors,default=None))
-        if seat_errors:record('seat_contact','matched' if max(seat_errors)<=.05 else 'mismatch',subject=link['subject'],target=link['parent'],maximumError=max(seat_errors))
+        if link.get('anchor')=='seat':record('seat_contact','unverified' if len(seat_errors)!=tested or not tested else 'matched' if max(seat_errors)<=.05 else 'mismatch',subject=link['subject'],target=link['parent'],maximumError=max(seat_errors,default=None))
     for contact in execution_links.get('contacts',[]):
         tested=0;errors=[]
         for row in frames:
@@ -248,7 +261,9 @@ def audit_execution_measurements(plan, runtime):
         if requirement['kind']=='preparation':
             values=[s for row in frames if requirement['start']<=row['time']<requirement['end'] for s in row['subjects'] if s['id']==requirement['subject']]
             speech=any(s.get('state',{}).get('vocal_action')=='speak' for s in values)
-            record('preparation_before_speech','unverified' if not values else 'mismatch' if speech else 'matched',subject=requirement['subject'])
+            expected=sum(requirement['start']<=row['time']<requirement['end'] for row in frames)
+            complete=len(values)==expected and values and all('action' in s.get('state',{}) for s in values)
+            record('preparation_before_speech','unverified' if not complete else 'mismatch' if speech else 'matched',subject=requirement['subject'])
         if requirement['kind']=='tail_wag':
             values=[s.get('partRotations',{}).get('tail') for row in frames if requirement['start']<=row['time']<requirement['end'] for s in row['subjects'] if s['id']==requirement['subject']]
             values=[v[2] for v in values if v is not None]
@@ -259,7 +274,8 @@ def audit_execution_measurements(plan, runtime):
             record('requested_motion_distance','unverified' if observed is None else 'matched' if observed>=requirement['expectedDistance']*.95 else 'mismatch',subject=requirement['subject'],expectedDistance=requirement['expectedDistance'],measuredDistance=observed)
         if requirement['kind']=='ground':
             errors=[abs(s['meshBounds']['min'][2]-row['groundHeight']) for row in frames if requirement['start']<=row['time']<requirement['end'] and row.get('groundHeight') is not None for s in row['subjects'] if s['id']==requirement['subject'] and s.get('meshBounds')]
-            record('ground_contact','unverified' if not errors else 'matched' if max(errors)<.03 else 'mismatch',subject=requirement['subject'],maximumError=max(errors,default=None))
+            expected=sum(requirement['start']<=row['time']<requirement['end'] for row in frames)
+            record('ground_contact','unverified' if not errors or len(errors)!=expected else 'matched' if max(errors)<.03 else 'mismatch',subject=requirement['subject'],maximumError=max(errors,default=None))
         if requirement['kind']=='after_stop':
             values=[s['worldPosition'] for row in frames if requirement['start']<=row['time']<requirement['end'] for s in row['subjects'] if s['id']==requirement['target'] and s.get('worldPosition')]
             motion=[t for t in plan['tracks'] if t['subject']==requirement['target'] and t['action'] in ('move','walk','run','fly') and t['start']<requirement['end'] and t['end']>requirement['start']]
@@ -268,7 +284,9 @@ def audit_execution_measurements(plan, runtime):
         if requirement['kind']=='stop':
             values=[s['worldPosition'] for row in frames if requirement['start']<=row['time']<requirement['end'] for s in row['subjects'] if s['id']==requirement['subject'] and s.get('worldPosition') is not None]
             error=max((math.dist(values[0],v) for v in values),default=None)
-            record('stop_after_movement','unverified' if len(values)<2 else 'matched' if error<=.03 else 'mismatch',subject=requirement['subject'],maximumError=error)
+            expected=sum(requirement['start']<=row['time']<requirement['end'] for row in frames)
+            moving=any(t['subject']==requirement['subject'] and t['action'] in ('move','walk','run','fly') and t['start']<requirement['end'] and t['end']>requirement['start'] for t in plan['tracks'])
+            record('stop_after_movement','unverified' if len(values)<2 or len(values)!=expected else 'mismatch' if moving or error>.03 else 'matched',subject=requirement['subject'],target=requirement.get('target'),start=requirement['start'],end=requirement['end'],maximumError=error)
     for shot in plan['scenes']:
         interior=shot['camera'].get('interior')
         if not interior:continue
@@ -281,3 +299,9 @@ def audit_execution_measurements(plan, runtime):
         record('interior_camera','unverified' if len(errors)!=tested or not tested else 'matched' if max(errors)<=.03 else 'mismatch',subject=interior['parent'],maximumError=max(errors,default=None))
     return {'passed':not issues,'status':'unverified' if issues and all(i['status']=='unverified' for i in issues) else 'mismatch' if issues else 'sampled',
             'checks':checks,'issues':issues,'evidence':'evaluated_blender_measurements'}
+
+
+def _grip_error(child,owner,hand):
+    bounds=child.get('meshBounds') or child.get('worldBounds');joint=(owner.get('joints') or {}).get('L_Hand' if hand=='left' else 'R_Hand')
+    if not bounds or joint is None:return None
+    return math.dist([(a+b)/2 for a,b in zip(bounds['min'],bounds['max'])],joint)

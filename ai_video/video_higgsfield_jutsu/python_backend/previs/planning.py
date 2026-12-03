@@ -1,6 +1,8 @@
 """Existing AI direction call and bounded Python recovery; no remote scene mutations."""
 import json
+import math
 import time
+from copy import deepcopy
 from ..creative_policy import FRONT_CAMERA_RULE, KOREAN_ATMOSPHERE_RULE
 from ..object_union import extract_prompt_hints
 from ..scene_contract import legacy_plan
@@ -45,8 +47,10 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         attempt = budget['used']
         emit('log', f'[previs-design] AI 장면 설계 {attempt}/{DESIGN_ATTEMPT_LIMIT} · 모델 {model}')
         design_started=time.monotonic()
+        output_limit=math.ceil(job['duration'] * 5000 / 15)
         response = await request('responses', {
             'model': model, 'instructions': PLAN_INSTRUCTIONS + '\n' + KOREAN_ATMOSPHERE_RULE + '\n' + FRONT_CAMERA_RULE,
+            'max_output_tokens': output_limit,
             'input': messages,
             'text': {'format': {'type': 'json_schema', 'name': 'previs_scene_design',
                                 'strict': True, 'schema': direction_wire_schema()}},
@@ -54,6 +58,9 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         job.setdefault('pipelineTiming',{})['ai_design']=time.monotonic()-design_started
         adapter_started=time.monotonic()
         job['rawSceneModelResponse'] = response
+        job['rawSceneDirection'] = None
+        response_info=_response_info(response,model,output_limit)
+        job['sceneDesignResponse']=response_info
         if any(p.get('type') == 'refusal' for o in response.get('output', []) for p in o.get('content', [])):
             raise RuntimeError('선택 모델의 안전 정책으로 장면 설계가 거절되었습니다.')
         value = None
@@ -87,22 +94,28 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             issues = getattr(error, 'issues', None) or [{'path': 'scene', 'message': str(error)}]
             issue = str(error)
             job['canonicalSceneStatus'] = 'failed'
-            job.setdefault('designValidation', []).append({'attempt': attempt, 'model': model,
-                                                          'error': issue, 'issues': issues})
+            failure={'attempt':attempt,'model':response_info['actualModel'] or model,
+                     **deepcopy(response_info),'errorKind':_error_kind(response_info,error,issues),
+                     'error':issue,'issues':issues}
+            job.setdefault('designValidation', []).append(failure)
             emit('checkpoint', None)
             emit('log', '[previs-design] 검증 오류: ' + json.dumps(issues, ensure_ascii=False))
+            if response_info['status'] not in (None,'completed') or not isinstance(job.get('rawSceneDirection'),dict):
+                failure['recoveryStatus']='skipped_no_complete_scene'
+                continue
             from ..scene_recovery import recover_scene
             try:
                 recovered = recover_scene(job.get('rawSceneDirection'),
                     source=current_request if revising else request_sources(current_request, history), duration=job['duration'],
                     titles=job.get('scenarioTitles') or ())
             except (ValueError, TypeError, KeyError, AttributeError) as recovery_error:
+                failure['recoveryStatus']='failed'
                 job.setdefault('designValidation', []).append({'stage':'local_recovery',
                     'error':str(recovery_error), 'issues':getattr(recovery_error,'issues',[])})
                 emit('log', '[previs-design] 실행 가능한 장면 복구 실패: ' + str(recovery_error))
                 continue
             design, value = recovered['execution'], recovered['direction']
-            job['designValidation'][-1]['issues'] = recovered['errors'] or issues
+            failure.update(recoveryStatus='recovered',recoveryIssues=deepcopy(recovered['errors']))
             job['normalizedSceneDirection'] = recovered['normalized']
             job['normalizationChanges'] = recovered['changes']
             job['canonicalSceneStatus'] = 'recovered'
@@ -127,6 +140,33 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         emit('log', '[previs-design] 장면 설계 검증 완료 · Python 실행 준비')
         return design
     failures = job.get('designValidation') or []
-    detail = failures[-1].get('error', '알 수 없는 형식 오류') if failures else '알 수 없는 형식 오류'
+    primary=next((f for f in failures if f.get('attempt')),None)
+    detail=primary.get('error','알 수 없는 형식 오류') if primary else '알 수 없는 형식 오류'
+    if primary:
+        kind=primary.get('errorKind');actual=primary.get('actualModel') or primary.get('requestedModel')
+        if kind in ('output_limit','incomplete_response','provider_response_error'):
+            detail=f"AI 의미 설계 응답 미완료 · 모델 {actual} · 상태 {primary.get('status')} · reason={primary.get('incompleteReason')} · 출력상한={primary.get('maxOutputTokens')} · {detail}"
+        elif kind=='json_syntax':detail='AI 의미 설계 JSON 문법 오류 · '+detail
+        recovery=next((f for f in reversed(failures) if f.get('stage')=='local_recovery'),None)
+        if recovery:detail+=' / 후속 Python 복구 실패: '+recovery['error']
     emit('checkpoint', None)
     raise RuntimeError('장면 정규화·실행 검증 실패: ' + str(detail))
+
+
+def _response_info(response,requested_model,limit):
+    route=response.get('_model_route') or {}
+    return {'requestedModel':requested_model,'actualModel':response.get('model') or route.get('model'),
+            'provider':route.get('provider'),'status':response.get('status'),
+            'incompleteReason':(response.get('incomplete_details') or {}).get('reason'),
+            'requestedMaxOutputTokens':limit,'maxOutputTokens':response.get('max_output_tokens') or limit,
+            'limitSource':'response' if response.get('max_output_tokens') else 'request',
+            'usage':deepcopy(response.get('usage')),'responseId':response.get('id')}
+
+
+def _error_kind(info,error,issues):
+    if info['status'] not in (None,'completed'):
+        if info['incompleteReason'] in ('max_output_tokens','max_tokens','max_completion_tokens','length'):return 'output_limit'
+        return 'incomplete_response' if info['status']=='incomplete' else 'provider_response_error'
+    if isinstance(error,json.JSONDecodeError) or isinstance(error.__cause__,json.JSONDecodeError):return 'json_syntax'
+    if any('required' in str(i.get('message','')).lower() and 'missing' in str(i.get('message','')).lower() for i in issues):return 'required_field_missing'
+    return 'execution_contract' if getattr(error,'issues',None) else 'normalization_error'

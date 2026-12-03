@@ -249,13 +249,15 @@ def _scene_representative_yaw(values, body):
 def _scene_view_angles(setup, actors):
     """Resolve once per shot from body heading; transient gaze never drives the camera."""
     policy=setup.get('directionPolicy') or {'reference':'world'}
-    if policy['reference']=='world' or not actors:return [setup['azimuth']]
+    if policy['reference']=='world':return [setup['azimuth']]
+    if not actors:
+        return [setup['azimuth']] if policy['reference']!='group' or policy.get('allowOcclusion') else [(setup['azimuth']+a)%360 for a in (0,30,-30,60,-60,90,-90,120,-120,150,-150,180)]
     heading=actors[0].get('representativeYaw',actors[0]['yaw']) if policy['reference']=='subject' and policy.get('view')=='front' else actors[0]['yaw']
     front=(-heading)%360
     view=policy.get('view','front')
     offset=policy.get('offset',180 if view=='back' else 90 if view=='side' else 0)
     seed=(front+offset)%360
-    if policy['reference']=='subject':return [seed]
+    if policy['reference']=='subject' or policy.get('allowOcclusion'):return [seed]
     return list(dict.fromkeys([seed]+[(seed+a)%360 for a in (30,-30,60,-60,90,-90,120,-120,150,-150,180)]))
 
 
@@ -265,6 +267,7 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames):
     from bpy_extras.object_utils import world_to_camera_view
     from mathutils import Vector
     old_frame=scene.frame_current
+    lens=12 if setup.get('interior') else 50
     measured_frames=sorted(set([frames[0],frames[len(frames)//2],frames[-1]])) if frames else [old_frame]
     headings={k:[] for k in setup['focus']}
     for frame in measured_frames:
@@ -272,22 +275,24 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames):
         for k in setup['focus']:
             head=rigs[k]['parts'].get('Head')
             if head:headings[k].append(_scene_math.degrees(head.matrix_world.to_euler().z))
-    scene.frame_set(old_frame);bpy.context.view_layer.update()
+    scene.frame_set(old_frame);camera.data.lens=lens;bpy.context.view_layer.update()
     actors=[{'yaw':_scene_math.degrees(rigs[k]['root'].matrix_world.to_euler().z)}
             for k in setup['focus'] if 'Head' in rigs[k]['parts']]
     for actor,key in zip(actors,[k for k in setup['focus'] if 'Head' in rigs[k]['parts']]):
         actor['representativeYaw']=_scene_representative_yaw(headings[key],actor['yaw'])
     angles=_scene_view_angles(setup,actors)
     front_subject=(setup.get('directionPolicy') or {}).get('reference')=='subject' and (setup.get('directionPolicy') or {}).get('view')=='front'
-    if front_subject:angles=list(dict.fromkeys(angles+[(angles[0]+a)%360 for a in (15,-15,30,-30,45,-45)]))
+    if front_subject and not (setup.get('directionPolicy') or {}).get('allowOcclusion') and 'offset' not in (setup.get('directionPolicy') or {}):angles=list(dict.fromkeys(angles+[(angles[0]+a)%360 for a in (15,-15,30,-30,45,-45)]))
     best=None;attempts=[]
     for angle in angles:
         candidate={**setup,'azimuth':angle,'end_azimuth':angle+(setup['end_azimuth']-setup['azimuth'])}
+        camera.data.lens=lens
         position,target=_scene_camera_pose(camera,scene,envelope,candidate,0)
         camera.location=position;camera.rotation_euler=(target-position).to_track_quat('-Z','Y').to_euler()
         score=0.;missing=[];face_errors=[]
-        for frame in measured_frames:
+        for frame in (frames or measured_frames):
             scene.frame_set(frame)
+            camera.data.lens=lens
             camera.location=position;camera.rotation_euler=(target-position).to_track_quat('-Z','Y').to_euler()
             bpy.context.view_layer.update()
             if front_subject and setup['framing']=='close':
@@ -325,11 +330,11 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames):
                     face_errors.append(round(face,3))
         attempts.append({'azimuth':round(angle,3),'score':round(score,4),'blocked':missing,'faceAngles':face_errors})
         if best is None or score<best[0]-1e-6:best=(score,candidate)
-    scene.frame_set(old_frame);bpy.context.view_layer.update()
+    scene.frame_set(old_frame);camera.data.lens=lens;bpy.context.view_layer.update()
     selected=best[1]
     return selected,{'reference':(setup.get('directionPolicy') or {}).get('reference','world'),
         'requestedAzimuth':setup['azimuth'],'resolvedAzimuth':selected['azimuth'],
-        'sampleFrames':measured_frames,'representativeHeadings':actors,'attempts':attempts,'objectTransformsChanged':False}
+        'sampleFrames':list(frames or measured_frames),'lens':lens,'representativeHeadings':actors,'attempts':attempts,'objectTransformsChanged':False}
 
 
 def _scene_measured_support(scene, rig, subject):
@@ -463,6 +468,7 @@ def _scene_build_camera(scene, rigs, plan):
                     scene.frame_set(f)
                     envelope.extend(_scene_bounds(roots, scene, setup['framing']))
                 scene.frame_set(frame)
+                camera.data.lens=12 if setup.get('interior') else 50
                 bpy.context.view_layer.update()
                 setup,diagnostic=_scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames)
                 resolved_setups[setup_key]=setup
@@ -575,7 +581,7 @@ def _scene_build_camera(scene, rigs, plan):
     for s in plan['scenes']:
         focus_ids = set(s['camera']['focus'])
         subjects = [rigs[key]['root'].name for key in sorted((primary_ids & focus_ids) or focus_ids)]
-        intervals.append({'start': round(s['start'] * 24) + 1, 'end': round(s['end'] * 24), 'subjects': subjects})
+        intervals.append({'start': round(s['start'] * 24) + 1, 'end': round(s['end'] * 24), 'subjects': subjects, 'allowOcclusion':bool((s['camera'].get('directionPolicy') or {}).get('allowOcclusion'))})
     # Furniture/wall props must remain occluders, not be exempted as actor geometry.
     camera['previs_framing_subjects'] = json.dumps(sorted({key for s in intervals for key in s['subjects']}))
     camera['previs_focus_intervals'] = json.dumps(intervals)
@@ -1047,6 +1053,8 @@ def build_declarative_scene(plan, duration, aspect):
     screen_composition = _scene_capture_composition(scene, rigs, plan)
     environment_validation=validate_environment_execution(plan,screen_composition['samples'])
     continuity_validation=validate_execution_continuity(plan,screen_composition['samples'])
+    _physics_started=_phase_clock.perf_counter()
+    physics_validation=_scene_validate_physics(scene,rigs,plan)
     _measured_at=_phase_clock.perf_counter()
     scene.frame_set(1)
     final_positions = world_positions()
@@ -1060,7 +1068,8 @@ def build_declarative_scene(plan, duration, aspect):
     projection = json.loads(scene.camera.get('previs_projection_warnings', '[]'))
     quality = camera_quality(samples, projection)
     return {'subjectCount': len(rigs), 'declarativeValidation': {
-        'passed': bool(visibility.get('passed', True)) and quality['status'] == 'matched' and screen_composition['contactValidation']['passed'] and environment_validation['passed'] and continuity_validation['passed'],
+        'passed': bool(visibility.get('passed', True)) and quality['status'] == 'matched' and screen_composition['contactValidation']['passed'] and environment_validation['passed'] and continuity_validation['passed'] and physics_validation['passed'],
+        'physics':physics_validation,
         'continuity':continuity_validation,
         'environment':environment_validation,
         'contacts':screen_composition['contactValidation'],
@@ -1068,7 +1077,7 @@ def build_declarative_scene(plan, duration, aspect):
         'framingChecked': True, 'frames': len(samples)},
         'serverCorrection': {'objectPositions': object_positions, 'cameraQuality': quality, 'cameraMotionWarnings': json.loads(scene.camera['previs_motion_warnings']),
                              'phaseTiming':{'scene_construction':_built_at-_phase_start,'camera_calculation':_camera_at-_built_at,
-                                'post_camera_actions':_actions_at-_camera_at,'execution_measurement':_measured_at-_actions_at},
+                                'post_camera_actions':_actions_at-_camera_at,'execution_measurement':_physics_started-_actions_at,'physical_validation':_measured_at-_physics_started},
                              'screenComposition': screen_composition,
                              'secondaryVisibility': visibility_fallback,
                              'facingDiagnostics': facing_diagnostics,
@@ -1095,6 +1104,222 @@ def _scene_surface_intersects(scene,first,second):
         return BVHTree.FromPolygons(vertices,polygons) if polygons else None
     a,b=tree(first),tree(second)
     return bool(a.overlap(b)) if a and b else None
+
+
+def _scene_physical_meshes(scene, rig, cache):
+    """Evaluated physical geometry, including meshes hidden only for camera visibility."""
+    import bpy
+    from mathutils import Vector
+    result=[]
+    for key,obj in rig['parts'].items():
+        if obj.type!='MESH':continue
+        evaluated=obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        signature=tuple(v for row in evaluated.matrix_world for v in row)
+        prior=cache.get(obj.name)
+        if prior and prior['signature']==signature and not obj.modifiers and not obj.data.shape_keys:
+            result.append(prior);continue
+        mesh=evaluated.to_mesh()
+        try:
+            vertices=[evaluated.matrix_world @ v.co for v in mesh.vertices]
+            polygons=[tuple(p.vertices) for p in mesh.polygons]
+        finally:evaluated.to_mesh_clear()
+        if not vertices or not polygons:continue
+        edges={}
+        for face in polygons:
+            for i,a in enumerate(face):
+                edge=tuple(sorted((a,face[(i+1)%len(face)])));edges[edge]=edges.get(edge,0)+1
+        item={'key':key,'signature':signature,'vertices':vertices,'polygons':polygons,
+              'closed':all(n==2 for n in edges.values()),'tree':None,
+              'low':[min(v[i] for v in vertices) for i in range(3)],
+              'high':[max(v[i] for v in vertices) for i in range(3)]}
+        cache[obj.name]=item;result.append(item)
+    return result
+
+
+def _scene_physical_inside(point, mesh, tolerance=.005):
+    """Closed-volume parity test; open surfaces never establish containment."""
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    if not mesh['closed']:return None
+    if mesh['tree'] is None:mesh['tree']=BVHTree.FromPolygons(mesh['vertices'],mesh['polygons'])
+    tree=mesh['tree'];nearest=tree.find_nearest(point)
+    if nearest[0] is None:return None
+    if nearest[3]<=tolerance:return False
+    direction=Vector((1,.371,.529)).normalized();position=point.copy();hits=0
+    for _ in range(128):
+        hit,_,_,_=tree.ray_cast(position,direction)
+        if hit is None:return bool(hits%2)
+        position=hit+direction*.00001;hits+=1
+    return None
+
+
+def _scene_physical_pair(first, second, relation, zones=()):
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    if relation=='exception':return 'explicit_exception',None
+    if not first or not second:return 'unverified','physical_mesh_missing'
+    uncertain=False
+    for a in first:
+        for b in second:
+            depth=[min(a['high'][i],b['high'][i])-max(a['low'][i],b['low'][i]) for i in range(3)]
+            if min(depth)<=.005:continue
+            low=[max(a['low'][i],b['low'][i]) for i in range(3)]
+            high=[min(a['high'][i],b['high'][i]) for i in range(3)]
+            if any(all(zone[0][i]<=low[i] and high[i]<=zone[1][i] for i in range(3)) for zone in zones):continue
+            # Hands are legitimate contact geometry, not a blanket exemption for the actor.
+            if relation in ('ownership','contact') and any(x['key'] in ('L_Hand','R_Hand') for x in (a,b)):continue
+            if relation in ('supported_by','seat') and depth[2]<=.03:continue
+            for part in (a,b):
+                if part['tree'] is None:part['tree']=BVHTree.FromPolygons(part['vertices'],part['polygons'])
+            crossing=a['tree'].overlap(b['tree'])
+            probes=[(a['vertices'][0],b),(b['vertices'][0],a)]
+            # Aligned coplanar boxes may have no triangle crossing and all vertices on
+            # the other boundary. Actual face centres still prove volume penetration.
+            for source,target in ((a,b),(b,a)):
+                probes.extend((sum((source['vertices'][v] for v in face),Vector())/len(face),target) for face in source['polygons'])
+            for source,target,indices in ((a,b,{i for i,_ in crossing}),(b,a,{j for _,j in crossing})):
+                for i in indices:
+                    face=source['polygons'][i];points=[source['vertices'][v] for v in face]
+                    probes.extend((v,target) for v in points)
+                    probes.append((sum(points,Vector())/len(points),target))
+            observed=[_scene_physical_inside(point,target) for point,target in probes]
+            if any(v is True for v in observed):
+                # A solid proxy cannot establish the free interior of an authored enclosure.
+                if relation in ('inside','attachment','attached_to','rides_with','moves_with'):
+                    uncertain=True;continue
+                return 'penetration',{'parts':[a['key'],b['key']],'overlapDepth':depth}
+            if crossing or any(v is None for v in observed):uncertain=True
+    return ('unverified','contact_or_open_volume_unresolved') if uncertain else ('clear',None)
+
+
+def _scene_validate_physics(scene, rigs, plan):
+    """Default every-frame geometry checks; no relocation or model requirements required."""
+    import bpy
+    from mathutils import Vector
+    old=scene.frame_current;cache={};checks={};support={};previous={}
+    floor_id='__support_floor__'
+    while floor_id in rigs:floor_id+='_'
+    names=list(rigs);floor={'root':scene.objects['ENV_floor'],'parts':{'floor':scene.objects['ENV_floor']}}
+    issues=[]
+    try:
+        for frame in range(scene.frame_start,scene.frame_end+1):
+            scene.frame_set(frame);bpy.context.view_layer.update();time=(frame-1)/24
+            geometry={ident:_scene_physical_meshes(scene,rig,cache) for ident,rig in rigs.items()}
+            geometry[floor_id]=_scene_physical_meshes(scene,floor,cache)
+            for i,ident in enumerate(names):
+                for target in names[i+1:]+[floor_id]:
+                    row=checks.setdefault((ident,target),{'subject':ident,'target':target,'testedFrames':0,
+                        'penetrationFrames':[],'unverifiedFrames':[],'exceptionFrames':[],'firstEvidence':None})
+                    relation=physical_pair_relation(plan,ident,target,time)
+                    if target in rigs and (target in rigs[ident].get('attachmentSamples',{}).get(frame,[])
+                            or ident in rigs[target].get('attachmentSamples',{}).get(frame,[])):
+                        if relation!='exception':relation='ownership'
+                    zones=[]
+                    if target in rigs and relation:
+                        for actor,host in ((ident,target),(target,ident)):
+                            seat=rigs[host].get('anchors',{}).get('seat');pelvis=rigs[actor]['parts'].get('Pelvis')
+                            if seat is not None and pelvis is not None and (seat.matrix_world.translation-pelvis.matrix_world.translation).length<=.05:
+                                part=next((p for p in geometry[actor] if p['key']=='Pelvis'),None)
+                                if part:zones.append(([v-.10 for v in part['low']],[v+.10 for v in part['high']]))
+                            hands={c['hand'] for c in plan.get('executionLinks',{}).get('contacts',[]) if c['subject']==actor and c['target']==host and c['start']<=time<c['end']}
+                            hands.update(o['hand'] for o in plan.get('initialOwnership',[]) if o['owner']==actor and o['prop']==host and relation=='ownership')
+                            if actor in rigs[host].get('attachmentSamples',{}).get(frame,[]) and geometry[host]:
+                                centre=Vector(tuple((min(p['low'][i] for p in geometry[host])+max(p['high'][i] for p in geometry[host]))/2 for i in range(3)))
+                                for hand,key in (('left','L_Hand'),('right','R_Hand')):
+                                    part=rigs[actor]['parts'].get(key)
+                                    if part is not None and (part.matrix_world.translation-centre).length<=.08:hands.add(hand)
+                            for hand in hands:
+                                part=next((p for p in geometry[actor] if p['key']==('L_Hand' if hand=='left' else 'R_Hand')),None)
+                                if part:zones.append(([v-.08 for v in part['low']],[v+.08 for v in part['high']]))
+                    status,evidence=_scene_physical_pair(geometry[ident],geometry[target],relation,zones)
+                    if relation is None and geometry[ident] and geometry[target]:
+                        bounds=[]
+                        for meshes in (geometry[ident],geometry[target]):
+                            bounds.append(([min(p['low'][i] for p in meshes) for i in range(3)],
+                                           [max(p['high'][i] for p in meshes) for i in range(3)]))
+                        before=previous.get((ident,target))
+                        if status=='clear' and before and before[0]=='clear':
+                            movement=max(abs(bounds[j][side][i]-before[1][j][side][i]) for j in (0,1) for side in (0,1) for i in range(3))
+                            feature=min(b[1][i]-b[0][i] for b in bounds for i in range(3))
+                            swept=[([min(b[0][i],old_b[0][i]) for i in range(3)],
+                                    [max(b[1][i],old_b[1][i]) for i in range(3)]) for b,old_b in zip(bounds,before[1])]
+                            if movement>max(.005,feature) and all(min(swept[0][1][i],swept[1][1][i])>max(swept[0][0][i],swept[1][0][i]) for i in range(3)):
+                                status,evidence='unverified','between_frame_path_unresolved'
+                        previous[(ident,target)]=(status,bounds)
+                    row['testedFrames']+=1
+                    field={'penetration':'penetrationFrames','unverified':'unverifiedFrames','explicit_exception':'exceptionFrames'}.get(status)
+                    if field:
+                        row[field].append(frame)
+                        if row['firstEvidence'] is None:row['firstEvidence']={'frame':frame,'relation':relation,'detail':evidence}
+                row=support.setdefault(ident,{'subject':ident,'testedFrames':0,'mismatchFrames':[],'unverifiedFrames':[],'managedFrames':0,'airborneFrames':0})
+                row['testedFrames']+=1;parts=geometry[ident]
+                if not parts:row['unverifiedFrames'].append(frame);continue
+                state=sample_track(plan,ident,time)
+                if state.get('action') in ('fly','jump','fall'):
+                    row['airborneFrames']+=1;continue
+                parent=next((a for a in plan.get('executionLinks',{}).get('attachments',[]) if a['subject']==ident and a['start']<=time<a['end']),None)
+                held=rigs[ident].get('attachmentSamples',{}).get(frame,[])
+                if parent and parent['parent'] in held and any(r['subject']==ident and r['target']==parent['parent'] and r['kind']=='moves_with' for r in (plan.get('spatialContext') or {}).get('relations',[])):parent=None
+                if parent:
+                    host=rigs.get(parent['parent'])
+                    anchor=host.get('anchors',{}).get(parent.get('anchor')) if host else None
+                    pelvis=rigs[ident]['parts'].get('Pelvis')
+                    if parent.get('anchor'):
+                        if anchor is None or pelvis is None:row['unverifiedFrames'].append(frame)
+                        elif (anchor.matrix_world.translation-pelvis.matrix_world.translation).length>.05:row['mismatchFrames'].append(frame)
+                        else:row['managedFrames']+=1
+                    elif host:
+                        expected=host['root'].matrix_world.translation+Vector(_scene_rotate_xy(parent['offset'],_scene_math.degrees(host['root'].matrix_world.to_euler().z)))
+                        if (rigs[ident]['root'].matrix_world.translation-expected).length>.03:row['mismatchFrames'].append(frame)
+                        else:row['managedFrames']+=1
+                    else:row['unverifiedFrames'].append(frame)
+                    continue
+                if held:
+                    # Composite props use the full evaluated geometry, not just one component.
+                    low=[min(p['low'][i] for p in parts) for i in range(3)];high=[max(p['high'][i] for p in parts) for i in range(3)]
+                    center=Vector([(a+b)/2 for a,b in zip(low,high)]);errors=[]
+                    for owner in held:
+                        hand=grip_hand(plan,ident,owner,time);host=rigs.get(owner)
+                        joint=host['parts'].get('L_Hand' if hand=='left' else 'R_Hand') if host and hand else None
+                        if joint:errors.append((center-joint.matrix_world.translation).length)
+                    if len(errors)!=len(held):row['unverifiedFrames'].append(frame)
+                    elif max(errors)>.08:row['mismatchFrames'].append(frame)
+                    else:row['managedFrames']+=1
+                    continue
+                inside=any(r['subject']==ident and r['kind']=='inside' for r in (plan.get('spatialContext') or {}).get('relations',[]))
+                if state.get('posture') in ('sit','sitting'):
+                    target=state.get('posture_target') or state.get('target')
+                    if target in rigs and rigs[target].get('anchors',{}).get('seat') is not None:
+                        pelvis=rigs[ident]['parts'].get('Pelvis');anchor=rigs[target]['anchors']['seat']
+                        if pelvis is not None:
+                            if (pelvis.matrix_world.translation-anchor.matrix_world.translation).length>.05:row['mismatchFrames'].append(frame)
+                            continue
+                    row['unverifiedFrames'].append(frame);continue
+                point=min((v for part in parts for v in part['vertices']),key=lambda v:v.z)
+                from mathutils.bvhtree import BVHTree
+                heights=[];origin=point+Vector((0,0,.03))
+                for other,meshes in geometry.items():
+                    if other==ident:continue
+                    for part in meshes:
+                        if not all(part['low'][i]-.001<=point[i]<=part['high'][i]+.001 for i in (0,1)):continue
+                        if part['low'][2]>origin.z:continue
+                        if part['tree'] is None:part['tree']=BVHTree.FromPolygons(part['vertices'],part['polygons'])
+                        hit,_,_,_=part['tree'].ray_cast(origin,Vector((0,0,-1)),500)
+                        if hit is not None:heights.append(hit.z)
+                if not heights:row['unverifiedFrames'].append(frame)
+                elif abs(point.z-max(heights))>.03:row['unverifiedFrames' if inside else 'mismatchFrames'].append(frame)
+    finally:scene.frame_set(old);bpy.context.view_layer.update()
+    for row in checks.values():
+        if row['penetrationFrames'] or row['unverifiedFrames']:
+            issues.append({'kind':'physical_penetration' if row['penetrationFrames'] else 'physical_geometry_unverified',
+                           'status':'mismatch' if row['penetrationFrames'] else 'unverified',**row})
+    for row in support.values():
+        if row['mismatchFrames'] or row['unverifiedFrames']:
+            issues.append({'kind':'physical_support','status':'mismatch' if row['mismatchFrames'] else 'unverified',**row})
+    return {'passed':not issues,'status':'mismatch' if any(i['status']=='mismatch' for i in issues) else 'unverified' if issues else 'measured',
+            'frames':scene.frame_end-scene.frame_start+1,'checks':list(checks.values()),'supports':list(support.values()),
+            'issues':issues,'evidence':'evaluated_mesh_volume_and_support_rays','corrections':[],
+            'limitation':'discrete_frame_geometry; continuous_collision_detection_not_claimed'}
 
 
 def _scene_mesh_bounds(scene,rig):

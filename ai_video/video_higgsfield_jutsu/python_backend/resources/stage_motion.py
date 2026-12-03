@@ -513,9 +513,9 @@ def _previs_validate_visibility(requirements=None):
     focus_intervals = json.loads(camera.get("previs_focus_intervals", "[]"))
     active_names = None
 
-    def is_subject(obj):
+    def is_subject(obj, owner):
         while obj is not None:
-            if obj in roots and (active_names is None or obj.name in active_names):
+            if obj == owner:
                 return True
             obj = obj.parent
         return False
@@ -551,7 +551,7 @@ def _previs_validate_visibility(requirements=None):
                          "hands": {name: obj for name, obj in hands.items() if obj is not None}})
     dependency_graph = bpy.context.evaluated_depsgraph_get()
 
-    def occluder(origin, target):
+    def occluder(origin, target, owner):
         delta = target - origin
         remaining = delta.length
         if remaining < 0.002:
@@ -567,7 +567,7 @@ def _previs_validate_visibility(requirements=None):
             if not hit:
                 return None
             original = getattr(obj, "original", obj)
-            if not original.hide_render and not is_subject(original) and original != camera:
+            if not original.hide_render and not is_subject(original, owner) and original != camera:
                 return original.name
             advance = (location - position).length + 0.002
             position = position + direction * advance
@@ -602,11 +602,13 @@ def _previs_validate_visibility(requirements=None):
     fps = scene.render.fps / getattr(scene.render, "fps_base", 1)
     threshold = max(2, math.ceil(fps * .5))
     results = [{"subject": subject["root"].name, "testedFrames": 0, "blockedBodyFrames": 0,
-                "longestBlockedFrames": 0, "firstBlockedFrame": None, "occluders": set(),
+                "longestBlockedFrames": 0, "firstBlockedFrame": None,
+                "intentionalBlockedFrames": 0, "longestUnintendedBlockedFrames": 0, "occluders": set(),
                 "bodyOccluderFrames": {}, "bodyOccluderLongestRun": {},
                 "handBlockedFrames": {name: 0 for name in subject["hands"]}}
                for subject in subjects]
     runs = [0] * len(subjects)
+    unintended_runs = [0] * len(subjects)
     blocker_runs = [{} for _ in subjects]
     previous_frame = scene.frame_current
     try:
@@ -616,18 +618,19 @@ def _previs_validate_visibility(requirements=None):
                 active_names = {name for interval in focus_intervals
                                 if interval["start"] <= frame <= interval["end"]
                                 for name in interval["subjects"]}
+            intentional=any(interval.get("allowOcclusion",False) and interval["start"]<=frame<=interval["end"] for interval in focus_intervals)
             origin = center(camera)
             for index, subject in enumerate(subjects):
                 record = results[index]
                 if active_names is not None and subject["root"].name not in active_names:
-                    runs[index] = 0
+                    runs[index] = unintended_runs[index] = 0
                     blocker_runs[index].clear()
                     continue
                 points = body_points(subject)
                 if not points:
                     continue
                 record["testedFrames"] += 1
-                blockers = [occluder(origin, point) for point in points]
+                blockers = [occluder(origin, point, subject["root"]) for point in points]
                 record["occluders"].update(name for name in blockers if name is not None)
                 body_blockers = {occluder_owner(name) for name in blockers} if all(name is not None for name in blockers) else set()
                 for name in set(blocker_runs[index]) | body_blockers:
@@ -638,13 +641,16 @@ def _previs_validate_visibility(requirements=None):
                 if all(name is not None for name in blockers):
                     record["blockedBodyFrames"] += 1
                     runs[index] += 1
+                    unintended_runs[index] = 0 if intentional else unintended_runs[index] + 1
+                    record["intentionalBlockedFrames"] += int(intentional)
+                    record["longestUnintendedBlockedFrames"] = max(record["longestUnintendedBlockedFrames"],unintended_runs[index])
                     record["longestBlockedFrames"] = max(record["longestBlockedFrames"], runs[index])
                     if record["firstBlockedFrame"] is None:
                         record["firstBlockedFrame"] = frame
                 else:
-                    runs[index] = 0
+                    runs[index] = unintended_runs[index] = 0
                 for name, obj in subject["hands"].items():
-                    blocker = occluder(origin, center(obj))
+                    blocker = occluder(origin, center(obj), subject["root"])
                     if blocker is not None:
                         record["handBlockedFrames"][name] += 1
                         record["occluders"].add(blocker)
@@ -656,7 +662,7 @@ def _previs_validate_visibility(requirements=None):
         record["longestBlockedSeconds"] = round(record["longestBlockedFrames"] / fps, 3)
         first = record["firstBlockedFrame"]
         record["firstBlockedTime"] = round((first - scene.frame_start) / fps, 3) if first is not None else None
-        if record["longestBlockedFrames"] >= threshold:
+        if record["longestUnintendedBlockedFrames"] >= threshold:
             failures.append({key: record[key] for key in
                              ("subject", "firstBlockedFrame", "firstBlockedTime", "longestBlockedSeconds", "occluders")})
     report = {"checked": True, "passed": not failures, "frames": scene.frame_end - scene.frame_start + 1,

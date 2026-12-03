@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import logging
+from copy import deepcopy
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
@@ -55,6 +56,7 @@ def character_records(assets, bundle=None, *, parts=None):
             "source_object_ids": entity.get("sourceObjectIds", []),
             "layout_samples": entity.get("frames", []),
             "voice_language": "none", "voice_description": "",
+            **({'analysis_confidence':entity['confidence']} if 'confidence' in entity else {}),
         }
     return list(records.values())
 
@@ -188,10 +190,11 @@ async def prepare_character_direction(request, *, store, cast, model, user_promp
                  "source": source_identity,
                  "cast": [item['character_id'] for item in cast]}
     fingerprint = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
-    record = cached if isinstance(cached, dict) and cached.get("fingerprint") == fingerprint else {
+    record = deepcopy(cached) if isinstance(cached, dict) and cached.get("fingerprint") == fingerprint else {
         "version": 2, "fingerprint": fingerprint, "status": "planning", "cast": cast,
         "attempts": [], "plan": None, "performanceSource": "existing_scene_and_timeline",
     }
+    record['cast'] = cast  # current execution links; registry retains persistent voice profiles
     if record['status'] in ('ready', 'needs_review'):
         return record
     profiles = {item['character_id']: {key: item[key] for key in

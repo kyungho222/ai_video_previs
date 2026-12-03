@@ -4,6 +4,7 @@ from copy import deepcopy
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 import sqlite3
 
@@ -175,3 +176,46 @@ def apply_confirmed_links(mapping, records, assets, frames, manifest):
             entity['frameSource'] = 'blender'
             changes.append({'entityId':entity.get('id'), 'reason':'actual_blender_frame_measurements'})
     return result, changes
+
+
+def resolve_character_links(cast, subjects, object_links=None):
+    """Complete unique explicit role links; never use image order or projected boxes."""
+    from .object_union import PERSON_TYPES, _known_person
+    aliases={**PERSON_TYPES, **{v:v for v in PERSON_TYPES.values()}}
+    pattern=re.compile(r'(?<![a-z가-힣])('+ '|'.join(sorted(aliases,key=len,reverse=True))+r')(?![a-z가-힣])',re.I)
+    def categories(text):return {aliases[m.group().lower()] for m in pattern.finditer(text)}
+    def key(text):return ' '.join(re.sub(r'[_-]',' ',str(text)).casefold().split())
+    known={s['id']:s for s in subjects};result=deepcopy(cast);report=[];proposals={}
+    for actor in result:
+        ident=actor['character_id'];given=actor.get('source_object_ids',[])
+        roots=list(dict.fromkeys((object_links or {}).get(i,i) for i in given))
+        if given:
+            if len(roots)==1 and roots[0] in known and known[roots[0]].get('kind') in ('human','bird','quadruped'):
+                actor['source_object_ids']=roots;report.append({'characterId':ident,'status':'linked','objectIds':roots,'source':'existing_reference'})
+            else:report.append({'characterId':ident,'status':'unresolved','reason':'invalid_existing_reference'})
+            continue
+        label=key(actor.get('label',''));text=key(actor.get('label','')+' '+actor.get('appearance',''))
+        candidates=[s['id'] for s in subjects if s.get('kind') in ('human','bird','quadruped')
+                    and label and label in (key(s['id']),key(s.get('label','')))]
+        reason='exact_role_label'
+        confidence=actor.get('analysis_confidence',1)
+        if not candidates and type(confidence) in (int,float) and math.isfinite(confidence) and confidence>=.65:
+            role=categories(text);number=_known_person({'label':text})
+            if len(role)==1:
+                candidates=[s['id'] for s in subjects if s.get('kind')=='human'
+                    and categories(key(s['id']+' '+s.get('label','')))==role
+                    and (number is None or _known_person(s)==number)]
+            reason='unique_explicit_person_role'
+        proposals[ident]=(candidates,reason)
+    occupied={i for r in report if r['status']=='linked' for i in r['objectIds']}
+    for actor in result:
+        ident=actor['character_id']
+        if ident not in proposals:continue
+        candidates,reason=proposals[ident]
+        unique=len(candidates)==1 and candidates[0] not in occupied and sum(candidates[0] in p[0] for p in proposals.values())==1
+        if unique:
+            actor['source_object_ids']=candidates
+            if not actor.get('label'):actor['label']=known[candidates[0]].get('label') or candidates[0]
+        report.append({'characterId':ident,'status':'linked' if unique else 'unresolved',
+                       'objectIds':candidates if unique else [],'candidates':candidates,'source':reason})
+    return result,report
