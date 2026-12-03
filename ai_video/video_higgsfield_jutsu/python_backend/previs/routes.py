@@ -128,8 +128,11 @@ def create_previs_router(service):
                                for title in scenario_titles)):
                 raise HTTPException(400, detail="시나리오 씬 목록을 확인하세요.")
             scenario_titles = [title.strip() for title in scenario_titles]
-        aspect = body.get("aspect", "16:9")
-        aspect = aspect if aspect in ("1:1", "3:4", "4:3", "9:16", "16:9") else "16:9"
+        from ..work_settings import resolve_previs_aspect
+        try:
+            aspect = resolve_previs_aspect(body,message)
+        except ValueError as error:
+            raise HTTPException(400,detail=str(error)) from None
         inspection_usage = []
         try:
             new_scene = body.get("newScene", False)

@@ -24,6 +24,14 @@ def initial_posture_action(subject):
         (subject.get('initialState') or {}).get('posture'))
 
 
+def upper_body_reach_offset(shoulder, target, limit=.15):
+    """Small upper-body reach preserves pelvis/support; unreachable goals stay diagnosable."""
+    delta=[b-a for a,b in zip(shoulder,target)]
+    distance=sum(v*v for v in delta)**.5
+    amount=min(limit,max(0.,distance-.56))
+    return [v*amount/max(1e-9,distance) for v in delta]
+
+
 def camera_step(previous, desired, velocity, dt, max_speed, max_acceleration):
     """Continuous camera motion in world units, independent of Blender APIs."""
     def limit(vector, maximum):
@@ -41,7 +49,7 @@ def _scene_target_position(plan, subject_id, time, trail=()):
     subject=next(s for s in plan['subjects'] if s['id']==subject_id)
     position=subject['position'][:]
     for track in plan.get('_all_tracks',plan['tracks']):
-        if track['subject']!=subject_id or track.get('channel') in ('gesture','vocal','gaze') or track['action']=='idle':continue
+        if track['subject']!=subject_id or track.get('channel') in ('gesture','vocal','gaze') or track['action']=='idle' or (track['action']=='turn' and not track.get('motion')):continue
         if time<track['start']:break
         u=min(1.,max(0.,(time-track['start'])/(track['end']-track['start'])))
         current=_scene_mix(position,track['position'],u*u*(3-2*u))
@@ -73,7 +81,8 @@ def _sample_single_track(plan, subject_id, time):
         span = track['end'] - track['start']
         u = min(1., max(0., (time - track['start']) / span))
         smooth = u * u * (3 - 2 * u)
-        current = _scene_mix(position, track['position'], smooth)
+        destination = position if track['action']=='turn' and not track.get('motion') else track['position']
+        current = _scene_mix(position, destination, smooth)
         # Wrapped endpoints describe headings; explicitly multi-turn values retain authored rotation.
         endpoint_yaw = track['yaw']
         if (track['action'] == 'turn' and track.get('target') not in (None, 'camera')
@@ -89,7 +98,7 @@ def _sample_single_track(plan, subject_id, time):
             return {'position': current, 'yaw': current_yaw, 'action': track['action'],
                     'phase': 1. if track.get('initialPosture') else u, 'seconds': time - track['start'], 'target': track['target'],
                     'posture': posture if track.get('initialPosture') or track['action'] in ('idle', 'speak', 'turn', 'wave', 'wave_both', 'hand_heart', 'clap', 'salute', 'handshake', 'push', 'pull', 'arms_up', 'raise_hand', 'point', 'reach', 'hold', 'slap') else None}
-        position, yaw = track['position'][:], yaw + delta
+        position, yaw = destination[:], yaw + delta
         last_action, last_target = track['action'], track['target']
         if last_action in ('sit', 'crouch', 'fall', 'lie_down'):
             posture = last_action
@@ -128,9 +137,10 @@ def sample_track(plan, subject_id, time):
             primary[channel + '_seconds'] = sample['seconds']
             if channel == 'gesture':
                 primary['gesture_target'] = sample['target']
-                current=active[0] if active else channel_tracks[-1]
+                current=active[0] if active else [t for t in channel_tracks if t['start']<=time][-1]
                 primary['gesture_hand']=current.get('hand') or 'right'
                 primary['ownership']=current.get('ownership')
+                primary['releaseTarget']=current.get('releaseTarget')
                 if active and sample['seconds'] < .15:
                     current = active[0]
                     previous = [t for t in channel_tracks if t['end'] <= current['start']]
@@ -181,14 +191,18 @@ def action_target(sample):
 
 def execution_shot_index(plan, time):
     """Use the same actual frame time for camera keys and measurement labels."""
-    return next((i for i, shot in enumerate(plan['scenes']) if time < shot['end']),
+    return next((i for i, shot in enumerate(plan['scenes']) if time < shot['end']-1e-6),
                 len(plan['scenes']) - 1)
 
 
 def camera_lock_intervals(plan,index):
     """A leading cut establishes a locked shot; continuous cards retain its fit."""
     scenes=plan['scenes']
-    def signature(i):return {k:v for k,v in scenes[i]['camera'].items() if k!='transition'}
+    def signature(i):
+        value={k:v for k,v in scenes[i]['camera'].items() if k!='transition'}
+        if value.get('directionPolicy',{}).get('reference')!='subject':
+            value['focus']=sorted(value.get('focus',[]))
+        return value
     key=signature(index);first=last=index
     while first>0 and scenes[first]['camera'].get('transition')!='cut' and signature(first-1)==key:
         first-=1
@@ -244,7 +258,8 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time):
     for prop,link in links.items():
         if link.get('initial') and prop not in moving:
             ended=any(t['subject']==prop and t['action'] in ('move','fly','fall') and t['start']<=time for t in plan['tracks'])
-            ended=ended or any(t.get('target')==prop and t.get('ownership')=='release' and t['start']<=time for t in plan['tracks'])
+            ended=ended or any(t.get('target')==prop and t.get('ownership')=='release'
+                and (t['end'] if t.get('releaseTarget') else t['start'])<=time for t in plan['tracks'])
             if not ended:
                 active[prop]=set(link['holders'])
     for actor, sample in samples.items():
@@ -269,7 +284,8 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time):
                 confirmed={actor:confirmed[actor]}
                 break
         if confirmed:
-            result[prop] = {'holders':confirmed,**({'initial':True} if links.get(prop,{}).get('initial') else {})}
+            result[prop] = {'holders':confirmed, 'contactOffset':links.get(prop,{}).get('contactOffset',[0,0,0]),
+                **({'initial':True} if links.get(prop,{}).get('initial') else {})}
     return result
 
 
@@ -285,6 +301,28 @@ def measured_contact_validation(plan, frames):
         checks.append({'track':index, 'subject':track['subject'], 'target':track['target'],
                        'measuredSamples':len(observed), 'contactSamples':reached,
                        'status':'observed' if reached else 'missing' if observed else 'unverified'})
+    for track in plan['tracks']:
+        if not track.get('releaseTarget'):continue
+        until=min((t['start'] for t in plan['tracks'] if t['subject']==track['target']
+            and t['start']>=track['end'] and t['action'] in ('move','walk','fly','fall')),default=float('inf'))
+        rows=[r for r in frames if track['end']-1e-6<=r['time']<until]
+        measured=0;matched=0
+        for row in rows:
+            objects={v['id']:v for v in row['subjects']}
+            bounds=objects.get(track['target'],{}).get('worldBounds')
+            surface=objects.get(track['releaseTarget'],{}).get('supportSurface')
+            if not bounds or not surface:continue
+            footprint=surface.get('footprint',[])
+            if len(footprint)<3:continue
+            point=[(a+b)/2 for a,b in zip(bounds['min'],bounds['max'])]
+            crosses=[(b[0]-a[0])*(point[1]-a[1])-(b[1]-a[1])*(point[0]-a[0])
+                for a,b in zip(footprint,footprint[1:]+footprint[:1])]
+            inside=all(v>=-.01 for v in crosses) or all(v<=.01 for v in crosses)
+            measured+=1
+            matched+=bool(inside and abs(bounds['min'][2]-surface['height'])<=.06)
+        checks.append({'kind':'release_support','subject':track['target'],'target':track['releaseTarget'],
+            'measuredSamples':measured,'contactSamples':matched,
+            'status':'unverified' if measured!=len(rows) or measured<2 else 'observed' if matched==measured else 'missing'})
     for link in plan.get('executionLinks',{}).get('contacts',[]):
         required=[row for row in frames if link['start']<=row['time']<link['end']]
         values=[c['distance'] for row in required for obj in row['subjects'] if obj['id']==link['subject'] for c in obj.get('anchorContacts',[]) if c['target']==link['target'] and c['hand']==link['hand'] and c['anchor']==link['anchor']]
@@ -331,7 +369,7 @@ def validate_execution_continuity(plan,frames):
             owned=link['owner'] in prop.get('ownership',[])
             # Independent prop motion is an explicit release, not a missed grip.
             released=any(t['subject']==link['prop'] and t['start']<=time and t['action'] in ('move','fly','fall') for t in plan['tracks'])
-            released=released or any(t.get('target')==link['prop'] and t['start']<=time and
+            released=released or any(t.get('target')==link['prop'] and (t['end'] if t.get('releaseTarget') and t.get('ownership')=='release' else t['start'])<=time and
                 (t.get('ownership')=='release' or (t.get('ownership')=='transfer' and t['subject'] in prop.get('ownership',[]))) for t in plan['tracks'])
             if released:continue
             hand=owner.get('joints',{}).get('L_Hand' if link['hand']=='left' else 'R_Hand')

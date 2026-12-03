@@ -1,4 +1,5 @@
 """Previs authored-direction schema policy and fixed design budget."""
+import json
 from ..scene_contract import CAMERA_ELEVATION
 
 
@@ -145,3 +146,36 @@ movement WITHIN a shot; it does not prohibit a cut at the start of the shot. Kee
 interaction partners executing even when off-camera; never enlarge explicit camera.focus to include them.
 Do not change duration/aspect; those are server-owned inputs.
 """
+
+# One complete response demonstrates the exact schema used by the design call.
+PLAN_EXAMPLES = ({
+    'request':'한 사람이 제자리에서 오른손을 흔든다. 카메라는 정면 미디엄 고정 샷.',
+    'response':{
+        'description':'One person waves in place.',
+        'subjects':[{'id':'actor_a','label':'person','kind':'human','shape':'cylinder',
+            'color':[.5,.5,.5],'size':[1,1,1],'position':[0,0,0],'yaw':0,'sizeMode':'scale',
+            'initialState':{'posture':'standing','facingTarget':None,'facingPart':None}}],
+        'background':[.2,.2,.2],
+        'beats':[{'card':0,'purpose':'performance','intent':'Wave the right hand without moving.',
+            'weight':1,'seconds':None,'timingEvidence':None,
+            'actions':[{'subject':'actor_a','action':'wave','position':[0,0,0],'yaw':0,
+                'target':None,'bodyPart':None,'tracking':None,'motion':None,
+                'hand':'right','ownership':None,'faceCamera':False,'role':'performer'}],
+            'camera':{'focus':['actor_a'],'framing':'medium','movement':'locked',
+                'azimuth':0,'end_azimuth':0,'elevation':0,'transition':'continuous',
+                'scope':'performers','directionEvidence':None}}],
+        'relations':[], 'initialOwnership':[],
+        'requirements':[
+            {'id':'req_action','kind':'action','sourceQuote':'오른손을 흔든다.',
+             'beats':[0],'value':'wave','subjects':['actor_a']},
+            {'id':'req_camera','kind':'camera','sourceQuote':'정면 미디엄 고정 샷.',
+             'beats':[0],'value':'medium','subjects':['actor_a']}],
+    },
+},)
+
+PLAN_INSTRUCTIONS += (
+    '\nCOMPLETE RESPONSE EXAMPLE: request/response pair illustrating the full output schema. '
+    'Return only your scene response, without this wrapper. Use the actual request and schema; '
+    'do not copy example people, IDs, actions, camera or timing into unrelated scenes.\n'
+    + json.dumps(PLAN_EXAMPLES[0], ensure_ascii=False, separators=(',', ':'))
+)

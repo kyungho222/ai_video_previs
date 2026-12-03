@@ -80,11 +80,18 @@ def execution_review_schema(contract, sampled_times=()):
         'sourceTargetIds': {'type': 'array', 'items': {'type': 'string', 'enum': ids}},
         'objects': {'type': 'array', 'items': {'type': 'object', 'additionalProperties': False, 'properties': {
             'id': {'type': 'string', 'enum': ids}, 'visible': {'type': 'boolean'},
-            'bbox': {'type': 'array', 'items': {'type': 'number'}, 'minItems': 4, 'maxItems': 4},
+            'bbox': {'type': 'array', 'items': {'type': 'number', 'minimum':0, 'maximum':1}, 'minItems': 4, 'maxItems': 4},
             'confidence': {'type': 'number', 'minimum': 0, 'maximum': 1}, 'action': {'type': 'string'}},
             'required': ['id', 'visible', 'bbox', 'confidence', 'action']}}},
         'required': ['time', 'framing', 'sourceFraming', 'targetIds', 'sourceTargetIds', 'objects']}
-    schema['properties']['observations'] = {'type': 'array', 'maxItems': 8, 'items': observation}
+    observation['properties']['additionalInstances']={'type':'array','items':{
+        'type':'object','additionalProperties':False,'properties':{
+            'objectId':{'type':'string','enum':ids},
+            'count':{'type':'integer','minimum':1},
+            'confidence':{'type':'number','minimum':0,'maximum':1}},
+        'required':['objectId','count','confidence']}}
+    observation['required'].append('additionalInstances')
+    schema['properties']['observations'] = {'type': 'array', 'minItems':1, 'maxItems': max(8,len(sampled_times)), 'items': observation}
     if sampled_times:
         observation['properties']['time']['enum'] = list(sampled_times)
     schema['required'].append('observations')
@@ -572,7 +579,10 @@ async def validate_video_result(
             "observed framing/targetIds and canonical action or unknown. Never copy a source bbox as a result observation. "
             "sourceFraming/sourceTargetIds describe the paired PREVIS image at the corresponding source time; "
             "use unknown/[] when the source view is unavailable. Do not copy an authored framing label as observed evidence. "
-            "No observation is preferable to inventing an identity or an unsampled event.",
+            "Return an observation for each supplied RESULT timestamp. If uncertain, use unknown framing, empty targets/objects "
+            "or confidence 0; never invent identity or events. additionalInstances lists extra visible copies of an execution "
+            "object (count excludes its primary instance); use [] when none is observed. A handover of one prop must not "
+            "create additional copies in hands or on a table. Judge the required background from the actual images too.",
             context,
             review_images,
         )
@@ -616,6 +626,13 @@ async def validate_video_result(
             json.dumps(observations, allow_nan=False)
             compliance = compare_execution_observations(execution_contract, observations if isinstance(observations, list) else [],
                 output_duration=output_duration or execution_contract['duration'], sampled_times=context['resultTimes'])
+            known_ids={s['id'] for s in execution_contract['execution']['subjects']}
+            for row in observations if isinstance(observations,list) else []:
+                for extra in row.get('additionalInstances',[]):
+                    if (extra.get('objectId') in known_ids and type(extra.get('count')) is int and extra['count']>0
+                            and type(extra.get('confidence')) in (int,float) and .65<=extra['confidence']<=1):
+                        compliance['issues'].append({'kind':'extra_object_instance','objectId':extra['objectId'],
+                            'count':extra['count'],'time':row['time']})
             compliance['issues'] += report['directionCompliance'].get('issues', [])
             if 'durationCheck' in report['directionCompliance']:
                 compliance['durationCheck'] = report['directionCompliance']['durationCheck']
@@ -632,7 +649,7 @@ async def validate_video_result(
                 report['modelChecks'] = deepcopy(checks)
                 report['checks'] = deepcopy(checks)
                 categories = {'camera_framing':'camera', 'camera_target':'camera', 'relative_order':'staging', 'relative_layout':'staging',
-                              'unexpected_exposure':'cast', 'action_order':'motion', 'duration':'motion'}
+                              'unexpected_exposure':'cast', 'extra_object_instance':'staging', 'action_order':'motion', 'duration':'motion'}
                 for check in report['checks']:
                     numeric = [i for i in compliance['issues'] if categories.get(i['kind'])==check['category']]
                     if numeric:
@@ -640,9 +657,16 @@ async def validate_video_result(
                         check['detail'] += f" · Python 실행 기준 비교에서 불일치 {len(numeric)}건"
                         check['times'] = sorted(set(check['times'] + [i['time'] for i in numeric if 'time' in i]))
                 report['summary'] += ' · 확정 프리비즈 연출과의 불일치가 확인됐습니다.'
-            elif report['status'] == 'passed' and compliance['status']!='matched_samples':
+            elif compliance['status']!='matched_samples':
                 report['status'] = 'incomplete'
-                report['summary'] += ' · 프리비즈 연출 비교에 필요한 관측 또는 표본 범위가 부족합니다.'
+                report['modelSummary']=report['summary']
+                report['modelChecks']=deepcopy(checks)
+                report['checks']=deepcopy(checks)
+                for check in report['checks']:
+                    if check['status']=='pass' and check['category'] in ('cast','identity','motion','staging','camera'):
+                        check['status']='unknown'
+                        check['detail']+=' · 실행 기준 비교의 관측 또는 표본 범위가 부족하여 통과를 확정하지 않았습니다.'
+                report['summary'] = '영상 파일은 생성됐지만, 관측 또는 표본 범위가 부족하여 프리비즈 연출 준수를 확정하지 못했습니다.'
             elif compliance['status']=='matched_samples':
                 report['summary'] += ' · 주요 시간대 표본의 핵심 연출은 일치합니다. 전체 프레임·정밀 접촉·음성 검증은 별도입니다.'
             report['directionCompliance'] = compliance

@@ -4,13 +4,13 @@ import hashlib
 import json
 import math
 import logging
+from copy import deepcopy
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 
 from .spatial_guides import read_json_response
-from .audio_policy import requires_vocal_profile
-from .video_prompt import SPEECH_LANGUAGE_RULES
+from .audio_policy import requires_vocal_profile, VOICE_PROFILE_RULES
 from .video_errors import PromptLengthError
 
 
@@ -29,11 +29,13 @@ def character_records(assets, bundle=None, *, parts=None):
     for entity in entities:
         references = []
         identity = []
+        declared_labels=[]
         for index in entity["assetIndices"]:
             part = parts[index - 1]
             asset = assets[part["sourceIndex"] - 1]
             if asset["role"] != "character":
                 continue
+            declared_labels.extend(v for v in (asset.get('label'),part.get('label')) if isinstance(v,str) and v.strip())
             panel = part.get("label", "").strip().casefold() if "bbox" in part else ""
             panel_key = panel or part.get("bbox", "whole")
             identity.append({"asset_id": asset["id"], "panel": panel_key})
@@ -45,16 +47,17 @@ def character_records(assets, bundle=None, *, parts=None):
         identifier = uuid5(NAMESPACE_URL, "previs-character:" + key).hex
         character_id = "char_" + identifier
         if character_id in records:
-            records[character_id]["aliases"].append(entity["id"])
+            records[character_id]["aliases"]=list(dict.fromkeys(records[character_id]["aliases"]+[entity['id'],*declared_labels]))
             continue
         records[character_id] = {
             "character_id": character_id, "identity_key": key,
             "voice_profile_id": "voice_" + identifier,
             "label": entity["label"], "appearance": entity["appearance"],
-            "asset_refs": references, "aliases": [entity["id"]],
+            "asset_refs": references, "aliases": list(dict.fromkeys([entity['id'],*declared_labels])),
             "source_object_ids": entity.get("sourceObjectIds", []),
             "layout_samples": entity.get("frames", []),
             "voice_language": "none", "voice_description": "",
+            **({'analysis_confidence':entity['confidence']} if 'confidence' in entity else {}),
         }
     return list(records.values())
 
@@ -188,10 +191,11 @@ async def prepare_character_direction(request, *, store, cast, model, user_promp
                  "source": source_identity,
                  "cast": [item['character_id'] for item in cast]}
     fingerprint = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
-    record = cached if isinstance(cached, dict) and cached.get("fingerprint") == fingerprint else {
+    record = deepcopy(cached) if isinstance(cached, dict) and cached.get("fingerprint") == fingerprint else {
         "version": 2, "fingerprint": fingerprint, "status": "planning", "cast": cast,
         "attempts": [], "plan": None, "performanceSource": "existing_scene_and_timeline",
     }
+    record['cast'] = cast  # current execution links; registry retains persistent voice profiles
     if record['status'] in ('ready', 'needs_review'):
         return record
     profiles = {item['character_id']: {key: item[key] for key in
@@ -242,7 +246,7 @@ async def prepare_character_direction(request, *, store, cast, model, user_promp
                     'Use distinct concise timbre and cadence descriptions (one short sentence each). '
                     'Silent characters use voice_language=none and an empty description. '
                     'Singing, chanting and humming require an active voice. Do not infer nationality from appearance. '
-                    + SPEECH_LANGUAGE_RULES,
+                    + VOICE_PROFILE_RULES,
                 'input': [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
                 'text': {'format': {'type': 'json_schema', 'name': 'character_direction',
                                     'strict': True, 'schema': schema}},

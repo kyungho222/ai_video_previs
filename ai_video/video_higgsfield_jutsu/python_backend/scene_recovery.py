@@ -67,6 +67,8 @@ def recover_scene(raw, *, source, duration, titles=()):
         candidate, normalized_changes = normalize_scene(candidate)
         changes.extend(normalized_changes)
     except (ValueError, TypeError, KeyError, AttributeError) as error:
+        if getattr(error, 'invalid_physical_size', False):
+            raise  # A zero-size reference must not become a fabricated physical actor.
         errors.append({'path':'normalization', 'message':str(error)})
     candidate = repair(candidate, DIRECTION_SCHEMA)
     if not candidate.get('beats'):

@@ -41,7 +41,15 @@ def resolve_initial_states(design):
                 for track in sorted((t for t in result['tracks'] if t['subject']==actor['id']),key=lambda t:t['start']):
                     if track.get('channel') in ('gesture','vocal','gaze'):
                         continue
-                    if track['action']=='turn' or abs(track['yaw']-before)>1e-6:
+                    if track['action']=='turn':
+                        # A source turn follows the corrected initial orientation.
+                        # Target-facing turns derive their heading at runtime instead.
+                        if (not track.get('target') and not track.get('motion')
+                                and abs((track['yaw']-actor['yaw']+180)%360-180)<1e-6
+                                and abs(abs((track['yaw']-before+180)%360-180)-180)<1e-6):
+                            track['yaw'] += actor['yaw']-before
+                        break
+                    if abs(track['yaw']-before)>1e-6:
                         break
                     track['yaw'] = actor['yaw']
                 if abs(actor['yaw']-before)>1e-6:
@@ -189,6 +197,8 @@ def resolve_scene_state(design, supports):
             if action=='idle':
                 change(t,root_position[:],ident,'track.position','idle_inherits_root')
                 t['yaw']=root_yaw
+            elif action=='turn' and not t.get('motion'):
+                change(t,root_position[:],ident,'track.position','turn_preserves_root')
             mode = 'grounded'
             if action == 'sit':
                 seated = True

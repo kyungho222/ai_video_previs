@@ -3,7 +3,7 @@ from copy import deepcopy
 import math
 import re
 from .resources.scene_props import CATALOG, scene_prop_parts
-from .scene_contract import ACTIONS, KINDS, CAMERA, action_channel
+from .scene_contract import ACTIONS, KINDS, CAMERA, action_channel, validate_physical_sizes
 
 class CanonicalSceneError(ValueError):
     pass
@@ -126,6 +126,7 @@ def normalize_scene(value):
             if normalized != kind:
                 item['kind'] = normalized
                 changes.append({'path':f'subjects[{index}].kind','before':kind,'after':normalized,'reason':'object_type_alias'})
+    validate_physical_sizes(subjects)
     beats = result.get('beats', [])
     if not isinstance(beats, list):
         raise CanonicalSceneError('beats는 배열이어야 합니다.')
@@ -139,7 +140,8 @@ def normalize_scene(value):
                 changes.append({'path':f'beats[{index}].camera.timingEvidence','before':None,
                                 'reason':'empty_misnested_timing_evidence'})
             aliases = {'movement': {'static':'locked', 'fixed':'locked', 'tracking':'track',
-                                    'orbiting':'orbit', 'panning':'pan', 'push_in':'push'},
+                                    'orbiting':'orbit', 'panning':'pan', 'push_in':'push',
+                                    'pull_back':'pull', 'dolly_out':'pull'},
                        'framing': {'close_up':'close', 'closeup':'close', 'medium_shot':'medium',
                                    'wide_shot':'wide', 'full_shot':'full'},
                        'transition': {'hard_cut':'cut', 'smooth':'continuous'}}

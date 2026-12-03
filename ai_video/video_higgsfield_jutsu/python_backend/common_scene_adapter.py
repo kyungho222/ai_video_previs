@@ -132,6 +132,7 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     execution, background_placement=prevent_background_intrusions(execution,relations)
     correction['backgroundPlacement']=background_placement
     execution, relations, contacts=prepare_initial_contacts(execution,relations,effective_request)
+    execution=retain_spatial_context(execution,relations)
     correction['initialContact']=contacts
     supports, spatial, support_changes=normalize_support_relations(execution,relations,effective_request)
     attached={a['subject'] for a in execution.get('executionLinks',{}).get('attachments',[])}
@@ -159,6 +160,8 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     execution, relation_quality=reconcile_relations(execution,spatial,
         limits=derive_movement_limits(effective_request,execution) if limits is None else limits)
     execution,distance_changes=apply_initial_distances(execution,provenance['distances'],limits)
+    if provenance['distances']:
+        execution['executionConstraints']={'distances':[{k:r[k] for k in ('subject','target','distance')} for r in provenance['distances']]}
     execution,dependencies=recalculate_relative_execution(execution,effective_request)
     relation_quality.update(provenance=provenance,relativeExecution=dependencies,
                            distanceCorrections=distance_changes,initialOwnership=ownership,gazeRecovery=gaze_changes)

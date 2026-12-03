@@ -29,7 +29,7 @@ from .asset_object_bindings import (asset_key, binding_scope as make_binding_sco
 from .character_asset_policy import SINGLE_CHARACTER_RULE, single_character_parts
 from .video.policy import ASSET_AUTHORITY_RULES
 
-GUIDE_VERSION = "spatial-guides-v6-persistent-object-bindings"
+GUIDE_VERSION = "spatial-guides-v7-measured-opening-composition"
 GUIDE_GENERATION_ATTEMPTS = 3
 ENDPOINT_GENERATION_ATTEMPTS = 2
 MAPPING_REPAIR_ATTEMPTS = 2
@@ -609,12 +609,24 @@ VERIFY_SCHEMA = {
 }
 
 
-async def verify_guide_response(analyze, prompt, images, *, model, index):
+async def verify_guide_response(analyze, prompt, images, *, model, index, expected_geometry=None):
     """Inspect the single response; never infer a missing check passed."""
     attempts = []
+    schema = deepcopy(VERIFY_SCHEMA)
+    if expected_geometry:
+        schema['properties']['observations'] = {'type':'array','items':{
+            'type':'object','properties':{'id':{'type':'string'},'visible':{'type':'boolean'},
+            'bbox':{'type':'array','items':{'type':'number','minimum':0,'maximum':1},'minItems':4,'maxItems':4}},
+            'required':['id','visible','bbox'],'additionalProperties':False}}
+        schema['required'].append('observations')
+        prompt += (' Measure each listed entity IN THE GENERATED GUIDE independently: return observations '
+            'with the same id, visible and normalized xyxy bbox; EACH coordinate must be between 0 and 1, '
+            'never pixel coordinates or 0..1000 mapping coordinates. Do not copy source boxes. '
+            'Compare current-frame framing and relative spacing; do not widen a medium shot into a full shot. '
+            'Source geometry: '+json.dumps(expected_geometry,ensure_ascii=False))
     for attempt in (1,):
-        value = await analyze('spatial_guide_verification', VERIFY_SCHEMA, prompt, images)
-        required = VERIFY_SCHEMA['required']
+        value = await analyze('spatial_guide_verification', schema, prompt, images)
+        required = schema['required']
         path = []
         wrappers = ('result', 'verification', 'data', 'analysis', 'output')
         structural_keys = ('type', 'properties', 'required', 'additionalProperties', 'schema', '$schema',
@@ -630,7 +642,7 @@ async def verify_guide_response(analyze, prompt, images, *, model, index):
             def visit(node, parent):
                 if not isinstance(node, dict) or len(parent) > 2:
                     return
-                if all(key in node for key in required) and all(type(node[key]) is bool for key in required if key != 'issues') and isinstance(node['issues'], list) and all(isinstance(v, str) for v in node['issues']):
+                if all(key in node for key in required) and not contract_issues(node,schema,allow_extra=True):
                     candidates.append((parent, node))
                     return
                 if set(node) & set(required):
@@ -642,7 +654,7 @@ async def verify_guide_response(analyze, prompt, images, *, model, index):
             if len(candidates) == 1:
                 path, value = candidates[0]
         missing = [key for key in required if not isinstance(value, dict) or key not in value]
-        schema_issues = contract_issues(value, VERIFY_SCHEMA, allow_extra=True)
+        schema_issues = contract_issues(value, schema, allow_extra=True)
         invalid = [key for key in required if key not in missing and any(
             issue['path'] == key or issue['path'].startswith(key + '[') for issue in schema_issues)]
         attempt_info = {'attempt': attempt, 'missingFields': missing, 'invalidFields': invalid,
@@ -656,6 +668,23 @@ async def verify_guide_response(analyze, prompt, images, *, model, index):
             attempt_info['normalizationPath'] = path
         attempts.append(attempt_info)
         if not schema_issues:
+            if expected_geometry:
+                observed={row['id']:row for row in value['observations']}
+                for source in expected_geometry:
+                    row=observed.get(source['id']);issue=None
+                    if row is None or row['visible']!=source['visible']:
+                        issue='visibility or observation missing'
+                    elif row['visible']:
+                        a=source['bbox'];b=row['bbox']
+                        if (not all(0<=v<=1 for v in b) or b[2]<=b[0] or b[3]<=b[1]):
+                            issue='invalid generated bbox'
+                        else:
+                            center=max(abs((a[i]+a[i+2]-b[i]-b[i+2])/2) for i in (0,1))
+                            scale=(b[3]-b[1])/max(.001,min(1,a[3])-max(0,a[1]))
+                            if center>.12 or not .65<=scale<=1.5:issue='screen placement or framing changed'
+                    if issue:
+                        value['cameraCompositionPreserved']=False
+                        value['issues'].append(source['id']+': '+issue+'; restore source composition')
             return value, attempts
         logging.getLogger('uvicorn.error').warning(
             '[spatial-guide-verification] 검증 응답 형식 오류 · %s',
@@ -1614,6 +1643,7 @@ class SpatialGuideBuilder:
         job_id=None,
         binding_store=None,
         binding_source=None,
+        execution_contract=None,
     ):
         generation_limit = ENDPOINT_GENERATION_ATTEMPTS if input_format in ("first_frame", "first_last") else GUIDE_GENERATION_ATTEMPTS
         directory = Path(directory)
@@ -1626,6 +1656,7 @@ class SpatialGuideBuilder:
             "characterLayoutPolicy": self.character_layout+'-v1',
             "version": GUIDE_VERSION,
             "openingState": opening_state,
+            "executionContract": execution_contract.get('sha256') if execution_contract else None,
             "mappingRequest": mapping_request,
             "model": self.model,
             "imageModel": self.image_model,
@@ -1645,6 +1676,8 @@ class SpatialGuideBuilder:
         }
         if selection != "uniform":
             signature["selection"] = selection
+        if not execution_contract:
+            signature.pop('executionContract')
         if scenario_frames:
             signature["scenarioFrames"] = scenario_frames
         fingerprint = hashlib.sha256(
@@ -1855,6 +1888,11 @@ class SpatialGuideBuilder:
                 binding_store=binding_store,
                 binding_scope=make_binding_scope(binding_source or signature['source'], scene_manifest) if scene_manifest else None,
             )
+        if execution_contract:
+            from .asset_object_bindings import apply_execution_geometry
+            bundle['mapping'],bundle['executionLinkStatus']=apply_execution_geometry(
+                bundle['mapping'],execution_contract,frames)
+            save()
         validate_mapping(bundle["mapping"], assets, frames, scene_manifest,
                          allow_ambiguous=bool(bundle.get("mappingWarnings")))
         bundle['assetMappingInventory'] = assess_asset_inventory(
@@ -2106,6 +2144,10 @@ class SpatialGuideBuilder:
                             [frame["path"]] + list(verify_sheets)
                             + ([previous_path] if previous_path else [])
                             + [target], model=self.model, index=index,
+                            expected_geometry=[{'id':entity['id'],
+                                **{k:next(s for s in entity['frames'] if s['index']==index)[k] for k in ('visible','bbox')}}
+                                for entity in bundle['mapping']['entities']
+                                if any(assets[i-1].get('role')=='character' for i in entity['assetIndices'])],
                         )
                         entry['verificationAttempts'] = verification_attempts
                     except (httpx.HTTPError, RuntimeError) as error:
@@ -2144,7 +2186,7 @@ class SpatialGuideBuilder:
                         entry.pop('verificationDiagnostic', None)
                     save()
                     if not valid:
-                        break
+                        continue
                 break
         bundle["status"] = (
             "ready"

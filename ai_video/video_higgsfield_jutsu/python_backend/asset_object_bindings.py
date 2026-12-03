@@ -4,6 +4,7 @@ from copy import deepcopy
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 import sqlite3
 
@@ -175,3 +176,95 @@ def apply_confirmed_links(mapping, records, assets, frames, manifest):
             entity['frameSource'] = 'blender'
             changes.append({'entityId':entity.get('id'), 'reason':'actual_blender_frame_measurements'})
     return result, changes
+
+
+def character_role_terms(text):
+    """Explicit label vocabulary only; never infer a role from appearance or position."""
+    from .object_union import PERSON_TYPES
+    words={**PERSON_TYPES,'male':'male','female':'female','boy':'male','girl':'female',
+           '남학생':'male student','여학생':'female student','남선생님':'male teacher',
+           '여선생님':'female teacher','선생님':'teacher','교사':'teacher','학생':'student',
+           'teacher':'teacher','student':'student'}
+    text=re.sub(r'\d+\s*대\s*', '', str(text).casefold())
+    text=re.sub(r'[_-]', ' ',text)
+    pattern=r'(?<![a-z가-힣])('+ '|'.join(sorted(words,key=len,reverse=True))+r')(?![a-z가-힣])'
+    return {part for m in re.finditer(pattern,text,re.I) for part in words[m[0].lower()].split()}
+
+
+def apply_execution_geometry(mapping, contract, frames):
+    """Link logical execution identities before image generation; never invent native IDs."""
+    result=deepcopy(mapping)
+    actors=[{'character_id':e['id'],'label':e.get('label',''),'source_object_ids':[],
+             'analysis_confidence':e.get('confidence',0)} for e in result.get('entities',[])]
+    linked,report=resolve_character_links(actors,contract['execution']['subjects'])
+    by_id={a['character_id']:a['source_object_ids'] for a in linked}
+    for entity in result.get('entities',[]):
+        ids=by_id.get(entity['id'],[])
+        if len(ids)!=1:continue
+        entity['executionObjectIds']=ids[:]
+        for sample in entity.get('frames',[]):
+            frame=next((f for f in frames if f['index']==sample['index']),None)
+            if not frame:continue
+            rows=[r for r in contract.get('samples',[]) if abs(r['time']-frame['time'])<=1e-5]
+            if len(rows)!=1:continue
+            observed=next((o for o in rows[0].get('subjects',[]) if o['id']==ids[0]),None)
+            if not observed:continue
+            box=observed.get('bbox')
+            # Projection determines geometry, not occlusion. Keep image visibility authority.
+            if observed.get('rendered') is False:
+                sample.update(visible=False,bbox=[0,0,0,0])
+            elif sample.get('visible') and isinstance(box,list) and len(box)==4:
+                clipped=[min(1,max(0,v)) for v in box]
+                if clipped[0]<clipped[2] and clipped[1]<clipped[3]:
+                    sample['bbox']=clipped
+                    entity['frameSource']='confirmed_execution_projection_with_image_visibility'
+    return result,report
+
+
+def resolve_character_links(cast, subjects, object_links=None):
+    """Complete unique explicit role links; never use image order or projected boxes."""
+    from .object_union import _known_person
+    categories=character_role_terms
+    def key(text):return ' '.join(re.sub(r'[_-]',' ',str(text)).casefold().split())
+    known={s['id']:s for s in subjects};result=deepcopy(cast);report=[];proposals={}
+    for actor in result:
+        ident=actor['character_id'];given=actor.get('source_object_ids',[])
+        roots=list(dict.fromkeys((object_links or {}).get(i,i) for i in given))
+        if given:
+            if len(roots)==1 and roots[0] in known and known[roots[0]].get('kind') in ('human','bird','quadruped'):
+                actor['source_object_ids']=roots;report.append({'characterId':ident,'status':'linked','objectIds':roots,'source':'existing_reference'})
+            else:
+                actor['source_object_ids']=[]
+                report.append({'characterId':ident,'status':'unresolved','reason':'invalid_existing_reference','originalObjectIds':given})
+            continue
+        labels=[actor.get('label',''),*actor.get('aliases',[])]
+        label=key(actor.get('label',''));text=' '.join(key(v) for v in labels)
+        candidates=[s['id'] for s in subjects if s.get('kind') in ('human','bird','quadruped')
+                    and any(key(v) and key(v) in (key(s['id']),key(s.get('label',''))) for v in labels)]
+        reason='exact_role_label'
+        confidence=actor.get('analysis_confidence',1)
+        if not candidates and type(confidence) in (int,float) and math.isfinite(confidence) and confidence>=.65:
+            role=categories(text);number=_known_person({'label':label})
+            if role:
+                candidates=[s['id'] for s in subjects if s.get('kind')=='human'
+                    and role <= categories(key(s['id']+' '+s.get('label','')))
+                    and (number is None or _known_person(s)==number)]
+            reason='unique_explicit_person_role'
+        proposals[ident]=(candidates,reason)
+    occupied={i for r in report if r['status']=='linked' for i in r['objectIds']}
+    duplicates={i for i in occupied if sum(i in r.get('objectIds',[]) for r in report)>1}
+    for row in report:
+        if duplicates.intersection(row.get('objectIds',[])):
+            row.update(status='unresolved',reason='conflicting_existing_references')
+            next(a for a in result if a['character_id']==row['characterId'])['source_object_ids']=[]
+    for actor in result:
+        ident=actor['character_id']
+        if ident not in proposals:continue
+        candidates,reason=proposals[ident]
+        unique=len(candidates)==1 and candidates[0] not in occupied and sum(candidates[0] in p[0] for p in proposals.values())==1
+        if unique:
+            actor['source_object_ids']=candidates
+            if not actor.get('label'):actor['label']=known[candidates[0]].get('label') or candidates[0]
+        report.append({'characterId':ident,'status':'linked' if unique else 'unresolved',
+                       'objectIds':candidates if unique else [],'candidates':candidates,'source':reason})
+    return result,report

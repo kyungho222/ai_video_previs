@@ -7,6 +7,18 @@ FORCE_DEFAULT_CHAT_MODEL = False
 DEFAULT_VIDEO_ANALYSIS_MODEL = 'gemma4-26b-a4b-it'
 
 
+def resolve_previs_aspect(body, message):
+    """Reject conflicting explicit settings before spending generation requests."""
+    allowed=('1:1','3:4','4:3','9:16','16:9')
+    declared={m[1] for m in re.finditer(
+        r'(?:화면\s*비율|aspect\s*ratio)\s*[:=]?\s*(1:1|3:4|4:3|9:16|16:9)(?!\d)',message or '',re.I)}
+    selected=body.get('aspect')
+    if selected not in allowed:selected=None
+    if len(declared)>1 or (selected and declared and selected not in declared):
+        raise ValueError('화면 비율 설정과 요청문이 다릅니다. 요청문의 화면 비율과 선택한 값을 일치시켜 주세요.')
+    return selected or next(iter(declared),'16:9')
+
+
 def resolve_previs_duration(body, message, *, baseline_duration=None):
     """Latest explicit length edits win; an old script never overrides the UI."""
     def seconds(raw):

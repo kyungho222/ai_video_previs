@@ -207,7 +207,7 @@ def audit_execution_measurements(plan, runtime):
             record('executed_hand' if rows else 'required_measurement_missing','unverified' if not rows else 'matched' if all(r['side']==expected for r in rows) else 'mismatch',
                    subject=track['subject'],expectedHand=expected,actualHands=sorted({r['side'] for r in rows}))
     for link in plan.get('initialOwnership',[]):
-        releases=[t['start'] for t in plan.get('tracks',[]) if (t.get('target')==link['prop'] and t.get('ownership')=='release')
+        releases=[t['end'] if t.get('releaseTarget') else t['start'] for t in plan.get('tracks',[]) if (t.get('target')==link['prop'] and t.get('ownership')=='release')
                   or (t['subject']==link['prop'] and t['action'] in ('fly','fall','move'))]
         until=min(releases,default=float('inf'))
         values=[s for row in frames if row['time']<until for s in row['subjects'] if s['id']==link['prop']]

@@ -9,7 +9,7 @@ ACTIONS = HUMAN_GESTURES + ('idle', 'speak', 'walk', 'run', 'wave', 'wave_both',
            'slap', 'turn', 'crouch', 'sit', 'jump', 'fall', 'lie_down', 'fly', 'move')
 KINDS = ('human', 'quadruped', 'bird', 'prop')
 FRAMINGS = ('wide', 'full', 'medium', 'close')
-MOVEMENTS = ('locked', 'track', 'orbit', 'push', 'pan')
+MOVEMENTS = ('locked', 'track', 'orbit', 'push', 'pull', 'pan')
 
 
 def obj(properties):
@@ -76,6 +76,7 @@ SCENE_SCHEMA['properties']['tracks']['items']['properties'].update({
         'evidence':{'type':['string','null']}}),'type':['object','null']},
     'hand':{'type':['string','null'],'enum':[None,'left','right']},
     'ownership':{'type':['string','null'],'enum':[None,'keep','release','transfer']},
+    'releaseTarget':{'type':['string','null']},
 })
 SCENE_SCHEMA['properties']['initialOwnership']=array(obj({'prop':TEXT,'owner':TEXT,
     'hand':{'type':'string','enum':['left','right']},'evidence':TEXT}))
@@ -117,8 +118,34 @@ class SceneValidationError(ValueError):
 
     def __init__(self, issues):
         self.issues = issues
+        self.invalid_physical_size = any(issue.get('kind') == 'invalid_physical_size' for issue in issues)
         super().__init__('Scene validation failed:\n' + '\n'.join(
             f"{index}. {issue['path']}: {issue['message']}" for index, issue in enumerate(issues, 1)))
+
+
+def physical_size_issues(subjects):
+    """Dimensions and rig scales must be positive; thin props are not 5cm thick."""
+    issues = []
+    for index, subject in enumerate(subjects if isinstance(subjects, list) else []):
+        if not isinstance(subject, dict):
+            continue
+        size = subject.get('size')
+        if not isinstance(size, list) or len(size) != 3:
+            continue  # The structural contract handles missing/malformed vectors.
+        for axis, value in enumerate(size):
+            if type(value) in (int, float) and math.isfinite(value) and 0 < value <= 20:
+                continue
+            ident, label = subject.get('id'), subject.get('label')
+            issues.append({'path':f'subjects[{index}].size[{axis}]', 'kind':'invalid_physical_size',
+                'subjectId':ident, 'label':label, 'value':value, 'sizeMode':subject.get('sizeMode'),
+                'expected':{'exclusiveMinimum':0,'maximum':20},
+                'message':f'physical size must be finite and 0 < size <= 20; object={ident} ({label}), value={value}; cannot infer geometry or group membership'})
+    return issues
+
+def validate_physical_sizes(subjects):
+    issues = physical_size_issues(subjects)
+    if issues:
+        raise SceneValidationError(issues)
 
 
 def validate_scene(value, duration, scene_count=None):
@@ -167,12 +194,13 @@ def validate_scene(value, duration, scene_count=None):
             ids.add(ident)
             kinds[ident] = s.get('kind')
         text(s.get('label'), 120, path + '.label')
-        for key, low, high in (('color', 0, 1), ('size', .05, 20), ('position', -50, 50)):
+        for key, low, high in (('color', 0, 1), ('position', -50, 50)):
             vector(s.get(key), low, high, path + '.' + key)
         pos = s.get('position')
         if isinstance(pos, list) and len(pos) > 2 and finite(pos[2]) and pos[2] < 0:
             fail(path + '.position[2]', 'subject position.z must be at or above ground')
         number(s.get('yaw'), -720, 720, path + '.yaw')
+    issues.extend(physical_size_issues(value.get('subjects')))
     links=value.get('executionLinks') if isinstance(value.get('executionLinks'),dict) else {}
     parent_map={}
     for n,row in enumerate(links.get('attachments',[]) if isinstance(links.get('attachments',[]),list) else []):
@@ -205,6 +233,10 @@ def validate_scene(value, duration, scene_count=None):
             fail(path + '.subject', 'unknown subject: ' + actor)
         if isinstance(target, str) and target not in ids and target != 'camera':
             fail(path + '.target', 'unknown target: ' + target)
+        release_target=t.get('releaseTarget')
+        if release_target is not None and (release_target not in ids or kinds.get(release_target)!='prop'
+                or t.get('ownership')!='release'):
+            fail(path+'.releaseTarget','release destination requires a registered support prop and release action')
         if isinstance(actor, str) and target == actor:
             fail(path + '.target', 'action target must be a different entity')
         if known_actor and kinds[actor] in KINDS and kinds[actor] != 'human' and t.get('action') in human_actions:
@@ -299,6 +331,7 @@ def execution_scene(value, duration, *, titles=(), request=''):
     subjects, aliases = [], {}
     supplied = source.get('subjects')
     supplied = [s for s in supplied if isinstance(s, dict)][:24] if isinstance(supplied, list) else []
+    validate_physical_sizes(supplied)
     if not supplied:
         supplied = [{}]
         repairs.append('대상 정보 누락: 기본 프리비즈 대상 1개 구성')
@@ -318,7 +351,7 @@ def execution_scene(value, duration, *, titles=(), request=''):
             'kind': subject.get('kind') if subject.get('kind') in KINDS else 'human',
             'shape': subject.get('shape') if subject.get('shape') in ('box', 'sphere', 'cylinder') else 'box',
             'color': vector(subject.get('color'), 0, 1, [.4, .5, .7]),
-            'size': vector(subject.get('size'), .05, 20, [1, 1, 1]),
+            'size': vector(subject.get('size'), math.nextafter(0, 1), 20, [1, 1, 1]),
             'position': vector(subject.get('position'), -50, 50, [0, 0, 0], ground=True),
             'yaw': number(subject.get('yaw'), -720, 720)})
         initial = subject.get('initialState')

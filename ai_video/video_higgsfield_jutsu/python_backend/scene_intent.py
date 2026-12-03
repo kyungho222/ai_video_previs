@@ -67,6 +67,23 @@ def prepare_authored_direction(value, request):
     # Reuse an unambiguous source-linked camera requirement when the optional focus is omitted.
     # Explicit camera choices are never replaced by action subjects or requirement conflicts.
     beats = _rows(result.get('beats'))
+    sections = source_scene_sections(request)
+    # Recover scene membership only from unique verbatim requirement evidence.
+    # Multiple shots within one authored scene share that scene's time budget.
+    section_evidence = {}
+    for requirement in _rows(result.get('requirements')):
+        if not isinstance(requirement, dict):continue
+        quote = requirement.get('sourceQuote')
+        matches = [i for i,s in enumerate(sections) if source_quote_match(quote,s['text'])]
+        if len(matches) == 1:
+            for index in _rows(requirement.get('beats')):
+                if type(index) is int:section_evidence.setdefault(index,set()).add(matches[0])
+    for index, candidates in section_evidence.items():
+        if len(candidates)==1 and 0<=index<len(beats):
+            card=next(iter(candidates))
+            if beats[index].get('card')!=card:
+                changes.append({'beat':index,'reason':'source_section_membership','before':beats[index].get('card'),'after':card})
+                beats[index]['card']=card
     ids = {s.get('id') for s in _rows(result.get('subjects')) if isinstance(s,dict)}
     for requirement in _rows(result.get('requirements')):
         if not isinstance(requirement,dict) or requirement.get('kind')!='camera' or requirement.get('value')!='close':
@@ -103,6 +120,16 @@ def prepare_authored_direction(value, request):
         camera = beat.get('camera')
         if isinstance(camera, dict):
             camera.setdefault('transition', 'continuous')
+            sections=source_scene_sections(request)
+            card=beat.get('card')
+            section=sections[card]['text'] if type(card) is int and 0<=card<len(sections) else ''
+            retreat=next((line.strip() for line in section.splitlines()
+                if re.search(r'카메라|camera',line,re.I)
+                and re.search(r'멀어|뒤로\s*(?:이동|물러)|pull[ -]?back|dolly[ -]?out',line,re.I)
+                and not re.search(r'않|말|금지|never|do not',line,re.I)),None)
+            if retreat and camera.get('movement')=='locked':
+                camera['movement']='pull'
+                changes.append({'beat':i,'reason':'source_camera_retreat','sourceQuote':retreat})
             actions = [a for a in _rows(beat.get('actions')) if isinstance(a, dict)]
             evidence = camera.get('directionEvidence')
             orbit_quote = _camera_orbit_quote(request) if camera.get('movement') == 'orbit' else None
@@ -142,6 +169,21 @@ def prepare_authored_direction(value, request):
                     changes.append({'beat': i, 'subject': action['subject'], 'reason': 'camera_relative_facing', 'source': 'user'})
                 if action.get('bodyPart')!='head':
                     headings[action['subject']] = action.get('yaw', headings.get(action['subject'], 0))
+    cards=[b.get('card') for b in beats]
+    ranges=[s['range'] for s in sections]
+    if (beats and ranges and all(ranges) and ranges[0][0]==0
+            and all(abs(a[1]-b[0])<1e-6 for a,b in zip(ranges,ranges[1:]))
+            and all(type(c) is int for c in cards) and cards==sorted(cards)
+            and set(cards)==set(range(len(sections)))
+            and all(section_evidence.get(i)=={card} for i,card in enumerate(cards))):
+        for card,interval in enumerate(ranges):
+            group=[b for b in beats if b['card']==card]
+            weights=[b.get('weight',1) for b in group]
+            if not all(type(w) in (int,float) and math.isfinite(w) and w>0 for w in weights):continue
+            for beat,weight in zip(group,weights):
+                beat['seconds']=(interval[1]-interval[0])*weight/sum(weights)
+                beat['timingEvidence']=sections[card]['heading']
+            changes.append({'reason':'source_section_time_budget','card':card,'interval':interval,'beats':len(group)})
     # Source-linked constraints take precedence over generated defaults. Conflicting
     # explicit constraints remain visible in the later report rather than disappearing.
     beats = _rows(result.get('beats'))

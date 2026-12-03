@@ -1,10 +1,12 @@
-"""Read shared design-sheet metadata and import selected original FTP images."""
+"""Read shared design-sheet metadata and import selected original HTTPS images."""
 
 from dataclasses import dataclass
-from ftplib import FTP, FTP_TLS, all_errors
 import logging
 from pathlib import PurePosixPath
 import re
+from urllib.parse import quote
+
+import httpx
 
 from .video.errors import AssetError, MAX_IMAGE_BYTES
 
@@ -51,27 +53,24 @@ class StylesheetError(ValueError):
 @dataclass(frozen=True)
 class StylesheetScope:
     host: str
-    directory: str
+    base_url: str
     enabled: bool
 
 
 def stylesheet_scope(host):
-    """Resolve a server-owned DB host to a fixed, allowed FTP root."""
+    """Resolve the server-owned DB host to its HTTPS image directory."""
     if not isinstance(host, str):
         raise StylesheetError('디자인시트에 등록된 host가 올바르지 않습니다.', 409)
     host = host.strip().lower().rstrip('.')
     if not re.fullmatch(r'[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?', host) or '..' in host:
         raise StylesheetError('디자인시트에 등록된 host가 올바르지 않습니다.', 409)
-    directory = ('/home/chatty.kr/admin/ai/uploaded_files/stylesheet'
-                 if host == 'admin.chatty.kr'
-                 else f'/home/{host}/www/ai/uploaded_files/stylesheet')
-    return StylesheetScope(host, directory, True)
+    return StylesheetScope(host, f'https://{host}/ai/uploaded_files/stylesheet/', True)
 
 
 class StylesheetCatalog:
-    def __init__(self, config, assets, *, connect=None, ftp_factory=None):
+    def __init__(self, config, assets, *, connect=None, http_transport=None):
         self.config, self.assets = config, assets
-        self.connect, self.ftp_factory = connect, ftp_factory
+        self.connect, self.http_transport = connect, http_transport
 
     def _rows(self, *, ident=None, role=None, offset=0, limit=60):
         import pymysql
@@ -87,9 +86,11 @@ class StylesheetCatalog:
                 cursorclass=pymysql.cursors.DictCursor)
             with connection.cursor() as cursor:
                 cursor.execute('START TRANSACTION READ ONLY')
-                # The console has no authenticated member context: expose shared sheets only.
-                where = "is_use='T' AND is_deleted='F' AND user_id='0'"
-                params = []
+                # Shared sheets and the explicitly published administrator host
+                # are available without a member context. Other member sheets
+                # retain their existing scope; active/non-deleted is mandatory.
+                where = "is_use='T' AND is_deleted='F' AND (user_id='0' OR host=%s)"
+                params = ['admin.chatty.kr']
                 if ident is not None:
                     where += ' AND id=%s'
                     params.append(ident)
@@ -141,50 +142,46 @@ class StylesheetCatalog:
             raise StylesheetError('디자인시트 이미지 파일명이 올바르지 않습니다.')
         if PurePosixPath(filename).suffix.lower() not in ('.png', '.jpg', '.jpeg', '.webp', '.bmp'):
             raise StylesheetError('지원하지 않는 디자인시트 이미지 형식입니다.')
-        if not all(self.config.get(k) for k in ('FTP_HOST', 'FTP_USER', 'FTP_PASSWORD')):
-            raise StylesheetError('디자인시트 FTP 연결 설정이 필요합니다.', 503)
-        use_tls = str(self.config.get('FTP_TLS', '')).lower() in ('1', 'true', 'yes')
-        ftp = (self.ftp_factory or (FTP_TLS if use_tls else FTP))()
-        stage = 'connect'
+        url = scope.base_url + quote(filename, safe='')
+        stage, status = 'request', None
         try:
-            ftp.connect(self.config['FTP_HOST'], int(self.config.get('FTP_PORT') or 21), timeout=8)
-            stage = 'login'
-            ftp.login(self.config['FTP_USER'], self.config['FTP_PASSWORD'])
-            if use_tls:
-                ftp.prot_p()
-            stage = 'directory'
-            ftp.cwd(scope.directory)
-            stage = 'download'
-            ftp.voidcmd('TYPE I')
-            # Some FTP servers do not support SIZE; the streaming bound remains mandatory.
-            try:
-                size = ftp.size(filename)
-            except all_errors:
-                size = None
-            if size is not None and not 0 < size <= MAX_IMAGE_BYTES:
-                raise StylesheetError('디자인시트 이미지는 20MB 이하여야 합니다.')
-            content = bytearray()
-
-            def receive(block):
-                if len(content) + len(block) > MAX_IMAGE_BYTES:
-                    raise StylesheetError('디자인시트 이미지는 20MB 이하여야 합니다.')
-                content.extend(block)
-
-            ftp.retrbinary('RETR ' + filename, receive, blocksize=64 * 1024)
-            if not content or (size is not None and len(content) != size):
-                raise StylesheetError('디자인시트 이미지 전송이 완료되지 않았습니다.', 502)
-            return bytes(content)
+            # No FTP fallback, insecure TLS bypass, environment proxy credentials
+            # or redirects to a different origin. Only the DB-owned image URL.
+            with httpx.Client(timeout=8, follow_redirects=False, trust_env=False,
+                              transport=self.http_transport) as client:
+                with client.stream('GET', url, headers={'Accept-Encoding':'identity'}) as response:
+                    status = response.status_code
+                    if status != 200:
+                        detail = {403:'디자인시트 이미지 접근이 거부되었습니다.',
+                                  404:'디자인시트 이미지 URL에 파일이 없습니다.'}.get(
+                                      status, '디자인시트 웹서버가 정상 이미지를 반환하지 않았습니다.')
+                        raise StylesheetError(f'{detail} (HTTP {status})', 502)
+                    stage = 'download'
+                    media_type = response.headers.get('Content-Type','').split(';',1)[0].strip().lower()
+                    if media_type and not (media_type.startswith('image/') or media_type=='application/octet-stream'):
+                        raise StylesheetError('디자인시트 웹서버가 이미지가 아닌 응답을 반환했습니다.', 502)
+                    length = response.headers.get('Content-Length')
+                    size = int(length) if length is not None else None
+                    if size is not None and size > MAX_IMAGE_BYTES:
+                        raise StylesheetError('디자인시트 이미지는 20MB 이하여야 합니다.')
+                    content = bytearray()
+                    for block in response.iter_bytes(chunk_size=64 * 1024):
+                        if len(content) + len(block) > MAX_IMAGE_BYTES:
+                            raise StylesheetError('디자인시트 이미지는 20MB 이하여야 합니다.')
+                        content.extend(block)
+                    encoded = response.headers.get('Content-Encoding','identity').lower()!='identity'
+                    if not content or (size is not None and not encoded and len(content)!=size):
+                        raise StylesheetError('디자인시트 이미지 전송이 완료되지 않았습니다.', 502)
+                    return bytes(content)
         except StylesheetError:
+            logger.warning('[stylesheet] HTTPS 가져오기 실패 · host=%s · stage=%s · HTTP=%s',
+                           scope.host, stage, status)
             raise
-        except (*all_errors, ValueError) as error:
-            logger.warning('[stylesheet] FTP 가져오기 실패 · host=%s · stage=%s · %s',
-                           scope.host, stage, type(error).__name__)
-            messages = {'login': '디자인시트 FTP 인증에 실패했습니다.',
-                        'directory': '디자인시트 FTP 저장 경로에 접근할 수 없습니다.',
-                        'download': '디자인시트 이미지 파일을 가져오지 못했습니다.'}
-            raise StylesheetError(messages.get(stage, '디자인시트 FTP에 연결하지 못했습니다.'), 502) from None
-        finally:
-            ftp.close()
+        except (httpx.HTTPError, ValueError) as error:
+            if isinstance(error,(httpx.ConnectError,httpx.ConnectTimeout)):stage='connect'
+            logger.warning('[stylesheet] HTTPS 가져오기 실패 · host=%s · stage=%s · HTTP=%s · %s',
+                           scope.host, stage, status, type(error).__name__)
+            raise StylesheetError('디자인시트 웹서버에서 이미지를 가져오지 못했습니다.', 502) from None
 
     def _selected_row(self, ident, expected_role=None):
         if type(ident) is not int or ident <= 0:

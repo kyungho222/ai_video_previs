@@ -165,6 +165,7 @@ async def _prepare_spatial_guides(
             if options.get("previsTranscript") else ""
         ),
         scene_manifest=native,
+        execution_contract=confirmed,
         binding_store=AssetObjectBindings(self.root / 'runtime/data/asset-object-bindings.sqlite3') if native else None,
         binding_source=json.dumps(job['source'],sort_keys=True),
         progress=progress,

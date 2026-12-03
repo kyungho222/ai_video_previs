@@ -12,6 +12,7 @@ _action = deepcopy(SCENE_SCHEMA['properties']['tracks']['items'])
 _action['properties'].pop('sourceBeat', None)
 _action['properties'].pop('channel', None)
 _action['properties'].pop('initialPosture', None)
+_action['properties'].pop('releaseTarget', None)
 for _key in ('start', 'end'):
     del _action['properties'][_key]
     _action['required'].remove(_key)
@@ -79,6 +80,19 @@ def direction_wire_schema():
             require_all(schema['items'])
     require_all(result)
     return result
+
+
+def sequential_grasp_actions(beat):
+    """A reach followed by acquisition uses one hand sequentially, not two overlays."""
+    groups={}
+    for index,action in enumerate(beat.get('actions', [])):
+        if isinstance(action,dict) and action_channel(action.get('action'),action.get('bodyPart'))=='gesture':
+            key=(action.get('subject'),action.get('hand') or 'right',action.get('target'))
+            groups.setdefault(key,[]).append(index)
+    actions=beat.get('actions',[])
+    return {i:(slot,len(indices)) for key,indices in groups.items()
+            if key[2] and [actions[i].get('action') for i in indices]==['reach','hold']
+            for slot,i in enumerate(indices)}
 
 
 def sequential_root_actors(beat):
@@ -154,7 +168,7 @@ def compile_direction(value, duration, titles=(), *, adjustments=None):
                     fail(p + '.position', 'simultaneous channels require the same root position and yaw')
                 else:
                     actor_roots[actor] = root
-                if (actor, channel) in actors and not ordered_root:
+                if (actor, channel) in actors and not ordered_root and row not in sequential_grasp_actions(beat):
                     fail(p + '.subject', 'overlapping actions in the same channel are unsupported')
                 if not ordered_root and channel in ('movement', 'posture') and any((actor, x) in actors for x in ('movement', 'posture')):
                     fail(p + '.subject', 'simultaneous movement and posture changes are unsupported')
@@ -279,11 +293,22 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
     for subject in subjects:
         if subject.get('sizeMode') is None:subject.pop('sizeMode',None)
     cursor = 0
+    owners={v['prop']:v['owner'] for v in source.get('initialOwnership',[]) if isinstance(v,dict) and 'prop' in v and 'owner' in v}
     for index, (beat, span) in enumerate(zip(beats, spans)):
         source_index = index + len(source.get('_introductions', []))
         end = duration if index == len(beats) - 1 else cursor + span
         actions = beat.get('actions') if isinstance(beat.get('actions'), list) else []
         actions = [a for a in actions if isinstance(a, dict)]
+        actions=deepcopy(actions)
+        for donor in actions:
+            prop=donor.get('target')
+            if donor.get('action')!='hold' or donor.get('ownership')!='transfer' or owners.get(prop)!=donor.get('subject'):continue
+            receivers=[a for a in actions if a.get('action')=='hold' and a.get('target')==prop
+                       and a.get('subject')!=donor['subject'] and a.get('ownership') in (None,'keep','transfer')]
+            if len(receivers)==1:
+                donor['ownership']='keep';receivers[0]['ownership']='transfer'
+                if adjustments is not None:adjustments.append({'beat':index,'reason':'transfer_on_receiving_holder','prop':prop,'receiver':receivers[0]['subject']})
+        gesture_slots=sequential_grasp_actions({'actions':actions})
         primary = [a for a in actions if a.get('role') in ('performer', 'speaker') or
                    (a.get('role') is None and a.get('action') != 'idle')]
         performers = [a['subject'] for a in primary if isinstance(a.get('subject'), str)]
@@ -313,15 +338,19 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
         root_counts = {actor: sum(a.get('subject') == actor and action_channel(a.get('action'),a.get('bodyPart')) in ('movement', 'posture') for a in actions)
                        for actor in sequential}
         root_indices = dict.fromkeys(sequential, 0)
-        for action in actions:
+        for action_index,action in enumerate(actions):
             start, finish = cursor, end
             actor = action.get('subject')
             if actor in sequential and action_channel(action.get('action'),action.get('bodyPart')) in ('movement', 'posture'):
                 slot = root_indices[actor]
                 start, finish = cursor + span * slot / root_counts[actor], cursor + span * (slot + 1) / root_counts[actor]
                 root_indices[actor] += 1
+            if action_index in gesture_slots:
+                slot,count=gesture_slots[action_index]
+                start,finish=cursor+span*slot/count,cursor+span*(slot+1)/count
             tracks.append({**{k: deepcopy(v) for k, v in action.items() if k in SCENE_SCHEMA['properties']['tracks']['items']['properties']},
                            'start': start, 'end': finish, 'sourceBeat': source_index, 'channel': action_channel(action.get('action'),action.get('bodyPart'))})
+            if action.get('action')=='hold' and action.get('ownership')=='transfer':owners[action.get('target')]=actor
         camera = {k: deepcopy(v) for k, v in raw_camera.items() if k in CAMERA['properties'] and k != 'focus'}
         camera['focus'] = focus
         camera['directionPolicy'] = camera_execution_policy(raw_camera, focus)

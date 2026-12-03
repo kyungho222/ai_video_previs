@@ -54,6 +54,15 @@ def prepare_initial_ownership(design,relations,request):
         else:warnings.append({'stage':'initial_ownership','reason':'unconfirmed_ownership_evidence','link':deepcopy(link)})
     for r in deepcopy(relations):
         prop=objects.get(r.get('subject'),{});owner=objects.get(r.get('target'),{});e=r.get('evidence') or ''
+        releases=[t for t in result['tracks'] if t.get('target')==prop.get('id')
+                  and t.get('ownership')=='release' and any(l['prop']==prop.get('id') and l['owner']==t['subject'] for l in links)]
+        if (r.get('kind')=='supported_by' and owner.get('kind')=='prop' and releases
+                and e and e in request and re.search(r'내려놓|놓으|놓는|put|place|set down',e,re.I)):
+            supports={v['target'] for v in relations if v.get('subject')==prop['id'] and v.get('kind')=='supported_by'}
+            if len(supports)==1:
+                for t in releases:t['releaseTarget']=owner['id']
+                changes.append({'prop':prop['id'],'target':owner['id'],'reason':'release_support_is_destination_not_initial_state'})
+                continue
         holding=bool(e and e in request and re.search(r'들고|쥐고|잡고|\bhold(?:s|ing)?\b|\bcarrying\b',e,re.I))
         hand=('left' if re.search(r'왼손|left hand',e,re.I) else 'right' if re.search(r'오른손|right hand',e,re.I) else None)
         if r.get('kind')=='supported_by' and prop.get('kind')=='prop' and owner.get('kind')=='human' and holding and hand:
@@ -90,9 +99,23 @@ def recalculate_relative_execution(design,request):
     from .resources.scene_motion import sample_track
     result=deepcopy(design);objects={s['id']:s for s in result['subjects']};changes=[];warnings=[]
     for t in result['tracks'][:]:
-        if t['action'] not in ('walk','run','move') or t.get('target') not in objects:continue
+        if t['action'] not in ('walk','run','move'):continue
         motion=t.get('motion')
         if isinstance(motion,dict) and motion.get('reference')=='absolute':continue
+        if isinstance(motion,dict) and motion.get('reference')=='target' and t.get('target') not in objects:
+            candidates={other.get('target') for other in result['tracks']
+                if other['subject']==t['subject'] and other is not t
+                and other.get('sourceBeat')==t.get('sourceBeat')
+                and other['start']<t['end'] and other['end']>t['start']
+                and other.get('target') in objects and other.get('target')!=t['subject']
+                and other['action'] in ('point','reach','turn','handshake','push','pull')}
+            if len(candidates)==1:
+                t['target']=next(iter(candidates))
+            else:
+                warnings.append({'stage':'movement','subject':t['subject'],
+                    'reason':'relative_movement_target_unresolved','candidates':sorted(candidates)})
+                continue
+        if t.get('target') not in objects:continue
         if not isinstance(motion,dict):
             intent=' '.join(s['description'] for s in result['scenes'] if s.get('sourceBeat')==t.get('sourceBeat'))
             evidence=[v.strip() for v in re.split(r'[\n.!?]+',request) if re.search(r'다가|접근|approach|closer',v,re.I)]
@@ -106,6 +129,26 @@ def recalculate_relative_execution(design,request):
         actor=objects[t['subject']];partner=objects[t['target']]
         dx,dy=target[0]-origin[0],target[1]-origin[1];distance=math.hypot(dx,dy)
         clearance=max(.2,(actor['size'][0]+partner['size'][0])*.25+.15)
+        requested=motion.get('distance')
+        # Leave room for an explicitly bounded approach when only inferred initial
+        # staging crowded a stationary, unconstrained partner. Never move a locked,
+        # supported or independently moving target to manufacture a successful step.
+        protected=any(t['target'] in (r['subject'],r['target']) for r in result.get('executionConstraints',{}).get('distances',[]))
+        constrained=any(r.get('subject')==t['target'] for r in result.get('spatialContext',{}).get('relations',[]))
+        policy=derive_movement_limits(request,result).get(t['target'],{})
+        dynamic=any(v['subject']==t['target'] and (v['action'] in ('move','walk','run','fly','jump','sit','lie_down')
+            or v['action']=='turn' and v.get('motion')) for v in result['tracks'])
+        extra=clearance+requested-distance if isinstance(requested,(int,float)) else 0
+        if (0<extra<=2 and distance>1e-6 and not protected and not constrained and not dynamic
+                and not policy.get('locked') and policy.get('maxTranslation') is None
+                and partner['kind']=='human' and initial_posture_action(partner) is None
+                and motion.get('evidence') and motion['evidence'] in request):
+            old=partner['position'][:]
+            partner['position'][:2]=[partner['position'][0]+dx*extra/distance,partner['position'][1]+dy*extra/distance]
+            changes.append({'subject':partner['id'],'before':old,'after':partner['position'][:],
+                'reason':'initial_clearance_for_explicit_approach'})
+            target=sample_track(result,t['target'],t['start'])['position']
+            dx,dy=target[0]-origin[0],target[1]-origin[1];distance=math.hypot(dx,dy)
         available=max(0,distance-clearance)
         amount=motion.get('distance');amount=available if amount is None else min(available,max(0,amount))
         endpoint=[origin[0]+dx*amount/max(distance,1e-9),origin[1]+dy*amount/max(distance,1e-9),origin[2]]
@@ -160,6 +203,16 @@ def prepare_initial_contacts(design, relations, request):
     people = [s for s in result.get('subjects', []) if s.get('kind') == 'human']
     # A unique declared seat is sufficient evidence; reuse the existing sit solver.
     objects={s['id']:s for s in result.get('subjects',[])}
+    for relation in kept[:]:
+        quote=relation.get('evidence')
+        actor=objects.get(relation.get('subject'),{})
+        if (relation.get('kind')=='supported_by' and actor.get('kind')=='human' and initial_posture_action(actor)=='sit'
+                and isinstance(quote,str) and quote and quote in str(request or '')
+                and re.search(r'사이에\s*두고|\b(?:sitting|seated)\b.*\bacross\b.*\bfrom\b',quote,re.I)
+                and not re.search(r'위에|위에서|\bon\s+top\b|\bsupported\s+by\b',quote,re.I)):
+            kept.remove(relation)
+            changes.append({'relation':relation,'reason':'between_is_not_support_contact',
+                'status':'rejected_relation','sourceQuote':quote})
     added=False
     for actor in people:
         if initial_posture_action(actor)!='sit':continue
