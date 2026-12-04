@@ -301,12 +301,17 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
         actions = [a for a in actions if isinstance(a, dict)]
         actions=deepcopy(actions)
         for donor in actions:
-            prop=donor.get('target')
-            if donor.get('action')!='hold' or donor.get('ownership')!='transfer' or owners.get(prop)!=donor.get('subject'):continue
+            if donor.get('action') not in ('reach','hold') or donor.get('ownership') not in ('release','transfer'):continue
+            props=[prop for prop,owner in owners.items() if owner==donor.get('subject') and (
+                donor.get('target')==prop or any(a.get('subject')==donor.get('target') and a.get('action')=='hold'
+                    and a.get('target')==prop for a in actions))]
+            if len(props)!=1:continue
+            prop=props[0]
             receivers=[a for a in actions if a.get('action')=='hold' and a.get('target')==prop
                        and a.get('subject')!=donor['subject'] and a.get('ownership') in (None,'keep','transfer')]
             if len(receivers)==1:
-                donor['ownership']='keep';receivers[0]['ownership']='transfer'
+                donor.update(action='hold',target=prop,ownership='keep',motion=None)
+                receivers[0]['ownership']='transfer'
                 if adjustments is not None:adjustments.append({'beat':index,'reason':'transfer_on_receiving_holder','prop':prop,'receiver':receivers[0]['subject']})
         gesture_slots=sequential_grasp_actions({'actions':actions})
         primary = [a for a in actions if a.get('role') in ('performer', 'speaker') or

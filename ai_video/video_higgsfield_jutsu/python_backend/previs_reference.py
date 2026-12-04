@@ -361,7 +361,7 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
         if box and presence=='in_frame':
             x,y=(box[0]+box[2])/2,(box[1]+box[3])/2
             value['screen']=('left' if x<.33 else 'right' if x>.67 else 'center') + '/' + ('upper' if y<.33 else 'lower' if y>.67 else 'middle')
-        for key in ('posture',):
+        for key in ('posture','gazeTarget','headYaw','tracking'):
             if key in obj.get('state',{}):value[key]=obj['state'][key]
         if 'ownership' in obj:value['ownership']=deepcopy(obj['ownership'])
         if 'contacts' in obj:
@@ -383,11 +383,11 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
                 side=math.cos(angle)*delta[0]+math.sin(angle)*delta[1]
                 value['facingCamera']='front' if dot>.7 else 'back' if dot<-.7 else 'right profile' if side>0 else 'left profile'
         return value
-    def travel(a,b,row):
+    def travel(a,b,row,forward=None):
         if not a or not b:return 'unmeasured'
         delta=[b[i]-a[i] for i in range(3)]
         if math.sqrt(sum(v*v for v in delta))<1e-4:return 'stationary'
-        forward=[a[i]-row['camera']['position'][i] for i in range(2)]
+        if forward is None:forward=[a[i]-row['camera']['position'][i] for i in range(2)]
         length=math.hypot(*forward)
         if length<1e-6:return 'follow source path'
         forward=[v/length for v in forward]
@@ -422,6 +422,8 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
         action={'object':track['subject'],'action':track['action'],'time':[seconds(track['start']),seconds(track['end'])]}
         if track.get('target'):action['target']=track['target']
         if track.get('channel'):action['channel']=track['channel']
+        for key in ('hand','bodyPart','tracking','ownership','releaseTarget'):
+            if track.get(key) is not None:action[key]=deepcopy(track[key])
         witnessed=[]
         for row in samples:
             if not track['start']<=row['time']<track['end']:continue
@@ -433,14 +435,23 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
         if track.get('channel') not in ('gesture','vocal','posture') and start is not None and end is not None:
             a,b=object_at(start,track['subject']),object_at(end,track['subject'])
             direction=travel(a.get('worldPosition'),b.get('worldPosition'),samples[start])
-            if direction!='stationary':action['travel']=direction
-            if not video_reference and b:action['destination']=pose(samples[end],b)
+            if direction=='stationary' and a.get('worldPosition'):
+                intermediate=[o.get('worldPosition') for r in samples if track['start']<=r['time']<=track['end']
+                              for o in r['subjects'] if o['id']==track['subject'] and o.get('worldPosition')]
+                if any(math.dist(a['worldPosition'],p)>1e-4 for p in intermediate):
+                    direction='returns to start along measured path'
+            action['travel']=direction
+            if direction=='stationary' and track['action'] in ('walk','run','move','fly'):
+                conflicts.append({'kind':'action_intent_execution_conflict','object':track['subject'],
+                    'time':action['time'],'intent':track['action'],'execution':'stationary between measured endpoints'})
+            if not video_reference and b and direction!='stationary':action['destination']=pose(samples[end],b)
         actions.append(action)
     previous, moving, headings, facing_yaws = {}, {}, {}, {}
     for index,row in enumerate(samples):
         for obj in row.get('subjects',[]):
             ident=obj['id'];state={}
-            if 'posture' in obj.get('state',{}):state['posture']=obj['state']['posture']
+            for key in ('posture','gazeTarget','headYaw','tracking'):
+                if key in obj.get('state',{}):state[key]=deepcopy(obj['state'][key])
             if 'ownership' in obj:state['ownership']=deepcopy(obj['ownership'])
             if 'rendered' in obj:state['rendered']=obj['rendered']
             if 'projectionPresence' in obj:state['presence']=obj['projectionPresence']
@@ -501,9 +512,20 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
                 length=math.sqrt(sum(v*v for v in delta))
                 if length>1e-4:
                     current=[v/length for v in delta]
+                    target=next((o for o in before['subjects'] if o['id'] in setup['focus'] and o.get('worldPosition')),None)
+                    if target:
+                        forward=[target['worldPosition'][i]-before['camera']['position'][i] for i in range(2)]
+                    else:
+                        rx,ry,rz=before['camera']['rotation']
+                        forward=[-math.cos(rz)*math.sin(ry)*math.cos(rx)-math.sin(rz)*math.sin(rx),
+                                 -math.sin(rz)*math.sin(ry)*math.cos(rx)+math.cos(rz)*math.sin(rx)]
+                    direction=travel(before['camera']['position'],after['camera']['position'],before,forward=forward)
+                    direction={'away from camera':'toward subjects','toward camera':'away from subjects'}.get(direction,direction)
+                    item.setdefault('travel',direction)
                     if heading and sum(a*b for a,b in zip(heading,current))<math.cos(math.radians(30)):
                         selected.add(after_i)
-                        path_changes.append({'time':seconds(after['time']),'view':'preserve source camera path bend'})
+                        path_changes.append({'time':seconds(after['time']),'travel':direction,
+                            'view':'preserve source camera path bend'})
                         heading=current
                     elif heading is None:heading=current
             if path_changes:item['pathChanges']=path_changes
@@ -536,7 +558,16 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
             if views:item['views']=views
             if setup.get('end_azimuth')!=setup.get('azimuth') and 'viewpointSweep' not in item:
                 item['unverifiedIntent']='planned view change; measured sweep direction is not confirmed'
-            if setup['movement']=='locked' and (translated or rotated):
+            settling_only=False
+            if setup['movement']=='locked' and index and setup.get('transition','continuous')!='cut':
+                settle=shot['start']+min(.9,(shot['end']-shot['start'])*.5)
+                steady=[r['camera'] for _,r in rows if r['time']>=settle-1e-6]
+                if len(steady)>=2:
+                    settling_only=all(math.dist(steady[0]['position'],c['position'])<=.02
+                        and all(abs(a-b)<=.01 for a,b in zip(steady[0]['rotation'],c['rotation'])) for c in steady[1:])
+                if settling_only and (translated or rotated):
+                    item.update(measuredMotion='continuous transition then stationary',settlesAfter=seconds(settle))
+            if setup['movement']=='locked' and (translated or rotated) and not settling_only:
                 conflicts.append({'kind':'camera_intent_execution_conflict','time':item['time'],
                     'intent':'locked','execution':'camera moved; retain actual reference and require review'})
         else:item['evidence']='unmeasured'
@@ -557,8 +588,39 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
     for row in contract.get('deferred',[]):
         # Final presentation must be explicitly scoped, never inferred from a core failure.
         (delegated if row.get('stage')=='final' else unresolved).append(requirement(row))
+    ownership=[]
+    for link in design.get('initialOwnership',[]):
+        measured=object_at(first,link['prop'])
+        observed=measured.get('ownership')==[link['owner']]
+        ownership.append({**deepcopy(link),'evidence':'measured initial owner' if observed else 'unverified initial ownership intent'})
+        if measured and not observed:
+            conflicts.append({'kind':'initial_ownership_intent_execution_conflict','object':link['prop'],
+                'intent':link['owner'],'observed':deepcopy(measured.get('ownership'))})
     unresolved += conflicts
+    root_continuity=[]
+    for subject in design['subjects']:
+        if subject['kind']!='human':continue
+        previous_position=None
+        for shot in design['scenes']:
+            rows=[(i,r,object_at(i,subject['id'])) for i,r in enumerate(samples)
+                  if shot['start']<=r['time']<shot['end']]
+            positions=[o.get('worldPosition') for _,_,o in rows if o.get('worldPosition')]
+            if (len(positions)<2 or len(positions)!=len(rows) or
+                    any(math.dist(positions[0],point)>.02 for point in positions[1:])):continue
+            a,b=seconds(shot['start']),seconds(shot['end'])
+            if (previous_position is not None and math.dist(previous_position,positions[0])<=.02
+                    and root_continuity and root_continuity[-1]['object']==subject['id'] and root_continuity[-1]['time'][1]==a):
+                root_continuity[-1]['time'][1]=b
+            else:root_continuity.append({'object':subject['id'],'time':[a,b],'state':'stationary',
+                'anchor':'world position, independent of camera movement',
+                'evidence':'measured samples; gestures, voice and camera changes remain allowed'})
+            previous_position=positions[-1]
+    supports=[{'object':r['subject'],'support':r['target'],'kind':'supported_by',
+               'evidence':'execution support relation'} for r in design.get('spatialContext',{}).get('relations',[])
+              if r.get('kind')=='supported_by']
     data={'opening':opening,'openingLayout':layout,'actions':actions,'camera':camera,'changes':changes,
+        'rootContinuity':root_continuity,'supportRelations':supports,
+        **({'ownership':ownership} if ownership else {}),
         'continuity':'States persist until an explicit change. Preserve simultaneous channels, action order, prop ownership and contact/release; source video governs continuous paths and actual visibility.' if video_reference else
                      'States persist between listed events. Preserve action order, simultaneous channels, relative staging and prop ownership/contact transitions.',
         'delegatedDetails':delegated,'unresolvedCore':unresolved}
@@ -593,10 +655,13 @@ def opening_contract_prompt(contract):
     first = next((r for r in contract['samples'] if r['time'] <= 1e-6), None)
     return ('CONFIRMED OPENING ONLY: retain the source first-frame targets, pose, placement, '
             'framing and observed occlusion. Do not expose offscreen objects or borrow a later shot. '
+            'Keep each supported subject ON its named support, never on the foreground floor in front of it. '
             'Projection alone does not prove visibility.\n' + _contract_json({
                 'settingContextOnly': contract['execution']['description'],
                 'cameraIntent': contract['execution']['scenes'][0]['camera'],
-                'measuredOpening': first, 'initialState': contract['initialState']}))
+                'measuredOpening': first, 'initialState': contract['initialState'],
+                'supportRelations':[r for r in contract['execution'].get('spatialContext',{}).get('relations',[])
+                                    if r.get('kind')=='supported_by']}))
 
 
 def compare_execution_observations(contract, observations, *, output_duration, sampled_times):

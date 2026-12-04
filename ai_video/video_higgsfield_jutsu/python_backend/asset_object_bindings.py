@@ -213,6 +213,19 @@ def apply_execution_geometry(mapping, contract, frames):
             # Projection determines geometry, not occlusion. Keep image visibility authority.
             if observed.get('rendered') is False:
                 sample.update(visible=False,bbox=[0,0,0,0])
+            elif (sample.get('visible') is False and observed.get('headVisible') is True
+                    and observed.get('rendered') is True and observed.get('inFront') is True
+                    and observed.get('intersectsFrame') is True
+                    and observed.get('stateEvidence')=='python_execution_sampler'
+                    and isinstance(box,list) and len(box)==4):
+                # A measured head ray is positive visibility evidence, unlike a bbox projection.
+                clipped=[min(1,max(0,v)) for v in box]
+                if clipped[0]<clipped[2] and clipped[1]<clipped[3]:
+                    change={'index':sample['index'],'objectId':ids[0],'before':deepcopy(sample),
+                            'reason':'measured_unoccluded_head_overrides_hidden_estimate'}
+                    sample.update(visible=True,bbox=clipped)
+                    entity['frameSource']='measured_head_visibility_and_execution_projection'
+                    next(r for r in report if r['characterId']==entity['id']).setdefault('visibilityCorrections',[]).append(change)
             elif sample.get('visible') and isinstance(box,list) and len(box)==4:
                 clipped=[min(1,max(0,v)) for v in box]
                 if clipped[0]<clipped[2] and clipped[1]<clipped[3]:

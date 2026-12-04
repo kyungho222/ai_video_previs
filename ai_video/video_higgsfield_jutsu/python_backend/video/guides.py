@@ -10,7 +10,7 @@ from ..work_settings import video_analysis_model
 from ..previs_timeline import endpoint_guides, timeline_prompt
 from ..prompt_filter import apply_presentation_rules
 from .results import LostLease
-from ..guide_gate import guide_decision
+from ..guide_gate import guide_decision, guide_gate_diagnostic, GATE_POLICY_VERSION
 from ..asset_object_bindings import AssetObjectBindings
 from ..previs_reference import opening_contract_prompt, derive_execution_object_links
 
@@ -178,20 +178,30 @@ async def _prepare_spatial_guides(
     )
     if not bundle.get('guides'):
         raise GuideError('공간 가이드가 생성되지 않아 영상 생성을 중단했습니다.')
-    decisions = [(guide, guide_decision(guide, force=options.get('allowUnverifiedGuides') is True))
-                 for guide in bundle['guides']]
+    force_guides = options.get('allowUnverifiedGuides') is True
+    decisions, gate_records = [], []
+    for guide in bundle['guides']:
+        image_available = bool(guide.get('name')) and (guide_directory / guide['name']).is_file()
+        decision = guide_decision(guide, force=force_guides, image_available=image_available)
+        decisions.append((guide, decision))
+        record = guide_gate_diagnostic(guide, decision, force=force_guides, image_available=image_available)
+        gate_records.append(record)
+        logging.getLogger('uvicorn.error').info('[guide-gate] job=%s %s', job_id,
+                                               json.dumps(record, ensure_ascii=False))
+    gate_context = {'policyVersion': GATE_POLICY_VERSION, 'decisions': gate_records}
+    metadata['guideGate'] = {**gate_context, 'status': 'passed'}
     blocked = [{'index': guide.get('index'), 'reason': decision['reason'],
                 **({'diagnostic': guide['verificationDiagnostic']} if guide.get('verificationDiagnostic') else {})}
                for guide, decision in decisions if decision['action'] == 'block']
     if blocked:
-        metadata['guideGate'] = {'status': 'blocked', 'failures': blocked}
+        metadata['guideGate'] = {**gate_context, 'status': 'blocked', 'failures': blocked}
         update(metadata=metadata)
         raise GuideError('공간 가이드 검증에 실패해 영상 생성을 중단했습니다. '
                          '결과를 확인한 후 강제 진행을 선택해 다시 요청할 수 있습니다. '
                          + json.dumps(blocked, ensure_ascii=False))
     overridden = [guide.get('index') for guide, decision in decisions if decision['action'] == 'override']
     if overridden:
-        metadata['guideGate'] = {'status': 'continued_with_warnings', 'indices': overridden,
+        metadata['guideGate'] = {**gate_context, 'status': 'continued_with_warnings', 'indices': overridden,
                                 'warnings': [{'index': guide.get('index'), 'reason': decision['reason'],
                                               'diagnostic': guide.get('verificationDiagnostic')}
                                              for guide, decision in decisions if decision['action'] == 'override']}

@@ -60,6 +60,16 @@ def _faces_camera(text):
                           str(text or ''), re.I))
 
 
+def _source_transition(text):
+    text=str(text or '')
+    no_cut=bool(re.search(r'컷\s*없이|without\s+(?:a\s+)?cut|no\s+cut',text,re.I))
+    if not no_cut and re.search(r'컷|\bcut\b|교차\s*편집',text,re.I):return 'cut'
+    if (no_cut or re.search(r'끊김\s*없이|\b(?:continuous|seamless)\b',text,re.I)
+            or re.search(r'자연스럽|\bsmooth\b',text,re.I) and re.search(r'전환|연결|transition',text,re.I)):
+        return 'continuous'
+    return None
+
+
 def prepare_authored_direction(value, request):
     result, changes = deepcopy(value), []
     if not isinstance(result, dict):
@@ -99,6 +109,27 @@ def prepare_authored_direction(value, request):
                     camera['focus']=subjects[:]
                     changes.append({'beat':index,'reason':'source_camera_subjects','source':'user',
                         'sourceQuote':requirement['sourceQuote'],'after':subjects[:]})
+    # Recover source-linked incidental motion without inventing root travel.
+    positions = {s['id']:s.get('position') for s in _rows(result.get('subjects')) if isinstance(s,dict)}
+    for index,beat in enumerate(beats):
+        card=beat.get('card'); section=sections[card]['text'] if type(card) is int and 0<=card<len(sections) else ''
+        body='\n'.join(line for line in section.splitlines() if not re.search(r'카메라|camera',line,re.I))
+        incidental=bool(re.search(r'몸짓|손동작|제자리|살짝\s*움직|\bin.place\b|\bgestures?\b',body,re.I))
+        locomotion=bool(re.search(r'이동|걸어|걷|다가|전진|후진|물러|\b(?:walk|run|approach|travel|step)\b|'
+                                 r'앞으로|뒤로|옆으로|왼쪽으로|오른쪽으로|\b(?:forward|backward|sideways)\b|'
+                                 r'\bmove\w*\s+(?:forward|backward|toward|away)|\d+(?:\.\d+)?\s*(?:미터|m\b)',body,re.I))
+        actions=[a for a in _rows(beat.get('actions')) if isinstance(a,dict)]
+        travelling={a.get('subject') for a in actions if a.get('action') in ('walk','run','move','fly','jump','step_side','step_back')}
+        for action in actions:
+            ident=action.get('subject'); before=positions.get(ident); motion=action.get('motion') or {}
+            if (incidental and not locomotion and ident not in travelling and isinstance(before,list)
+                    and action.get('position')!=before and motion.get('reference')!='target'
+                    and (not motion or source_quote_match(motion.get('evidence'),body))):
+                changes.append({'beat':index,'subject':ident,'reason':'incidental_motion_keeps_root',
+                    'before':deepcopy(action),'sourceQuote':body,'afterPosition':before[:]})
+                action['position']=before[:]; action['motion']=None
+        for action in actions:
+            if isinstance(action.get('position'),list):positions[action['subject']]=action['position'][:]
     headings = {s['id']: s.get('yaw', 0) for s in _rows(result.get('subjects'))
                 if isinstance(s, dict) and isinstance(s.get('id'), str)}
     for i, beat in enumerate(_rows(result.get('beats'))):
@@ -120,9 +151,20 @@ def prepare_authored_direction(value, request):
         camera = beat.get('camera')
         if isinstance(camera, dict):
             camera.setdefault('transition', 'continuous')
+            if camera.get('movement')=='cut':
+                camera.update(movement='locked',transition='cut')
+                changes.append({'beat':i,'reason':'cut_is_transition_not_camera_movement'})
             sections=source_scene_sections(request)
             card=beat.get('card')
             section=sections[card]['text'] if type(card) is int and 0<=card<len(sections) else ''
+            matching=[s['text'] for s in sections if source_quote_match(camera.get('directionEvidence'),s['text'])]
+            if len(matching)==1:section=matching[0]
+            smooth=next((line.strip() for line in section.splitlines()
+                if re.search(r'카메라|camera|투샷|\bshot\b',line,re.I)
+                and _source_transition(line)=='continuous'),None)
+            if smooth and camera.get('transition')=='cut':
+                camera['transition']='continuous'
+                changes.append({'beat':i,'reason':'source_continuous_transition','sourceQuote':smooth})
             retreat=next((line.strip() for line in section.splitlines()
                 if re.search(r'카메라|camera',line,re.I)
                 and re.search(r'멀어|뒤로\s*(?:이동|물러)|pull[ -]?back|dolly[ -]?out',line,re.I)
@@ -194,6 +236,10 @@ def prepare_authored_direction(value, request):
         if not source_quote_match(quote, request):
             continue
         key = 'transition' if value in ('cut', 'continuous') else 'framing' if value in ('wide', 'full', 'medium', 'close') else None
+        if key=='transition' and _source_transition(quote) not in (None,value):
+            before=value;value=_source_transition(quote);requirement['value']=value
+            changes.append({'requirement':requirement.get('id'),'reason':'source_transition_over_inferred_requirement',
+                            'sourceQuote':quote,'before':before,'after':value})
         if key is None:
             continue
         for index in _rows(requirement.get('beats')):

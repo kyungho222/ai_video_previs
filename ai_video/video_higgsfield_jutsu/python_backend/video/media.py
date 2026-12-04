@@ -1,14 +1,19 @@
 """Local media materialization, validation and upload endpoints."""
 
 import asyncio
+from contextlib import contextmanager
+import hashlib
 from io import BytesIO
 import ipaddress
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import re
 import socket
+import time
+from threading import RLock
 from urllib.parse import urlparse
 from uuid import uuid4
 
@@ -152,9 +157,129 @@ def inspect_video(path, *, max_duration=None, min_fps=0, check_dimensions=False)
 
 
 class VideoAssets:
+    _lifecycle_lock = RLock()
+
     def __init__(self, root, *, storage_subdir="runtime/data/wan-assets", max_images=10):
         self.root = Path(root) / storage_subdir
         self.max_images = max_images
+
+    @contextmanager
+    def shared_lock(self):
+        """Serialize shared imports, touches and eviction across local workers."""
+        with self._lifecycle_lock:
+            self.root.mkdir(parents=True, exist_ok=True)
+            path = self.root / '.shared-assets.lock'
+            if self.root.is_symlink() or path.is_symlink():
+                raise AssetError('에셋 저장소 링크는 사용할 수 없습니다.')
+            with path.open('a+b') as handle:
+                if path.stat().st_size == 0:
+                    handle.write(b'0'); handle.flush()
+                deadline = time.monotonic() + 30
+                while True:
+                    try:
+                        handle.seek(0)
+                        if os.name == 'nt':
+                            import msvcrt
+                            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        else:
+                            import fcntl
+                            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError('공용 에셋 파일 잠금 대기 초과') from None
+                        time.sleep(.05)
+                try:
+                    yield
+                finally:
+                    handle.seek(0)
+                    if os.name == 'nt':
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    def _save_metadata(self, data):
+        path = self.root / (data['id'] + '.json')
+        temporary = path.with_suffix('.' + uuid4().hex + '.tmp')
+        try:
+            temporary.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
+            for attempt in range(4):
+                try:
+                    temporary.replace(path)
+                    break
+                except PermissionError:
+                    if attempt == 3: raise
+                    time.sleep(.02 * 2**attempt)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def import_shared(self, source, download, role, name, *, label=None, appearance=None):
+        with self.shared_lock():
+            expired = None
+            for path in self.root.glob('*.json'):
+                if path.is_symlink(): continue
+                try:
+                    data = json.loads(path.read_text(encoding='utf-8'))
+                    if not isinstance(data, dict): continue
+                    if data.get('sourceKind') != 'shared_stylesheet' or data.get('stylesheet') != source:
+                        continue
+                    if path.stem != data.get('id'): continue
+                    try:
+                        data, binary = self._get(data['id'])
+                    except FileNotFoundError:
+                        if (ASSET_ID.fullmatch(data.get('id', '')) and data.get('role') == role
+                                and data.get('extension') in ('.jpg', '.png', '.webp', '.bmp')):
+                            expired = data
+                        continue
+                    if data['role'] != role or hashlib.sha256(binary.read_bytes()).hexdigest() != data.get('sha256'):
+                        continue
+                except (OSError, ValueError, KeyError):
+                    continue
+                data['lastUsedAt'] = time.time()
+                self._save_metadata(data)
+                return data
+            content = download()
+            digest = hashlib.sha256(content).hexdigest()
+            if expired and expired.get('sha256') == digest:
+                target = self.root / (expired['id'] + expired['extension'])
+                if target.is_symlink(): raise AssetError('에셋 링크 파일은 사용할 수 없습니다.')
+                target.write_bytes(content)
+                expired.pop('cacheExpiredAt', None)
+                expired['lastUsedAt'] = time.time()
+                self._save_metadata(expired)
+                return expired
+            data = self.save(content, role, name, label=label, appearance=appearance)
+            data.update(sourceKind='shared_stylesheet', stylesheet=source,
+                        sha256=digest,
+                        downloadedAt=time.time(), lastUsedAt=time.time())
+            self._save_metadata(data)
+            return data
+
+    def cleanup_shared(self, active_ids, *, now=None):
+        """Evict only explicitly registered shared bytes; retain provenance JSON."""
+        with self.shared_lock():
+            protected = set(active_ids())  # Fail closed if the job store cannot be read.
+            current = time.time() if now is None else now
+            removed = size = 0
+            for path in self.root.glob('*.json'):
+                if path.is_symlink(): continue
+                try:
+                    data = json.loads(path.read_text(encoding='utf-8'))
+                    if not isinstance(data, dict): continue
+                    if data.get('sourceKind') != 'shared_stylesheet' or data.get('id') in protected:
+                        continue
+                    last = data.get('lastUsedAt')
+                    if not isinstance(last, (int, float)) or not math.isfinite(last) or last > current - 7 * 86400:
+                        continue
+                    data, binary = self._get(data['id'])
+                    count = binary.stat().st_size
+                    binary.unlink()
+                    data['cacheExpiredAt'] = current
+                    self._save_metadata(data)
+                    removed += 1; size += count
+                except (FileNotFoundError, ValueError, KeyError):
+                    continue
+            return {'filesDeleted': removed, 'bytesDeleted': size}
 
     def save(self, content, role, name, *, source_object_id=None, label=None, appearance=None):
         from ..asset_roles import canonical_asset_role
@@ -230,6 +355,14 @@ class VideoAssets:
         return metadata
 
     def get(self, asset_id):
+        with self.shared_lock():
+            data, path = self._get(asset_id)
+            if data.get('sourceKind') == 'shared_stylesheet':
+                data['lastUsedAt'] = time.time()
+                self._save_metadata(data)
+            return data, path
+
+    def _get(self, asset_id):
         if not isinstance(asset_id, str) or not ASSET_ID.fullmatch(asset_id):
             raise AssetError("에셋 식별자가 올바르지 않습니다.")
         metadata = self.root / (asset_id + ".json")
@@ -262,7 +395,9 @@ class VideoAssets:
             not isinstance(value, str) or not ASSET_ID.fullmatch(value) for value in asset_ids
         ) or len(set(asset_ids)) != len(asset_ids):
             raise AssetError("에셋 식별자가 올바르지 않거나 중복되었습니다.")
-        assets = [self.get(asset_id)[0] for asset_id in asset_ids]
+        # Usage bookkeeping must not change idempotent job options on every retry.
+        assets = [{key: value for key, value in self.get(asset_id)[0].items()
+                   if key not in {'lastUsedAt', 'cacheExpiredAt'}} for asset_id in asset_ids]
         audio = [asset for asset in assets if asset["role"] == "audio"]
         if len(assets) - len(audio) > self.max_images:
             raise AssetError(f"참고 이미지는 총 {self.max_images}개까지 추가할 수 있습니다.")

@@ -80,7 +80,7 @@ def build_video_prompt(
         references.append("The supplied image defines subject appearance and setting.")
     roles = {
         "character": "final character identity and appearance",
-        "background": "final environment appearance",
+        "background": "environment atmosphere reference; reconstruct for the authored staging",
         "other": "prop or style reference",
     }
     for index, item in enumerate(reference_images or [], 1):
@@ -496,6 +496,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         if asset.get('id') in used_assets:continue
         # Unlinked references are identified as references, never invented actors.
         row={'referenceRole':asset.get('role','other'),'label':asset.get('label') or asset.get('name','')}
+        if asset.get('role') in ('background','environment'):
+            row.update(referenceUse='atmosphere')
+            if asset.get('appearance'):row['appearance']=asset['appearance']
         if asset_images:row['image']=index
         cast_rows.append(row)
     add('cast_assets',cast_rows)
@@ -503,6 +506,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     add('key_actions',data['actions'])
     add('camera',data['camera'])
     continuity={'rule':data['continuity'],'changes':data['changes']}
+    if data.get('rootContinuity'):continuity['root']=data['rootContinuity']
+    if data.get('supportRelations'):continuity['supports']=data['supportRelations']
     if data.get('ownership'):continuity['ownership']=data['ownership']
     if data.get('ownership') and (vocal_cues or {}).get('performances'):
         continuity['propRule']='Vocal gestures do not change prop count, owner or holding hand without an explicit transfer/release.'
@@ -543,7 +548,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             else:retained.append((source_name,block))
     cues=[]
     for row in [*((voice_plan or {}).get('dialogues') or []),*((vocal_cues or {}).get('cues') or [])]:
-        item={k:deepcopy(row[k]) for k in ('text','start','end','delivery','sceneInterval','sourceScene','order','mode','language','overlapGroup') if k in row}
+        item={k:deepcopy(row[k]) for k in ('text','start','end','delivery','deliveryContext','sceneInterval','sourceScene','order','mode','language','overlapGroup') if k in row}
         speakers=row.get('speaker_ids',[])
         item['speakers']=[cast_ids.get(i,i if i in known_ids else 'unresolved existing actor') for i in speakers]
         if not item['speakers']:
@@ -552,7 +557,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         if item.get('text'):
             literals.append(item['text'])
             if item not in cues:cues.append(item)
-    voice='Exact wording below is dialogue/lyrics/on-screen wording only as explicitly requested; do not turn other quoted terms into speech. Keep speaker labels, order and repeated lines.\n'
+    voice='Exact wording below preserves the requested performance or display. Perform dialogue and lyrics as audio only by default. Do not display them as subtitles, captions or on-screen lyrics unless the user explicitly requests that display. Preserve explicitly requested on-screen wording. Do not turn other quoted terms into speech. Keep speaker labels, order and repeated lines.\n'
     if cues:
         voice+='Scene intervals are availability windows, not equal line durations or proof of overlap; follow order for sequential cues. Explicit overlapGroup cues overlap in distinct voices; do not serialize them.\n'
         wordings=list(dict.fromkeys(c['text'] for c in cues))
@@ -743,7 +748,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             elif operation=='quote_guide':
                 if candidate['requiredLiterals']:continue
                 item=section(candidate,'voice_dialogue');line=item['text'].split('\n',2)[1]
-                if not line.startswith('Exact wording below is dialogue/lyrics/'):continue
+                if not line.startswith('Exact wording below '):continue
                 item['text']=item['text'].replace(line+'\n','',1)
                 candidate['projectionProof']['omittedQuoteGuide']=line
             elif operation=='stationary_camera':

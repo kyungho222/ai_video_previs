@@ -266,10 +266,12 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time):
         target = action_target(sample)
         if ((sample.get('gesture_action') or sample['action']) == 'hold' and sample.get('ownership')!='release' and subjects[actor]['kind']=='human'
                 and target in subjects and subjects[target]['kind']=='prop' and target not in moving):
+            if actor in links.get(target,{}).get('releasedHolders',[]) and sample.get('ownership')!='transfer':continue
             active.setdefault(target, set()).add(actor)
     result = {}
     for prop, holders in active.items():
         previous = links.get(prop, {}).get('holders', {})
+        released=set(links.get(prop,{}).get('releasedHolders',[]))
         confirmed = {actor:previous[actor] for actor in holders if actor in previous}
         for actor in holders - set(confirmed):
             side=samples[actor].get('gesture_hand') or previous.get(actor,{}).get('hand','right')
@@ -281,10 +283,12 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time):
             confirmed[actor] = {'offset':_scene_rotate_xy(offset, -sample['yaw']),
                 'yawOffset':samples[prop]['yaw']-sample['yaw'], 'crouch':human_pose(sample)['crouch'],'hand':side}
             if sample.get('ownership')=='transfer':
+                released.update(set(previous)-{actor});released.discard(actor)
                 confirmed={actor:confirmed[actor]}
                 break
         if confirmed:
             result[prop] = {'holders':confirmed, 'contactOffset':links.get(prop,{}).get('contactOffset',[0,0,0]),
+                'releasedHolders':sorted(released),
                 **({'initial':True} if links.get(prop,{}).get('initial') else {})}
     return result
 
@@ -344,9 +348,13 @@ def validate_execution_continuity(plan,frames):
     def check(kind,time,status,**facts):checks.append({'kind':kind,'time':time,'status':status,**facts})
     for row in frames:
         time=row['time'];objects={s['id']:s for s in row['subjects']}
-        shot=plan['scenes'][execution_shot_index(plan,time)]['camera']
+        shot_index=execution_shot_index(plan,time)
+        scene=plan['scenes'][shot_index];shot=scene['camera']
+        _,blend=camera_transition(shot_index,time-scene['start'],scene['end']-scene['start'],shot.get('transition','continuous'))
         policy=shot.get('directionPolicy') or {}
         for ident in shot['focus']:
+            if shot_index and blend<1 and ident not in plan['scenes'][shot_index-1]['camera']['focus']:
+                continue  # Newly revealed subjects become mandatory at transition completion.
             actor=objects.get(ident)
             intentional=policy.get('allowOcclusion',False)
             if subjects[ident]['kind']=='human' and not intentional and (shot['framing'] in ('close','medium') or len(shot['focus'])>1):
@@ -401,6 +409,13 @@ def validate_execution_continuity(plan,frames):
                  and x is not t and x.get('channel', 'movement') in ('movement','posture')
                  and (x['action'] not in ('idle',) or _scene_math.dist(x['position'],t['position'])>.001)]
         hold_end=min(changes,default=finish)
+        if hold_end<=t['end']+1e-6:
+            endpoint=[o for row in frames if 0<=t['end']-row['time']<=1/24+1e-5
+                      for o in row['subjects'] if o['id']==t['subject'] and o.get('worldPosition')]
+            error=min((_scene_math.dist(o['worldPosition'],t['position']) for o in endpoint),default=None)
+            check('movement_endpoint',t['end'],'observed' if error is not None and error<.03 else 'missing' if error is not None else 'unverified',
+                  subject=t['subject'],positionError=error,stopHold='not_applicable_no_hold_interval')
+            continue
         observed=[o for row in frames if t['end']<=row['time']<hold_end
                   for o in row['subjects'] if o['id']==t['subject']]
         error=max((_scene_math.dist(o['worldPosition'],t['position']) for o in observed),default=None)
@@ -510,6 +525,16 @@ def camera_transition(index, elapsed, duration, transition):
         return bool(index and elapsed < 1 / 24 - 1e-8 and transition == 'cut'), 1.
     blend = max(0., min(1., elapsed / max(1 / 24, min(.9, duration * .5))))
     return False, blend * blend * (3 - 2 * blend)
+
+
+def blend_camera_bounds(previous, current, blend):
+    """Blend regions even when camera focus changes the number of bound points."""
+    if len(previous)==len(current):return [_scene_mix(a,b,blend) for a,b in zip(previous,current)]
+    def corners(points):
+        low=[min(p[i] for p in points) for i in range(3)]
+        high=[max(p[i] for p in points) for i in range(3)]
+        return [[x,y,z] for x in (low[0],high[0]) for y in (low[1],high[1]) for z in (low[2],high[2])]
+    return [_scene_mix(a,b,blend) for a,b in zip(corners(previous),corners(current))]
 
 
 def camera_quality(samples, projection_warnings):

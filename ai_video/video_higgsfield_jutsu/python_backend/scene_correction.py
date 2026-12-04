@@ -2,7 +2,7 @@
 from copy import deepcopy
 import colorsys
 import re
-from .resources.scene_props import CATALOG, scene_prop_parts, is_display_prop, scene_environment_type
+from .resources.scene_props import CATALOG, scene_prop_parts, is_display_prop, scene_environment_type, scene_seat_xy
 
 
 def correct_scene(design):
@@ -71,10 +71,14 @@ def correct_scene(design):
         if before != subject['size']:
             changes.append({'subject': subject['id'], 'field': 'size', 'before': before,
                             'after': subject['size'][:], 'reason': 'preserve_human_proportions'})
+    seat_members={}
+    for track in result['tracks']:
+        if track['action']=='sit' and track.get('target'):
+            seat_members.setdefault(track['target'],set()).add(track['subject'])
     for actor in subjects.values():
         if actor['kind'] != 'human':
             continue
-        support = None
+        support = None;seated_xy=None
         for track in sorted((t for t in result['tracks'] if t['subject'] == actor['id']),
                             key=lambda t: t['start']):
             if track['action'] in ('move', 'walk', 'run', 'jump', 'fall', 'lie_down', 'fly'):
@@ -84,6 +88,8 @@ def correct_scene(design):
                 support = prop if prop and prop['kind'] == 'prop' and prop['shape'] == 'box' else None
                 if support is None:
                     warnings.append({'subject': actor['id'], 'reason': 'seat_geometry_unknown'})
+                seated_xy=scene_seat_xy(support,actor['position'] if track.get('initialPosture') else track['position'],
+                    shared=len(seat_members.get(support['id'],()))>1) if support else None
             if support is not None:
                 before = track['position'][:]
                 parts = scene_prop_parts(support.get('label'))
@@ -100,7 +106,7 @@ def correct_scene(design):
                     changes.append({'subject': support['id'], 'field': 'size', 'before': old_size,
                                     'after': support['size'][:], 'reason': 'seat_height_for_actor'})
                 top = support['position'][2] + support['size'][2] * surface
-                track['position'] = [*support['position'][:2], max(0, top - .51 * actor['size'][2])]
+                track['position'] = [*(seated_xy or support['position'][:2]), max(0, top - .51 * actor['size'][2])]
                 if track['position'] != before:
                     changes.append({'subject': actor['id'], 'field': 'track.position',
                                     'start': track['start'], 'before': before,

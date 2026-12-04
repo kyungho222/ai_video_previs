@@ -1,7 +1,7 @@
 """Common semantic adapter entry points and Python execution preparation."""
 import json
 from ..scene_correction import correct_scene
-from ..scene_relations import RelationError, prioritize_relations
+from ..scene_relations import RelationError, prioritize_relations, normalize_relation_references
 from ..scene_contract import validate_scene
 from ..scene_state import resolve_initial_states, resolve_scene_state
 from ..scene_direction import camera_target_diagnostics
@@ -10,6 +10,9 @@ from ..scene_adapter_completion import adapt_with_completion
 
 def prepare_execution(design, job, emit):
     scene_count = None if job.get('pipeline', {}).get('version') == 'direction-v2' else len(job.get('scenarioTitles') or []) or None
+    context_reports=[]
+    if isinstance(design.get('spatialContext'),dict):
+        design=retain_spatial_context(design,design['spatialContext'].get('relations') or [],diagnostics=context_reports)
     design = validate_scene(design, job['duration'], scene_count)
     try:
         prepared = prepare_scene_execution(design,
@@ -21,7 +24,7 @@ def prepare_execution(design, job, emit):
         emit('log', '[previs-relations] 관계 보정 오류 · 기존 유효 장면으로 계속: ' + str(error))
         emit('checkpoint', None)
         fallback, correction = correct_scene(retain_spatial_context(design,
-            (job.get('sceneDirection') or {}).get('relations') or []))
+            (job.get('sceneDirection') or {}).get('relations') or [],diagnostics=context_reports))
         # A rejected unrelated relation must not skip known support/root handling.
         supports=[r for r in (fallback.get('spatialContext') or {}).get('relations',[])
                   if r.get('kind')=='supported_by']
@@ -33,6 +36,15 @@ def prepare_execution(design, job, emit):
                         'warnings':[{'stage':'relations','message':str(error)}, *support_state['warnings'], *initial['warnings']]},
                     'version':1, 'conventions':{},
                     'unresolved':[{'stage':'relations','message':str(error)}, *initial['warnings']]}
+    if context_reports:
+        prepared['correction']['contextReferenceValidation']=context_reports
+        issues=[issue for report in context_reports for issue in report['issues']]
+        prepared['unresolved'].extend(issues)
+        prepared['sceneState']['warnings'].extend(issues)
+        if issues:prepared['relationQuality'].update(status='unresolved_references',passed=False)
+    reference_report=prepared['relationQuality'].get('referenceValidation') or {}
+    if reference_report.get('issues') or reference_report.get('changes') or context_reports:
+        emit('log','[previs-reference] '+json.dumps({'references':reference_report,'context':context_reports},ensure_ascii=False))
     design = prepared['execution']
     if job.get('baseSnapshot'):
         from ..scene_revision import revision_diagnostics
@@ -73,7 +85,8 @@ def prepare_execution(design, job, emit):
     from ..scene_execution_audit import audit_execution_fields
     expected=direction_candidate(job['sceneDirection'],job['duration']) if job.get('sceneDirection') else design
     if job.get('sceneDirection'):
-        _,provenance=prioritize_relations(design,job['sceneDirection'].get('relations') or [],job.get('scenePrompt') or job.get('request',''))
+        resolved_relations,_=normalize_relation_references(design,job['sceneDirection'].get('relations') or [])
+        _,provenance=prioritize_relations(design,resolved_relations,job.get('scenePrompt') or job.get('request',''))
         distances=[{k:r[k] for k in ('subject','target','distance')} for r in provenance.get('distances',[])]
         if distances:
             expected={**expected,'executionConstraints':{'distances':distances}}

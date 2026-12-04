@@ -41,6 +41,14 @@ class RuntimeCleanup:
         self.manager = manager
         self.root = runtime_base(service.root).resolve() / 'runtime'
 
+    def cleanup_shared_assets(self):
+        def active_ids():
+            # Read under the asset lock, including queued and interrupted work.
+            active = [job for job in self.manager.store.all_jobs() if job['state'] not in TERMINAL]
+            identifiers, _ = self._references(active)
+            return identifiers
+        return self.manager.assets.cleanup_shared(active_ids)
+
     def _idle(self):
         jobs, _ = self.service.store.history_snapshot()
         videos = self.manager.store.all_jobs()
@@ -119,6 +127,14 @@ class RuntimeCleanup:
                     except ValueError:
                         continue
                     if path.is_file():
+                        if relative.parts[:2] == ('data', 'wan-assets'):
+                            metadata = path.with_suffix('.json')
+                            try:
+                                value = json.loads(metadata.read_text(encoding='utf-8'))
+                                if not isinstance(value, dict) or value.get('sourceKind') == 'shared_stylesheet':
+                                    continue  # Managed by the seven-day policy, including provenance.
+                            except (OSError, ValueError):
+                                continue  # Unknown ownership must not be guessed.
                         yield relative, path
 
     def _references(self, values):

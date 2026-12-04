@@ -300,7 +300,9 @@ def validate_scene(value, duration, scene_count=None):
     for i,relation in enumerate(relations if isinstance(relations,list) else []):
         if not isinstance(relation,dict) or not all(isinstance(relation.get(k),str) for k in ('subject','target')):continue
         if relation.get('subject') not in ids or relation.get('target') not in ids or relation.get('subject')==relation.get('target'):
-            fail(f'spatialContext.relations[{i}]','unknown or self reference')
+            fail(f'spatialContext.relations[{i}]','unknown or self reference: '
+                +f"subject={relation.get('subject')!r}, target={relation.get('target')!r}, "
+                +f"allowedObjectIds={sorted(i for i in ids if isinstance(i,str))!r}")
     if issues:
         raise SceneValidationError(issues)
     return copy.deepcopy(value)

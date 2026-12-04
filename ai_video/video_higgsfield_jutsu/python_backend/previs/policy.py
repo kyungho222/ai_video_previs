@@ -25,6 +25,9 @@ Use kind=supported_by for standing/performing ON a floor, stage or platform.
 Being on a stage is a support relationship, not in_front_of. Root positions are feet/base
 anchors; human height belongs to size, never root altitude. Grounded actions inherit their
 support surface; only explicitly airborne actions may leave it.
+Separate expressive gestures/swaying from root locomotion. Incidental movement does not
+authorize leaving a support or walking toward the camera. Keep inherited root positions
+unless the user specifies travel; preserve explicit paths, destinations and step distances.
 Supported kinds: left_of/right_of and behind/in_front_of. Set referenceFrame=screen by default:
 left/right refer to the viewer of the first reference shot; front/behind refer to camera depth.
 Use referenceFrame=world only for explicit world axes, or object for explicit target-object orientation.

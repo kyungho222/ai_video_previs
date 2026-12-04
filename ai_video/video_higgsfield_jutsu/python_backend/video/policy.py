@@ -8,9 +8,11 @@ CAMERA_GUIDE_RULES = 'Camera/staging markers define camera and body paths only. 
 
 INDEPENDENT_REACTION_RULES = 'Characters react independently and causally. Preserve explicit synchronization, stillness and event counts; never repeat an action without a request.'
 
-ASSET_AUTHORITY_RULES = 'ASSET PRIORITY: Assigned uploaded assets are authoritative for character identity, appearance, props and environment. If scene text, an older concept or inferred descriptions conflict with an assigned asset, use that asset for those attributes, including the background location and furnishings. Do not replace an uploaded background with a conflicting text-only setting. Preserve actions, dialogue, timing, camera geometry and explicit scene transitions; apply each asset only to its assigned role and scene, without inventing unseen details.'
+BACKGROUND_REFERENCE_RULES = 'BACKGROUND REFERENCE: Background assets guide setting character, time of day, lighting, palette and atmosphere, unless the user explicitly requests exact reproduction. Explicit user location and spatial requirements take priority. Reconstruct a coherent environment around the established staging; do not copy the reference camera, flat photo composition, incidental vehicles, signs or exact layout. Match perspective, human scale, support surfaces, contact and lighting; keep the reconstructed environment continuous across shots.'
 
-ASSET_REBUILD_RULES = 'Replace proxy characters, backgrounds and props completely with their matching assets. Keep identity, anatomy, wardrobe, style and object count through all viewpoints; no mixed proxy shapes.'
+ASSET_AUTHORITY_RULES = 'ASSET PRIORITY: Assigned uploaded assets are authoritative for character identity, appearance and props. If scene text, an older concept or inferred descriptions conflict with an assigned asset, use that asset for those attributes. Preserve actions, dialogue, timing, camera geometry and explicit scene transitions; apply each asset only to its assigned role and scene, without guessing unverified identity details.' + ' ' + BACKGROUND_REFERENCE_RULES
+
+ASSET_REBUILD_RULES = 'Replace proxy characters and props completely with their matching assets. Keep identity, anatomy, wardrobe, style and object count through all viewpoints; no mixed proxy shapes.'
 ASSET_REBUILD_RULES += ' '+SINGLE_CHARACTER_RULE
 ASSET_REBUILD_RULES += ' '+ASSET_AUTHORITY_RULES
 

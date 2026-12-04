@@ -50,7 +50,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             return
         cue = {'speaker_ids': list(dict.fromkeys(next(iter(aliases[s])) for s in speakers)),
                'text': row['text']}
-        cue.update({k:row[k] for k in ('sceneInterval','sourceScene','order','mode','language','delivery','overlapGroup') if k in row})
+        cue.update({k:row[k] for k in ('sceneInterval','sourceScene','order','mode','language','delivery','deliveryContext','overlapGroup') if k in row})
         if 'start' in row or 'end' in row:
             start, end = row.get('start'), row.get('end')
             if not all(type(v) in (int, float) and math.isfinite(v) for v in (start, end)) or not 0 <= start < end <= duration:
@@ -127,14 +127,15 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
     # textual order; do not invent word-level or equal-duration subdivisions.
     for section_index,section in enumerate(source_sections or [{'text':request or '', 'range':None}]):
         active=None;order=0;in_dialogue=False;joint_members=set();joint_group=None
+        delivery_context=None;context_speakers=set()
         lines=re.sub(r'([”"])[ \t]+(?=[^:："“”\n]{1,80}[:：]\s*[“"])',r'\1\n',section['text'])
         # Logical lines retain embedded line breaks inside a quoted performance.
         logical=re.findall(r'[^\n“"]*(?:“[^”]*”|"[^"]*")[^\n]*|[^\n]+',lines)
         def described(value):
-            lead=re.split(r'말|이야기|질문|답|외치|소리|따라|반박|노래|랩|부르|says|speaks|sings',value,1,flags=re.I)[0]
+            lead=re.split(r'말|이야기|질문|답|외치|소리|따라|반박|노래|랩|부르|says|speaks|sings',value,maxsplit=1,flags=re.I)[0]
             hits=[];matches=[];covered=[]
             for name,members in aliases.items():
-                for match in re.finditer(r'(?<![a-z가-힣])'+re.escape(name)+r'(?=\s|[은는이가와과,:：]|$)',lead,re.I):
+                for match in re.finditer(r'(?<![a-z가-힣])'+re.escape(name)+r'(?=\s|[은는이가와과,:：(（\[]|$)',lead,re.I):
                     matches.append((match.start(),match.end(),members))
             for start,end,members in sorted(matches,key=lambda row:row[1]-row[0],reverse=True):
                 if any(start<right and end>left for left,right in covered):continue
@@ -148,19 +149,33 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             marker=re.match(r'^(대사|가사|dialogue|lyrics)\s*[:：]\s*(.*)',line,re.I)
             if marker:
                 in_dialogue=True;active=None;joint_members=set();joint_group=None
+                delivery_context=None;context_speakers=set()
                 line=marker[2].strip()
                 if not line:continue
             elif re.match(r'^(?:#{1,6}\s*)?(?:카메라|음향|행동 및 상황|camera|sound)\s*[:：]',line,re.I):
-                active=None;in_dialogue=False;joint_members=set();joint_group=None;continue
+                active=None;in_dialogue=False;joint_members=set();joint_group=None
+                delivery_context=None;context_speakers=set();continue
             heading=re.match(r'^\s*(?:#{1,6}\s*)?(.+?)\s+(?:대사|가사|dialogue|lyrics)\s*[:：]?\s*$',line,re.I)
             inline=re.match(r'^\s*[-*]?\s*([^:：\n]+)[:：]\s*[“"]([^”"]*)[”"]\s*$',line,re.S)
             quoted=re.match(r'^\s*[“"](.*)[”"]\s*$',line,re.S)
-            if heading:active=[heading[1].strip()];in_dialogue=True;continue
-            if inline:label,words=inline.groups()
+            if heading:
+                active=[heading[1].strip()];in_dialogue=True
+                delivery_context=None;context_speakers=set();continue
+            inline_context=None
+            if inline:
+                label,words=inline.groups()
+                if len(aliases.get(label.strip(),()))!=1:
+                    named=described(label)
+                    if len(named)==1:
+                        inline_context=label.strip();label=named
             elif quoted:label,words=active or [],quoted[1]
             else:
                 if in_dialogue:
                     active=described(line)
+                    # Preserve the source description, not inferred emotion/pitch labels.
+                    # Bound a single cue's context; long prose remains in USER CONTEXT.
+                    delivery_context=line if active and line not in aliases and len(line)<=600 else None
+                    context_speakers=set(active) if delivery_context else set()
                     if simultaneous.search(line) and not VOCAL_NEGATIVE.search(line) and len(active)>=2:
                         joint_members=set(active);joint_group=f'scene_{section_index}_overlap_{order+1}'
                     elif interrupt.search(line) and not VOCAL_NEGATIVE.search(line) and active and cues:
@@ -170,7 +185,8 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                     else:
                         joint_members=set();joint_group=None
                         if len(active)>1:active=None
-                if re.match(r'^\s*#{1,6}\s',line):active=None;in_dialogue=False
+                if re.match(r'^\s*#{1,6}\s',line):
+                    active=None;in_dialogue=False;delivery_context=None;context_speakers=set()
                 continue
             order+=1
             speakers=label if isinstance(label,list) else [label.strip()]
@@ -183,6 +199,11 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             if not speakers:
                 unresolved.append({'kind':'speaker_unresolved','text':words,'order':order});continue
             identities={next(iter(aliases[s])) for s in speakers if len(aliases.get(s,()))==1}
+            if inline_context:
+                delivery_context=inline_context if len(inline_context)<=600 else None
+                context_speakers=identities if delivery_context else set()
+            elif identities!=context_speakers:
+                delivery_context=None;context_speakers=set()
             if joint_group and (not identities or not identities<=joint_members):
                 joint_group=None;joint_members=set()
             identity=next(iter(aliases.get(speakers[0],[])),'?')
@@ -196,12 +217,15 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 language='unresolved';unresolved.append({'kind':'speaker_language_conflict','speaker_ids':[label]})
             row={'speaker_ids':speakers,'text':words,'order':order,'sourceScene':section_index,'mode':mode if mode!='vocal' else 'speech',
                  'delivery':'simultaneous' if len(speakers)>1 or joint_group else 'sequential'}
+            if delivery_context and identities==context_speakers:
+                row['deliveryContext']=delivery_context
             if joint_group:row['overlapGroup']=joint_group
             if language:row['language']=language
             if section['range']:
                 scale=duration/source_span
                 row['sceneInterval']=[round(t*scale,6) for t in section['range']]
             add(row)
+            if inline:active=speakers
     performances,ensembles=[],[]
     if execution_contract:
         from .previs_reference import verify_execution_contract
@@ -282,11 +306,13 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             'unresolved': unresolved, 'prompt': prompt, 'additionalAiCalls': 0}
 
 VOICE_PERFORMANCE_RULES = (
-    "VOICE DELIVERY: For ordinary dialogue use brisk, native, natural conversational speech in the assigned language, including Korean, "
-    "at a slightly faster-than-normal pace, with clear but unexaggerated articulation, varied intonation and natural phrasing. "
-    "Avoid drawn-out syllables or vowels, prolonged sentence endings, unnecessary pauses, uniform stress and robotic cadence. "
-    "Allow brief natural breaths and meaning-based pauses without slowing the overall delivery; speak as if talking to the other character. "
-    "Preserve each character's voice identity. Singing, rapping, narration and explicitly requested pace, performance tempo or timing take priority. "
+    "VOICE DELIVERY: Use native, context-sensitive prosody in the assigned language, including Korean. "
+    "Keep speaker identity and baseline vocal range stable; vary pitch, intonation, stress, volume, rhythm and breathing "
+    "with each line's meaning, emotion and conversational intent. Voice profiles define baseline identity, not a fixed emotion; "
+    "utterance deliveryContext governs expression only, never staging, wording, speakers or timing. "
+    "For ordinary dialogue use connected, slightly brisk speech, meaningful word emphasis and brief natural breaths/pauses. "
+    "Avoid monotone or repetitive pitch, uniform stress, robotic rhythm, overarticulation and prolonged syllables/endings. "
+    "Singing, rapping, narration and explicitly requested pace, performance tempo or timing take priority. "
     "Never turn faster conversation into rap or excessively rushed delivery. "
     "Preserve the requested vocal arrangement and speaker order. Use distinct simultaneous voices only for "
     "explicitly requested or established unison/overlap, retaining each voice and lip sync. "
@@ -391,9 +417,8 @@ VOICE_PROFILE_RULES = (
     "Otherwise cartoon, anime and stylized characters use Korean; humans explicitly described as East Asian use Korean, "
     "those explicitly described as foreign or non-East-Asian use English, and unspecified characters use Korean. "
     "Never infer nationality from visual appearance. Unidentified vocals default to Korean. "
-    "Use persistent, distinct, concise timbre and cadence consistent with the character. Ordinary dialogue is brisk, "
-    "slightly faster-than-normal and naturally phrased, without drawn-out syllables or robotic cadence. "
-    "Preserve singing, rap, narration and explicit tempo or pace exceptions; faster conversation is not rap. "
+    "Describe stable vocal identity only: distinct timbre, resonance, texture and baseline vocal range. "
+    "Momentary emotions, line-specific delivery and pace belong to the performance, not the persistent profile. "
     "Silence uses voice_language=none; singing, rapping, chanting and humming need active voices even without dialogue. "
     "Return only the requested profile fields for the listed character IDs; do not redesign the performance."
 )

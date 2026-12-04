@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import re
+import time
 from .contract_validation import contract_issues
 from pathlib import Path
 import httpx
@@ -621,7 +622,9 @@ async def verify_guide_response(analyze, prompt, images, *, model, index, expect
         schema['required'].append('observations')
         prompt += (' Measure each listed entity IN THE GENERATED GUIDE independently: return observations '
             'with the same id, visible and normalized xyxy bbox; EACH coordinate must be between 0 and 1, '
-            'never pixel coordinates or 0..1000 mapping coordinates. Do not copy source boxes. '
+            'never pixel coordinates or 0..1000 mapping coordinates. Enclose the ENTIRE VISIBLE person, '
+            'including hair/head, shoulders, torso and every visible limb; never measure only trousers or a lower-body panel. '
+            'Do not copy source boxes. '
             'Compare current-frame framing and relative spacing; do not widen a medium shot into a full shot. '
             'Source geometry: '+json.dumps(expected_geometry,ensure_ascii=False))
     for attempt in (1,):
@@ -670,6 +673,9 @@ async def verify_guide_response(analyze, prompt, images, *, model, index, expect
         if not schema_issues:
             if expected_geometry:
                 observed={row['id']:row for row in value['observations']}
+                geometry={'status':'matched_estimates','issues':[],
+                    'modelCameraCompositionPreserved':value['cameraCompositionPreserved'],
+                    'evidence':'model_estimated_result_bbox_vs_python_projection_not_calibrated_result_measurement'}
                 for source in expected_geometry:
                     row=observed.get(source['id']);issue=None
                     if row is None or row['visible']!=source['visible']:
@@ -681,10 +687,15 @@ async def verify_guide_response(analyze, prompt, images, *, model, index, expect
                         else:
                             center=max(abs((a[i]+a[i+2]-b[i]-b[i+2])/2) for i in (0,1))
                             scale=(b[3]-b[1])/max(.001,min(1,a[3])-max(0,a[1]))
-                            if center>.12 or not .65<=scale<=1.5:issue='screen placement or framing changed'
+                            if center>.12 or not .65<=scale<=1.5:
+                                geometry['status']='unverified'
+                                geometry['issues'].append({'id':source['id'],'kind':'estimated_geometry_disagreement',
+                                    'sourceBox':a[:],'observedBox':b[:],'centerDelta':round(center,6),
+                                    'heightRatio':round(scale,6),'allowedCenterDelta':.12,'allowedHeightRatio':[.65,1.5]})
                     if issue:
                         value['cameraCompositionPreserved']=False
                         value['issues'].append(source['id']+': '+issue+'; restore source composition')
+                value['geometryReview']=geometry
             return value, attempts
         logging.getLogger('uvicorn.error').warning(
             '[spatial-guide-verification] 검증 응답 형식 오류 · %s',
@@ -699,6 +710,17 @@ async def verify_guide_response(analyze, prompt, images, *, model, index, expect
                               'checkValues': attempts[-1]['checkValues']}
     error.verification_attempts = attempts
     raise error
+
+
+def replace_guide_manifest(temporary, target):
+    """Keep atomic writes, tolerating short Windows scanner/sharing locks only."""
+    for attempt in range(4):
+        try:
+            temporary.replace(target)
+            return
+        except PermissionError:
+            if attempt==3:raise
+            time.sleep(.02*2**attempt)
 
 
 def mapping_field_issues(value, schema=None, path="$"):
@@ -880,6 +902,18 @@ class OpenAIGuideImageEditor:
             raise GuideError("공간 가이드 이미지 결과를 확인할 수 없습니다.") from None
 
 
+def invalidate_visibility_guides(bundle, report):
+    """A changed visible cast invalidates its derived image, without resetting budgets."""
+    changes=[c for row in report for c in row.get('visibilityCorrections',[])]
+    for guide in bundle.get('guides',[]):
+        affected=[c for c in changes if c['index']==guide['index']]
+        if not affected or guide.get('status') not in ('generated','verified','unverified'):continue
+        guide.setdefault('sourceVisibilityCorrections',[]).extend(deepcopy(affected))
+        guide['status']='invalid'
+        guide.setdefault('verification',{}).setdefault('issues',[]).append(
+            'Source visibility was corrected from measured unoccluded geometry. Restore the now-visible cast from the original layout.')
+
+
 class SpatialGuideBuilder:
     def __init__(self, request, image_editor, *, model="gpt-6.1-terra", image_model="gpt-image-2", character_layout="single"):
         self.request = request
@@ -889,22 +923,22 @@ class SpatialGuideBuilder:
         self.character_layout = character_layout
 
     async def analyze(self, name, schema, prompt, images):
+        content=[{'type':'input_text','text':'Analyze the images in their numbered order.'}]
+        for number,path in enumerate(images,1):
+            if name=='spatial_guide_verification':
+                role=('SOURCE_LAYOUT: intentional proxy geometry; never evaluate its mannequin as candidate residue.'
+                      if number==1 else
+                      'CANDIDATE_GUIDE: evaluate replacement, composition, support and ALL result boxes ONLY in this image.'
+                      if number==len(images) else 'REFERENCE_ONLY: identity sheet or previous-scene continuity, not the candidate.')
+                content.append({'type':'input_text','text':f'IMAGE {number}/{len(images)} — {role}'})
+            content.append({'type':'input_image','image_url':image_data_url(path,analysis_image_max_side(path))})
         body = {
             "model": self.model,
             "instructions": prompt,
             "input": [
                 {
                     "role": "user",
-                    "content": [
-                        {
-                            "type": "input_text",
-                            "text": "Analyze the images in their numbered order.",
-                        }
-                    ]
-                    + [
-                        {"type": "input_image", "image_url": image_data_url(path, analysis_image_max_side(path))}
-                        for path in images
-                    ],
+                    "content": content,
                 }
             ],
             "text": {
@@ -1712,7 +1746,7 @@ class SpatialGuideBuilder:
         def save():
             temporary = manifest_path.with_suffix(".tmp")
             temporary.write_text(json.dumps(bundle, ensure_ascii=False), encoding="utf-8")
-            temporary.replace(manifest_path)
+            replace_guide_manifest(temporary,manifest_path)
             if progress:
                 progress(bundle)
 
@@ -1892,6 +1926,7 @@ class SpatialGuideBuilder:
             from .asset_object_bindings import apply_execution_geometry
             bundle['mapping'],bundle['executionLinkStatus']=apply_execution_geometry(
                 bundle['mapping'],execution_contract,frames)
+            invalidate_visibility_guides(bundle,bundle['executionLinkStatus'])
             save()
         validate_mapping(bundle["mapping"], assets, frames, scene_manifest,
                          allow_ambiguous=bool(bundle.get("mappingWarnings")))
@@ -1923,7 +1958,7 @@ class SpatialGuideBuilder:
                 bundle["guides"].append(entry)
             target = directory / entry["name"]
             previous = next((item for item in bundle["guides"]
-                             if item["index"] == index - 1 and item.get("status") in ("verified", "invalid", "excluded")
+                             if item["index"] == index - 1 and item.get("status") in ("verified", "unverified", "invalid", "excluded")
                              and item.get("sha256")), None)
             previous_path = directory / previous["name"] if previous else None
             if previous_path is not None and (
@@ -1939,12 +1974,14 @@ class SpatialGuideBuilder:
                     entry["status"] = "excluded"
                     save()
                     break
-                if entry["status"] == "verified" and (
+                if entry["status"] in ("verified","unverified") and (
                     not target.is_file()
                     or hashlib.sha256(target.read_bytes()).hexdigest() != entry.get("sha256")
                 ):
                     raise GuideError("저장된 공간 가이드 이미지가 변경되거나 누락되었습니다.")
-                if entry["status"] not in ("generated", "verified"):
+                if entry['status']=='unverified' and entry.get('generationAttempts',0)<generation_limit:
+                    entry['status']='invalid'  # Existing bounded image repair, never silent approval.
+                if entry["status"] not in ("generated", "verified", "unverified"):
                     if check_owner:
                         check_owner()
                     entry["generationAttempts"] = entry.get("generationAttempts", 0) + 1
@@ -2029,21 +2066,23 @@ class SpatialGuideBuilder:
                         ASSET_AUTHORITY_RULES + ' ' +
                         "Edit Image 1 as an exact camera-layout reconstruction at this SINGLE instant. "
                         "Resolve input conflicts by these separate authorities, before considering scene descriptions: "
-                        "1. ASSET APPEARANCE: The numbered asset references are authoritative for identity, face, hair, clothing, anatomy and materials. "
+                        "1. ASSET APPEARANCE: Character and prop references are authoritative for identity, face, hair, clothing, anatomy and materials. "
                         "Rebuild each visible entity from its assetReferences/editImageNumbers. Image 1 supplies NO final character appearance. "
                         "Replace its neutral proxy bodies completely; do not retain proxy geometry with a texture applied. "
                         "2. LAYOUT GEOMETRY: Image 1 alone is authoritative for camera viewpoint, framing, facing direction, subject centers, "
                         "approximate bounding-box scale, poses, supports, contact and occlusion. "
                         "Never copy the asset images' subject scale, position or pose. "
-                        "Use background asset images for environment appearance and furnishings, but NEVER adopt a background asset camera "
-                        "or reverse the view to match its composition. Preserve Image 1's front/side/back view. "
+                        "Use background references for atmosphere, time, lighting and palette; reconstruct the setting for the scene, "
+                        "not as a pasted photo or copied source layout. Keep a coherent support surface, human scale, perspective "
+                        "and contact lighting around the established actors. Preserve Image 1's front/side/back view. "
                         "3. SCENE STATE: Use sceneBrief for location and action at this timestamp within those appearance and layout constraints. "
                         "Keep a perched animal perched if perched in Image 1. Do not execute later actions or invent a more dramatic composition. "
                         "Maintain connected indoor/outdoor geography and persistent doorway, wall and prop structures across endpoints. "
                         "An exterior appearance reference can establish the adjacent building while the current layout remains indoors. "
                         "The normalized bbox for each entity is a spatial constraint: retain its screen center and approximate extent with natural asset proportions. "
                         "Rebuild this instant's environment from sceneBrief, replacing neutral proxy backgrounds. "
-                        "Only listed visible entities may appear. Excluded/offscreen entities MUST remain absent, even when in the overall story. "
+                        "Only listed visible story entities may appear; environment dressing must not add foreground actors or interfere with their actions. "
+                        "Excluded/offscreen story entities MUST remain absent, even when in the overall story. "
                         "No panels, labels, text annotations or reference sheets. "
                         "Snapshot constraints: "
                         + json.dumps(
@@ -2093,7 +2132,11 @@ class SpatialGuideBuilder:
                             "bounding boxes and occlusion. For an oblique lineup, keep its diagonal recession and "
                             "overlap where shown. Preserve the asset identity and keep the original layout as the target. "
                             "Verification issues: "
-                            + json.dumps(entry["verification"]["issues"], ensure_ascii=False)
+                            + json.dumps({'issues':entry["verification"]["issues"],
+                                          'geometryReview':entry['verification'].get('geometryReview')}, ensure_ascii=False)
+                            + " Resolve uncertain composition against Image 1: retain its crop and subject size, "
+                              "and keep performers on their source support surface, never in front of it. "
+                              "Camera motion must not be replaced with actor locomotion."
                         )
                         body["images"].append({"image_url": image_data_url(target)})
                     try:
@@ -2113,7 +2156,7 @@ class SpatialGuideBuilder:
                         entry.update(width=image.width, height=image.height)
                     entry.update(status="generated", sha256=hashlib.sha256(content).hexdigest())
                     save()
-                if entry["status"] != "verified":
+                if entry["status"] not in ("verified","unverified"):
                     try:
                         verify_sheets, verify_refs = await asyncio.to_thread(
                             create_analysis_sheets, assets, directory / 'verification-analysis',
@@ -2125,7 +2168,9 @@ class SpatialGuideBuilder:
                             + "=numbered asset contact sheets, then an optional previous-scene reference, final image=generated spatial guide. "
                             "Contact sheet regions and source references: " + json.dumps(verify_refs, ensure_ascii=False) + ". "
                             "Check only entities expected visible in this frame; preserve hidden/offscreen state. Judge asset identity/proportions/materials, camera composition/positions, removal of proxy geometry, and intended cast count. "
-                            "Use asset images as the appearance authority and the source layout only as the geometry/camera authority; mapping appearance text cannot override asset images. "
+                            "Use character/prop images as the appearance authority and source layout as geometry/camera authority; mapping text cannot override their identity. "
+                            "For backgrounds judge atmosphere compatibility, not exact landmarks or source framing, unless exact reproduction is explicitly requested. "
+                            "Check environmental perspective, human scale, support/contact and lighting together with actor staging; report observed contradictions in sceneStatePreserved and issues. "
                             "A textured proxy or extra mannequin is a failure. Do not require an off-screen entity to appear. For each issue specify the correction needed from the original layout, including perspective and overlap when relevant. "
                             "Check locationContinuityPreserved against the scene brief and source layout: retain the indoor/outdoor "
                             "location and connected doorways at this timestamp. Use the previous-scene reference, when present, "
@@ -2170,7 +2215,8 @@ class SpatialGuideBuilder:
                         )
                     )
                     entry.update(
-                        status="verified" if valid else "invalid", verification=verification
+                        status=("unverified" if verification.get('geometryReview',{}).get('status')=='unverified' else "verified") if valid else "invalid",
+                        verification=verification
                     )
                     if not valid:
                         checks = ('assetIdentityPreserved', 'cameraCompositionPreserved', 'proxyShapesRemoved',
@@ -2184,8 +2230,18 @@ class SpatialGuideBuilder:
                         logging.getLogger('uvicorn.error').warning('[spatial-guide-verification] 검증 불일치 · %s', json.dumps(diagnostic, ensure_ascii=False))
                     else:
                         entry.pop('verificationDiagnostic', None)
+                        if entry['status']=='unverified':
+                            entry['verificationDiagnostic']={'stage':'guide_verification','index':index,'model':self.model,
+                                'code':'geometry_measurement_unconfirmed','failedFields':[],
+                                'geometryReview':verification['geometryReview']}
+                            logging.getLogger('uvicorn.error').warning('[spatial-guide-verification] 측정 불확실 · %s',
+                                json.dumps(entry['verificationDiagnostic'],ensure_ascii=False))
                     save()
                     if not valid:
+                        continue
+                    if entry['status']=='unverified' and entry.get('generationAttempts',0)<generation_limit:
+                        entry['status']='invalid'
+                        save()
                         continue
                 break
         bundle["status"] = (

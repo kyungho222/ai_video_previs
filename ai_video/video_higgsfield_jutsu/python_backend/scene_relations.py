@@ -11,6 +11,39 @@ class RelationError(ValueError):
 _RELATIONS = {'left_of': (0, -1), 'right_of': (0, 1), 'behind': (1, -1), 'in_front_of': (1, 1)}
 
 
+def normalize_relation_references(design, relations):
+    """Resolve only registered IDs or unique exact labels; quarantine uncertainty."""
+    objects={s['id']:s for s in design.get('subjects',[])}
+    aliases={}
+    key=lambda value:' '.join(value.split()).casefold()
+    for ident,subject in objects.items():
+        for value in (ident,subject.get('label')):
+            if isinstance(value,str) and value.strip():aliases.setdefault(key(value),set()).add(ident)
+    kept=[];report={'changes':[],'issues':[],'allowedObjectIds':sorted(objects),'aiCalls':0}
+    for index,original in enumerate(relations):
+        relation=deepcopy(original);candidates={};reason=None;changes=[]
+        if not isinstance(relation,dict):reason='malformed_relation'
+        else:
+            for field in ('subject','target'):
+                value=relation.get(field)
+                matches=({value} if isinstance(value,str) and value in objects else
+                         aliases.get(key(value),set()) if isinstance(value,str) else set())
+                candidates[field]=sorted(matches)
+                if len(matches)!=1:
+                    reason='ambiguous_reference' if len(matches)>1 else reason or 'unknown_reference'
+                else:
+                    ident=next(iter(matches));relation[field]=ident
+                    if ident!=value:changes.append({'path':f'relations[{index}].{field}',
+                        'before':value,'after':ident,'reason':'unique_registered_reference'})
+            if reason is None and relation['subject']==relation['target']:reason='self_reference'
+        if reason:
+            report['issues'].append({'stage':'relation_reference','relationIndex':index,'reason':reason,
+                'severity':'core','validationStatus':'unverified','original':deepcopy(original),'candidates':candidates})
+        else:
+            kept.append(relation);report['changes'].extend(changes)
+    return kept,report
+
+
 def prioritize_relations(design, relations, request):
     """Only source-supported directional constraints may relocate authored staging."""
     directions={'left_of':r'왼|좌측|left','right_of':r'오른|우측|right',
@@ -74,6 +107,21 @@ def prepare_initial_ownership(design,relations,request):
     return result,remaining,{'changes':changes,'warnings':warnings}
 
 
+def _reanchor_inherited_roots(result, origins):
+    """Inherited stationary poses follow placement; explicit destinations stay absolute."""
+    changes=[]
+    for actor in result['subjects']:
+        before=origins[actor['id']]
+        if actor['position']==before:continue
+        for track in result['tracks']:
+            if (track['subject']==actor['id'] and track['action'] in ('idle','dance','turn','crouch')
+                    and not track.get('motion') and track.get('position')==before):
+                track['position']=actor['position'][:]
+                changes.append({'subject':actor['id'],'start':track['start'],'field':'track.position',
+                    'before':before[:],'after':track['position'][:],'reason':'inherited_root_follows_initial_placement'})
+    return changes
+
+
 def apply_initial_distances(design,distances,limits=None):
     result=deepcopy(design);objects={s['id']:s for s in result['subjects']};changes=[]
     for r in distances:
@@ -91,6 +139,7 @@ def apply_initial_distances(design,distances,limits=None):
         before=a['position'][:];a['position'][:2]=[v+d for v,d in zip(a['position'][:2],delta)]
         changes.append({'subject':a['id'],'target':b['id'],'before':before,'after':a['position'][:],
                         'reason':'explicit_initial_distance'})
+    changes.extend(_reanchor_inherited_roots(result,{s['id']:s['position'][:] for s in design['subjects']}))
     return result,changes
 
 
@@ -203,6 +252,22 @@ def prepare_initial_contacts(design, relations, request):
     people = [s for s in result.get('subjects', []) if s.get('kind') == 'human']
     # A unique declared seat is sufficient evidence; reuse the existing sit solver.
     objects={s['id']:s for s in result.get('subjects',[])}
+    for actor in people:
+        initial=actor.get('initialState') or {}
+        if initial.get('posture')!='sitting' or initial.get('facingPart') is not None:continue
+        shared=[r for r in kept if r.get('kind')=='supported_by' and r.get('subject')==actor['id']
+            and r.get('evidence') and r['evidence'] in request and re.search(r'나란히|side.by.side',r['evidence'],re.I)]
+        if len(shared)!=1:continue
+        seat=shared[0]['target'];partner=initial.get('facingTarget')
+        if seat not in objects or not any(r.get('subject')==partner and r.get('target')==seat and r.get('kind')=='supported_by' for r in kept):continue
+        before=actor['yaw'];actor['yaw']=objects[seat]['yaw'];initial['facingPart']='head'
+        for track in result['tracks']:
+            if track['subject']==actor['id'] and track['yaw']==before and track['action']!='turn':track['yaw']=actor['yaw']
+        changes.append({'subject':actor['id'],'field':'initialState.facingPart','before':None,'after':'head',
+            'reason':'side_by_side_seating_uses_head_gaze','sourceQuote':shared[0]['evidence']})
+        if actor['yaw']!=before:
+            changes.append({'subject':actor['id'],'field':'yaw','before':before,'after':actor['yaw'],
+                'reason':'shared_seat_body_orientation','sourceQuote':shared[0]['evidence']})
     for relation in kept[:]:
         quote=relation.get('evidence')
         actor=objects.get(relation.get('subject'),{})
@@ -406,6 +471,7 @@ def reconcile_relations(design, relations, *, limits=None):
     if not report['corrections']:
         report['dependencyCorrections'] = []
         return adjusted, report
+    root_changes=_reanchor_inherited_roots(adjusted,{s['id']:s['position'][:] for s in design['subjects']})
     # An occupied initial seat and its actor form one placement unit. Carry the
     # seat's offset with the corrected actor before rerunning the existing sit fit.
     originals={s['id']:s for s in design['subjects']}
@@ -434,7 +500,7 @@ def reconcile_relations(design, relations, *, limits=None):
     _, recheck = apply_relations(dependent, relations, limits=limits)
     if recheck['corrections']:
         raise RelationError('의존 동작을 재계산하면 객체 관계가 다시 위반됩니다.')
-    report['dependencyCorrections'] = dependent_report['changes']
+    report['dependencyCorrections'] = root_changes+dependent_report['changes']
     report['dependencyWarnings'] = dependent_report['warnings']
     report['anchors'] = build_anchor_catalog(dependent)
     report['dependencies'] = build_dependency_graph(dependent, relations)

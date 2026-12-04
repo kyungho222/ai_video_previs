@@ -37,6 +37,7 @@ from .results import TERMINAL
 def create_video_router(service):
     from .manager import VideoManager
     manager = VideoManager(service)
+    service.video_manager = manager
     router = APIRouter(route_class=LimitedUploadRoute)
     router.manager = manager
     router.include_router(create_previs_upload_router(manager.previs))
@@ -294,7 +295,16 @@ def create_video_router(service):
                     if previous_selection.get('category') != sheet_selection:
                         raise StylesheetError('기존 요청 ID의 디자인시트 선택은 변경할 수 없습니다.', 409)
                     sheet_request = previous_selection
-                    sheet_assets = manager.assets.resolve(previous_job['options'].get('stylesheetAssetIds', []))
+                    saved_ids = previous_job['options'].get('stylesheetAssetIds', [])
+                    try:
+                        sheet_assets = manager.assets.resolve(saved_ids)
+                    except FileNotFoundError:
+                        async with stylesheet_router.import_slots:
+                            restored = await asyncio.to_thread(
+                                stylesheet_router.catalog.import_selection, sheet_selection)
+                        if [a['id'] for a in restored] != saved_ids:
+                            raise StylesheetError('공용 원본이 변경되어 기존 에셋 연결을 복구할 수 없습니다. 새 요청으로 생성하세요.', 409)
+                        sheet_assets = manager.assets.resolve(saved_ids)
                 else:
                     if len([a for a in resolved_assets if a['role'] != 'audio']) + len(sheet_selection) > 10:
                         raise StylesheetError('참고 이미지와 디자인시트는 합계 10개까지 추가할 수 있습니다.')

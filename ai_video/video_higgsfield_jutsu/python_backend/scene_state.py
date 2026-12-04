@@ -2,7 +2,7 @@
 from copy import deepcopy
 import math
 import re
-from .resources.scene_props import CATALOG, scene_prop_parts, scene_support_bounds, scene_geometry_base
+from .resources.scene_props import CATALOG, scene_prop_parts, scene_support_bounds, scene_geometry_base, scene_seat_xy
 from .scene_contract import action_channel
 from .resources.scene_motion import face_camera_yaw, sample_track, execution_sample_frames
 
@@ -186,7 +186,7 @@ def resolve_scene_state(design, supports):
                  'transitions':[]}
         actors[ident]=state
         if support:
-            xy=support['position'][:2] if seated_initial and any(
+            xy=scene_seat_xy(support,actor['position'],shared=sum(support['id'] in values for values in links.values())>1) if seated_initial and any(
                 scene_prop_parts(support.get('label'))==CATALOG[k][1] for k in ('chair','bench','sofa','bed')) else actor['position'][:2]
             change(actor,[*xy,base],ident,'position','initial_seat_alignment' if xy!=actor['position'][:2] else 'support_surface_root')
         seated = seated_initial

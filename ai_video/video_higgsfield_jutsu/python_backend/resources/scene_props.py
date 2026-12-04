@@ -2,6 +2,18 @@
 import re
 
 
+def scene_seat_xy(support, desired, shared=False):
+    """Shared seating preserves authored offsets inside the rotated seat surface."""
+    if not shared:return support['position'][:2]
+    import math
+    angle=math.radians(support['yaw']);c,s=math.cos(angle),math.sin(angle)
+    dx,dy=desired[0]-support['position'][0],desired[1]-support['position'][1]
+    local=[c*dx+s*dy,-s*dx+c*dy]
+    low,high=scene_support_bounds(support)
+    local=[max(low[i]*support['size'][i],min(high[i]*support['size'][i],local[i])) for i in range(2)]
+    return [support['position'][0]+c*local[0]-s*local[1],support['position'][1]+s*local[0]+c*local[1]]
+
+
 def _p(shape, pos, size, shade=1):
     return (shape, pos, size, shade)
 

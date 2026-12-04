@@ -201,18 +201,19 @@ class StylesheetCatalog:
     def _import_row(self, row):
         scope = stylesheet_scope(row.get('host'))
         ident = row['id']
-        content = self._download(scope, row['image_path'])
+        source = {'id': ident, 'host': scope.host,
+                  'url': scope.base_url + quote(row['image_path'], safe=''),
+                  'updatedAt': str(row['updated_at']) if row['updated_at'] else None}
         # Reuse the same image validation and original-byte storage as local uploads.
         try:
-            asset = self.assets.save(content, TYPE_ROLES[row['type']], row['image_path'],
+            asset = self.assets.import_shared(source, lambda: self._download(scope, row['image_path']),
+                TYPE_ROLES[row['type']], row['image_path'],
                 label=row['category_name'], appearance=(row['intro'] or '')[:1000])
         except AssetError as error:
             raise StylesheetError(str(error)) from None
-        logger.info('[stylesheet] 에셋 적용 · host=%s · sheet=%s · role=%s · bytes=%s',
-                    scope.host, ident, asset['role'], len(content))
-        return {**asset, 'url': '/api/video/assets/' + asset['id'],
-                'stylesheet': {'id': ident, 'host': scope.host,
-                               'updatedAt': str(row['updated_at']) if row['updated_at'] else None}}
+        logger.info('[stylesheet] 에셋 적용 · host=%s · sheet=%s · role=%s · asset=%s',
+                    scope.host, ident, asset['role'], asset['id'])
+        return {**asset, 'url': '/api/video/assets/' + asset['id']}
 
     def import_asset(self, ident):
         return self._import_row(self._selected_row(ident))

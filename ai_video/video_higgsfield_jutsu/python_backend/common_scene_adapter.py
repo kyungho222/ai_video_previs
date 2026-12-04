@@ -7,7 +7,8 @@ from .scene_contract import validate_scene
 from .scene_intent import prepare_authored_direction
 from .scene_correction import correct_scene
 from .scene_relations import (prepare_initial_contacts, reconcile_relations, derive_movement_limits, RelationError,
-    prioritize_relations,prepare_initial_ownership,apply_initial_distances,recalculate_relative_execution,connect_legacy_gaze)
+    prioritize_relations,prepare_initial_ownership,apply_initial_distances,recalculate_relative_execution,connect_legacy_gaze,
+    normalize_relation_references)
 from .scene_state import normalize_support_relations, resolve_scene_state, resolve_initial_states, validate_support_state
 from .object_union import merge_requested_props
 
@@ -73,8 +74,13 @@ def adapt_scene_response(response, *, request, duration, titles=()):
             'adjustments':adjustments, 'conventions':deepcopy(CONVENTIONS)}
 
 
-def retain_spatial_context(design, relations):
+def retain_spatial_context(design, relations, *, diagnostics=None):
     result=deepcopy(design)
+    relations,report=normalize_relation_references(result,relations)
+    if diagnostics is not None:diagnostics.append(report)
+    if report['issues']:
+        import logging,json
+        logging.getLogger('uvicorn.error').warning('[previs-reference] %s',json.dumps(report,ensure_ascii=False))
     result['spatialContext']={'relations':[
         {'subject':r['subject'],'target':r['target'],'kind':r.get('kind','unsupported'),
          'scope':r.get('scope','entire'),'referenceFrame':r.get('referenceFrame','world')} for r in relations if isinstance(r,dict)
@@ -88,7 +94,7 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     # from historical nouns or reapply superseded source constraints.
     effective_request=request if revision_request is None else revision_request
     execution, objects=merge_requested_props(effective_request,design)
-    # Newly generated ground supports must use the same support resolver as authored ones.
+    # Source-backed ground supports reuse the existing resolver, authored or recovered.
     from .scene_intent import source_scene_sections
     from .scene_state import _support_contains
     import re
@@ -96,17 +102,17 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     sections=source_scene_sections(effective_request)
     initial=sections[0]['text'] if sections else effective_request
     people=[s for s in execution['subjects'] if s['kind']=='human']
-    relations=deepcopy(relations)
-    generated={r['id'] for r in objects['added']}
+    relations,reference_report=normalize_relation_references(execution,relations)
     for support in execution['subjects']:
-        if support['id'] not in generated or scene_environment_type(support.get('label')) not in ('stage','floor','road','terrain'):continue
+        if scene_environment_type(support.get('label')) not in ('stage','floor','road','terrain'):continue
         key=scene_prop_key(support.get('label'));aliases=CATALOG[key][0] if key else (support.get('label',''),)
         quotes=[line.strip() for line in initial.splitlines()
                 if any(re.search(re.escape(alias)+r'\s*(?:중앙|위|바닥)?\s*(?:에서|에|위)',line,re.I) or
+                       re.search(re.escape(alias)+r'\s*중앙\s*[,，]',line,re.I) or
                        re.search(r'\bon\s+(?:the\s+)?'+re.escape(alias)+r'\b',line,re.I) for alias in aliases if alias)
                 and re.search(r'서\s*있|서서|앉|\bstand(?:s|ing)?\b|\bsit(?:s|ting)?\b',line,re.I)]
         for actor in people:
-            collective=next((q for q in quotes if re.search(r'모두|all\b',q,re.I) or
+            collective=next((q for q in quotes if len(people)==1 or re.search(r'모두|all\b',q,re.I) or
                 (len(people)==2 and re.search(r'두\s*사람|두\s*명|남녀|both\b',q,re.I))),None)
             if not collective or not 0<=actor['position'][2]<=.06 or not _support_contains(support,actor['position']):continue
             if any(r.get('subject')==actor['id'] and r.get('kind') in ('supported_by','inside','attached_to','rides_with','moves_with') for r in relations):continue
@@ -128,6 +134,7 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
         raise RelationError('필수 객체 수가 씬 한도를 초과합니다: '+str(objects['skipped']))
     before=deepcopy(execution)
     execution, correction=correct_scene(execution)
+    correction['relationReferences']=reference_report
     from .scene_background import prevent_background_intrusions
     execution, background_placement=prevent_background_intrusions(execution,relations)
     correction['backgroundPlacement']=background_placement
@@ -141,7 +148,7 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     execution['spatialContext']['relations']=[s for s in execution['spatialContext']['relations'] if not(s['subject'] in attached and s['kind']=='supported_by')]
     correction['executionLinks']=link_report
     subjects={s['id']:s for s in execution['subjects']}
-    unresolved, usable_supports=[],[]
+    unresolved, usable_supports=deepcopy(reference_report['issues']),[]
     generated={row['id'] for row in objects['added']}
     from .resources.scene_props import CATALOG, scene_prop_parts, scene_environment_type, scene_support_is_planar
     for relation in supports:
@@ -159,6 +166,11 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
             usable_supports.append(relation)
     execution, relation_quality=reconcile_relations(execution,spatial,
         limits=derive_movement_limits(effective_request,execution) if limits is None else limits)
+    relation_quality['referenceValidation']=reference_report
+    if reference_report['issues']:
+        import logging,json
+        logging.getLogger('uvicorn.error').warning('[previs-reference] %s',json.dumps(reference_report,ensure_ascii=False))
+        relation_quality.update(status='unresolved_references',passed=False)
     execution,distance_changes=apply_initial_distances(execution,provenance['distances'],limits)
     if provenance['distances']:
         execution['executionConstraints']={'distances':[{k:r[k] for k in ('subject','target','distance')} for r in provenance['distances']]}

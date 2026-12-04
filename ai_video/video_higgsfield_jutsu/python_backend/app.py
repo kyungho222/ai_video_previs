@@ -117,7 +117,14 @@ class Service:
         while True:
             try:
                 await asyncio.to_thread(self.archive.cleanup)
-            except (OSError, sqlite3.Error, ArchiveError):
+                manager = getattr(self, 'video_manager', None)
+                if manager is not None and hasattr(manager.assets, 'cleanup_shared'):
+                    from .runtime_cleanup import RuntimeCleanup
+                    result = await asyncio.to_thread(RuntimeCleanup(self, manager).cleanup_shared_assets)
+                    if result['filesDeleted']:
+                        logging.getLogger(__name__).info('[shared-assets] expired files=%s bytes=%s',
+                            result['filesDeleted'], result['bytesDeleted'])
+            except (OSError, sqlite3.Error, ArchiveError, ValueError, RuntimeError):
                 logging.getLogger(__name__).exception("Console result retention cleanup failed")
             await asyncio.sleep(CLEANUP_INTERVAL)
 
