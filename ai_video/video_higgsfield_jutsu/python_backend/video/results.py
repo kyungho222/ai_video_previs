@@ -121,17 +121,30 @@ async def _review_completed_video(self, job, owner, reference, candidate, folder
     if reference_error:
         reasons.append('reference_integrity_failed')
     reasons += ['visual_check_unknown'] if any(c.get('status')=='unknown' for c in output_report['checks']) else []
-    logging.getLogger("uvicorn.error").info(
-        "[video-validation] job=%s output=%s evidence=%s findings=%s",
-        job_id,
-        output_report["status"],
-        json.dumps({'direction':compliance.get('status','unverified'),
-            'reasons':list(dict.fromkeys(reasons)), 'coverage':compliance.get('coverageDetails'),
-            'error':output_report.get('error'),
-            'requestCompliance': request_compliance['status'],
-            'audio':(output_report.get('audioVerification') or {}).get('status','not_assessed')}, ensure_ascii=False),
-        json.dumps(output_report["checks"], ensure_ascii=False),
-    )
+    reasons = list(dict.fromkeys(reasons))
+    coverage = compliance.get('coverageDetails') or {}
+    parts = [f"output={output_report['status']}", f"direction={compliance.get('status', 'unverified')}"]
+    if request_compliance['status'] != compliance.get('status', 'unverified'):
+        parts.append(f"request={request_compliance['status']}")
+    for label, actual, expected in (('frames', 'comparedFrames', 'requiredFrames'),
+                                    ('shots', 'coveredShots', 'requiredShots')):
+        if actual in coverage and expected in coverage:
+            parts.append(f'{label}={coverage[actual]}/{coverage[expected]}')
+    issues = list(dict.fromkeys(check['category'] for check in request_compliance['issues']))
+    if issues:
+        parts.append('issues=' + ','.join(issues))
+    if reasons:
+        parts.append('reasons=' + ','.join(reasons))
+    if output_report.get('error'):
+        parts.append('review_error=yes')
+    parts.append(f"audio={request_compliance['audio']}")
+    logger = logging.getLogger('uvicorn.error')
+    logger.info('[video-validation] job=%s %s', job_id, ' '.join(parts))
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug('[video-validation-details] job=%s evidence=%s findings=%s', job_id,
+                     json.dumps({'reasons': reasons, 'coverage': coverage,
+                                 'error': output_report.get('error')}, ensure_ascii=False),
+                     json.dumps(output_report['checks'], ensure_ascii=False))
 
 
 async def _wait_for_result(self, job, owner, reference, candidate, folder, update):

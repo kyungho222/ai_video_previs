@@ -190,11 +190,9 @@ def guide_scene_context(scene_brief, user_request, mapping, requested_appearance
     return {'sceneBrief': {
         'storyContext': scene_brief,
         'appearanceAuthority': authority,
-        'scope': 'Story supplies actions, location, props and camera. Scenario appearance is a '
-                 'default for unassigned roles only. For the listed object IDs, use their assigned '
-                 'asset images and requestedAppearance exclusively for face, age, gender, body, '
-                 'hair and clothing. Object IDs and story names are opaque role handles, not '
-                 'appearance requirements. Do not reject or restore an obsolete scenario look.'},
+        'scope': 'Story supplies actions, location, props and camera. For the listed object IDs, '
+                 'the assigned character image determines apparent age, face and body. '
+                 'requestedAppearance carries the explicit wardrobe and styling overrides over the asset look.'},
         'userAppearanceRequest': {'scope': 'unassigned_roles_only',
                                   'source': 'sceneBrief.storyContext'}}
 
@@ -226,8 +224,11 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
             entry['snapshotDelivery'] = {'version': 'instant-state-v1', 'time': frame['time'],
                 'characters': len(json.dumps(snapshot, ensure_ascii=False)),
                 'excluded': ['future_actions', 'dialogue', 'mesh_bounds', 'joint_samples', 'duplicate_initial_state']}
-        if isinstance(scene_context['sceneBrief'], dict):
-            entry['appearanceAuthority'] = deepcopy(scene_context['sceneBrief']['appearanceAuthority'])
+        authority = scene_context['sceneBrief']
+        if isinstance(authority, dict) and 'appearanceAuthority' in authority:
+            entry['appearanceAuthority'] = deepcopy(authority['appearanceAuthority'])
+        else:
+            entry.pop('appearanceAuthority', None)
         allowed = {(row['objectId'], key, value) for row in expected_appearance.values()
                    for key, value in row['attributes'].items() if isinstance(value, str)}
         corrections = [deepcopy(row) for row in (appearance_repairs or []) if isinstance(row, dict)
@@ -363,7 +364,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     ASSET_AUTHORITY_RULES + ' ' + ACTIVITY_SPACE_RULES +
                     "Edit Image 1 as an exact camera-layout reconstruction at this SINGLE instant. "
                     "Resolve input conflicts by these separate authorities, before considering scene descriptions: "
-                    "1. ASSET APPEARANCE: Preserve each assigned face and distinctive physical identity; use the assigned asset age, gender and clothing under ASSET PRIORITY. "
+                    "1. APPEARANCE: The assigned asset controls apparent age, face and body. Apply requestedAppearance wardrobe and styling over the image from the first frame. Otherwise preserve asset styling. Unbound subjects follow the prompt. "
                     "Rebuild each visible story entity from its assetReferences/editImageNumbers. "
                     "environmentAppearanceReferences are atmosphere references, never foreground bbox objects or full-frame image replacements. "
                     "A general request to use an asset does not require copying its photo composition; preserve explicit exact-place reproduction requests. "
@@ -375,7 +376,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     "Use background references for atmosphere, time, lighting and palette; reconstruct the setting for the scene, "
                     "not as a pasted photo or copied source layout. Keep a coherent support surface, human scale, perspective "
                     "and contact lighting around the established actors. Preserve Image 1's front/side/back view. "
-                    "3. SCENE STATE: Use sceneBrief for location and action at this timestamp. userAppearanceRequest is story context; assigned asset appearance takes priority for linked roles. Do not execute later actions early. "
+                    "3. SCENE STATE: Use sceneBrief for location and action at this timestamp. Do not execute later actions early. "
                     "Keep a perched animal perched if perched in Image 1. Do not execute later actions or invent a more dramatic composition. "
                     "Maintain connected indoor/outdoor geography and persistent doorway, wall and prop structures across endpoints. "
                     "An exterior appearance reference can establish the adjacent building while the current layout remains indoors. "
@@ -385,7 +386,6 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     "Excluded/offscreen story entities MUST remain absent, even when in the overall story. "
                     "No panels, labels, text annotations or reference sheets. "
                     "requestedAppearance supplies resolved attributes for each named object at this instant. "
-                    "Use the assigned assets for complete character appearance; retain scenario appearance only for unassigned roles. "
                     + ("APPEARANCE CORRECTION: Fix only the listed observed mismatches while retaining the same person, camera, pose and spatial relations: "
                        + json.dumps(entry['inputAppearanceCorrections'], ensure_ascii=False) + " "
                        if entry.get('inputAppearanceCorrections') else "")
@@ -486,9 +486,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                         "Use registered character references and requestedAppearance for assigned role appearance; use source layout for geometry/camera, not character identity. "
                         "For backgrounds judge atmosphere compatibility, not exact landmarks or source framing, unless exact reproduction is explicitly requested. "
                         "Check environmental perspective, human scale, support/contact and lighting together with actor staging; report observed contradictions in sceneStatePreserved and issues. "
-                        + ("Use requestedAppearance for changed entities and mapping appearance for unchanged asset defaults; assigned assets take priority over conflicting scenario appearance. "
-                           if expected_appearance else
-                           "Mapping appearance describes the assigned asset defaults; scenario appearance applies only to roles without an asset. ")
+                        + "Use mapping appearance as a default where requestedAppearance has no resolved state. A difference from source clothing is expected when requestedAppearance replaces it. "
                         +
                         "A textured proxy or extra mannequin is a failure. Do not require an off-screen entity to appear. For each issue specify the correction needed from the original layout, including perspective and overlap when relevant. "
                         "Check locationContinuityPreserved against the scene brief and source layout: retain the indoor/outdoor "

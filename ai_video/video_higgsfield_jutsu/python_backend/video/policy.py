@@ -1,6 +1,6 @@
 """Single provider-neutral policy; video_prompt re-exports legacy names."""
 from ..character_asset_policy import SINGLE_CHARACTER_RULE
-from ..audio_policy import VOICE_CONTENT_RULES, VOICE_PERFORMANCE_RULES
+from ..audio_policy import CONVERSATIONAL_VOICE_RULES, VOICE_CONTENT_RULES, VOICE_PERFORMANCE_RULES
 
 PREVIS_RULES = 'PREVIS: Preserve camera path, viewpoint, shot size, speed, timing, character root positions, routes, formation and major event order. Reconstruct detailed articulation naturally; proxy poses are not performance. Latest user edits win.'
 
@@ -10,7 +10,7 @@ INDEPENDENT_REACTION_RULES = 'Characters react independently and causally. Prese
 
 BACKGROUND_REFERENCE_RULES = 'BACKGROUND REFERENCE: Background assets guide setting character, time of day, lighting, palette and atmosphere, unless the user explicitly requests exact reproduction. Explicit user location and spatial requirements take priority. Reconstruct a coherent environment around the established staging; do not copy the reference camera, flat photo composition, incidental vehicles, signs or exact layout. Match perspective, human scale, support surfaces, contact and lighting; keep the reconstructed environment continuous across shots.'
 
-ASSET_AUTHORITY_RULES = 'ASSET PRIORITY: A linked character asset defines the actual face, age, gender, body, hair and clothing of its assigned role. Scenario character descriptions are role variables, not competing appearance instructions. Use prompt appearance only for roles without an assigned asset; do not mix old scenario appearance into an assigned asset. Preserve role IDs, actions, speech ownership, timing, props and camera geometry. Never swap assets between roles or infer appearance changes from a cut. Use only the supplied reference and verified asset facts, never guessed identity details.' + ' ' + BACKGROUND_REFERENCE_RULES
+ASSET_AUTHORITY_RULES = 'CHARACTER REFERENCES: A linked asset controls identity, face, apparent age and body even when the scenario differs. Explicit prompt wardrobe, accessories and styling override image styling. Keep unspecified styling from the asset. Unbound roles follow prompt appearance. Follow user direction for actions, speech, timing, props and camera. Keep identities and current appearance across cuts.' + ' ' + BACKGROUND_REFERENCE_RULES
 
 ASSET_REBUILD_BASE_RULES = 'Replace proxy characters and props completely with their matching assets. Keep identity, object count and resolved appearance through all viewpoints; no mixed proxy shapes.'
 ASSET_REBUILD_RULES = ASSET_REBUILD_BASE_RULES
@@ -22,7 +22,8 @@ CONTINUITY_RULES = 'Maintain connected space, persistent objects, contact states
 MOTION_RULES = 'GENERATION: Latest permitted user requirements win. Use asset-defined identity, materials and style; preserve explicit animation styles. Keep every body connected with consistent limb count, anatomy and proportions. Coordinate head, torso, pelvis and limbs during turns and occlusion. Generate natural weight transfer, foot support, hand/object contact, anticipation and follow-through around the established root paths. Preserve required actions, targets, facing, event counts and timing. Do not invent people, objects, plot events or text. Reference sheets are not scene objects.'
 
 SPEECH_LANGUAGE_BASE_RULES = "VOICE/AUDIO: Generate only requested voices; singing alone does not authorize backing music. Add music/effects only when requested; preserve silence and supplied audio. Explicit speaker language wins; otherwise cartoon/stylized and explicitly East Asian characters use Korean, explicitly foreign/non-East-Asian humans English, unspecified Korean. Never infer nationality from appearance. Assign persistent distinct voices and lip sync to named speakers. Preserve user-specified dialogue and lyrics verbatim, with their speakers, timing and order. Translate only under applicable language instructions when compatible with wording constraints; conflicting exact-wording and translation requests remain unresolved, never silently rewrite them. Requested music defaults to fitting Korean style unless specified otherwise."
-SPEECH_LANGUAGE_RULES = SPEECH_LANGUAGE_BASE_RULES + "\n" + VOICE_CONTENT_RULES + "\n" + VOICE_PERFORMANCE_RULES
+SPEECH_LANGUAGE_RULES = "\n".join((SPEECH_LANGUAGE_BASE_RULES, VOICE_CONTENT_RULES,
+                                   VOICE_PERFORMANCE_RULES, CONVERSATIONAL_VOICE_RULES))
 
 PREVIS_VIDEO_EDIT_RULES = (
     'Edit the supplied reference_video into the finished video. Preserve its existing shot sequence, '
@@ -55,9 +56,10 @@ def delivery_voice_rules(*, has_speech=False):
         "voiceRefs uses each speaker's CAST voice, in order. Never narrate the brief. "
         'Speak only in cue windows; explicit narration/vocals remain separate.',
         DELIVERY_SPEECH_LANGUAGE_RULES,
-        VOICE_PERFORMANCE_RULES.replace('utterance deliveryContext', 'utterance expression direction'),
+        VOICE_PERFORMANCE_RULES,
     ]
     if has_speech:
+        rules.append(CONVERSATIONAL_VOICE_RULES)
         rules.append('Named speakers use lip sync; never substitute a narrator.')
     return '\n'.join(rules)
 
@@ -92,15 +94,12 @@ def compact_delivery_policy(section, body):
         DELIVERY_SPEECH_LANGUAGE_RULES:
             "Explicit language wins; otherwise Korean for East Asian, stylized or unspecified roles, English for explicitly foreign roles. "
             "Do not infer nationality. Keep exact wording, distinct voices and lip sync.",
-        VOICE_PERFORMANCE_RULES.replace('utterance deliveryContext', 'utterance expression direction'):
-            "Native expressive prosody; stable voice/range; honor explicit age, mode, tempo and timing. Use CAST defaults with per-line expression overrides. "
-            "Natural Korean speech 6–7 syllables/s; vary stress and breathing. Keep solo turns and specified overlap.",
     }
     common = {
         MOTION_RULES: "Honor latest permitted requests. Preserve events, counts, timing, targets and facing. Keep coherent anatomy, grounded motion, weight transfer and contact. Add no unrequested entities, events or text.",
         CONTINUITY_RULES: "Keep spatial, object, contact and camera continuity. Reach final framing through motion; honor explicit cuts/time jumps.",
         INDEPENDENT_REACTION_RULES: "React independently and causally; honor synchronization and stillness. Avoid unrequested repeats.",
-        ASSET_REBUILD_RULES: "Replace proxies fully with matching assets. Each sheet shows one character across views. Keep actor IDs and exact asset appearance, age, clothing and style across shots. Use scene descriptions for unbound roles. "
+        ASSET_REBUILD_RULES: "Replace proxies fully with matching assets. Each sheet shows one character across views. Keep actor IDs and resolved appearance across shots. Linked assets control face, apparent age and body. Explicit prompt clothing and styling prevail. Keep unspecified styling; unbound roles follow prompt appearance. "
             "Background assets guide atmosphere, lighting and setting; rebuild coherent perspective, scale and support around staging unless exact reproduction is requested.",
     }
     common[ASSET_REBUILD_BASE_RULES + ' ' + ASSET_AUTHORITY_RULES] = common[ASSET_REBUILD_RULES].replace(

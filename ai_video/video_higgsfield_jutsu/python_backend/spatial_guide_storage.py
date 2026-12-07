@@ -119,6 +119,10 @@ async def prepare_guide_bundle(builder, *, source, assets, directory, brief, inp
     }
     if selection != "uniform":
         signature["selection"] = selection
+    profile_appearance = {asset['id']: {key: asset['characterProfile'][key] for key in ('appearance', 'age', 'gender')}
+                          for asset in assets if asset.get('characterProfile')}
+    if profile_appearance:
+        signature['characterProfileAppearance'] = profile_appearance
     if not execution_contract:
         signature.pop('executionContract')
     if scenario_frames:

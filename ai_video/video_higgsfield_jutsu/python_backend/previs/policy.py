@@ -137,10 +137,11 @@ weight is relative screen time (positive); seconds=null lets Python allocate the
 by weight. Set seconds to a number ONLY for timing explicitly requested by the user.
 For seconds, copy the exact original duration phrase into timingEvidence.
 appearanceDefaults contains sparse subject/attributes records (name/value strings) for explicitly specified
-global appearance. Each beat may supply appearanceDefaults and appearanceChanges; otherwise use [].
+global appearance. Use character appearanceDefaults only in the opening beat; subsequent beats inherit.
+Use appearanceChanges only for explicit user changes; otherwise use [].
 Use stable object IDs, consistent attribute names, and only stated facts; assets define unspecified appearance.
 An appearanceChanges record additionally needs sourceQuote copied from the explicit change request.
-Python applies global defaults, beat defaults, then persistent explicit changes; changes override defaults
+Python establishes opening appearance once, then applies persistent explicit changes; changes override defaults
 until explicitly changed again. Camera cuts, emotion and actions never authorize appearance changes.
 Describe appearance only, never identity IDs, voice, posture or movement in these attributes.
 An explicitly requested untimed wait also needs its verbatim wait phrase in timingEvidence; otherwise use null.

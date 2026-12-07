@@ -1,5 +1,12 @@
 const COMMON_SECTIONS = {settings:'기본 설정', voices:'캐릭터 및 보이스', camera:'카메라', conditions:'음성 및 연출 조건'};
 const SCENE_HEADING = /^(?:씬|장면|scene|shot)\s*\d+\b/i;
+const GUIDE_TITLE = '공통 연출 가이드';
+const GUIDE_HEADING = /^(?:씬|장면)\s*\d+[.：:]?\s+공통 연출 가이드$/;
+
+const commonBlocks = (common, keys) => keys.filter(key => common[key]?.trim())
+  .map(key => '## '+COMMON_SECTIONS[key]+'\n'+common[key].trim()).join('\n\n');
+const scenarioBanner = (title, summary) => [title && '제목: '+title, summary && '개요: '+summary]
+  .filter(Boolean).join('\n\n');
 
 // Only explicit level-two headings outside quoted dialogue own sections.
 function promptBlocks(text) {
@@ -20,20 +27,22 @@ export function splitScenarioCards(source) {
   const common = Object.fromEntries(Object.keys(COMMON_SECTIONS).map(key => [key,'']));
   const cards = source.map((card,index) => {
     const blocks = promptBlocks(card.prompt);
-    const sceneIndices = blocks.flatMap((block,i) => SCENE_HEADING.test(block.heading) ? [i] : []);
+    const sceneIndices = blocks.flatMap((block,i) => SCENE_HEADING.test(block.heading) && !GUIDE_HEADING.test(block.heading) ? [i] : []);
     // Without a unique explicit scene boundary, preserve the original content.
     if (sceneIndices.length !== 1) return {...card};
     const boundary = sceneIndices[0];
+    const guide = blocks.findIndex((block,i) => i > boundary && GUIDE_HEADING.test(block.heading));
     const sharedTail = blocks.some((block,i) => i > boundary && block.heading === COMMON_SECTIONS.conditions);
     const kept = [];
     blocks.forEach((block,i) => {
       const key = Object.keys(COMMON_SECTIONS).find(key => COMMON_SECTIONS[key] === block.heading);
-      const shared = key && ((index === 0 && i < boundary && ['settings','voices'].includes(key)) ||
+      const shared = key && ((i < boundary && ['settings','voices'].includes(key)) ||
         (index === source.length-1 && i > boundary &&
-          (key === 'conditions' || (key === 'camera' && sharedTail))));
+          (guide >= 0 ? i > guide && ['camera','conditions'].includes(key)
+            : key === 'conditions' || (key === 'camera' && sharedTail))));
       if (shared) common[key] = [common[key],block.body].filter(Boolean).join('\n\n');
       else {
-        const heading = i === boundary ? '' : block.heading;
+        const heading = i === boundary || i === guide ? '' : block.heading;
         kept.push([heading && '## '+heading,block.body].filter(Boolean).join('\n'));
       }
     });
@@ -44,32 +53,41 @@ export function splitScenarioCards(source) {
 
 export function assembleScenarioCards(cards, common = {}) {
   if (!cards.length) return [];
-  const block = keys => keys.filter(key => common[key]?.trim())
-    .map(key => '## '+COMMON_SECTIONS[key]+'\n'+common[key].trim()).join('\n\n');
+  const guide = commonBlocks(common, ['camera','conditions']);
   return cards.map((card,index) => ({title:card.title, prompt:[
-    index === 0 && block(['settings','voices']),
-    '## 씬 '+(index+1)+'. '+card.title+'\n'+card.prompt.trim(),
-    index === cards.length-1 && block(['camera','conditions'])
+    index === 0 && commonBlocks(common, ['settings','voices']),
+    promptBlocks(card.prompt).some(block => SCENE_HEADING.test(block.heading))
+      ? card.prompt.trim() : '## 씬 '+(index+1)+'. '+card.title+'\n'+card.prompt.trim(),
+    index === cards.length-1 && guide && '## 씬 '+(cards.length+1)+'. '+GUIDE_TITLE+'\n'+guide
   ].filter(Boolean).join('\n\n')}));
 }
 
-export function scenarioEditorCards(source) {
-  const {cards,common}=splitScenarioCards(source);
-  const prompt=Object.entries(COMMON_SECTIONS).filter(([key])=>common[key])
-    .map(([key,title])=>'## '+title+'\n'+common[key]).join('\n\n');
+export function scenarioEditorCards(source, {title='',summary=''} = {}) {
+  const banner = scenarioBanner(title, summary);
+  const {cards,common}=splitScenarioCards(source.map((card,index) => {
+    if (index === 0 && banner && card.prompt.startsWith(banner+'\n\n')) {
+      return {...card,prompt:card.prompt.slice(banner.length).trimStart()};
+    }
+    return card;
+  }));
+  const preamble = commonBlocks(common, ['settings','voices']);
+  if (preamble && cards.length) {
+    cards[0].prompt = preamble+'\n\n## 씬 1. '+cards[0].title+'\n'+cards[0].prompt;
+  }
+  const prompt = commonBlocks(common, ['camera','conditions']);
   return [...cards.map(card=>({...card,kind:'scene'})),
-    ...(prompt ? [{title:'기본 설정 및 연출 조건',prompt,kind:'context'}] : [])];
+    ...(prompt ? [{title:GUIDE_TITLE,prompt,kind:'context'}] : [])];
 }
 
 export function assembleEditorCards(rows) {
-  const cards=rows.filter(row=>row.kind!=='context');
-  const common={};const remaining=[];
+  const {cards,common}=splitScenarioCards(rows.filter(row=>row.kind!=='context'));
+  const remaining=[];
   for(const row of rows.filter(row=>row.kind==='context')) {
     const unknown=[];
     for(const block of promptBlocks(row.prompt)) {
       const key=Object.keys(COMMON_SECTIONS).find(key=>COMMON_SECTIONS[key]===block.heading);
       if(key) common[key]=[common[key],block.body].filter(Boolean).join('\n\n');
-      else unknown.push([block.heading && '## '+block.heading,block.body].filter(Boolean).join('\n'));
+      else if (!GUIDE_HEADING.test(block.heading)) unknown.push([block.heading && '## '+block.heading,block.body].filter(Boolean).join('\n'));
     }
     const text=unknown.filter(Boolean).join('\n\n');
     if(text)remaining.push('## '+(row.title || '추가 설정')+'\n'+text);
@@ -80,15 +98,19 @@ export function assembleEditorCards(rows) {
 }
 
 export function scenarioPrompt({title, summary, cards}) {
+  const banner = scenarioBanner(title, summary);
   const directions = cards.map((scene, index) => {
     let heading = scene.title.trim();
     const prefix = /^(?:(?:장면|scene|shot|카드|card)\s*\d+\s*[.:：)\-]?\s*|\d+\s*[.)]\s+)/i;
     while (prefix.test(heading)) heading = heading.replace(prefix, '');
-    if (promptBlocks(scene.prompt).some(block => SCENE_HEADING.test(block.heading))) return scene.prompt;
+    if (promptBlocks(scene.prompt).some(block => SCENE_HEADING.test(block.heading))) {
+      return index === 0 && banner && scene.prompt.startsWith(banner+'\n\n')
+        ? scene.prompt.slice(banner.length).trimStart() : scene.prompt;
+    }
     return '장면 ' + (index + 1) + (heading ? '. ' + heading : '') + '\n' + scene.prompt;
   }).join('\n\n');
   return ['아래 장면 순서대로 숏폼 프리비즈를 만들어 주세요.',
-    title && '제목: ' + title, summary && '개요: ' + summary, directions].filter(Boolean).join('\n\n');
+    banner, directions].filter(Boolean).join('\n\n');
 }
 
 export function initShortform({request, getWorkSettings, setPrevisBusy, prepareScenario}) {
@@ -227,7 +249,7 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
       }
       scenes.replaceChildren();
       scenarioSessionId = result.sessionId;
-      [firstGeneratedRow] = scenarioEditorCards(generated).map(scene => addScene(scene));
+      [firstGeneratedRow] = scenarioEditorCards(generated,{title,summary}).map(scene => addScene(scene));
       find('status').textContent = '시나리오 카드 ' + generated.length + '개를 생성했습니다.';
     } catch (error) {
       trace(0, 'response', {error: error.message});

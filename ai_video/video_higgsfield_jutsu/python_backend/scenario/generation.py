@@ -10,7 +10,7 @@ from ..pipeline_log import logger
 from ..prompt_filter import apply_presentation_rules, check_local_terms, filter_user_prompts, model_object
 from .policy import SCENARIO_INSTRUCTIONS
 from .contract import SCENARIO_FORMAT, OUTPUT_SETTING, clean_scene_output, format_scene_prompt, MIN_SCENES, MAX_SCENES
-from .contract import resolve_scenario_duration, scenario_time_issues
+from .contract import format_common_guide, resolve_scenario_duration, scenario_banner, scenario_time_issues
 
 def random_character_defaults(title, summary):
     """Request-local defaults only; never replace explicit or constrained traits."""
@@ -93,12 +93,18 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         raise RuntimeError(f"AI는 완성된 씬을 최소 {MIN_SCENES}개 반환해야 합니다. 반환 씬 수: {count if count is not None else '확인 불가'}.")
     try:
         normalized = []
-        for scene in scenes:
-            title = clean_scene_output(scene["title"], title=True)
+        for index, scene in enumerate(scenes):
+            scene_title = clean_scene_output(scene["title"], title=True)
             prompt = format_scene_prompt(scene["prompt"], include_dialogue=True, plain_labels=True, sectioned=True)
-            if not 1 <= len(title) <= 120 or not 1 <= len(prompt) <= 4000:
+            if index == 0 and re.match(r'(?m)^##[ \t]+기본 설정\b', prompt):
+                headed = scenario_banner(title, summary) + '\n\n' + prompt
+                if len(headed) <= 4000:
+                    prompt = headed
+            if index == len(scenes) - 1:
+                prompt = format_common_guide(prompt, len(scenes))
+            if not 1 <= len(scene_title) <= 120 or not 1 <= len(prompt) <= 4000:
                 raise ValueError("Invalid scene length")
-            normalized.append({"title": title, "prompt": prompt})
+            normalized.append({"title": scene_title, "prompt": prompt})
     except (AttributeError, KeyError, TypeError, ValueError):
         raise RuntimeError("AI가 반환한 씬의 제목 또는 내용이 누락되었거나 길이가 올바르지 않습니다. 다시 시도하세요.") from None
     timing_issues = scenario_time_issues(normalized, duration, source_text)

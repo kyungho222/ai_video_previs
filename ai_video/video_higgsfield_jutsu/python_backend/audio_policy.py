@@ -120,7 +120,22 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
 
     visit(context)
     from .scene_intent import source_scene_sections
+    from .scenario.contract import DIALOGUE_SPEAKER_PREFIX, scene_directive
     source_sections=source_scene_sections(request)
+    def mask_dialogue(value):
+        return re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”',
+                      lambda match: re.sub(r'[^\r\n]', ' ', match[0]), value)
+    source = request or ''
+    common_conditions = [source[match.start(1):match.end(1)] for match in re.finditer(
+        r'(?im)^[ \t]*#{1,2}[ \t]*(?:음성 및 연출 조건|공통[^\r\n]*|전체 영상 조건|global[^\r\n]*|common[^\r\n]*)[ \t]*\r?\n'
+        r'([\s\S]*?)(?=^[ \t]*#{1,2}[ \t]+|\Z)', mask_dialogue(source))]
+    if source_sections:
+        # Legacy cards append common setup and policy after the last timed scene.
+        last = source_sections[-1]
+        footer = re.search(r'(?im)^[ \t]*#{1,2}[ \t]+(?:기본 설정|캐릭터 및 보이스|공통 카메라|음성 및 연출 조건)[ \t]*\r?$',
+                           mask_dialogue(last['text']))
+        if footer:
+            last['text'] = last['text'][:footer.start()]
     authored_end=max((s['range'][1] for s in source_sections if s.get('range')),default=None)
     # A partial scene range (e.g. 4..7 in a 10-second execution) is not the
     # complete source duration. Later explicit ranges may still extend it.
@@ -131,8 +146,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                            'outputDuration':duration,'timingPolicy':'existing_proportional_scaling',
                            'dialogueFeasibility':'not_assessed','action':'retain_selected_duration_and_exact_words'})
     preamble=(request or '').split(source_sections[0]['heading'],1)[0] if source_sections else ''
-    global_blocks=re.findall(r'(?ims)^\s*#{1,6}\s*(?:공통|전체 영상|global|common)[^\n]*\n(.*?)(?=^\s*#{1,2}\s|\Z)',request or '')
-    preamble+='\n'+'\n'.join(global_blocks)
+    preamble+='\n'+'\n'.join(common_conditions)
     def scoped(text,ident):
         rows=[]
         for clause in re.split(r'\n|(?<=[.!?;])\s+|(?<=하고)\s+|(?<=하며)\s+|\band\b',text,flags=re.I):
@@ -153,6 +167,8 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
     for section_index,section in enumerate(source_sections or [{'text':request or '', 'range':None}]):
         active=None;order=0;in_dialogue=False;joint_members=set();joint_group=None
         delivery_context=None;context_speakers=set();pending_delivery=None
+        delivery_block = False
+        dialogue_start = 1
         last_spoken=[]
         lines=re.sub(r'([”"])[ \t]+(?=[^:："“”\n]{1,80}[:：]\s*[“"])',r'\1\n',section['text'])
         # Logical lines retain embedded line breaks inside a quoted performance.
@@ -186,8 +202,28 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
         interrupt=re.compile(r'끼어|가로채|끝나기\s*전|interrupt',re.I)
         for original_line in logical:
             line=re.sub(r'\*\*([^\n]*?)\*\*',r'\1',original_line).strip()
-            from .scenario.contract import scene_directive
             directive_line=re.sub(r'^[-*]\s+', '', line)
+            if re.fullmatch(r'(?:발성|말투|delivery)\s*[:：]', directive_line, re.I):
+                delivery_block = True
+                last_spoken = []
+                active = None
+                in_dialogue = False
+                continue
+            if delivery_block:
+                named_delivery = re.fullmatch(r'([^:："“”\n]+)[:：]\s*([^"“”\n]+)', directive_line)
+                speakers = aliases.get(named_delivery[1].strip(), set()) if named_delivery else set()
+                if len(speakers) == 1:
+                    matches = [c for c in cues if c.get('sourceScene') == section_index
+                               and c.get('order', 0) >= dialogue_start and set(c['speaker_ids']) == speakers]
+                    if len(matches) == 1:
+                        cue = matches[0]
+                        body = named_delivery[2].strip()
+                        cue['deliveryContext'] = '\n'.join(dict.fromkeys(filter(None, (cue.get('deliveryContext'), body))))
+                    else:
+                        unresolved.append({'kind': 'delivery_context_unresolved', 'sourceScene': section_index,
+                                           'reason': 'named_delivery_utterance_not_unique'})
+                    continue
+                delivery_block = False
             # Sectioned scenarios place delivery AFTER quoted words. Bind only
             # the immediately preceding utterance in this scene, by its actual
             # speaker identity; never turn this metadata into another cue.
@@ -224,6 +260,8 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                     continue
             marker=re.match(r'^(대사|가사|dialogue|lyrics)\s*[:：]\s*(.*)',line,re.I)
             if marker:
+                if not in_dialogue:
+                    dialogue_start = order + 1
                 in_dialogue=True;active=None;joint_members=set();joint_group=None
                 delivery_context=None;context_speakers=set()
                 line=marker[2].strip()
@@ -232,7 +270,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 active=None;in_dialogue=False;joint_members=set();joint_group=None
                 delivery_context=None;context_speakers=set();continue
             heading=re.match(r'^\s*(?:#{1,6}\s*)?(.+?)\s+(?:대사|가사|dialogue|lyrics)\s*[:：]?\s*$',line,re.I)
-            inline=re.match(r'^\s*[-*]?\s*([^:：\n]+)[:：]\s*[“"]([^”"]*)[”"]\s*$',line,re.S)
+            inline=re.match(r'^\s*[-*]?\s*'+DIALOGUE_SPEAKER_PREFIX+r'([^:：\n]+)[:：]\s*[“"]([^”"]*)[”"]\s*$',line,re.S|re.I)
             quoted=re.match(r'^\s*[“"](.*)[”"]\s*$',line,re.S)
             if heading:
                 active=[heading[1].strip()];in_dialogue=True
@@ -366,8 +404,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             if 'sceneInterval' not in cue and 'start' not in cue:
                 unresolved.append({'kind':'vocal_scene_timing_unresolved','sourceScene':cue.get('sourceScene'),
                     'order':cue.get('order'),'reason':'source_to_execution_scene_mapping_unconfirmed'})
-        sections=re.split(r'(?im)^(?:#{1,6}\s*)?(?=(?:장면|씬|scene|shot)\s*\d+)',request or '')
-        blocks=sections[1:]
+        blocks=[section['text'] for section in source_sections]
         joint=re.compile(r'함께[^\n.!?]*(?:부르|노래|랩|발성|외치|말|보컬)|동시[^\n.!?]*(?:노래|랩|발성|목소리|말|외치|소리)|(?:sing|rap|perform|chant)[^\n.!?]*together|화음[^\n.!?]*(?:맞추|쌓|부르)|unison|harmoniz',re.I)
         negative=VOCAL_NEGATIVE
         def shared(text):return any(joint.search(line) and not negative.search(line) for line in text.splitlines())
@@ -484,24 +521,17 @@ VOICE_CONTENT_RULES = (
 )
 
 VOICE_PERFORMANCE_RULES = (
-    "VOICE DELIVERY: Use native, context-sensitive prosody in the assigned language, including Korean. "
-    "Keep speaker identity and baseline vocal range stable; vary pitch, intonation, stress, volume, rhythm and breathing "
-    "with each line's meaning, emotion and conversational intent. Voice profiles define baseline identity, not a fixed emotion; "
-    "CAST voice.delivery supplies each speaker's default performance. PERFORMANCE NOTES override only specified attributes "
-    "for their linked utterance; the next utterance returns to that speaker's defaults. "
-    "utterance deliveryContext governs expression only, never staging, wording, speakers or timing. "
-    "Use each speaker's explicit voice age for age-appropriate maturity, resonance and texture while retaining their "
-    "recognizable voice; age is not a fixed pitch or an exaggerated child/elderly imitation. Latest explicit speaker-age "
-    "instructions take priority over asset defaults. Conflicting age evidence is unresolved, never permission to guess. "
-    "For ordinary dialogue use connected, slightly brisk speech, meaningful word emphasis and brief natural breaths/pauses. "
-    "Default ordinary Korean speech targets 6-7 syllables/second; do not stretch a short line to fill its scene window. "
-    "Avoid monotone or repetitive pitch, uniform stress, robotic rhythm, overarticulation and prolonged syllables/endings. "
-    "Singing, rapping, narration and explicitly requested pace, performance tempo or timing take priority. "
-    "Never turn faster conversation into rap or excessively rushed delivery. "
-    "Preserve the requested vocal arrangement and speaker order. Use distinct simultaneous voices only for "
-    "explicitly requested or established unison/overlap, retaining each voice and lip sync. "
-    "Shared greetings, duets or multiple speakers alone do not establish overlap. "
-    "Preserve overlapping line times and requested solo turns."
+    "VOICE DELIVERY: Keep each CAST voice recognizable with stable timbre and baseline range. "
+    "Honor explicit voice age, delivery, pace and timing; PERFORMANCE NOTES guide expression only. "
+    "For singing and rap, preserve the requested tempo, rhythm and vocal arrangement. "
+    "Preserve solo turns and layer distinct voices for prescribed unison or overlapping lines."
+)
+
+CONVERSATIONAL_VOICE_RULES = (
+    "ORDINARY DIALOGUE: Perform like actors speaking to each other on a film set. "
+    "React to the other person's words and expression; carry the emotion through each turn and shot. "
+    "Use everyday Korean intonation and connected pronunciation for Korean lines, with natural breaths and pauses. "
+    "Avoid scripted recitation, evenly timed syllables and repetitive endings. Keep each voice, exact words and cue timing."
 )
 
 LANGUAGE_RULES = """SPOKEN DIALOGUE LANGUAGE
@@ -526,7 +556,8 @@ Singing, rapping, chanting and humming are vocal performances even when the dial
 MUSIC_STYLE_RULES = """KOREAN MUSIC STYLE DEFAULT
 When generating music, default unspecified melody, rhythm, instrumentation, and arrangement to a natural Korean musical atmosphere appropriate to the scene. Contemporary Korean music is suitable; explicit user music styles and genres take precedence over this default. Do not force traditional Korean instruments or a traditional genre unless requested or appropriate to the scene. This style default does not authorize adding music, lyrics, or voices outside the requested audio scope. Do not restyle or regenerate uploaded audio; preserve the user's supplied recording as the priority background track."""
 
-SPEECH_LANGUAGE_RULES = LANGUAGE_RULES + "\n" + AUDIO_PRODUCTION_RULES + "\n" + MUSIC_STYLE_RULES + "\n" + VOICE_CONTENT_RULES + "\n" + VOICE_PERFORMANCE_RULES
+SPEECH_LANGUAGE_RULES = "\n".join((LANGUAGE_RULES, AUDIO_PRODUCTION_RULES, MUSIC_STYLE_RULES,
+                                   VOICE_CONTENT_RULES, VOICE_PERFORMANCE_RULES, CONVERSATIONAL_VOICE_RULES))
 
 
 def requires_vocal_profile(action):
@@ -562,10 +593,10 @@ def vocal_kind(text, global_text=''):
         value=re.sub(r'“[^”]*”|"[^"\n]*"','',value or '')
         for clause in re.split(r'[\n.!?;]',value or ''):
             term='(?:'+'|'.join(VOCAL_KINDS.values())+r'|배경\s*음악|음악|내레이션|\bbgm\b|\bnarration\b|\bbackground\s+music\b)'
-            listing=re.match(r'^\s*(?:'+term+r'\s*(?:,|및|과|와|or|and)\s*)+'+term+
-                r'\s*(?:을|를)?\s*(?:사용하지\s*않|쓰지\s*않|넣지\s*않|금지)',clause,re.I)
-            if listing and not any(re.search(pattern,clause[listing.end():],re.I) for pattern in VOCAL_KINDS.values()):
-                blocked.update(kind for kind,pattern in VOCAL_KINDS.items() if re.search(pattern,clause[:listing.end()],re.I))
+            listing=re.fullmatch(r'\s*[-*]?\s*((?:'+term+r'\s*(?:,|및|또는|과|와|or|and)\s*)+'+term+
+                r')\s*(?:의\s*박자에\s*맞춘\s*발화)?\s*(?:을|를)?\s*(?:(?:사용|생성|발성)?하지\s*(?:않\w*|말\w*)|쓰지\s*않\w*|넣지\s*않\w*|금지\w*)\s*',clause,re.I)
+            if listing:
+                blocked.update(kind for kind,pattern in VOCAL_KINDS.items() if re.search(pattern,listing[1],re.I))
                 continue
             for kind,pattern in VOCAL_KINDS.items():
                 for match in re.finditer(pattern,clause,re.I):

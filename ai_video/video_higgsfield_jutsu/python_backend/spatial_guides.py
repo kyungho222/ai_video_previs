@@ -1399,17 +1399,20 @@ class SpatialGuideBuilder:
         from .character_direction import resolve_scene_appearance, recover_authored_appearance, guide_appearance_at
         from .previs_reference import derive_execution_object_links
         appearance_design,appearance_recovery = recover_authored_appearance(
-            appearance_contract or {},brief if user_request is None else user_request)
+            appearance_contract or {}, brief if user_request is None else user_request,
+            change_sources=(mapping_request,))
         bundle['appearanceRecovery']=appearance_recovery
         appearance_scenes = appearance_design.get('scenes', [])
         requested_timeline = (resolve_scene_appearance(appearance_design, [], appearance_scenes[-1]['end'])
                               if appearance_scenes else {'states': [], 'scenes': []})
         appearance_links = derive_execution_object_links(
             [s['id'] for s in appearance_design.get('subjects', [])], scene_manifest) if scene_manifest else {}
+        from .character_profiles import guide_profile_mapping
+        appearance_mapping = guide_profile_mapping(bundle['mapping'], bundle['assetParts'], original_assets)
 
         def requested_appearance(frame):
             return guide_appearance_at(frame, timeline=requested_timeline,
-                mapping=bundle['mapping'], object_links=appearance_links, design=appearance_design)
+                mapping=appearance_mapping, object_links=appearance_links, design=appearance_design)
 
         await generate_guide_frames(
             self, frames=frames, bundle=bundle, directory=directory, assets=assets,

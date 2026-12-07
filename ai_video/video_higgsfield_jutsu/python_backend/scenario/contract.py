@@ -3,6 +3,26 @@ import re
 
 MIN_SCENES = 3
 MAX_SCENES = 40
+COMMON_GUIDE_TITLE = '공통 연출 가이드'
+DIALOGUE_SPEAKER_PREFIX = r'(?:(?:화자|speaker)[ \t]*[:：][ \t]*)?'
+
+
+def scenario_banner(title, summary):
+    return '\n\n'.join(label + value for label, value in (('제목: ', title), ('개요: ', summary)) if value)
+
+
+def format_common_guide(prompt, scene_count):
+    """Number the final guide after the timed scenes without adding a card."""
+    unquoted = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”', lambda m: re.sub(r'[^\r\n]', ' ', m[0]), prompt)
+    heading = f'## 씬 {scene_count + 1}. {COMMON_GUIDE_TITLE}'
+    guide = re.search(rf'(?m)^##[ \t]+씬[ \t]*\d+[.：:]?[ \t]+{COMMON_GUIDE_TITLE}[ \t]*$', unquoted)
+    if guide:
+        return prompt[:guide.start()] + heading + prompt[guide.end():]
+    shared = list(re.finditer(r'(?m)^##[ \t]+(?:카메라|음성 및 연출 조건)[ \t]*$', unquoted))
+    if shared and any(m[0].strip().endswith('음성 및 연출 조건') for m in shared):
+        start = shared[0].start()
+        return prompt[:start].rstrip() + '\n\n' + heading + '\n' + prompt[start:]
+    return prompt
 
 
 def resolve_scenario_duration(body, text):

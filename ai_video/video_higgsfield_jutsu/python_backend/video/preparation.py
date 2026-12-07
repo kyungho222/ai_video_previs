@@ -193,6 +193,16 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
     for asset in options.get("assets", []):
         current, path = self.assets.get(asset["id"])
         asset_files.append({**current, "path": path})
+    from ..character_profiles import apply_cast_profile, for_asset, pin_character_profiles, reference_profile
+    pinned_profiles = pin_character_profiles(metadata, asset_files)
+    if 'characterProfiles' not in metadata:
+        metadata['characterProfiles'] = pinned_profiles
+        update(metadata=metadata)
+    original_assets = {asset['id']: asset for asset in asset_files}
+    for asset in asset_files:
+        profile = for_asset(asset, pinned_profiles)
+        if profile:
+            asset['characterProfile'] = profile
     camera_transcript = None
     if options.get("previsTranscript") == "camera_timeline_v1" or confirmed:
         timeline_directory = folder / "camera-timeline"
@@ -293,6 +303,17 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
             records, confirmed['execution']['subjects'], metadata.get('executionObjectLinks'),
             request=options.get('prompt') or scene_prompt)
     cast = self.store.register_characters(records) if records else []
+    if pinned_profiles:
+        profile_request = '\n'.join(dict.fromkeys((scene_prompt, options.get('prompt', ''))))
+        ages = {row['subject']: attr['value']
+                for row in ((confirmed or {}).get('execution') or {}).get('appearanceDefaults', [])
+                for attr in row.get('attributes', []) if attr.get('name') == 'age'}
+        cast = [
+            apply_cast_profile(actor, profile, profile_request, cast=cast,
+                authored_age=ages.get(actor['source_object_ids'][0]) if len(actor.get('source_object_ids', [])) == 1 else None)
+            if (profile := reference_profile(original_assets, actor['asset_refs'], pinned_profiles)) else actor
+            for actor in cast
+        ]
 
     def direction_owner_check():
         if not self.store.heartbeat(job_id, owner=owner):
@@ -670,8 +691,10 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
 
         def save_appearance_repair(record):
             metadata['guideAppearanceRepair'] = record
+            guide_indices = sorted({row['index'] for row in record.get('findings', [])
+                                    if type(row.get('index')) is int})
             logging.getLogger('uvicorn.error').info('[guide-appearance] job=%s status=%s guides=%s force=%s',
-                job['id'], record['status'], sorted({r['index'] for r in record['findings']}), record['forced'])
+                job['id'], record['status'], guide_indices, record['forced'])
             update(metadata=metadata, message='시작 가이드의 지정 외형을 확인·보정합니다.')
 
         async def repair_appearance_guides(findings):

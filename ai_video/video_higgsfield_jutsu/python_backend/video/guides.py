@@ -351,7 +351,8 @@ async def resolve_guide_appearance_review(*, report, images, bundle, timeline, i
     limit = ENDPOINT_GENERATION_ATTEMPTS if input_format in ('first_frame', 'first_last') else GUIDE_GENERATION_ATTEMPTS
     if limit <= 1:
         save({'status': 'disabled', 'reason': 'image_regeneration_disabled',
-              'findings': report.get('imageCorrections', []), 'forced': bool(force)})
+              'findings': guide_appearance_repairs(report, images, bundle, timeline, time_scale=time_scale),
+              'reportedFindings': report.get('imageCorrections', []), 'forced': bool(force)})
         return bundle, report
     excluded = report.get('appearanceReviewExclusions', [])
     if (previous and previous.get('findings') and excluded

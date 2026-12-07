@@ -35,10 +35,18 @@ def request_sources(request, history):
 def source_scene_sections(request):
     """Unambiguous numbered source blocks; never match an unrelated historical block."""
     text = str(request or '')
-    headings = list(re.finditer(r'(?im)^[ \t]*(?:#{1,6}\s*)?(?:장면|씬|scene|shot)\s*(\d+)[^\n]*', text))
+    unquoted = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”',
+                      lambda m: re.sub(r'[^\r\n]', ' ', m[0]), text)
+    headings = list(re.finditer(r'(?im)^[ \t]*(?:#{1,6}[ \t]*)?(?:장면|씬|scene|shot)[ \t]*(\d+)[^\r\n]*', unquoted))
+    from .scenario.contract import COMMON_GUIDE_TITLE
+    guide = next((m for m in headings if re.fullmatch(r'[.：:]?[ \t]*' + COMMON_GUIDE_TITLE,
+                                                      m[0][m.end(1)-m.start():].strip())), None)
+    end = guide.start() if guide else len(text)
+    if guide:
+        headings = [m for m in headings if m.start() < end]
     if not headings or [int(m[1]) for m in headings] != list(range(1, len(headings)+1)):
         return []
-    return [{'heading':m[0].strip(), 'text':text[m.start():headings[i+1].start() if i+1<len(headings) else len(text)],
+    return [{'heading':text[m.start():m.end()].strip(), 'text':text[m.start():headings[i+1].start() if i+1<len(headings) else end],
              'range':_source_time_range(m[0])} for i,m in enumerate(headings)]
 
 def _source_time_range(text):

@@ -1,0 +1,50 @@
+{
+  "50": {
+    "name": "정민준", "label": "20대초 남자", "gender": "male", "age": 21,
+    "appearance": {"description": "짧게 스타일링한 짙은 머리", "clothing": "크림색 짜임 스웨터"},
+    "persona": "자유롭고 낙천적이며 새로운 경험을 좋아하는 대학생",
+    "voice": {"range": "중저음", "timbre": "따뜻하고 단단함", "resonance": "또렷한 가슴 울림", "texture": "매끈하고 밀도 있음", "speakingStyle": "친근하고 구어적인 화법", "language": "ko"}
+  },
+  "51": {
+    "name": "한유나", "label": "20대초 여자", "gender": "female", "age": 21,
+    "appearance": {"description": "짙은 머리를 번으로 묶음", "clothing": "크림색 상의 위에 연분홍 후드"},
+    "persona": "새로운 트렌드와 일상 속 즐거움에 관심이 많은 발랄한 대학생",
+    "voice": {"range": "중고음", "timbre": "맑고 밝은 미성", "resonance": "앞쪽으로 가볍게 퍼지는 울림", "texture": "가늘고 투명함", "speakingStyle": "활기 있고 친근한 구어체", "language": "ko"}
+  },
+  "52": {
+    "name": "강현우", "label": "20대 남자", "gender": "male", "age": 27,
+    "appearance": {"description": "짙은 머리와 밝은 피부", "clothing": "흰 후드 위에 올리브색 재킷과 연청바지"},
+    "persona": "합리적이고 유연하며 새로운 기술과 변화를 받아들이는 직장인",
+    "voice": {"range": "중저음", "timbre": "차분하고 묵직함", "resonance": "낮고 깊은 가슴 울림", "texture": "살짝 거칠고 밀도 있음", "speakingStyle": "간결하고 침착한 화법", "language": "ko"}
+  },
+  "53": {
+    "name": "윤지아", "label": "20대 여자", "gender": "female", "age": 27,
+    "appearance": {"description": "짙은 긴 머리와 앞머리, 밝은 피부", "clothing": "흰 터틀넥 위에 파란 브이넥 스웨터와 진청바지"},
+    "persona": "섬세한 관찰력과 창의성으로 새로운 아이디어를 기획하는 직장인",
+    "voice": {"range": "중음", "timbre": "선명하고 담백함", "resonance": "입 앞쪽에서 또렷하게 모이는 울림", "texture": "맑고 탄탄함", "speakingStyle": "관찰을 자연스럽게 덧붙이는 간결한 화법", "language": "ko"}
+  },
+  "54": {
+    "name": "김태현", "label": "30대 남자", "gender": "male", "age": 35,
+    "appearance": {"description": "짧고 물결이 있는 짙은 머리", "clothing": "흰 티셔츠 위에 짙은 남색 블레이저"},
+    "persona": "책임감 있고 실무에 능하며 효율적인 문제 해결을 추구하는 직장인",
+    "voice": {"range": "중저음", "timbre": "따뜻하고 부드러움", "resonance": "둥글게 퍼지는 가슴 울림", "texture": "매끈하고 안정적", "speakingStyle": "배려하는 말투로 요점을 먼저 전함", "language": "ko"}
+  },
+  "55": {
+    "name": "서지연", "label": "30대 여자", "gender": "female", "age": 35,
+    "appearance": {"description": "중간 길이의 부드러운 짙은 웨이브 머리와 온화한 이목구비", "clothing": "연한 크림색 단추 블라우스"},
+    "persona": "업무를 체계적으로 처리하고 명확하게 소통하는 직장인",
+    "voice": {"range": "여성 중저음", "timbre": "맑고 부드러움", "resonance": "낮게 모이는 둥근 울림", "texture": "고르고 매끈함", "speakingStyle": "문장이 또렷한 정돈된 화법", "language": "ko"}
+  },
+  "57": {
+    "name": "정수진", "label": "40대 여자", "gender": "female", "age": 43,
+    "appearance": {"description": "어깨 길이의 짙은 갈색 웨이브 머리와 작은 금색 링 귀걸이", "clothing": "연베이지 칼라 블라우스 위에 짙은 갈색 블레이저와 검은 바지"},
+    "persona": "전문성과 추진력을 갖추고 유연하게 소통하는 관리자",
+    "voice": {"range": "중음 알토", "timbre": "선명하고 힘이 있음", "resonance": "앞쪽에 모이는 단단한 울림", "texture": "매끄러우면서 여운이 있음", "speakingStyle": "요점과 근거를 짚는 명확한 화법", "language": "ko"}
+  },
+  "58": {
+    "name": "이성호", "label": "50대 남자", "gender": "male", "age": 55,
+    "appearance": {"description": "흰머리가 섞인 짙은 머리", "clothing": "회색 칼라 셔츠 위에 짙은 남색 재킷과 옅은 베이지색 바지"},
+    "persona": "사회 경험이 풍부하고 현실적인 판단을 하는 신뢰감 있는 인물",
+    "voice": {"range": "저음", "timbre": "깊고 묵직함", "resonance": "넓고 진한 가슴 울림", "texture": "약간 거칠고 두꺼움", "speakingStyle": "경험에서 나온 설명을 명료하게 전함", "language": "ko"}
+  }
+}

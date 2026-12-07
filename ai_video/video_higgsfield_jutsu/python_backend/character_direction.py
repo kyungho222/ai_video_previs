@@ -70,7 +70,7 @@ def project_identity_references(assets,timeline,bindings,directory):
     return result,report
 
 
-def recover_authored_appearance(design, request):
+def recover_authored_appearance(design, request, *, change_sources=None):
     """Recover explicit wardrobe fields only, without guessing prose or identities.
 
     A shared wardrobe declaration is a baseline, including a trailing common
@@ -79,7 +79,7 @@ def recover_authored_appearance(design, request):
     """
     from .asset_object_bindings import character_role_terms
     from .scene_relations import object_reference_candidates
-    from .scene_intent import source_scene_sections
+    from .scene_intent import source_quote_match, source_scene_sections
     result=deepcopy(design);notes=[]
     humans=[s for s in result.get('subjects',[]) if s.get('kind')=='human']
     sections=source_scene_sections(request)
@@ -151,6 +151,33 @@ def recover_authored_appearance(design, request):
                         scene['appearanceDefaults']=[r for r in scene['appearanceDefaults'] if r.get('attributes')]
             notes.append({**receipt,'reason':'source_appearance_recovered','subject':ident,
                           'before':before,'value':value,'scope':'baseline' if scope is None else scope})
+    # Scene-local AI defaults cannot restyle an existing character. Establish
+    # any missing opening attributes once; use the persistent change channel
+    # for later edits. Props retain their existing scene-specific semantics.
+    human_ids = {subject['id'] for subject in humans}
+    scenes = result.get('beats', result.get('scenes', []))
+    for index, scene in enumerate(scenes):
+        if index and 'appearanceDefaults' in scene:
+            local_defaults = []
+            for row in scene['appearanceDefaults']:
+                ident = row['subject']
+                if ident not in human_ids:
+                    local_defaults.append(row)
+                else:
+                    notes.append({'reason': 'character_appearance_inherited', 'scene': index,
+                                  'subject': ident, 'ignoredDefaults': deepcopy(row['attributes'])})
+            scene['appearanceDefaults'] = local_defaults
+        if change_sources is not None and 'appearanceChanges' in scene:
+            sources = (request, *change_sources)
+            accepted = []
+            for change in scene['appearanceChanges']:
+                if change['subject'] not in human_ids or any(
+                        source_quote_match(change.get('sourceQuote'), source) for source in sources):
+                    accepted.append(change)
+                else:
+                    notes.append({'reason': 'appearance_change_evidence_unconfirmed', 'scene': index,
+                                  'subject': change['subject'], 'ignoredChange': deepcopy(change)})
+            scene['appearanceChanges'] = accepted
     return result,notes
 
 
@@ -193,8 +220,13 @@ def resolve_scene_appearance(design, objects, output_duration):
     result = {'states': [], 'scenes': [], 'changes': []}
     state_ids = {}; persistent = {}
     seconds = lambda time: round(time*output_duration/duration, 6)
-    for scene in scenes:
-        defaults = merge_rows(scene.get('appearanceDefaults', []))
+    human_ids = {s['id'] for s in design.get('subjects', []) if s.get('kind') == 'human'}
+    for index, scene in enumerate(scenes):
+        rows = scene.get('appearanceDefaults', [])
+        defaults = merge_rows([row for row in rows if not index or row['subject'] not in human_ids])
+        if index == 0:
+            for ident in human_ids & defaults.keys():
+                base.setdefault(ident, {}).update(defaults[ident])
         changes = scene.get('appearanceChanges', [])
         merged_changes = merge_rows(changes)
         for change in changes:
@@ -228,9 +260,13 @@ def _appearance_description_projection(description, overridden):
         'hair': r'\b(?:hair\w*|bangs|ponytail\w*|braid\w*|beard\w*|moustache\w*|mustache\w*)\b|머리|헤어|앞머리|수염',
         'face': r'\b(?:face|facial|eye\w*|nose|lip\w*|mouth|cheek\w*|chin|brow\w*|smil\w*)\b|얼굴|눈|코|입술|미소',
         'body': r'\b(?:body|build|height|tall|short|slim|muscular|shoulder\w*|anatomy|proportion\w*)\b|체형|신장|신체|어깨',
-        'age': r'\b(?:teen\w*|young|old|elderly|adult|child\w*|aged|years?[- ]old)\b|\d+\s*(?:세|살|대)',
+        'age': r'\b(?:teen\w*|young(?:er)?|old(?:er)?|elderly|adult|child\w*|aged|years?[- ]old)\b|\d+\s*(?:세|살|대)',
         'color': r'\b(?:colo[ur]\w*|black|white|red|blue|green|brown|blond\w*|purple|pink|navy|grey|gray)\b|색|검[은정]|흰|갈색',
         'material': r'\b(?:material\w*|wood\w*|metal\w*|plastic|leather|fabric|cotton|silk)\b|재질|소재|금속|가죽',
+        'style': r'\b(?:style|styled|vintage|streetwear|formal|casual|athleisure|fashion)\b|스타일|캐주얼|정장',
+        'accessories': r'\b(?:accessor\w*|necklace\w*|earring\w*|jewel\w*|hat\w*|scarf|glasses|belt|watch)\b|액세서리|목걸이|귀걸이|모자|안경',
+        'makeup': r'\b(?:makeup|make-up|lipstick|eyeliner|eyeshadow)\b|화장|메이크업|립스틱',
+        'footwear': r'\b(?:shoes?|boots?|sneakers?|heels?|sandals?)\b|신발|운동화|구두',
         'texture': r'\b(?:texture\w*|smooth|rough|gloss\w*|matte|shiny)\b|질감|광택',
     }
     aliases = {'wardrobe':'clothing','outfit':'clothing','costume':'clothing',
@@ -245,7 +281,7 @@ def _appearance_description_projection(description, overridden):
     clauses=re.split(r'(?<=[.!?。])\s+|;\s*|,\s*(?=(?:(?:and|with)\s+)?(?:wear\w*|dress\w*|hair\b|eyes\b|face\b))'
                      r'|\s+and\s+(?=(?:(?:she|he|they|it)\s+)?(?:(?:is|are)\s+)?(?:wear\w*|dress\w*|has\b|have\b))',
                      description, flags=re.I)
-    age_prefix=r'\b(?:teenage|teenaged|young|elderly|adult|old|childlike|\d+[- ]year[- ]old)\s+|\d+\s*(?:세|살|대)\s*'
+    age_prefix=r'\b(?:teenage|teenaged|young(?:er)?|elderly|adult|old(?:er)?|childlike|\d+[- ]year[- ]old)\s+|\d+\s*(?:세|살|대)\s*'
     for clause in clauses:
         candidate=clause.strip()
         if 'age' in scopes:
@@ -262,16 +298,23 @@ def _appearance_description_projection(description, overridden):
         'unseparatedDetails':'identity_reference' if omitted else 'none'}
 
 
-def asset_character_design(design, asset_objects):
-    """Treat assigned human roles as variables; project appearance on a copy only."""
-    result = deepcopy(design)
-    registered = {row['id'] for row in design.get('subjects', [])
-                  if row.get('kind') == 'human' and row['id'] in asset_objects}
-    for owner in [result, *result.get('scenes', [])]:
-        for field in ('appearanceDefaults', 'appearanceChanges'):
-            if field in owner:
-                owner[field] = [row for row in owner[field] if row.get('subject') not in registered]
-    return result
+STYLE_ATTRIBUTE_NAMES = {
+    'clothing': 'clothing', 'wardrobe': 'clothing', 'outfit': 'clothing',
+    'costume': 'clothing', 'apparel': 'clothing', 'attire': 'clothing',
+    'accessory': 'accessories', 'accessories': 'accessories',
+    'style': 'style', 'fashion_style': 'style', 'clothing_style': 'style',
+    'hairstyle': 'hairstyle', 'hair_style': 'hairstyle', 'makeup': 'makeup',
+    'shoes': 'footwear', 'footwear': 'footwear',
+}
+
+
+def style_attribute(name, *, profiled=False):
+    if not isinstance(name, str):
+        return None
+    key = re.sub(r'[ -]+', '_', name.strip().lower())
+    if profiled and key in {'age', 'gender', 'face', 'body', 'hair', 'description'}:
+        return key
+    return STYLE_ATTRIBUTE_NAMES.get(key)
 
 
 def project_cast_appearance(design, objects, output_duration, *, identity_references, asset_objects=()):
@@ -283,11 +326,31 @@ def project_cast_appearance(design, objects, output_duration, *, identity_refere
     rows = deepcopy(objects)
     asset_objects = {row['id'] for row in design.get('subjects', [])
                      if row.get('kind') == 'human' and row['id'] in asset_objects}
-    design = asset_character_design(design, asset_objects)
+    human_ids = {s['id'] for s in design.get('subjects', []) if s.get('kind') == 'human'}
+    if asset_objects:
+        profiled_ids = {row['id'] for row in rows if row.get('usesCharacterProfile')}
+        design = deepcopy(design)
+        for owner in (design, *design.get('scenes', [])):
+            for field in ('appearanceDefaults', 'appearanceChanges'):
+                if field in owner:
+                    canonical = {(row.get('subject'), attr.get('name')) for row in owner[field]
+                                 for attr in row.get('attributes', [])
+                                 if style_attribute(attr.get('name'), profiled=row.get('subject') in profiled_ids) == attr.get('name')
+                                 and str(attr.get('value') or '').strip()}
+                    projected = []
+                    for row in owner[field]:
+                        if row.get('subject') not in asset_objects:
+                            projected.append(row)
+                            continue
+                        attributes = []
+                        for attr in row.get('attributes', []):
+                            name = style_attribute(attr.get('name'), profiled=row['subject'] in profiled_ids)
+                            if name and (name == attr.get('name') or (row['subject'], name) not in canonical):
+                                attributes.append({**attr, 'name': name})
+                        if attributes:
+                            projected.append({**row, 'attributes': attributes})
+                    owner[field] = projected
     timeline = resolve_scene_appearance(design, objects, output_duration)
-    for state in timeline['states']:
-        if state['object'] in asset_objects:
-            state['appearanceAuthority'] = 'registered_asset'
     explicit = {}; defaults = {}
     groups = [design.get('appearanceDefaults', [])]
     for scene in design.get('scenes', []):
@@ -302,16 +365,21 @@ def project_cast_appearance(design, objects, output_duration, *, identity_refere
             if isinstance(attr.get('value'),str) and attr['value'].strip())
     active = {ident:set(names) for ident,names in defaults.items()}
     state_overrides = {}
-    for scene, assignment in zip(design.get('scenes', []), timeline['scenes']):
+    for index, (scene, assignment) in enumerate(zip(design.get('scenes', []), timeline['scenes'])):
         local = {}
         for field in ('appearanceDefaults','appearanceChanges'):
             for item in scene.get(field,[]):
                 names={a['name'] for a in item.get('attributes',[]) if isinstance(a.get('value'),str) and a['value'].strip()}
                 local.setdefault(item['subject'],set()).update(names)
-                if field=='appearanceChanges':active.setdefault(item['subject'],set()).update(names)
+                if field == 'appearanceChanges' or (index == 0 and item['subject'] in human_ids):
+                    active.setdefault(item['subject'], set()).update(names)
         for entry in assignment['objects']:
             names=active.get(entry['object'],set()) | local.get(entry['object'],set())
             state_overrides.setdefault(entry['state'],set()).update(names)
+    for state in timeline['states']:
+        if state['object'] in asset_objects:
+            state['appearanceAuthority'] = ('asset_identity_prompt_style' if state_overrides.get(state['id'])
+                                            else 'registered_asset')
     notes = []
     for row in rows:
         ident = row.get('id')
@@ -329,6 +397,11 @@ def project_cast_appearance(design, objects, output_duration, *, identity_refere
             appearance = state['appearance']
             overridden=state_overrides.get(state['id'],set())
             appearance.pop('descriptionExcludes',None)
+            if ident in asset_objects:
+                for key in list(appearance):
+                    canonical = style_attribute(key)
+                    if canonical in overridden and key != canonical:
+                        appearance.pop(key)
             if description and appearance.get('description') == description and overridden:
                 clean, diagnostic=_appearance_description_projection(description,overridden)
                 if clean:appearance['description']=clean
@@ -421,31 +494,33 @@ def guide_appearance_at(frame, *, timeline, mapping, object_links, design):
     selected = [s for s in timeline['scenes'] if s['time'][0] <= time < s['time'][1]]
     if not selected and timeline['scenes'] and time == timeline['scenes'][-1]['time'][1]:
         selected = timeline['scenes'][-1:]
+    subjects = {s['id']: s for s in design.get('subjects', [])}
+    assignments = {row['object']: row['state'] for row in selected[0]['objects']} if len(selected) == 1 else {}
+    states = {(row['object'], row['id']): row['appearance'] for row in timeline['states']}
     result = {}
     for entity in mapping['entities']:
-        roots = list(dict.fromkeys(entity.get('executionObjectIds') or
-            [object_links.get(i, i) for i in entity.get('sourceObjectIds', [])]))
-        known = {s['id'] for s in design.get('subjects', []) if s.get('kind') == 'human'}
-        if (entity.get('appearanceAuthority') == 'registered_asset' and len(roots) == 1
-                and roots[0] in known and entity.get('appearance')):
-            appearance = entity['appearance']
-            result[entity['id']] = {'objectId': roots[0], 'attributes':
-                deepcopy(appearance) if isinstance(appearance, dict) else {'description': appearance}}
-    if len(selected) != 1:
-        return result
-    for entity in mapping['entities']:
-        if entity['id'] in result:
-            continue
         roots = entity.get('executionObjectIds') or [object_links.get(i, i) for i in entity.get('sourceObjectIds', [])]
-        if not roots and entity['id'] in {s['id'] for s in design.get('subjects', [])}:
+        if not roots and entity['id'] in subjects:
             roots = [entity['id']]
         roots = list(dict.fromkeys(roots))
-        assignments = [o for o in selected[0]['objects'] if len(roots) == 1 and o['object'] == roots[0]]
-        states = [s for s in timeline['states'] if len(assignments) == 1
-                  and s['id'] == assignments[0]['state'] and s['object'] == roots[0]]
-        if len(states) == 1:
-            attributes = deepcopy(states[0]['appearance'])
-            if attributes and entity.get('appearance'):
+        if len(roots) != 1:
+            continue
+        ident = roots[0]
+        registered = (entity.get('appearanceAuthority') == 'registered_asset'
+                      and subjects.get(ident, {}).get('kind') == 'human')
+        authored = states.get((ident, assignments.get(ident)))
+        appearance = entity.get('appearance')
+        if registered:
+            appearance = appearance or 'Use the assigned character image as the identity reference.'
+            authored = {target: value for key, value in (authored or {}).items()
+                        if (target := style_attribute(key, profiled=entity.get('usesCharacterProfile', False)))}
+            if not authored:
+                result[entity['id']] = {'objectId': ident, 'attributes':
+                    deepcopy(appearance) if isinstance(appearance, dict) else {'description': appearance}}
+                continue
+        if authored is not None:
+            attributes = deepcopy(authored)
+            if attributes and appearance:
                 # Resolve only this instant's confirmed overrides over the asset defaults.
                 # Later changes remain in the original timeline and cannot leak backwards.
                 current = {'subjects': [{'id': roots[0]}],
@@ -453,7 +528,7 @@ def guide_appearance_at(frame, *, timeline, mapping, object_links, design):
                         {'name': name, 'value': value} for name, value in attributes.items()]}],
                     'scenes': [{'start': 0, 'end': 1}]}
                 _, projected, _ = project_cast_appearance(current,
-                    [{'id': roots[0], 'appearance': entity['appearance']}], 1,
+                    [{'id': roots[0], 'appearance': appearance}], 1,
                     identity_references={roots[0]: 'assigned original asset image'})
                 attributes = deepcopy(projected['states'][0]['appearance'])
                 attributes.pop('identityReference', None)  # Image numbers already carry this link.

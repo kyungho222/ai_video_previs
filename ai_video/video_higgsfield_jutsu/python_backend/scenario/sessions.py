@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from .contract import scenario_banner
+
 
 class ScenarioSessions:
     def __init__(self, directory):
@@ -33,15 +35,20 @@ def scenario_prompt(record):
     sections = [
         "아래 장면 순서대로 숏폼 프리비즈를 만들어 주세요.",
     ]
-    sections.extend(label+record[key] for label,key in (('제목: ','title'),('개요: ','summary')) if record[key])
+    banner = scenario_banner(record['title'], record['summary'])
+    if banner:
+        sections.append(banner)
     for index, scene in enumerate(record['scenes'], 1):
-        if re.search(r'(?m)^##\s+씬\s+\d+', scene['prompt']):
-            sections.append(scene['prompt'])
+        prompt = scene['prompt']
+        if index == 1 and banner and prompt.startswith(banner + '\n\n'):
+            prompt = prompt[len(banner):].lstrip('\n')
+        if re.search(r'(?m)^##\s+씬\s+\d+', prompt):
+            sections.append(prompt)
             continue
         title=scene['title'].strip()
         # Strip only leading scene numbering on the delivery copy.
         prefix=r'^(?:(?:장면|scene|shot|카드|card)\s*\d+\s*[.:：)\-]?\s*|\d+\s*[.)]\s+)'
         while re.match(prefix,title,re.I):title=re.sub(prefix,'',title,count=1,flags=re.I)
         heading=f'장면 {index}'+('. '+title if title else '')
-        sections.append(heading+'\n'+scene['prompt'])
+        sections.append(heading+'\n'+prompt)
     return "\n\n".join(sections)

@@ -10,7 +10,7 @@ import httpx
 from ..creative_policy import KOREAN_ATMOSPHERE_RULE
 from ..scene_flow import SCENE_FLOW_RULES
 from ..character_voice import (bind_voice_cues, verify_voice_bindings, project_voice_profile,
-                               timed_voice_overlaps, spoken_cue_rows, performance_expression_notes,
+                               timed_voice_overlaps, spoken_cue_rows, performance_expression_notes, authored_performance_notes,
                                validate_vocal_contract)
 from .prompt_sections import normalize_sections, cast_reference_summary, project_direction_owners, compact_delivery_sections
 from .policy import delivery_common_policies, delivery_voice_rules
@@ -27,7 +27,7 @@ from .policy import (
     SPEECH_LANGUAGE_RULES,
 )
 
-PROMPT_POLICY_VERSION = "previs-compact-python-v23-delivery-budget"
+PROMPT_POLICY_VERSION = "previs-compact-python-v29-asset-identity-prompt-style"
 
 
 def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_duration, performances=()):
@@ -37,7 +37,7 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
     speaker/directive establish a removable duplicate. Ambiguous text stays.
     """
     from ..scene_intent import source_scene_sections
-    from ..scenario.contract import scene_directive
+    from ..scenario.contract import DIALOGUE_SPEAKER_PREFIX, scene_directive
     sections = source_scene_sections(text)
     span = max(source_duration, max((s['range'][1] for s in sections if s.get('range')), default=0))
     aliases = {}
@@ -46,21 +46,43 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
         for name in [actor.get('label'), *actor.get('aliases', []), *actor.get('source_object_ids', [])]:
             if name: aliases.setdefault(name, set()).add(ident)
     projected = []; silence = []; diagnostics = []
+    numbered_sections = bool(sections)
     if sections:
         projected.append(text[:text.find(sections[0]['text'])])
     else:
         sections = [{'text': text, 'range': [0, span]}]
-    for section in sections:
+    for scene_index, section in enumerate(sections):
         window = [round(v * duration / span, 6) for v in section['range']] if section.get('range') else None
         last = None; pending = None; output = []
+        delivery_block = False
+        dialogue_cues = []
+        def in_scope(cue):
+            if numbered_sections and cue.get('sourceScene') not in (None, scene_index):
+                return False
+            if window:
+                return cue.get('sceneInterval') == window
+            return cue.get('sourceScene') == scene_index
         # Multiline exact literals are one logical line, not stage directives.
         lines = re.findall(r'[^\n“"]*(?:“[^”]*”|"[^"]*")[^\n]*|[^\n]+|(?m:^[ \t]*$)', section['text'])
         for line in lines:
-            from ..character_voice import voice_only_direction
-            linked=[c for c in cues if c.get('deliveryContext')==line.strip()
-                and (not window or c.get('sceneInterval')==window)]
-            if linked and voice_only_direction(line.strip(),aliases):
-                output.append('')
+            named_line = re.sub(r'^\s*[-*]\s+', '', line).strip()
+            if re.fullmatch(r'(?:대사|가사|dialogue|lyrics)\s*[:：]', named_line, re.I):
+                dialogue_cues.clear()
+            if re.fullmatch(r'(?:발성|말투|delivery)\s*[:：]', named_line, re.I):
+                delivery_block = True
+                output.append(line)
+                continue
+            if delivery_block:
+                named = re.fullmatch(r'([^:："“”\n]+)[:：]\s*([^"“”\n]+)', named_line)
+                speakers = aliases.get(named[1].strip(), set()) if named else set()
+                if len(speakers) == 1:
+                    assigned = [c for c in dialogue_cues if in_scope(c) and set(c.get('speakers', [])) == speakers]
+                    if len(assigned) == 1 and named[2].strip() in (assigned[0].get('deliveryContext') or '').split('\n'):
+                        continue
+                    output.append(line)
+                    continue
+                delivery_block = False
+            if any(in_scope(c) and c.get('deliveryContext') == line.strip() for c in cues):
                 continue
             directive = scene_directive(line)
             if directive and directive[0] == 'delivery' and not re.search(r'["“”]', directive[1]):
@@ -80,7 +102,7 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
                             continue
                     output.append(line); last = None; pending = None
                     continue
-                if last is not None:
+                if last is not None and in_scope(last):
                     old = last.get('deliveryContext')
                     if not old or old == body:
                         last['deliveryContext'] = body
@@ -88,7 +110,7 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
                         continue
                 pending = (body, len(output)); output.append(line)
                 continue
-            match = re.fullmatch(r'\s*(?:[-*]\s*)?([^:：\n]+)[:：]\s*(?:"([\s\S]*)"|“([\s\S]*)”)\s*', line)
+            match = re.fullmatch(r'\s*(?:[-*]\s*)?'+DIALOGUE_SPEAKER_PREFIX+r'([^:：\n]+)[:：]\s*(?:"([\s\S]*)"|“([\s\S]*)”)\s*', line, re.I)
             if match:
                 label = match[1].strip(); words = match[2] if match[2] is not None else match[3]
                 candidates = [c for c in cues if c['text'] == words
@@ -97,14 +119,18 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
                     and (not window or not c.get('sceneInterval') or c['sceneInterval'] == window)]
                 if len(candidates) == 1:
                     last = candidates[0]
-                    if pending and (not last.get('deliveryContext') or last['deliveryContext'] == pending[0]):
+                    dialogue_cues.append(last)
+                    if pending and in_scope(last) and (not last.get('deliveryContext') or last['deliveryContext'] == pending[0]):
                         last['deliveryContext'] = pending[0]; output[pending[1]] = ''
                     pending = None
                     diagnostics.append({'kind': 'assigned_source_line_removed', 'utteranceId': last.get('utteranceId')})
                     continue
             if line.strip(): last = None; pending = None
             output.append(line)
-        projected.append('\n'.join(output))
+        projected.append(re.sub(r'(?im)^[ \t]*(?:[-*][ \t]*)?(?:발성|말투|delivery)[ \t]*[:：][ \t]*$\n?(?![ \t]+[-*])',
+                                '', '\n'.join(output)))
+    if sections[-1]['text'] and (end := text.rfind(sections[-1]['text'])) >= 0:
+        projected.append(text[end + len(sections[-1]['text']):])
     return '\n'.join(projected), silence, diagnostics
 
 
@@ -592,6 +618,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         ident=objects[0] if len(objects)==1 else 'unresolved_cast_'+str(index)
         cast_ids[actor['character_id']]=ident
         row={'id':ident,'label':actor.get('label',''),'appearance':actor.get('appearance','')}
+        if actor.get('defaultPersona'):
+            row['defaultPersona']=actor['defaultPersona']
         if len(objects)!=1:
             row['executionLink']='unresolved existing slot; this is not an additional actor'
             conflicts.append({'kind':'character_execution_link_unresolved','cast':ident})
@@ -633,6 +661,10 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         if asset_images:row['image']=index
         cast_rows.append(row)
     from ..character_direction import project_cast_appearance, recover_authored_appearance
+    profiled_cast_ids = {cast_ids[actor['character_id']] for actor in cast if actor.get('usesCharacterProfile')}
+    for row in cast_rows:
+        if row.get('id') in profiled_cast_ids:
+            row['usesCharacterProfile'] = True
     identity_references = {}
     opening_ids = {item['id'] for item in data['opening'] if item.get('presence') == 'in_frame'
                    and (item.get('kind') != 'human' or item.get('facingCamera') in ('front', 'left profile', 'right profile'))}
@@ -643,13 +675,16 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             identity_references[row['id']] = 'supplied Image ' + ', '.join(str(i) for i in row['images']) + '; preserve facial identity and unmodified features'
         elif starting_guide and row.get('id') in opening_ids:
             identity_references[row['id']] = 'the same person/object in the supplied starting image; preserve facial identity and unmodified features'
-    appearance_design,appearance_recovery=recover_authored_appearance(contract['execution'],user_prompt)
+    appearance_design,appearance_recovery=recover_authored_appearance(
+        contract['execution'], user_prompt, change_sources=(scene_prompt,))
     cast_rows, appearance_timeline, appearance_projection = project_cast_appearance(
         appearance_design, cast_rows, output_duration, identity_references=identity_references,
         asset_objects={objects[0] for actor in cast if actor.get('asset_refs')
                        for objects in [bindings.get(actor['character_id'], {}).get('objectIds', [])]
                        if len(objects) == 1 and any(a.get('role') == 'character' and
                            any(ref.get('asset_id') == a.get('id') for ref in actor['asset_refs']) for a in asset_files)})
+    for row in cast_rows:
+        row.pop('usesCharacterProfile', None)
     conflicts.extend({'kind': item['reason'], 'object': item['object'], 'status': 'unverified'}
                      for item in appearance_projection if item['status'] == 'unresolved')
     from ..character_voice import character_delivery_defaults
@@ -675,9 +710,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         appearance_delivery['scenes']=merged
         for state in appearance_delivery['states']:
             if not state.get('appearance'):state.pop('appearance',None)
-        appearance_delivery['rule']=('Use listed states for their intervals. Cuts keep appearance. '
-            'Only explicit changes override CAST ASSETS; unlisted details persist. '
-            'Each appearance record describes the resolved current appearance, not alternate looks.')
+        appearance_delivery['rule'] = ('States persist across cuts. Keep asset identity; apply only explicit styling changes. '
+                                       'Unbound roles follow prompt appearance.')
         for state in appearance_delivery['states']:
             base = next((row.get('appearance') for row in cast_rows if row.get('id')==state['object']), None)
             baseline_description = base.get('description') if isinstance(base,dict) else base
@@ -685,7 +719,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                 state['appearance'].pop('description')
                 state['descriptionFromCast'] = state['object']
             if not state.get('appearance'):state.pop('appearance',None)
-        appearance_delivery['rule'] += (' descriptionFromCast names CAST ASSETS; attributes override it.')
+        appearance_delivery['rule'] += (' descriptionFromCast refers to CAST ASSETS.')
         add('appearance_timeline', appearance_delivery)
     add('opening',{'objects':data['opening'],'relations':data['openingLayout']})
     add('key_actions',data['actions'])
@@ -906,9 +940,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         # utterance its literal words, including intentional repeats and overlap.
         cue_rows,_=spoken_cue_rows(cues)
         voice+='ASSIGNED CUES\n'+json.dumps(cue_rows,ensure_ascii=False,separators=(',',':'))+'\n'
-        notes,unprojected_expression=performance_expression_notes(cues,defaults=object_delivery_defaults,overrides_only=True)
+        notes=authored_performance_notes(cues)
         if notes:add('performance_notes','NON-SPOKEN PERFORMANCE DIRECTION\n'
-            'Expression guidance for the assigned speech cues only; not additional dialogue or narration.\n'
+            'Act each direction on its assigned cue in scene context; coordinate expression, action and voice. Speak only the assigned words.\n'
             +json.dumps(notes,ensure_ascii=False,separators=(',',':')))
         def cue_reference(match):
             text=next(g for g in match.groups() if g is not None)
@@ -974,8 +1008,6 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                 or '“' in line and '”' not in line or '‘' in line and '’' not in line)
             if directive and not opens_literal:
                 kind,body=directive
-                if kind=='delivery' and any(c.get('deliveryContext')==body for c in cues):
-                    continue  # Already retained once in non-spoken performance notes.
                 line='('+labels[kind]+(' '+body if body else '')+')'
             lines.append(line)
             if len(re.findall(r'(?<!\\)"',line))%2:quoted=not quoted
@@ -1124,12 +1156,12 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     diagnostics['appearanceProjection'] = appearance_projection
     diagnostics['appearanceRecovery'] = appearance_recovery
     diagnostics['performanceExpressionProjection']={'sourceRetained':'vocalCueContract',
-        'method':'explicit_delivery_attributes','scope':'lexically supported vocal attributes only; unknown nuances stay internal',
+        'method':'verbatim_delivery_context','scope':'utterance-bound source directions; lexical attributes are diagnostic',
         'unprojected':performance_expression_notes(cues)[1],
         'defaults':deepcopy(object_delivery_defaults),
         'defaultSources':default_delivery_diagnostics,
         'resolvedUtterances':performance_expression_notes(cues,defaults=object_delivery_defaults)[0],
-        'precedence':'character_default_then_utterance_attributes; next utterance resets to character_default'}
+        'precedence':'CAST baseline once; authored utterance directions and scene actions guide connected acting'}
     diagnostics['continuousTakes']={'sourceSceneCount':len(data['camera']),
         'deliveredShotCount':len(camera_delivery),'groups':take_groups,
         'mergedSceneIndices':sorted(grouped_indices),'actionTimingChanged':False}
@@ -1406,7 +1438,7 @@ def verify_delivery_prompt(contract, delivery, prompt):
                 cast_defaults={row['id']:row['voice']['delivery'] for row in cast_rows
                                if row.get('voice',{}).get('delivery')}
                 if defaults!=cast_defaults:raise ValueError('Character delivery defaults differ')
-            notes,_=performance_expression_notes(cues,defaults=defaults,overrides_only=True)
+            notes=authored_performance_notes(cues)
             if notes:
                 note_section=next(s['text'] for s in delivery['sections'] if s['name']=='performance_notes')
                 observed=json.loads(note_section.split('\n',3)[3])

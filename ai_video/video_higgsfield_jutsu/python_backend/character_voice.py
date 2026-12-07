@@ -164,6 +164,8 @@ def direction_prompt(cast, plan=None):
                  ("character_id", "voice_profile_id", "label", "appearance", "aliases")}
         if plan is not None or profile["voice_description"]:
             entry.update(voice_language=profile["voice_language"], voice_description=profile["voice_description"])
+        if character.get('defaultPersona'):
+            entry['defaultPersona'] = character['defaultPersona']
         entry["reference_panels"] = [ref["label"] for ref in character["asset_refs"] if ref.get("label")]
         age=voice_age_direction(character)
         if age:
@@ -554,6 +556,22 @@ def spoken_cue_rows(cues):
     return rows,indices
 
 
+def authored_performance_notes(cues):
+    """Link the full authored direction to each delivered utterance and speaker."""
+    rows, indices = spoken_cue_rows(cues)
+    notes = []
+    for index, cue in enumerate(cues, 1):
+        source = cue.get('deliveryContext')
+        if not isinstance(source, str) or not source.strip():
+            continue
+        row = rows[indices[index] - 1]
+        note = {'cue': indices[index], 'speakers': cue['speakers'],
+                'utteranceId': row['utteranceId'], 'deliveryContext': source}
+        if note not in notes:
+            notes.append(note)
+    return notes
+
+
 def _explicit_expression_notes(cues):
     """Project explicit prosody, never send Korean stage sentences as speech candidates.
 
@@ -617,7 +635,7 @@ def character_delivery_defaults(cast, request, aliases=None):
     if aliases is not None:names.update(aliases)
     defaults={};diagnostics=[]
     for actor in cast:
-        notes,_=_explicit_expression_notes([{'deliveryContext':actor.get('voice_description','')}])
+        notes,_=_explicit_expression_notes([{'deliveryContext':actor.get('voice_description','')}]) if not actor.get('usesCharacterProfile') else ([], [])
         attrs={k:v for k,v in (notes[0] if notes else {}).items() if k not in ('cue','speakers','utteranceId')}
         defaults[actor['character_id']]={'prosody':'context-sensitive',**attrs}
     # Only the common preamble owns defaults, never later scene-local blocks.
@@ -632,6 +650,8 @@ def character_delivery_defaults(cast, request, aliases=None):
             notes,details=_explicit_expression_notes([{'deliveryContext':source}])
             ident=next(iter(targets))
             if ident not in defaults:continue
+            if any(actor['character_id'] == ident and actor.get('usesCharacterProfile') for actor in cast):
+                continue  # The authored common voice has already been applied as text.
             if notes:
                 defaults[ident].update({k:v for k,v in notes[0].items() if k not in ('cue','speakers','utteranceId')})
             diagnostics.append({'characterId':ident,'source':source,'projection':details})
@@ -639,11 +659,7 @@ def character_delivery_defaults(cast, request, aliases=None):
 
 
 def performance_expression_notes(cues, *, defaults=None, overrides_only=False):
-    """Resolve each utterance from its speaker default, then local attributes.
-
-    Model delivery stores defaults once in CAST; only utterance overrides need
-    performance notes. Full resolved notes remain available for diagnostics.
-    """
+    """Keep CAST defaults separate from explicit per-utterance direction."""
     if not defaults:return _explicit_expression_notes(cues)
     rows,indices=spoken_cue_rows(cues);notes=[];diagnostics=[]
     for index,cue in enumerate(cues,1):
@@ -652,7 +668,7 @@ def performance_expression_notes(cues, *, defaults=None, overrides_only=False):
         if overrides_only and not attrs:continue
         delivered=rows[indices[index]-1]
         for speaker in cue.get('speakers',cue.get('speaker_ids',[])):
-            resolved={**deepcopy(defaults.get(speaker,{})),**deepcopy(attrs)}
+            resolved=deepcopy(attrs) if overrides_only else {**deepcopy(defaults.get(speaker,{})),**deepcopy(attrs)}
             if not resolved:continue
             note={'cue':indices[index],'speakers':[speaker],
                   **({'utteranceId':delivered['utteranceId']} if delivered.get('utteranceId') else {}),**resolved}
