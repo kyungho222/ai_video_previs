@@ -62,6 +62,49 @@ def guide_activity_context(contract, time):
                          if row.get('kind') == 'supported_by']}
 
 
+def guide_snapshot_context(contract, time):
+    """Deliver one still's state, never the full execution/measurement history."""
+    if not contract or not contract.get('execution'):
+        return None
+    execution = contract['execution']
+    samples = contract.get('samples', [])
+    sample = min(samples, key=lambda row: abs(row['time'] - time)) if samples else None
+    if sample and abs(sample['time'] - time) > .125:
+        sample = None
+    measured = {row['id']: row for row in (sample or {}).get('subjects', [])}
+    scene = next((row for row in execution.get('scenes', [])
+                  if row['start'] <= time < row['end'] or time == row['end'] == contract.get('duration')), {})
+    camera = {key: deepcopy(value) for key, value in scene.get('camera', {}).items()
+              if key in ('focus', 'framing', 'directionPolicy', 'azimuth', 'elevation')}
+    camera.update({key: deepcopy(value) for key, value in (sample or {}).get('camera', {}).items()
+                   if key in ('position', 'rotation', 'lens', 'directionPolicy')})
+    subjects = []
+    for subject in execution.get('subjects', []):
+        ident = subject['id']
+        observation = measured.get(ident, {})
+        row = {key: deepcopy(subject[key]) for key in ('id', 'kind', 'label') if key in subject}
+        for key in ('bbox', 'worldPosition', 'worldYaw', 'headWorldYaw', 'faceAngle',
+                    'rendered', 'inFront', 'intersectsFrame', 'ownership'):
+            if key in observation:
+                row[key] = deepcopy(observation[key])
+        state = observation.get('state', {})
+        row['state'] = {key: deepcopy(value) for key, value in state.items()
+                        if key in ('action', 'phase', 'posture', 'target', 'headYaw', 'gazeTarget')}
+        if not observation and time == 0:
+            row['worldPosition'] = deepcopy(subject.get('position'))
+            row['worldYaw'] = subject.get('yaw')
+            row['state'] = {key: deepcopy(value) for key, value in subject.get('initialState', {}).items()
+                            if key in ('posture', 'facingTarget', 'gazeTarget')}
+        subjects.append(row)
+    return {'time': time, 'measurementStatus': 'sampled_execution' if sample else 'unverified',
+            'background': deepcopy(execution.get('background', {})),
+            **({'settingContext': deepcopy(execution['flow']['initialContext'])}
+               if time == 0 and execution.get('flow', {}).get('initialContext') else {}),
+            'subjects': subjects,
+            'camera': camera, 'supports': [deepcopy(row) for row in execution.get('spatialContext', {}).get('relations', [])
+                                         if row.get('kind') == 'supported_by']}
+
+
 class OpenAIGuideImageEditor:
     def __init__(self, api_key, *, model="gpt-image-2", transport=None, presentation_rules=""):
         self.api_key = api_key
@@ -174,9 +217,15 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
         target = directory / entry["name"]
         expected_appearance = requested_appearance(frame)
         frame_mapping = guide_mapping_for_frame(bundle["mapping"], expected_appearance)
+        snapshot = guide_snapshot_context(execution_contract, frame['time'])
         scene_context = guide_scene_context(
-            scene_brief_for_frame(index, opening_state, brief),
-            brief if user_request is None else user_request, bundle['mapping'], expected_appearance)
+            snapshot if snapshot is not None else scene_brief_for_frame(index, opening_state, brief),
+            '' if snapshot is not None else brief if user_request is None else user_request,
+            bundle['mapping'], expected_appearance)
+        if snapshot is not None:
+            entry['snapshotDelivery'] = {'version': 'instant-state-v1', 'time': frame['time'],
+                'characters': len(json.dumps(snapshot, ensure_ascii=False)),
+                'excluded': ['future_actions', 'dialogue', 'mesh_bounds', 'joint_samples', 'duplicate_initial_state']}
         if isinstance(scene_context['sceneBrief'], dict):
             entry['appearanceAuthority'] = deepcopy(scene_context['sceneBrief']['appearanceAuthority'])
         allowed = {(row['objectId'], key, value) for row in expected_appearance.values()
@@ -344,7 +393,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     + json.dumps(
                         {
                             "time": frame["time"],
-                            "activityContext": guide_activity_context(execution_contract, frame['time']),
+                            **({} if snapshot is not None else {"activityContext": guide_activity_context(execution_contract, frame['time'])}),
                             "sceneBrief": scene_context["sceneBrief"],
                             "userAppearanceRequest": scene_context["userAppearanceRequest"],
                             "requestedAppearance": expected_appearance,
@@ -455,7 +504,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                         "Mapping and frame: "
                         + json.dumps(
                             {"mapping": frame_mapping, "index": index, "time": frame["time"],
-                             "activityContext": guide_activity_context(execution_contract, frame['time']),
+                             **({} if snapshot is not None else {"activityContext": guide_activity_context(execution_contract, frame['time'])}),
                              "sceneBrief": scene_context["sceneBrief"],
                              "userAppearanceRequest": scene_context["userAppearanceRequest"],
                              "requestedAppearance": expected_appearance,
@@ -512,8 +561,12 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                         entry['verificationDiagnostic']={'stage':'guide_verification','index':index,'model':self.model,
                             'code':'geometry_measurement_unconfirmed','failedFields':[],
                             'geometryReview':verification['geometryReview']}
-                        logging.getLogger('uvicorn.error').warning('[spatial-guide-verification] 측정 불확실 · %s',
-                            json.dumps(entry['verificationDiagnostic'],ensure_ascii=False))
+                        geometry_issues = verification['geometryReview'].get('issues', [])
+                        logging.getLogger('uvicorn.error').warning(
+                            '[spatial-guide-verification] 측정 불확실 · index=%s · 항목=%s · 상세=verificationDiagnostic',
+                            index, len(geometry_issues))
+                        logging.getLogger('uvicorn.error').debug('[spatial-guide-verification] 측정 상세 · %s',
+                            json.dumps(entry['verificationDiagnostic'], ensure_ascii=False))
                 save()
                 if not valid:
                     continue

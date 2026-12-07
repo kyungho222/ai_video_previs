@@ -40,7 +40,7 @@ def execution_validation_issues(validation):
 
 async def run_scene(client, job, design, history, emit,*,correction_request=None):
     prepared_started=time.monotonic()
-    if job.get('previsFallback',{}).get('used'):
+    if job.get('previsFallback',{}).get('used') and job['previsFallback'].get('mode')!='recovered':
         from ..scene_contract import validate_scene
         design=validate_scene(design,job['duration'])
         warning={'kind':'previs_fallback','status':'unverified','reason':'minimum_or_existing_scene',

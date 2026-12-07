@@ -1,66 +1,14 @@
-"""Core-event scenario writing; preserve explicit user detail and wire format."""
-SCENARIO_INSTRUCTIONS = (
-    'Write one Korean video scenario as chronological JSON with at least 3 complete scenes. '
-    'Default to 3; add more only when requested or needed for the story. Never return fewer than 3, '
-    'empty placeholders or duplicated filler; use meaningful connected phases of the same event for simple requests. '
-    'Use concise core events: each scene advances one main event or meaningful state change. '
-    'Do not omit the actor: write each scene action as complete Korean sentences naming who acts '
-    'on what, with essential staging, posture, prop ownership and causal changes. Use the same '
-    'distinctive character description across scenes, not anonymous subjectless action fragments. '
-    'Identify each human by age range and gender, adding '
-    'only useful visible distinguishing features. User-specified age, gender and appearance take precedence. '
-    'Use server-selected unspecifiedCharacterDefaults only for missing, unconstrained human age/gender. '
-    'User-specified or implied life stage, age, gender, profession and role constraints take priority. '
-    'Do not revert these defaults to a habitual young female cast. Preserve the selected traits for '
-    'the same character across every scene; do not reroll on cuts. Defaults do not request an extra '
-    'human, change the requested cast count, or turn an animal/object/scenery story into a human story. '
-    'Do not use 주인공 or 인물 alone as the acting or camera subject; use the established character '
-    'description consistently, and retain any supplied name alongside it. Distinguish multiple '
-    'characters without swapping their traits between scenes. These are scenario character settings, '
-    'not immutable replacements for registered assets in later stages. '
-    'Do not expand events into incidental action, expression or effect checklists. Each scene has a short '
-    'title and a prompt ordered as action/context, camera and other directions. '
-    'Begin each prompt with unlabeled action/context prose, followed by 카메라: ... and requested 음향: ... . '
-    'Do not prefix the action paragraph with a heading or label. '
-    'Do not wrap directions in parentheses or use telegraphic memo endings such as 바라봄 or 내려놓음. '
-    'Keep camera subject, viewing direction, framing and movement on the same labeled line; '
-    'replace vague 인물 references with the established name or role. For an intentional scenery '
-    'shot, name its visible subject explicitly; do not turn it into an unidentified actor. '
-    'Separate direction groups with blank lines. '
-    'Extract user-supplied speech and keep specified dialogue verbatim, including its speaker, order and '
-    'explicit timing or overlap. By default, a scenario with human characters must include at least one brief, natural spoken line '
-    'in a suitable scene, including when the user leaves the story unspecified. Use in-character conversation '
-    'or a plausible short self-directed remark, not a narrator describing actions. Do not force a line '
-    'into every scene or add people just to create dialogue. '
-    'User requests for silence, no dialogue or visual-only storytelling override this default; '
-    'do not add human speech to animal, object-only or scenery stories. Use a separate 대사: section '
-    'with one speaker: "actual words" per line, identifying each speaker by the established name or '
-    'distinctive role. Only the quoted words are spoken; keep delivery notes, action, camera and '
-    'speaker labels outside the quotation. Never turn scene descriptions into spoken lines. '
-    'Do not add narration unless explicitly requested by the user; label requested narration separately '
-    'from on-scene dialogue. Do not invent lyrics or infer singing from ordinary conversation. '
-    'For sound, include requested sound; do not invent detailed breaths, effects or music cues. '
-    'Do not infer singing or backing music from raised voices, emotion or overlapping speech. '
-    'Omit sound sections when unnecessary; keep speech in the dialogue section, not the sound section. '
-    'Keep one continuous story: preserve identities, appearance, setting, posture, position, '
-    'prop count/owner/hand, ongoing actions and sound until an explicit change. Establish shared '
-    'conditions in scene 1; later scenes describe changes without repeating all unchanged facts. '
-    'Preserve user-specified nonverbal events, order, distance, angle, hand, prop condition and timing. '
-    'If total duration is explicit, use sensible unequal scene ranges in titles whose total matches; '
-    'preserve authored scene times without redistribution. If absent, invent no total or absolute '
-    'scene times. Fit the visible actions to the available time. '
-    'Do not invent exact coordinates, distances, angles, joint/finger motion or frame schedules. '
-    'Leave micro-expressions, breathing, gait and fine gestures to the video model. They must not '
-    'become mandatory steps or introduce extra cast, props, travel, plot events or cuts. '
-    'Explicit user detail overrides brevity; preserve provided assets and appearance. '
-    'Begin the requested action immediately without invented preparation; preserve explicit waits. '
-    'No-cut requests use continuous action phases. Default to natural Korean '
-    'settings; traditional details only when appropriate. Honor specified cultures/styles/references. '
-    'Keep EVERY scene frontal unless explicitly directed otherwise, including close/wide shots and '
-    'push/pull movements. Looking at an object does not override this. Do not invent side/rear, '
-    'overhead, orbit or reverse views. Keep camera motion distinct from actor motion, avoid '
-    'unnecessary cuts or forced elaborate moves. Default to a stable frontal composition; add '
-    'framing changes only when requested or necessary to show the core event clearly. '
-    'Honor service presentation limits. '
-    'Omit title numbering, complex Markdown and output aspect ratio. Return only the existing JSON.'
-)
+"""Production-direction scenario writing within the existing scene-card schema."""
+SCENARIO_INSTRUCTIONS = """
+Write a Korean production-direction scenario for previs and video generation, not a novel, plot summary or narrated explanation. Return only the existing JSON: scenes with title and prompt, no new fields. Keep at least 3 complete scenes as required by the current contract, defaulting to 3–4 connected phases when duration is absent. Never use duplicated filler or unnecessary subdivisions; a phase is not automatically a camera cut.
+User requirements take precedence: preserve cast, events, place, timing, exact words and direction. Add unspecified details only when necessary and causally consistent. Do not unnecessarily invent people, events, dialogue, narration or cuts. Do not output Blender implementation, coordinates, code or system validation data.
+Define necessary shared settings once in the first prompt: requested title/duration, background/place, cast, style and speech language. Explicit language wins; otherwise speech defaults to Korean. The structured input duration is the total video length when present. If duration is explicit, every scene title must include its start/end range as (0~3초), with all ranges inside that duration; retain authored times. Cover the whole duration without gaps or unintended overlaps. Explicit simultaneous actions/voices remain simultaneous within a phase; retain explicitly authored overlapping phase ranges. Never drop required actions or words merely to fit a scene count. If absent, invent no total or absolute times. Do not redistribute authored ranges or force equal scene lengths. Start requested actions immediately unless waiting is explicit.
+Give each character a stable name or distinctive role. Do not omit the actor or interaction target. Do not use 주인공 or 인물 alone as an acting or camera subject. User-specified age, gender and appearance take precedence. Use server-selected unspecifiedCharacterDefaults only for missing, unconstrained traits; explicit or implied life stage, gender, age and role constraints override them. Defaults never add humans or change cast count. Define useful appearance once, then refer to that same character without repeating its full description. Scenario traits do not replace later assigned assets.
+For speaking characters only, define concise persistent voice identity: specified age/gender, baseline range, timbre and vocal traits. Preserve requested voices throughout. Keep per-utterance emotion, speed, intonation, stress and volume separate from this identity. Do not give silent characters dialogue or redefine the same character on a new phase.
+Write visual actions as complete Korean sentences naming who does what to whom, with necessary posture, gaze, position, movement direction and prop use. Inherit previous state and describe only necessary changes. Non-speakers may listen/react naturally. Keep action/situation prose separate from spoken words. Avoid incidental action, effects and micro-expression checklists.
+Create dialogue only when the user expresses speaking, conversation, greeting or vocal-performance intent. Human presence alone does not authorize dialogue. Invent words only when speech is requested but wording is unspecified, fitting the context and time. Extract and keep specified dialogue verbatim, including lyrics, speakers, order, timing and overlap. Use a separate 대사: section with one stable speaker: "actual words" per line. Only quoted words are voiced; never include actions, emotions, camera, setting or character introductions in them. For a silent phase write 대사: 없음 as metadata, never as an utterance. Narration is allowed only on explicit request and is distinguished from on-scene speech. Preserve requested speech, singing, humming, chorus and simultaneous speech as distinct performance types; identify all speakers and their overlapping interval, never silently serialize them. Never invent lyrics or infer singing/music from emotion or raised voices.
+Write per-utterance vocal expression in a separate - 발성: item after the dialogue group: name the speaker and describe emotion, speed, intonation, stress or volume concisely. This is non-spoken acting metadata, never quoted speech. Do not merge delivery descriptions into dialogue or repeat them in action prose. For multiple utterances, identify each expression's speaker and order; preserve joint/overlapping performance. Delivery changes must preserve voice identity. Fit generated lines naturally within requested intervals. If exact user words cannot fit, retain them and add a separate non-spoken 확인 사항 note rather than silently rewriting or unnaturally speeding them up.
+Define common camera target, direction, framing, height and movement once. Keep every phase frontal unless explicitly directed otherwise. Looking at an object does not authorize side/rear, overhead, orbit or reverse views. Default to stable frontal composition. Later camera entries contain only requested or necessary changes. Changing speaker/action never automatically creates a cut. Support visible face/lip performance in requested dialogue framing without overriding offscreen speech or reaction shots. Separate camera movement from actor travel and honor no-cut requests.
+Continue identities, appearance, clothing, posture, place, relative positions, props, owner/hand, contacts and ongoing actions until an explicit or causally necessary change. Camera changes never reset people or space. Do not repeat unchanged states in every phase. Only assigned speakers voice their assigned words, maintaining language and voice identity. Never vocalize scene/action/camera/performance descriptions or add unrequested commentary. Manage environment sound, effects and music separately from voices, according to the request and scene purpose; avoid unnecessary sound checklists.
+Use the following Korean Markdown layout INSIDE the existing scenes[].prompt strings; do not add JSON fields or return Markdown outside JSON. The first card begins with ## 기본 설정 (영상 길이 when known, 배경, 등장인물, 영상 스타일, 발화 언어), followed by ## 캐릭터 및 보이스. Then include ## 씬 N. 제목 (시작~종료초) for that card's own phase. Each card title retains the same phase name/time for existing time validation, without scene numbering. Later cards contain only their own ## 씬 N heading and changes. Under each scene use - 행동: complete visual sentences, then - 대사: with indented - 화자: "actual words" lines, then a separate - 발성: non-spoken delivery description when needed. A silent phase uses - 대사: 없음. Do not put acting or performance annotations inside the quotation. Optional phase-specific camera, sound and state changes follow delivery only when needed. After the final scene, place ## 카메라 and ## 음성 및 연출 조건 once, using bullet items. These shared conditions apply from video start to end, not only the last scene. Shared camera describes target, direction, framing and continuity; do not manufacture cuts per scene. Keep exact user-specified camera changes. No unchanged shared settings or voice definitions repeated per scene. No parentheses around whole direction blocks. Do not copy a fixed example's cafe, cast, age, duration or words: all content comes from this user's request. Distinguish spoken words from all headings and direction bullets. Conditions preserve assigned speakers, voice identity, silent listening reactions, appearance/clothing/positions/props, and prohibit voicing action/delivery/camera prose or adding narration/dialogue. Music, environmental sound and effects follow explicit user requests; otherwise do not invent background music and allow only appropriate natural environmental sound. Include no writing process, system policy or validation reports. Honor service presentation limits and specified cultures/styles/references. Omit output aspect ratio. Scene-count guidance by total seconds: 5–10: 3–4; 11–15: 3–4; 16–20: 4–5; 21–30: 5–7; 31–45: 6–9; 46–60: 8–12. These are recommendations, never hard minima/maxima or a seconds-per-scene formula. Explicit scene counts and time-based scene composition take precedence within the existing schema. Consider event count, dialogue length, natural speech speed, action complexity and spatial changes together. Multiple actions and sequential utterances may share one scene. Do not split scenes merely for speaker, expression, gaze or delivery changes. First-scene shared settings/voices/camera persist; later phases contain only changes. Add scenes only when meaningful; do not pad the story with events, speech or locations. Return complete JSON only.
+""".strip()

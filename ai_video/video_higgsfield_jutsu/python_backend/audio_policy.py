@@ -23,25 +23,42 @@ def resolve_audio_mix_mode(mode=None, prompt=''):
 
 def vocal_overlap_contract(cast, request, context, duration, *, source_duration=None, execution_contract=None, source_prompt=None):
     """Recover explicit vocal cues without assigning guessed speakers or times."""
-    aliases = {}
-    for actor in cast:
-        for name in [actor['character_id'], actor.get('label'), *actor.get('aliases', []),
-                     *actor.get('source_object_ids', [])]:
-            if isinstance(name, str) and name:
-                aliases.setdefault(name, set()).add(actor['character_id'])
-    # Generic role words are aliases only when they identify exactly one cast
-    # member. Appearance is deliberately not role evidence.
+    # Resolve against registered identities before deriving broad role synonyms.
+    # Sets deliberately preserve ambiguity for duplicate names and sheet assets.
+    tiers = [{}, {}, {}, {}]  # IDs, declared names, filenames, inferred roles
+    def register(tier, name, ident):
+        if isinstance(name, str) and name.strip():
+            tiers[tier].setdefault(name.strip(), set()).add(ident)
     from .asset_object_bindings import character_role_terms
     roles=('남성','남자','여성','여자','male','female','man','woman','boy','girl',
            '선생님','교사','학생','남학생','여학생','teacher','student')
-    for name in roles:
-        role=character_role_terms(name)
-        members={a['character_id'] for a in cast if role and role <= character_role_terms(
-            str(a.get('label',''))+' '+' '.join(a.get('source_object_ids',[]))+' '+
-            str(a.get('identity_description','')))}
-        if members:aliases.setdefault(name,set()).update(members)
+    for actor in cast:
+        ident = actor['character_id']
+        for name in [ident, *actor.get('source_object_ids', [])]:
+            register(0, name, ident)
+        for name in [actor.get('label'), *actor.get('aliases', [])]:
+            register(1, name, ident)
+        for ref in actor.get('asset_refs', []):
+            register(0, ref.get('asset_id'), ident)
+            if 'bbox' not in ref and ref.get('source_name'):
+                filename = str(ref['source_name']).replace('\\', '/').rsplit('/', 1)[-1]
+                register(2, filename, ident)
+                register(2, filename.rsplit('.', 1)[0] if '.' in filename else filename, ident)
+        actor_roles = character_role_terms(str(actor.get('label',''))+' '+
+            ' '.join(actor.get('source_object_ids',[]))+' '+str(actor.get('identity_description','')))
+        for name in roles:
+            role = character_role_terms(name)
+            if role and role <= actor_roles:
+                register(3, name, ident)
+    aliases = {}
+    for tier in tiers:
+        for name, members in tier.items():
+            if name not in aliases:
+                aliases[name] = members
     for name in ('내레이션', '나레이션', '해설', 'narration', 'narrator'):
         aliases[name] = {'__narrator__'}
+    from .character_voice import character_delivery_defaults
+    delivery_defaults,delivery_defaults_diagnostics=character_delivery_defaults(cast,request,aliases)
     cues, unresolved = [], []
 
     def add(row):
@@ -136,6 +153,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
     for section_index,section in enumerate(source_sections or [{'text':request or '', 'range':None}]):
         active=None;order=0;in_dialogue=False;joint_members=set();joint_group=None
         delivery_context=None;context_speakers=set();pending_delivery=None
+        last_spoken=[]
         lines=re.sub(r'([”"])[ \t]+(?=[^:："“”\n]{1,80}[:：]\s*[“"])',r'\1\n',section['text'])
         # Logical lines retain embedded line breaks inside a quoted performance.
         logical=re.findall(r'[^\n“"]*(?:“[^”]*”|"[^"]*")[^\n]*|[^\n]+',lines)
@@ -169,7 +187,32 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
         for original_line in logical:
             line=re.sub(r'\*\*([^\n]*?)\*\*',r'\1',original_line).strip()
             from .scenario.contract import scene_directive
-            directive=scene_directive(line)
+            directive_line=re.sub(r'^[-*]\s+', '', line)
+            # Sectioned scenarios place delivery AFTER quoted words. Bind only
+            # the immediately preceding utterance in this scene, by its actual
+            # speaker identity; never turn this metadata into another cue.
+            following_delivery=re.match(r'^(?:발성|말투|delivery)\s*[:：]\s*(.+)$',directive_line,re.I)
+            if following_delivery and last_spoken:
+                body=following_delivery[1].strip()
+                named=set(described(body))
+                previous=last_spoken[0]
+                # A nameless direction immediately following one confirmed
+                # speaker is unambiguous; an explicitly different name is not.
+                mentions=[name for name in aliases if name and re.search(
+                    r'(?<![a-z가-힣])'+re.escape(name)+r'(?=\s|[은는이가,:：]|$)',body,re.I)]
+                unknown_subject=bool(re.match(r'^\S+(?:은|는|이|가)\s',body))
+                if (named and named==set(previous['speaker_ids'])) or (
+                        not named and not mentions and not unknown_subject and len(previous['speaker_ids'])==1):
+                    existing=previous.get('deliveryContext')
+                    previous['deliveryContext']=body if not existing or existing==body else existing+'\n'+body
+                else:
+                    unresolved.append({'kind':'delivery_context_unresolved','sourceScene':section_index,
+                                       'order':previous.get('order'),'reason':'preceding_speaker_not_confirmed'})
+                last_spoken=[];active=None;in_dialogue=False
+                delivery_context=None;context_speakers=set();pending_delivery=None
+                continue
+            last_spoken=[]
+            directive=scene_directive(directive_line)
             if directive:
                 kind,body=directive
                 if kind=='delivery':
@@ -203,6 +246,12 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                         inline_context=label.strip();label=named
             elif quoted:label,words=active or [],quoted[1]
             else:
+                # New scenario cards put vocal acting in prose before dialogue.
+                # Reuse exact actor resolution, accepting only fully covered
+                # voice-only sentences; never consume mixed visual actions.
+                if not in_dialogue and len(described(line))==1:
+                    from .character_voice import voice_only_direction
+                    if voice_only_direction(line,aliases):in_dialogue=True
                 if (not in_dialogue and simultaneous.search(line) and not VOCAL_NEGATIVE.search(line)
                         and any(re.search(pattern,line,re.I) for pattern in VOCAL_KINDS.values())
                         and len(described(line))>=2):
@@ -266,6 +315,9 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 scale=duration/source_span
                 row['sceneInterval']=[round(t*scale,6) for t in section['range']]
             add(row)
+            last_spoken=[c for c in cues if c.get('sourceScene')==section_index and c.get('order')==order
+                         and c['text']==words and set(c['speaker_ids'])==identities]
+            if len(last_spoken)!=1:last_spoken=[]
             if inline:active=speakers
     performances,ensembles,suppressed=[],[],[]
     if execution_contract:
@@ -421,7 +473,8 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 'estimatedMinimumSeconds':round(minimum,3),'availableSeconds':duration,
                 'action':'preserve_requested_duration_and_words_record_unresolved'})
     return {'cues': cues, 'performances':performances,'ensembles':ensembles,'suppressedPerformances':suppressed,'timingDiagnostics':timing_diagnostics,
-            'unresolved': unresolved, 'prompt': prompt, 'additionalAiCalls': 0}
+            'unresolved': unresolved, 'prompt': prompt, 'additionalAiCalls': 0,
+            'deliveryDefaults':delivery_defaults,'deliveryDefaultsDiagnostics':delivery_defaults_diagnostics}
 
 VOICE_CONTENT_RULES = (
     "Never read scene descriptions, actions, camera directions, labels or IDs aloud; they are non-spoken instructions. "
@@ -434,6 +487,8 @@ VOICE_PERFORMANCE_RULES = (
     "VOICE DELIVERY: Use native, context-sensitive prosody in the assigned language, including Korean. "
     "Keep speaker identity and baseline vocal range stable; vary pitch, intonation, stress, volume, rhythm and breathing "
     "with each line's meaning, emotion and conversational intent. Voice profiles define baseline identity, not a fixed emotion; "
+    "CAST voice.delivery supplies each speaker's default performance. PERFORMANCE NOTES override only specified attributes "
+    "for their linked utterance; the next utterance returns to that speaker's defaults. "
     "utterance deliveryContext governs expression only, never staging, wording, speakers or timing. "
     "Use each speaker's explicit voice age for age-appropriate maturity, resonance and texture while retaining their "
     "recognizable voice; age is not a fixed pitch or an exaggerated child/elderly imitation. Latest explicit speaker-age "

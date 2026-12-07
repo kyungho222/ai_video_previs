@@ -4,6 +4,7 @@ import contextlib
 import time
 from ..pipeline_log import log_message, logger
 from .errors import VideoError, PromptLengthError
+from ..character_voice import VoiceContractError
 from . import results as video_results
 from .results import LostLease
 from ..stage_usage import STAGE_USAGE_SINK as VIDEO_USAGE_SINK
@@ -63,11 +64,34 @@ async def run(self, job_id, owner):
         return
     except Exception as error:
         current = self.store.get(job_id)
-        message = (
-            str(error)
-            if isinstance(error, (VideoError, PromptLengthError))
-            else "영상 처리 중 오류가 발생했습니다. 저장된 작업 상태를 확인하세요."
-        )
+        if isinstance(error, VoiceContractError):
+            labels = {
+                'speaker_unresolved': '발화자 미연결',
+                'vocal_speaker_unresolved': '발화자 미연결',
+                'vocal_voice_binding_unresolved': '음성 참조 미연결',
+                'invalid_voice_binding': '음성 참조 불일치',
+                'vocal_timing_unresolved': '발화 시간 미확정',
+                'invalid_vocal_window': '발화 시간 범위 오류',
+                'legacy_unconfirmed_voice_event': '원문에 없는 발화',
+                'duplicate_vocal_metadata_conflict': '중복 발화 정보 충돌',
+                'speaker_language_conflict': '발화 언어 충돌',
+            }
+            kinds = list(dict.fromkeys(
+                row.get('kind', 'unknown') for row in error.issues if isinstance(row, dict)))
+            summary = ' · '.join(dict.fromkeys(labels.get(kind, '기타 계약 불일치') for kind in kinds))
+            message = ('음성 발화 검증 미충족 · ' + (summary or '계약 정보 확인 필요') +
+                       ' · 상세: voiceContractValidation.issues')
+            validation = current.get('metadata', {}).get('voiceContractValidation', {})
+            metadata = {**current.get('metadata', {}), 'voiceContractValidation': {
+                **validation, 'status': 'blocked', 'issues': error.issues,
+                'scenePreserved': True}}
+            self.store.update(job_id, owner=owner, metadata=metadata)
+        else:
+            message = (
+                str(error)
+                if isinstance(error, (VideoError, PromptLengthError))
+                else "영상 처리 중 오류가 발생했습니다. 저장된 작업 상태를 확인하세요."
+            )
         if current["provider_id"]:
             logger.warning("[작업 %s] 영상 처리 오류 · 상태 조회 재개 예정 · %s · %s",
                            job_id, type(error).__name__, log_message(message))

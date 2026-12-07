@@ -377,6 +377,8 @@ def character_records(assets, bundle=None, *, parts=None):
             panel_key = panel or part.get("bbox", "whole")
             identity.append({"asset_id": asset["id"], "panel": panel_key})
             references.append({"asset_id": asset["id"], "image_index": part["sourceIndex"],
+                               **({'source_name': str(asset['name']).replace('\\', '/').rsplit('/', 1)[-1]}
+                                  if asset.get('name') and 'bbox' not in part else {}),
                                **{key: part[key] for key in ("label", "bbox") if key in part}})
         if not identity:
             continue

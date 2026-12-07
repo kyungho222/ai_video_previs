@@ -173,7 +173,7 @@ async def verify_guide_response(analyze, prompt, images, *, model, index, expect
             attempt_info.update(rawObservations=raw_observations, coordinateNormalization=coordinate_notes,
                                 coordinateContract=coordinate_contract)
             if any(note['kind']=='coordinate_normalized' for note in coordinate_notes):
-                logging.getLogger('uvicorn.error').info('[spatial-guide-verification] 좌표 정규화 · %s',
+                logging.getLogger('uvicorn.error').debug('[spatial-guide-verification] 좌표 정규화 · %s',
                     json.dumps({'index':index,'coordinateContract':coordinate_contract,
                                 'coordinateNormalization':coordinate_notes},ensure_ascii=False))
         attempts.append(attempt_info)

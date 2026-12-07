@@ -3,7 +3,7 @@ from fastapi import APIRouter, HTTPException, Request
 from ..pipeline_log import log_request
 from .admission import ScenarioAdmissionCache
 from ..work_settings import request_work_metadata, effective_chat_model
-from .contract import SCENARIO_REQUEST
+from .contract import SCENARIO_REQUEST, resolve_scenario_duration
 from .workflow import create_scenario, ScenarioGenerationError
 
 def create_shortform_router(service):
@@ -30,6 +30,9 @@ def create_shortform_router(service):
             raise HTTPException(400, detail="허용된 채팅 모델을 선택하세요.")
         try:
             request_work_metadata(body)
+            duration = resolve_scenario_duration(body, title + '\n' + summary)
+            if duration is not None:
+                body = {**body, 'duration': duration}
         except ValueError as error:
             raise HTTPException(400, detail=str(error)) from None
         try:

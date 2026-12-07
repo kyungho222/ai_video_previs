@@ -481,7 +481,8 @@ async def validate_video_request(
 ):
     if images and ASSET_AUTHORITY_RULES not in prompt:
         prompt = prompt.rstrip() + "\n\n" + ASSET_AUTHORITY_RULES
-    if SPEECH_LANGUAGE_RULES not in prompt:
+    from .policy import DELIVERY_SPEECH_LANGUAGE_RULES
+    if SPEECH_LANGUAGE_RULES not in prompt and DELIVERY_SPEECH_LANGUAGE_RULES not in prompt:
         prompt = prompt.rstrip() + "\n\n" + SPEECH_LANGUAGE_RULES
     if not defer_length_check and len(prompt) > prompt_limit:
         raise PromptLengthError("대사 언어 규칙을 포함한 프롬프트가 선택 모델의 입력 한도를 초과합니다.")

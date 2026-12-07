@@ -35,7 +35,7 @@ def request_sources(request, history):
 def source_scene_sections(request):
     """Unambiguous numbered source blocks; never match an unrelated historical block."""
     text = str(request or '')
-    headings = list(re.finditer(r'(?im)^[ \t]*(?:#{1,6}\s*)?(?:장면|scene|shot)\s*(\d+)[^\n]*', text))
+    headings = list(re.finditer(r'(?im)^[ \t]*(?:#{1,6}\s*)?(?:장면|씬|scene|shot)\s*(\d+)[^\n]*', text))
     if not headings or [int(m[1]) for m in headings] != list(range(1, len(headings)+1)):
         return []
     return [{'heading':m[0].strip(), 'text':text[m.start():headings[i+1].start() if i+1<len(headings) else len(text)],

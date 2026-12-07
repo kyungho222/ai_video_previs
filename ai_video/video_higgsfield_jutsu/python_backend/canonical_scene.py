@@ -60,7 +60,20 @@ def normalize_scene(value, *, request=''):
                 if key in props:
                     restore_paths(child, props[key], path+'.'+key if path else key)
     restore_paths(result, DIRECTION_SCHEMA)
+    relation_objects={s.get('id'):s for s in result.get('subjects',[]) if isinstance(s,dict)}
     for index, relation in enumerate(result.get('relations', []) if isinstance(result.get('relations'), list) else []):
+        if isinstance(relation,dict):
+            original=relation.get('kind')
+            alias=original.strip().casefold().replace(' ','_') if isinstance(original,str) else None
+            actor=relation_objects.get(relation.get('subject'),{})
+            support=relation_objects.get(relation.get('target'),{})
+            if (alias in ('sitting','sitting_on','seated_on','on','on_top_of')
+                    and actor.get('kind') in ('human','person','prop','object')
+                    and support.get('kind') in ('prop','object') and actor is not support
+                    and (alias not in ('sitting','sitting_on','seated_on') or actor.get('kind') in ('human','person'))):
+                relation['kind']='supported_by'
+                changes.append({'path':f'relations[{index}].kind','before':original,'after':'supported_by',
+                                'reason':'support_relation_alias'})
         if isinstance(relation,dict) and relation.get('scope') in (None,'all'):
             before=relation.get('scope');relation['scope']='entire' if before=='all' else 'initial'
             changes.append({'path':f'relations[{index}].scope','before':before,'after':relation['scope'],

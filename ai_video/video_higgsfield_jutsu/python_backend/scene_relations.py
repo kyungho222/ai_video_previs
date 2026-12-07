@@ -280,6 +280,34 @@ def repair_authored_destinations(direction, source):
     yaws={key:s.get('yaw',0) for key,s in objects.items()}
     previous_actions=[]
     for index,beat in enumerate(result.get('beats',[])):
+        redundant=set()
+        for slot,command in enumerate(beat.get('actions',[])):
+            prop=command.get('subject');destination=command.get('releaseTarget')
+            links=[l for l in result.get('initialOwnership',[]) if l.get('prop')==prop]
+            owners={l.get('owner') for l in links};motion=command.get('motion') or {};evidence=motion.get('evidence') or ''
+            if (objects.get(prop,{}).get('kind')!='prop' or command.get('action')!='move'
+                    or command.get('ownership')!='release' or destination!=command.get('target')
+                    or destination==prop or objects.get(destination,{}).get('kind')!='prop'
+                    or len(owners)!=1 or not links or not all(l.get('hand') in ('left','right')
+                        and l.get('evidence') and l['evidence'] in str(source) for l in links)
+                    or not evidence or evidence not in str(source) or not _PLACEMENT_RELEASE.search(evidence)
+                    or not _mentions_entity(evidence,objects[prop]) or not _mentions_entity(evidence,objects[destination])
+                    or source_has_coordinates(evidence,command.get('position') or [],source)
+                    or re.search(r'\d+(?:\.\d+)?\s*(?:미터|센티미터|m\b|cm\b)',evidence,re.I)):
+                continue
+            owner=next(iter(owners));hands={l['hand'] for l in links}
+            paired=[a for a in beat['actions'] if a is not command and a.get('subject')==owner
+                and objects.get(owner,{}).get('kind')=='human' and a.get('action') in ('reach','hold')
+                and a.get('target')==prop and a.get('ownership')=='release'
+                and a.get('releaseTarget')==destination and a.get('hand') in hands and not a.get('motion')]
+            prior_release=any(a.get('ownership') in ('release','transfer') and prop in (a.get('subject'),a.get('target'))
+                              for a in previous_actions)
+            if len(paired)==1 and not prior_release:
+                redundant.add(slot)
+                changes.append({'beat':index,'before':deepcopy(command),'after':None,
+                    'representedBy':deepcopy(paired[0]),'sourceQuote':evidence,
+                    'reason':'paired_release_prop_command_redundant'})
+        if redundant:beat['actions']=[a for slot,a in enumerate(beat['actions']) if slot not in redundant]
         for action in beat.get('actions',[]):
             motion=action.get('motion') or {};evidence=motion.get('evidence') or ''
             actor=action.get('subject');position=action.get('position')
@@ -351,6 +379,23 @@ def repair_authored_destinations(direction, source):
             if action_channel(action.get('action'),action.get('bodyPart')) in ('movement','posture'):
                 origins[action['subject']]=action['position'][:]
                 yaws[action['subject']]=action.get('yaw',yaws.get(action['subject'],0))
+    from .scene_intent import source_scene_sections
+    sections=source_scene_sections(source)
+    initial_text=sections[0]['text'] if sections else str(source)
+    kept=[]
+    for relation in result.get('relations',[]):
+        prop=relation.get('subject');destination=relation.get('target');evidence=relation.get('evidence') or ''
+        owners={l.get('owner') for l in result.get('initialOwnership',[]) if l.get('prop')==prop}
+        releases=[a for beat in result.get('beats',[])[1:] for a in beat.get('actions',[])
+            if a.get('subject') in owners and a.get('target')==prop and a.get('ownership')=='release'
+            and a.get('releaseTarget')==destination]
+        if (relation.get('kind')=='supported_by' and relation.get('scope')=='initial'
+                and len(owners)==1 and releases and evidence and evidence in str(source)
+                and evidence not in initial_text and _PLACEMENT_RELEASE.search(evidence)):
+            changes.append({'before':deepcopy(relation),'after':None,'sourceQuote':evidence,
+                            'reason':'future_support_represented_by_release'})
+        else:kept.append(relation)
+    if 'relations' in result:result['relations']=kept
     return result,changes
 
 

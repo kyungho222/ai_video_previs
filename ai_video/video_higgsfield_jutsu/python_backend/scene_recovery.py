@@ -73,11 +73,18 @@ def recover_scene(raw, *, source, duration, titles=()):
         if getattr(error, 'invalid_physical_size', False):
             raise  # A zero-size reference must not become a fabricated physical actor.
         errors.append({'path':'normalization', 'message':str(error)})
+    # Ownership-backed relation aliases must reach the existing semantic
+    # repair before generic schema defaults can erase their meaning.
+    from .scene_relations import repair_authored_destinations
+    try:
+        candidate,semantic_changes=repair_authored_destinations(candidate,source)
+        changes.extend(semantic_changes)
+    except (ValueError,TypeError,KeyError,AttributeError) as error:
+        errors.append({'path':'source_backed_recovery','message':str(error)})
     candidate = repair(candidate, DIRECTION_SCHEMA)
     if not candidate.get('beats'):
         raise ValueError('유효한 동작·장면 구간이 없어 장면 복구 불가')
     candidate, adjustments = prepare_authored_direction(candidate, source)
-    from .scene_relations import repair_authored_destinations
     candidate,destination_changes=repair_authored_destinations(candidate,source)
     adjustments.extend(destination_changes)
     direction_executable=True;execution_issues=[]
@@ -116,6 +123,22 @@ def fallback_previs_scene(job, *, prefer_existing=True):
         except (ValueError,TypeError,KeyError,AttributeError):continue
         design=validated;break
     mode='existing' if design is not None else 'minimal'
+    recovered=None;candidate_attempts=[]
+    if design is None and prefer_existing:
+        seen=[]
+        for candidate in (job.get('lastSceneDirectionCandidate'),job.get('sceneDirection'),job.get('rawSceneDirection')):
+            if not isinstance(candidate,dict) or candidate in seen:continue
+            seen.append(candidate)
+            try:
+                recovered=recover_scene(candidate,source=source,duration=job['duration'],titles=job.get('scenarioTitles') or ())
+            except (ValueError,TypeError,KeyError,AttributeError) as error:
+                candidate_attempts.append({'status':'failed','errorType':type(error).__name__,
+                    'issues':deepcopy(getattr(error,'issues',[])),'message':str(error)})
+                continue
+            design=recovered['execution'];mode='recovered'
+            candidate_attempts.append({'status':'recovered','changes':deepcopy(recovered['changes']),
+                                      'adjustments':deepcopy(recovered['adjustments'])})
+            break
     if design is None:
         registry=job.get('objectRegistry') or build_object_registry(source)
         raw=job.get('rawSceneDirection') or job.get('sceneDirection') or {}
@@ -156,9 +179,14 @@ def fallback_previs_scene(job, *, prefer_existing=True):
                                  'azimuth':0,'end_azimuth':0,'elevation':10}}]}
         design,_=execution_scene(minimal,job['duration'],request=source)
     job['previsFallback']={'used':1,'mode':mode,'status':'unverified','original':original,
-                          'aiCalls':0,'delegatedIntent':source}
-    job['sceneDirection']=None
+                          'aiCalls':0,'delegatedIntent':source,'candidateRecovery':candidate_attempts}
+    job['sceneDirection']=recovered['direction'] if mode=='recovered' else None
+    if mode=='recovered':
+        job['normalizedSceneDirection']=recovered['normalized']
+        job['normalizationChanges']=recovered['changes']
+        job.setdefault('directionAdjustments',[]).extend(recovered['adjustments'])
+        job['sceneAdapter']={'version':1,'status':'recovered','conventions':recovered['conventions']}
     job['sceneDesign']=design
     job['plan']=legacy_plan(design)
-    job['canonicalSceneStatus']='warning'
+    job['canonicalSceneStatus']='recovered' if mode=='recovered' else 'warning'
     return design

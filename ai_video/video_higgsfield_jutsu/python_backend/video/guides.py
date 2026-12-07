@@ -208,7 +208,10 @@ async def _prepare_spatial_guides(
         decisions.append((guide, decision))
         record = guide_gate_diagnostic(guide, decision, force=force_guides, image_available=image_available)
         gate_records.append(record)
-        logging.getLogger('uvicorn.error').info('[guide-gate] job=%s %s', job_id,
+        logging.getLogger('uvicorn.error').info(
+            '[guide-gate] job=%s index=%s action=%s reason=%s',
+            job_id, guide.get('index'), decision['action'], decision['reason'])
+        logging.getLogger('uvicorn.error').debug('[guide-gate] job=%s 상세=%s', job_id,
                                                json.dumps(record, ensure_ascii=False))
     gate_context = {'policyVersion': GATE_POLICY_VERSION, 'decisions': gate_records}
     metadata['guideGate'] = {**gate_context, 'status': 'passed'}
@@ -345,6 +348,11 @@ async def resolve_guide_appearance_review(*, report, images, bundle, timeline, i
     from ..spatial_guides import ENDPOINT_GENERATION_ATTEMPTS, GUIDE_GENERATION_ATTEMPTS
     from .validation import exclude_linked_asset_corrections
     report = exclude_linked_asset_corrections(report, timeline)
+    limit = ENDPOINT_GENERATION_ATTEMPTS if input_format in ('first_frame', 'first_last') else GUIDE_GENERATION_ATTEMPTS
+    if limit <= 1:
+        save({'status': 'disabled', 'reason': 'image_regeneration_disabled',
+              'findings': report.get('imageCorrections', []), 'forced': bool(force)})
+        return bundle, report
     excluded = report.get('appearanceReviewExclusions', [])
     if (previous and previous.get('findings') and excluded
             and all(row.get('objectId') in excluded for row in previous['findings'])):

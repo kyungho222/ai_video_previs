@@ -35,6 +35,9 @@ def scenario_prompt(record):
     ]
     sections.extend(label+record[key] for label,key in (('제목: ','title'),('개요: ','summary')) if record[key])
     for index, scene in enumerate(record['scenes'], 1):
+        if re.search(r'(?m)^##\s+씬\s+\d+', scene['prompt']):
+            sections.append(scene['prompt'])
+            continue
         title=scene['title'].strip()
         # Strip only leading scene numbering on the delivery copy.
         prefix=r'^(?:(?:장면|scene|shot|카드|card)\s*\d+\s*[.:：)\-]?\s*|\d+\s*[.)]\s+)'

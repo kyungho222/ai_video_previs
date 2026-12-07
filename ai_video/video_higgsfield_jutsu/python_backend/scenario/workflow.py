@@ -33,6 +33,7 @@ async def create_scenario(service, body, *, model, request_id, admission_cache):
                     usage_sink=usage.capture,
                     admission_cache=admission_cache,
                     content_filter_enabled=body.get("contentFilterEnabled", True),
+                    **({'duration': body['duration']} if body.get('duration') is not None else {}),
                 )
         except PromptFilterError as error:
             raise ScenarioGenerationError(str(error), error.status_code) from None
@@ -45,7 +46,8 @@ async def create_scenario(service, body, *, model, request_id, admission_cache):
             **usage.snapshot_fields,
             "title": title.strip(), "summary": summary.strip(), "scenes": result["scenes"],
             "settings": {"model": model, "db_name": body.get("db_name", ""),
-                         "chatbotid": body.get("chatbotid", "")},
+                         "chatbotid": body.get("chatbotid", ""),
+                         **({'duration': body['duration']} if body.get('duration') is not None else {})},
         }, session_id=session_id)
         result['job_id'] = scenario_job_id
         logger.info('[scenario-voice-link] request=%s job=%s session=%s scenes=%d',

@@ -10,6 +10,7 @@ from ..pipeline_log import logger
 from ..prompt_filter import apply_presentation_rules, check_local_terms, filter_user_prompts, model_object
 from .policy import SCENARIO_INSTRUCTIONS
 from .contract import SCENARIO_FORMAT, OUTPUT_SETTING, clean_scene_output, format_scene_prompt, MIN_SCENES, MAX_SCENES
+from .contract import resolve_scenario_duration, scenario_time_issues
 
 def random_character_defaults(title, summary):
     """Request-local defaults only; never replace explicit or constrained traits."""
@@ -38,7 +39,9 @@ def random_character_defaults(title, summary):
 
 
 async def generate_scenario(*, title, summary, model, api_key, transport, request_id=None, usage_sink=None,
-                            admission_cache=None, content_filter_enabled=True):
+                            admission_cache=None, content_filter_enabled=True, duration=None):
+    source_text = title + '\n' + summary
+    duration = resolve_scenario_duration({'duration':duration}, source_text)
     usage = []
     def capture(row):
         usage.append(row)
@@ -55,6 +58,8 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
     if cached_review is not None and review is cached_review:
         logger.info("[요청 %s] 동일 입력의 사전검사 재사용 · 유효기간 연장 없음", request_id)
     source = {'title': title, 'summary': summary}
+    if duration is not None:
+        source['duration'] = duration
     defaults = random_character_defaults(title, summary)
     if defaults:
         source['unspecifiedCharacterDefaults'] = defaults
@@ -90,12 +95,17 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         normalized = []
         for scene in scenes:
             title = clean_scene_output(scene["title"], title=True)
-            prompt = format_scene_prompt(scene["prompt"], include_dialogue=True, plain_labels=True)
+            prompt = format_scene_prompt(scene["prompt"], include_dialogue=True, plain_labels=True, sectioned=True)
             if not 1 <= len(title) <= 120 or not 1 <= len(prompt) <= 4000:
                 raise ValueError("Invalid scene length")
             normalized.append({"title": title, "prompt": prompt})
     except (AttributeError, KeyError, TypeError, ValueError):
         raise RuntimeError("AI가 반환한 씬의 제목 또는 내용이 누락되었거나 길이가 올바르지 않습니다. 다시 시도하세요.") from None
+    timing_issues = scenario_time_issues(normalized, duration, source_text)
+    if timing_issues:
+        logger.warning('[요청 %s] 시나리오 시간 구성 오류 · duration=%s · %s',
+                       request_id, duration, json.dumps(timing_issues, ensure_ascii=False))
+        raise RuntimeError('시나리오 시간 구성에 누락, 중첩 또는 범위 오류가 있습니다. 대사와 행동을 임의로 변경하지 않았습니다.')
     check_local_terms("\n".join(scene["title"] + "\n" + scene["prompt"] for scene in normalized))
     from ..voice_diagnostics import log_scenario_voice_trace
     log_scenario_voice_trace(request_id,scenes,normalized)

@@ -186,11 +186,11 @@ async def prepare_character_direction(request, *, store, cast, model, user_promp
                                       save=None, progress=None, check_owner=None, max_chars=6500):
     """Reuse existing performance directions; fill missing voice profiles only."""
     from .spatial_guides import read_json_response
-    signature = {"version": 3, "duration": duration, "context": context,
+    signature = {"version": 4, "duration": duration, "context": context,
                  "executionHash": (execution_contract or {}).get("sha256"), "model": model, "request": user_prompt or scene_prompt,
                  "source": source_identity,
                  "cast": [{k:item.get(k) for k in ("character_id", "voice_profile_id", "voice_language",
-                    "voice_description", "label", "source_object_ids")} for item in cast],
+                    "voice_description", "label", "source_object_ids", "aliases", "asset_refs")} for item in cast],
                  "voiceAges": [voice_age_direction(item) for item in cast]}
     fingerprint = hashlib.sha256(json.dumps(signature, sort_keys=True, default=str).encode()).hexdigest()
     record = deepcopy(cached) if isinstance(cached, dict) and cached.get("fingerprint") == fingerprint else {
@@ -216,7 +216,7 @@ async def prepare_character_direction(request, *, store, cast, model, user_promp
     def save_record():
         # Self-completed profiles must not reset the same job's two-attempt budget.
         signature['cast']=[{k:item.get(k) for k in ('character_id','voice_profile_id','voice_language',
-            'voice_description','label','source_object_ids')} for item in cast]
+            'voice_description','label','source_object_ids','aliases','asset_refs')} for item in cast]
         record['fingerprint']=hashlib.sha256(json.dumps(signature,sort_keys=True,default=str).encode()).hexdigest()
         if save:
             save(record)
@@ -537,30 +537,128 @@ def spoken_cue_rows(cues):
     return rows,indices
 
 
-def performance_expression_notes(cues):
+def _explicit_expression_notes(cues):
     """Project explicit prosody, never send Korean stage sentences as speech candidates.
 
     Original deliveryContext remains in vocalCueContract. Unknown expressions
     stay diagnostic rather than being presented as extra words to pronounce.
     """
-    tones=[(r'다정|친근|따뜻|\bwarm(?:ly)?\b|\bfriendly\b','warm'),(r'밝|경쾌|활기|\bbright(?:ly)?\b|\bcheerful\b','bright'),
+    tones=[(r'다정|친근|따뜻|반갑|\bwarm(?:ly)?\b|\bfriendly\b|\bwelcoming\b','warm'),(r'밝|경쾌|활기|\bbright(?:ly)?\b|\bcheerful\b','bright'),
            (r'놀라|놀람|깜짝','surprised'),(r'기쁨|기쁘|즐거|행복','joyful'),
-           (r'망설|주저','hesitant'),(r'조용|작은\s*목소리|낮은\s*목소리|\bquiet(?:ly)?\b','quiet'),
+           (r'망설|주저','hesitant'),(r'조용|작은\s*목소리|\bquiet(?:ly)?\b','quiet'),
            (r'속삭|\bwhisper(?:ed|ing)?\b','whispered'),(r'분노|화난|격앙','angry'),
-           (r'슬프|슬픔|울먹','sad'),(r'단호|확신','firm')]
-    notes=[];unprojected=[];_,indices=spoken_cue_rows(cues)
+           (r'슬프|슬픔|울먹|쓸쓸|외로운','sad'),(r'단호|확신','firm'),(r'힘\s*있는|힘찬|힘차게','energetic'),
+           (r'아련|그리움|\bwistful\b','wistful')]
+    attributes={
+        'tone':[(r'차분|침착|가라앉|\bcalm(?:ly)?\b','calm'),
+                (r'편안|\brelaxed\b','relaxed')],
+        'register':[(r'약간\s*낮은\s*(?:톤|음역|목소리)|\bslightly\s+low\b','slightly low'),
+                    (r'(?<!약간 )낮은\s*(?:톤|음역|목소리)|낮고|낮게(?=\s*(?:말|읊조|발화))|\blow[ -]pitched\b','low')],
+        'pace':[(r'느린\s*속도|느리게(?=\s*(?:말|발화|읊조|노래))|^느리게$|천천히(?=\s*(?:말|발화))|\bslow\s+(?:speech|delivery)\b|^slow(?:ly)?$','slow'),
+                (r'빠른\s*속도|빠르게(?=\s*(?:말|발화|읊조|노래))|^빠르게$|\b(?:fast|brisk)\s+(?:speech|delivery)\b|^(?:fast|brisk(?:ly)?)$','brisk')],
+        'ending':[(r'(?:끝|종결)[^,.;\n]{0,20}흐리|\bsoftly\s+trailing\b','softly trailing')],
+        'tremor':[(r'약간의?\s*떨림|살짝\s*떨|\bslight\s+tremor\b','slight')],
+    }
+    def positive(pattern, source):
+        return any(not re.search(r'지\s*않|아니|금지|없이|말고|말라',source[m.end():m.end()+14])
+                   for m in re.finditer(pattern,source,re.I))
+    notes=[];unprojected=[];rows,indices=spoken_cue_rows(cues)
     for index,cue in enumerate(cues,1):
         source=cue.get('deliveryContext')
         if not source:continue
         target={'cue':indices[index],**({'speakers':cue['speakers']} if cue.get('speakers') else {})}
-        styles=[label for pattern,label in tones if any(not re.search(
-            r'지\s*않|아니|금지|없이|말고|말라',source[m.end():m.end()+14])
-            for m in re.finditer(pattern,source,re.I))]
-        if styles:notes.append({**target,'expression':styles})
-        else:
-            notes.append({**target,'nonSpokenDirection':source})
-            unprojected.append({'cue':index,'source':source,'status':'retained_nonspoken_unstructured'})
+        delivered=rows[indices[index]-1]
+        if delivered.get('utteranceId'):target['utteranceId']=delivered['utteranceId']
+        styles=[label for pattern,label in tones if positive(pattern,source)]
+        projected={}
+        for field, options in attributes.items():
+            values={value for pattern,value in options if positive(pattern,source)}
+            if field=='register' and values=={'slightly low','low'}:values={'slightly low'}
+            if len(values)==1:projected[field]=values.pop()
+        if styles:projected['expression']=styles
+        if projected:notes.append({**target,**projected})
+        # Full source and unsupported nuances stay internal, never backfilled
+        # as another literal sentence in the model's delivery directions.
+        recognized=[m.group(0) for pattern,_ in [*tones,*(p for options in attributes.values() for p in options)]
+                    if positive(pattern,source) for m in re.finditer(pattern,source,re.I)]
+        unprojected.append({'cue':index,'source':source,'recognizedFragments':recognized,'status':
+            'attributes_projected_source_retained' if projected else 'unprojected_internal_only'})
     return notes,unprojected
+
+
+def character_delivery_defaults(cast, request, aliases=None):
+    """Per-request delivery by registered identity, separate from stored timbre.
+
+    Only the explicit common character/voice section can override the baseline;
+    scene-local emotions never become a character's persistent default.
+    """
+    names={}
+    for actor in cast:
+        ident=actor['character_id']
+        for name in [ident,actor.get('label'),*actor.get('aliases',[]),*actor.get('source_object_ids',[])]:
+            if isinstance(name,str) and name.strip():names.setdefault(name.strip(),set()).add(ident)
+    if aliases is not None:names.update(aliases)
+    defaults={};diagnostics=[]
+    for actor in cast:
+        notes,_=_explicit_expression_notes([{'deliveryContext':actor.get('voice_description','')}])
+        attrs={k:v for k,v in (notes[0] if notes else {}).items() if k not in ('cue','speakers','utteranceId')}
+        defaults[actor['character_id']]={'prosody':'context-sensitive',**attrs}
+    # Only the common preamble owns defaults, never later scene-local blocks.
+    preamble=re.split(r'(?im)^\s*(?:#{1,6}\s*)?(?:씬|장면|scene|shot)\s*\d+\b',request or '',maxsplit=1)[0]
+    for block in re.findall(r'(?m)^##\s+캐릭터 및 보이스\s*\n([\s\S]*?)(?=^#{1,6}\s|\Z)',preamble):
+        for line in block.splitlines():
+            match=re.fullmatch(r'\s*[-*]?\s*([^:：]+)[:：]\s*([^"“”]+)',line)
+            if not match:continue
+            label,source=match.groups();targets=names.get(label.strip(),set())
+            if len(targets)!=1:
+                diagnostics.append({'kind':'delivery_default_identity_unresolved','label':label.strip()});continue
+            notes,details=_explicit_expression_notes([{'deliveryContext':source}])
+            ident=next(iter(targets))
+            if ident not in defaults:continue
+            if notes:
+                defaults[ident].update({k:v for k,v in notes[0].items() if k not in ('cue','speakers','utteranceId')})
+            diagnostics.append({'characterId':ident,'source':source,'projection':details})
+    return defaults,diagnostics
+
+
+def performance_expression_notes(cues, *, defaults=None, overrides_only=False):
+    """Resolve each utterance from its speaker default, then local attributes.
+
+    Model delivery stores defaults once in CAST; only utterance overrides need
+    performance notes. Full resolved notes remain available for diagnostics.
+    """
+    if not defaults:return _explicit_expression_notes(cues)
+    rows,indices=spoken_cue_rows(cues);notes=[];diagnostics=[]
+    for index,cue in enumerate(cues,1):
+        explicit,details=_explicit_expression_notes([cue]);diagnostics.extend(details)
+        attrs={k:v for k,v in (explicit[0] if explicit else {}).items() if k not in ('cue','speakers','utteranceId')}
+        if overrides_only and not attrs:continue
+        delivered=rows[indices[index]-1]
+        for speaker in cue.get('speakers',cue.get('speaker_ids',[])):
+            resolved={**deepcopy(defaults.get(speaker,{})),**deepcopy(attrs)}
+            if not resolved:continue
+            note={'cue':indices[index],'speakers':[speaker],
+                  **({'utteranceId':delivered['utteranceId']} if delivered.get('utteranceId') else {}),**resolved}
+            if note not in notes:notes.append(note)
+    return notes,diagnostics
+
+
+def voice_only_direction(source, speaker_names):
+    """Require complete lexical coverage before removing a voice-only sentence.
+
+    Mixed visual action or unknown prose is deliberately not consumed here.
+    """
+    notes,diagnostics=performance_expression_notes([{'deliveryContext':source}])
+    if not notes:return False
+    text=source.strip()
+    for name in sorted(set(speaker_names),key=len,reverse=True):
+        match=re.match(re.escape(name)+r'(?:은|는|이|가)?\s+',text)
+        if match:text=text[match.end():];break
+    text=re.sub(r'(?:말한다|말하며|읊조린다|속삭인다|발화한다|대답한다|노래한다)[.!。]?\s*$','',text)
+    for fragment in sorted(set(diagnostics[0]['recognizedFragments']),key=len,reverse=True):
+        text=text.replace(fragment,'')
+    # Korean endings/connectives and vocal nouns only; no visual action words.
+    return not re.sub(r'목소리|어조|음역|톤|속도|발성|표현|하면서도|하면서|하게|한|하고|으로|로|고|[\s,.;·]','',text)
 
 
 def verify_vocal_submission(metadata, prompt, *, duration):

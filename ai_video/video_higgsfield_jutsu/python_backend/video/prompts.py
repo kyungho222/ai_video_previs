@@ -11,7 +11,7 @@ from ..creative_policy import KOREAN_ATMOSPHERE_RULE
 from ..scene_flow import SCENE_FLOW_RULES
 from ..character_voice import (bind_voice_cues, verify_voice_bindings, project_voice_profile,
                                spoken_cue_rows, performance_expression_notes, validate_vocal_contract)
-from .prompt_sections import normalize_sections, cast_reference_summary
+from .prompt_sections import normalize_sections, cast_reference_summary, project_direction_owners
 from .policy import delivery_common_policies, delivery_voice_rules
 
 from .errors import PromptLengthError
@@ -26,7 +26,85 @@ from .policy import (
     SPEECH_LANGUAGE_RULES,
 )
 
-PROMPT_POLICY_VERSION = "previs-compact-python-v17-speech-contract"
+PROMPT_POLICY_VERSION = "previs-compact-python-v21-object-delivery-defaults"
+
+
+def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_duration, performances=()):
+    """Project only source-proven speech duplicates; keep original data untouched.
+
+    No free-prose action interpretation: exact assigned words and an explicit
+    speaker/directive establish a removable duplicate. Ambiguous text stays.
+    """
+    from ..scene_intent import source_scene_sections
+    from ..scenario.contract import scene_directive
+    sections = source_scene_sections(text)
+    span = max(source_duration, max((s['range'][1] for s in sections if s.get('range')), default=0))
+    aliases = {}
+    for actor in cast:
+        ident = cast_ids[actor['character_id']]
+        for name in [actor.get('label'), *actor.get('aliases', []), *actor.get('source_object_ids', [])]:
+            if name: aliases.setdefault(name, set()).add(ident)
+    projected = []; silence = []; diagnostics = []
+    if sections:
+        projected.append(text[:text.find(sections[0]['text'])])
+    else:
+        sections = [{'text': text, 'range': [0, span]}]
+    for section in sections:
+        window = [round(v * duration / span, 6) for v in section['range']] if section.get('range') else None
+        last = None; pending = None; output = []
+        # Multiline exact literals are one logical line, not stage directives.
+        lines = re.findall(r'[^\n“"]*(?:“[^”]*”|"[^"]*")[^\n]*|[^\n]+|(?m:^[ \t]*$)', section['text'])
+        for line in lines:
+            from ..character_voice import voice_only_direction
+            linked=[c for c in cues if c.get('deliveryContext')==line.strip()
+                and (not window or c.get('sceneInterval')==window)]
+            if linked and voice_only_direction(line.strip(),aliases):
+                output.append('')
+                continue
+            directive = scene_directive(line)
+            if directive and directive[0] == 'delivery' and not re.search(r'["“”]', directive[1]):
+                body = directive[1]
+                if re.fullmatch(r'(?:없음|없다|대사\s*없음|발화\s*없음|무발화|none|no\s+(?:speech|dialogue))', body, re.I):
+                    if window:
+                        overlap = [c for c in cues if not (w := c.get('sceneInterval') or
+                            ([c['start'], c['end']] if 'start' in c and 'end' in c else None))
+                            or max(window[0], w[0]) < min(window[1], w[1])]
+                        overlap += [p for p in performances if 'start' not in p or 'end' not in p
+                            or max(window[0], p['start']) < min(window[1], p['end'])]
+                        if overlap:
+                            diagnostics.append({'kind': 'explicit_silence_vocal_conflict', 'time': window})
+                        else:
+                            silence.append(window)
+                            last = None; pending = None
+                            continue
+                    output.append(line); last = None; pending = None
+                    continue
+                if last is not None:
+                    old = last.get('deliveryContext')
+                    if not old or old == body:
+                        last['deliveryContext'] = body
+                        diagnostics.append({'kind': 'source_expression_bound_to_cue', 'utteranceId': last.get('utteranceId')})
+                        continue
+                pending = (body, len(output)); output.append(line)
+                continue
+            match = re.fullmatch(r'\s*(?:[-*]\s*)?([^:：\n]+)[:：]\s*(?:"([\s\S]*)"|“([\s\S]*)”)\s*', line)
+            if match:
+                label = match[1].strip(); words = match[2] if match[2] is not None else match[3]
+                candidates = [c for c in cues if c['text'] == words
+                    and (label.lower() in ('대사', '가사', 'dialogue', 'lyrics') or
+                         aliases.get(label) and aliases[label] == set(c.get('speakers', [])))
+                    and (not window or not c.get('sceneInterval') or c['sceneInterval'] == window)]
+                if len(candidates) == 1:
+                    last = candidates[0]
+                    if pending and (not last.get('deliveryContext') or last['deliveryContext'] == pending[0]):
+                        last['deliveryContext'] = pending[0]; output[pending[1]] = ''
+                    pending = None
+                    diagnostics.append({'kind': 'assigned_source_line_removed', 'utteranceId': last.get('utteranceId')})
+                    continue
+            if line.strip(): last = None; pending = None
+            output.append(line)
+        projected.append('\n'.join(output))
+    return '\n'.join(projected), silence, diagnostics
 
 
 def compact_context_blank_lines(text, protected_literals=()):
@@ -460,6 +538,12 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                 action['audioIntent']='silent_listener'
                 conflicts.append({'kind':'unrequested_vocal_execution','object':action['object'],
                     'time':action['time'][:],'execution':action['action'],'audioIntent':'silent_listener'})
+    common_direction=deepcopy(data)
+    data,direction_ownership=project_direction_owners(common_direction)
+    direction_ownership['sourceContractSha256']=contract['sha256']
+    if direction_ownership['changes']:
+        dedup.append({'kind':'single_owner_direction_projection','source':'selectedDirection',
+                      'movedFindings':len(direction_ownership['changes'])})
     sections=[]
     from collections import Counter
     def factor(rows):
@@ -566,6 +650,13 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                            any(ref.get('asset_id') == a.get('id') for ref in actor['asset_refs']) for a in asset_files)})
     conflicts.extend({'kind': item['reason'], 'object': item['object'], 'status': 'unverified'}
                      for item in appearance_projection if item['status'] == 'unresolved')
+    from ..character_voice import character_delivery_defaults
+    default_delivery,default_delivery_diagnostics=character_delivery_defaults(cast,user_prompt or scene_prompt)
+    object_delivery_defaults={cast_ids[ident]:deepcopy(attrs) for ident,attrs in default_delivery.items()
+                              if cast_ids.get(ident) in known_ids}
+    for row in cast_rows:
+        if row.get('id') in object_delivery_defaults and row.get('voice'):
+            row['voice']['delivery']=deepcopy(object_delivery_defaults[row['id']])
     add('cast_assets',cast_rows)
     if appearance_timeline['states']:
         appearance_timeline['rule'] = ('Each scene references a complete Python-resolved appearance state. '
@@ -641,7 +732,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             index=issue.get('scene')
             if type(index) is int and 0<=index<len(flow.get('scenes',[])):
                 for condition in flow['scenes'][index].get('conditions',[]):
-                    if condition.get('object')==issue.get('subject'):condition['implementation']='unverified'
+                    if (condition.get('object')==issue.get('subject')
+                            and condition.get('implementation') not in ('mismatch','missing')):
+                        condition['implementation']='unverified'
         flow['rule']=('Continue prior state across shots; cuts never reset objects, space, ownership or appearance. '
             'Only explicit time/location changes override continuity; unverified goals are intent, not measured execution.')
         cut_states=[]
@@ -698,7 +791,23 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     quote=re.compile(r'“([^”]+)”|"([^"\n]+)"|‘([^’]+)’',re.S)
     literals=[]
     from ..scenario.contract import scene_directive
+    voice_links=bind_voice_cues(cast_rows,cast_ids,known_ids,voice_plan,vocal_cues,
+        scene_windows=[[round(s['start']*output_duration/contract['duration'],6),
+                        round(s['end']*output_duration/contract['duration'],6)]
+                       for s in contract['execution']['scenes']])
+    cues=voice_links['cues'];cue_voices=voice_links['bindings']
+    projected_sources=[];no_speech=[]
     for source_name,text in (('latest',user_prompt),('original',scene_prompt)):
+        projected,intervals,changes=project_spoken_source(text or '',cues,cast,cast_ids,
+            duration=output_duration,source_duration=contract['duration'],performances=voice_links['performances'])
+        # Original context cannot introduce a new silence constraint after a
+        # latest request. Its text still uses the existing conservative dedup.
+        if source_name=='latest' or not user_prompt.strip():
+            no_speech.extend(intervals);conflicts.extend(c for c in changes if c['kind']=='explicit_silence_vocal_conflict')
+        dedup.extend(c for c in changes if c['kind']!='explicit_silence_vocal_conflict')
+        projected_sources.append((source_name,projected))
+    no_speech=sorted([list(w) for w in {tuple(w) for w in no_speech}])
+    for source_name,text in projected_sources:
         for block in re.split(r'\n[ \t]*\n',text or ''):
             if not block.strip():continue
             key=norm(block)
@@ -731,10 +840,6 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                 literals.extend(next(group for group in match.groups() if group is not None) for match in quote.finditer(block))
                 if not quote.search(block) and re.search(r'(?im)^\s*(?:가사|lyrics|대사|dialogue|script)\s*[:：]',block):literals.append(block)
             else:retained.append((source_name,block))
-    voice_links=bind_voice_cues(cast_rows,cast_ids,known_ids,voice_plan,vocal_cues,
-        scene_windows=[[round(s['start']*output_duration/contract['duration'],6),
-                        round(s['end']*output_duration/contract['duration'],6)]
-                       for s in contract['execution']['scenes']])
     voice_validation=validate_vocal_contract(cast_rows,voice_links,duration=output_duration)
     cues=voice_links['cues'];cue_voices=voice_links['bindings']
     conflicts.extend(voice_links['conflicts'])
@@ -795,7 +900,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         # utterance its literal words, including intentional repeats and overlap.
         cue_rows,_=spoken_cue_rows(cues)
         voice+='ASSIGNED CUES\n'+json.dumps(cue_rows,ensure_ascii=False,separators=(',',':'))+'\n'
-        notes,unprojected_expression=performance_expression_notes(cues)
+        notes,unprojected_expression=performance_expression_notes(cues,defaults=object_delivery_defaults,overrides_only=True)
         if notes:add('performance_notes','NON-SPOKEN PERFORMANCE DIRECTION\n'
             'Expression guidance for the assigned speech cues only; not additional dialogue or narration.\n'
             +json.dumps(notes,ensure_ascii=False,separators=(',',':')))
@@ -830,7 +935,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         conflict.setdefault('implementation','unverified')
     if voice_links['performances']:
         voice+='VOCAL PERFORMANCES\n'+json.dumps(voice_links['performances'],ensure_ascii=False,separators=(',',':'))+'\n'
-    if cues or ensembles or voice_links['performances']:add('voice_dialogue',voice)
+    if no_speech:
+        voice+='NO SPEECH INTERVALS\n'+json.dumps(no_speech,separators=(',',':'))+'\n'
+    if cues or ensembles or voice_links['performances'] or no_speech:add('voice_dialogue',voice)
     if data['delegatedDetails']:add('delegated_details',data['delegatedDetails'])
     # Structured source provenance may certify exact duplicate text, not vague
     # semantic similarity. Unprovable prose stays available to the existing AI.
@@ -941,7 +1048,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             conflicts.append({'kind':'requirement_meaning_unavailable'})
             via='unverified'
         requirement_trace.append({'id':requirement.get('id'),'via':via})
-    completion_requested=bool(data['unresolvedCore'] or conflicts)
+    completion_requested=bool(common_direction['unresolvedCore'] or conflicts)
     if remaining:
         context_rule=('NON-SPOKEN CONTEXT: source intent for listed unresolvedCore tasks only; preserve other confirmed direction.' if completion_requested else
             'NON-SPOKEN CONTEXT: latest visual intent. Review conflicts with confirmed structure; never silently redesign.')
@@ -965,16 +1072,15 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     if completion_requested:
         missing_scenes=any(item.get('reason')=='source_scenes_unrepresented' and item.get('sourceCards')
                            for item in continuity.get('unresolvedCore',[]))
-        completion_rule=('FINAL MODEL COMPLETION: Complete source-backed unresolvedCore tasks assigned '
+        completion_rule=('FINAL MODEL COMPLETION: Complete KEY ACTIONS.completion, SCENE FLOW.completion '
+            'and unverified/missing/mismatch flow conditions, plus source-backed unresolvedCore tasks assigned '
             'completionTarget=final_video_model; they are not executed successes. sourceCards are zero-based. '
             'Restore missing actions/scenes and speaker links/timing within output duration. '
             + ('For missing scenes only, redistribute provisional windows to restore source order and natural connections; '
             'keep explicit user times. ' if missing_scenes else
             'Keep confirmed scene windows, action order and camera; complete within those windows. ')
-            + 'Use existing cast/roles and exact script, distinct voices and requested overlap. '
-            'Only listed source tasks override conflicting incomplete proxy actions/windows. '
-            'Preserve all unrelated confirmed direction; add no actors or plot. '
-            'Completion remains unverified until final output review.')
+            + 'Only listed source tasks override conflicting incomplete proxy actions/windows. '
+            'CAST ASSETS, VOICE DIALOGUE and COMMON POLICIES retain their existing authority.')
         continuity['completionRule']=completion_rule
         state_section=next(s for s in sections if s['name']=='state_continuity')
         state_section['text']='STATE CONTINUITY\n'+json.dumps(continuity,ensure_ascii=False,separators=(',',':'))
@@ -1002,7 +1108,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         'sourcePreserved':True,'additionalAiCalls':0}
     diagnostics['requirementCoverage']=requirement_trace
     diagnostics['finalModelCompletion']={'status':'delegated' if completion_requested else 'not_needed',
-        'count':len(continuity.get('unresolvedCore',[])),'additionalAiCalls':0,
+        'count':len(common_direction['unresolvedCore']),'additionalAiCalls':0,
         'implementation':'unverified' if completion_requested else 'not_applicable'}
     linked=[r for r in cast_rows if r.get('id') in known_ids and 'voice' in r]
     vocal_ids={p['character_id'] for p in (vocal_cues or {}).get('performances',[])} | {i for c in (vocal_cues or {}).get('cues',[]) for i in c['speaker_ids']}
@@ -1010,8 +1116,12 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     diagnostics['appearanceProjection'] = appearance_projection
     diagnostics['appearanceRecovery'] = appearance_recovery
     diagnostics['performanceExpressionProjection']={'sourceRetained':'vocalCueContract',
-        'method':'explicit_common_tone_tags','scope':'lexical expression only; nuanced prosody is not fully verified',
-        'unprojected':performance_expression_notes(cues)[1]}
+        'method':'explicit_delivery_attributes','scope':'lexically supported vocal attributes only; unknown nuances stay internal',
+        'unprojected':performance_expression_notes(cues)[1],
+        'defaults':deepcopy(object_delivery_defaults),
+        'defaultSources':default_delivery_diagnostics,
+        'resolvedUtterances':performance_expression_notes(cues,defaults=object_delivery_defaults)[0],
+        'precedence':'character_default_then_utterance_attributes; next utterance resets to character_default'}
     diagnostics['continuousTakes']={'sourceSceneCount':len(data['camera']),
         'deliveredShotCount':len(camera_delivery),'groups':take_groups,
         'mergedSceneIndices':sorted(grouped_indices),'actionTimingChanged':False}
@@ -1038,12 +1148,15 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     if any(r.get('kind') in ('speaker_unresolved','vocal_execution_owner_unresolved') for r in (vocal_cues or {}).get('unresolved',[])):
         diagnostics['audioDirectionStatus'].update(dialogueBindings='unresolved',voiceLinks='unresolved')
     record={'version':1,'sourceContractSha256':contract['sha256'],'sections':sections,'prompt':prompt,
-        'selectedDirection':data,
+        'selectedDirection':common_direction,
+        'directionOwnership':direction_ownership,
         'requiredLiterals':list(dict.fromkeys(literals)),
         'requiredSourceTexts':list(dict.fromkeys(compact_context_blank_lines(block,literals) for _,block in retained)),
         'vocalCueContract':deepcopy(cues),
+        'vocalDeliveryDefaults':deepcopy(object_delivery_defaults),
         'vocalVoiceBindings':deepcopy(cue_voices),
         'vocalPerformances':deepcopy(voice_links['performances']),
+        'noSpeechIntervals':no_speech,
         'voiceIdentityBindings':[{'characterId':a['character_id'],'executionId':cast_ids[a['character_id']],
             'internalVoiceProfileId':a.get('voice_profile_id'),'modelCastReference':cast_ids[a['character_id']],
             'providerVoiceId':None,'method':'text_conditioning'} for a in cast],
@@ -1081,7 +1194,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             if operation=='vocal_references':
                 wordings=list(dict.fromkeys(c['text'] for c in cues))
                 replacements={f'[wording {i}]':text for i,text in enumerate(wordings,1)}
-                targets=[s for s in candidate['sections'] if s['name'] in structured or s['name'] in ('user_context','scene_flow')]
+                # Context can prescribe visible writing equal to a spoken line.
+                # A wording token would change that visual instruction.
+                targets=[s for s in candidate['sections'] if s['name'] in structured or s['name']=='scene_flow']
                 if not replacements or any(token in s['text'] for token in replacements for s in targets):continue
                 def reference(value):
                     if isinstance(value,str):
@@ -1197,6 +1312,11 @@ def verify_delivery_prompt(contract, delivery, prompt):
     verify_execution_contract(contract)
     if delivery.get('sourceContractSha256')!=contract['sha256']:
         raise ValueError('전달용 연출과 확정 프리비즈 원본이 다릅니다.')
+    if delivery.get('directionOwnership') is not None:
+        _,expected_ownership=project_direction_owners(delivery['selectedDirection'])
+        expected_ownership['sourceContractSha256']=contract['sha256']
+        if delivery['directionOwnership']!=expected_ownership:
+            raise ValueError('공통 연출 원본과 전달 영역 연결이 다릅니다.')
     body={k:v for k,v in delivery.items() if k!='sha256'}
     if hashlib.sha256(_contract_json(body).encode()).hexdigest()!=delivery.get('sha256'):
         raise ValueError('선별된 전달 연출 정보가 변경됐습니다.')
@@ -1243,7 +1363,12 @@ def verify_delivery_prompt(contract, delivery, prompt):
             if bindings is not None:
                 cast_rows=json.loads(next(s['text'] for s in delivery['sections'] if s['name']=='cast_assets').split('\n',1)[1])
                 verify_voice_bindings(cast_rows,bindings,actual)
-            notes,_=performance_expression_notes(cues)
+            defaults=delivery.get('vocalDeliveryDefaults',{})
+            if defaults:
+                cast_defaults={row['id']:row['voice']['delivery'] for row in cast_rows
+                               if row.get('voice',{}).get('delivery')}
+                if defaults!=cast_defaults:raise ValueError('Character delivery defaults differ')
+            notes,_=performance_expression_notes(cues,defaults=defaults,overrides_only=True)
             if notes:
                 note_section=next(s['text'] for s in delivery['sections'] if s['name']=='performance_notes')
                 observed=json.loads(note_section.split('\n',3)[3])

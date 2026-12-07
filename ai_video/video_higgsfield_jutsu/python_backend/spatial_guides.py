@@ -46,8 +46,8 @@ from .spatial_guide_storage import (replace_guide_manifest, reuse_guide_bundle,
 GUIDE_VERSION = "spatial-guides-v9-opening-facing-ownership"
 
 
-GUIDE_GENERATION_ATTEMPTS = 3
-ENDPOINT_GENERATION_ATTEMPTS = 2
+GUIDE_GENERATION_ATTEMPTS = 1
+ENDPOINT_GENERATION_ATTEMPTS = 1
 MAPPING_REPAIR_ATTEMPTS = 2
 MAPPING_REGENERATION_ATTEMPTS = 0
 
