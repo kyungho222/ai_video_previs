@@ -33,7 +33,8 @@ def recover_scene(raw, *, source, duration, titles=()):
         if kind == 'object':
             row = value if isinstance(value, dict) else {}
             props = schema['properties']
-            result = {k:repair(row.get(k), spec, path+'.'+k if path else k, k)
+            result = {k:(deepcopy(row[k]) if not path and k=='initialOwnership' and k in row else
+                         repair(row.get(k), spec, path+'.'+k if path else k, k))
                       for k,spec in props.items() if k in row or k in schema.get('required', [])}
         elif kind == 'array' and isinstance(value, list) and schema.get('items',{}).get('type') == 'object':
             result = [repair(v, schema['items'], f'{path}[{i}]') for i,v in enumerate(value[:schema.get('maxItems',160)])
@@ -44,6 +45,8 @@ def recover_scene(raw, *, source, duration, titles=()):
             types = kind if isinstance(kind, list) else [kind]
             if 'null' in types:
                 result = None
+            elif key == 'kind' and path.startswith('subjects[') and isinstance(value,str) and value.casefold() in ('person','object'):
+                result={'person':'human','object':'prop'}[value.casefold()]
             elif key in defaults:
                 result = deepcopy(defaults[key])
             elif 'enum' in schema:
@@ -64,7 +67,7 @@ def recover_scene(raw, *, source, duration, titles=()):
     try:
         candidate, named_changes = _named_axes(candidate)
         changes.extend(named_changes)
-        candidate, normalized_changes = normalize_scene(candidate)
+        candidate, normalized_changes = normalize_scene(candidate,request=source)
         changes.extend(normalized_changes)
     except (ValueError, TypeError, KeyError, AttributeError) as error:
         if getattr(error, 'invalid_physical_size', False):
@@ -74,12 +77,88 @@ def recover_scene(raw, *, source, duration, titles=()):
     if not candidate.get('beats'):
         raise ValueError('유효한 동작·장면 구간이 없어 장면 복구 불가')
     candidate, adjustments = prepare_authored_direction(candidate, source)
+    from .scene_relations import repair_authored_destinations
+    candidate,destination_changes=repair_authored_destinations(candidate,source)
+    adjustments.extend(destination_changes)
+    direction_executable=True;execution_issues=[]
     try:
-        design = compile_direction(candidate,duration,titles,adjustments=adjustments)
+        design = compile_direction(candidate,duration,titles,adjustments=adjustments,source=source)
     except SceneValidationError as error:
+        direction_executable=False;execution_issues=deepcopy(error.issues)
         errors.extend(error.issues)
-        design, repairs = execution_scene(direction_candidate(candidate,duration),duration,request=source)
+        design, repairs = execution_scene(direction_candidate(candidate,duration,adjustments=adjustments,source_text=source),duration,request=source)
         changes.extend({'path':'execution','reason':r} for r in repairs)
     return {'version':1, 'raw':deepcopy(raw), 'normalized':candidate, 'direction':candidate,
             'execution':design, 'changes':changes, 'adjustments':adjustments,
-            'conventions':deepcopy(CONVENTIONS), 'errors':errors}
+            'conventions':deepcopy(CONVENTIONS), 'errors':errors,
+            'directionExecutable':direction_executable,'executionRecoveryIssues':execution_issues}
+
+
+def fallback_previs_scene(job, *, prefer_existing=True):
+    """Use an existing valid execution or a bounded proxy without another AI call.
+
+    Original direction, relationships and unsupported actions remain job-owned
+    evidence, never a claim that the proxy implemented the requested scene.
+    """
+    import math
+    import re
+    from .scene_contract import validate_scene, legacy_plan
+    from .object_union import build_object_registry
+    if job.get('previsFallback',{}).get('used'):
+        raise RuntimeError('최소 프리비즈 대체는 이미 실행했습니다.')
+    source=job.get('scenePrompt') or job.get('request','')
+    original={key:deepcopy(job.get(key)) for key in ('sceneDirection','sceneDesign','plan','sceneAdapter','sceneState')}
+    candidates=[job.get('sceneDesign'),(job.get('baseSnapshot') or {}).get('sceneDesign')] if prefer_existing else []
+    design=None
+    for candidate in candidates:
+        if not isinstance(candidate,dict):continue
+        try:validated=validate_scene(deepcopy(candidate),job['duration'])
+        except (ValueError,TypeError,KeyError,AttributeError):continue
+        design=validated;break
+    mode='existing' if design is not None else 'minimal'
+    if design is None:
+        registry=job.get('objectRegistry') or build_object_registry(source)
+        raw=job.get('rawSceneDirection') or job.get('sceneDirection') or {}
+        rows=raw.get('subjects',[]) if isinstance(raw,dict) else []
+        rows=[row for row in rows if isinstance(row,dict)] if isinstance(rows,list) else []
+        registered=[row for row in registry.get('objects',[]) if isinstance(row,dict) and row.get('required',True)]
+        entries=registered or rows
+        def vector(value,default,low,high):
+            return [min(high,max(low,v)) if type(v) in (int,float) and math.isfinite(v) else default[i]
+                    for i,v in enumerate(value if isinstance(value,list) and len(value)==3 else default)]
+        subjects=[];used=set();occupied=[]
+        for index,entry in enumerate(entries[:24]):
+            ident=entry.get('id')
+            if not isinstance(ident,str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,47}',ident) or ident in used:
+                ident=f'proxy_{index+1}'
+            used.add(ident)
+            row=next((r for r in rows if r.get('id')==entry.get('id')),entry)
+            kind=entry.get('kind') if entry.get('kind') in ('human','prop','bird','quadruped') else 'prop'
+            position=vector(row.get('position'),[(index-(len(entries[:24])-1)/2)*2,0,0],-40,40)
+            position[2]=max(0,position[2])
+            # Only separate coincident roots; preserve other known placements.
+            while any(abs(position[0]-x)<1.5 and abs(position[1]-y)<1 for x,y in occupied):
+                if position[0]+2<=40:position[0]+=2
+                else:position[0]=-40;position[1]=min(40,position[1]+2)
+            occupied.append(position[:2])
+            subjects.append({'id':ident,'label':str(entry.get('label') or ident)[:120],'kind':kind,
+                'shape':'box','color':vector(row.get('color'),[.4,.5,.7],0,1),
+                'size':[1,1,1],'position':position,'yaw':0})
+        if not subjects:
+            subjects=[{'id':'unresolved_scene','label':'장면 미확정 대역','kind':'prop','shape':'box',
+                       'color':[.4,.5,.7],'size':[1,1,1],'position':[0,0,0],'yaw':0}]
+        ids=[row['id'] for row in subjects]
+        minimal={'description':source[:8000] or '미확정 장면의 최소 프리비즈', 'subjects':subjects,
+            'background':[.12,.14,.18],'tracks':[],
+            'scenes':[{'title':'최소 프리비즈','description':source[:4000] or '미구현 내용은 최종 영상에 위임',
+                       'start':0,'end':job['duration'],
+                       'camera':{'focus':ids,'framing':'wide','movement':'locked','transition':'continuous',
+                                 'azimuth':0,'end_azimuth':0,'elevation':10}}]}
+        design,_=execution_scene(minimal,job['duration'],request=source)
+    job['previsFallback']={'used':1,'mode':mode,'status':'unverified','original':original,
+                          'aiCalls':0,'delegatedIntent':source}
+    job['sceneDirection']=None
+    job['sceneDesign']=design
+    job['plan']=legacy_plan(design)
+    job['canonicalSceneStatus']='warning'
+    return design

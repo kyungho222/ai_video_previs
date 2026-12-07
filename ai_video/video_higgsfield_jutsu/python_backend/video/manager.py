@@ -74,8 +74,8 @@ from ..previs_timeline import (
     bind_source_identity,
     compact_timeline,
 )
-from ..character_direction import (
-    character_records,
+from ..character_direction import character_records
+from ..character_voice import (
     prepare_character_direction,
     direction_prompt,
     preserve_character_direction,
@@ -468,5 +468,6 @@ class VideoManager:
         generation_prompt,
         metadata,
         update,
+        appearance_repairs=None,
     ):
-        return await video_preparation._prepare_spatial_guides(self, job=job, owner=owner, reference=reference, asset_files=asset_files, guide_directory=guide_directory, scene_prompt=scene_prompt, generation_prompt=generation_prompt, metadata=metadata, update=update)
+        return await video_preparation._prepare_spatial_guides(self, job=job, owner=owner, reference=reference, asset_files=asset_files, guide_directory=guide_directory, scene_prompt=scene_prompt, generation_prompt=generation_prompt, metadata=metadata, update=update, appearance_repairs=appearance_repairs)

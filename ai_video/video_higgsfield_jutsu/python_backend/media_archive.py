@@ -163,12 +163,14 @@ class MediaArchive:
             data["scenarioTitles"] = job["scenarioTitles"]
         if job.get('revisionApplication'):
             data['revisionApplication']=job['revisionApplication']
-        for field in ('sceneDirection', 'directionAdjustments', 'sceneDesignBeforeCorrection', 'serverSceneCorrection', 'rawSceneDirection', 'rawSceneModelResponse', 'normalizedSceneDirection', 'normalizationChanges', 'canonicalSceneStatus', 'designValidation', 'designExecutionValidation', 'relationQuality', 'runtimeValidation', 'intentQuality', 'cameraQuality'):
+        for field in ('objectRegistry', 'objectRegistryValidation', 'sceneDirection', 'directionAdjustments', 'sceneDesignBeforeCorrection', 'serverSceneCorrection', 'rawSceneDirection', 'rawSceneModelResponse', 'normalizedSceneDirection', 'normalizationChanges', 'canonicalSceneStatus', 'designValidation', 'designExecutionValidation', 'relationQuality', 'runtimeValidation', 'intentQuality', 'cameraQuality', 'generationOutcome', 'completionStatus', 'requestCompliance'):
             if field in job:
                 data[field] = job[field]
         if job.get("workSettings"):
             data["workSettings"] = job["workSettings"]
         if job.get('pipelineTiming'):data['pipelineTiming']=job['pipelineTiming']
+        for field in ('runtimeCorrectionBudget','runtimeCorrectionAttempts','runtimeRepairDesignBudget','pythonValidationWarnings','previsFallback'):
+            if field in job:data[field]=job[field]
         target = self.safe_path(Path("runtime/archive") / ("scene-" + job_id + ".json"))
         target.parent.mkdir(parents=True, exist_ok=True)
         partial = target.with_name(target.name + "." + uuid4().hex + ".part")

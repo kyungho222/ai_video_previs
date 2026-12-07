@@ -21,6 +21,8 @@ class VideoCapabilities:
     image_max_aspect: float = 8
     prompt_extend: bool = False
     reference_audio_limit: int = 0
+    voice_id_support: bool = False
+    audio_reference_control: str = "none"
 
     @property
     def image_constraints(self):

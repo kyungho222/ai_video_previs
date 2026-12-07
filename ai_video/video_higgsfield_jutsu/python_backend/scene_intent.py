@@ -16,8 +16,20 @@ def source_quote_match(quote, request):
 
 
 def request_sources(request, history):
-    return '\n'.join([str(request or '')] + [i['content'] for i in history
-        if isinstance(i, dict) and i.get('role') == 'user' and isinstance(i.get('content'), str)])
+    """Keep historical evidence in order and the latest request exactly once."""
+    latest = str(request or '').strip()
+    sources = []
+    seen = set()
+    for item in history:
+        if not isinstance(item, dict) or item.get('role') != 'user' or not isinstance(item.get('content'), str):
+            continue
+        text = item['content'].strip()
+        if text and text != latest and text not in seen:
+            sources.append(text)
+            seen.add(text)
+    if latest:
+        sources.append(latest)
+    return '\n'.join(sources)
 
 
 def source_scene_sections(request):
@@ -41,6 +53,32 @@ def _rows(value):
     return value if isinstance(value, list) else []
 
 
+def resolve_scene_membership(direction, request, *, evidence=None):
+    """Recover card annotations from scene-local evidence, never shared policy."""
+    result=deepcopy(direction);sections=source_scene_sections(request);votes={};changes=[]
+    for requirement in _rows(result.get('requirements')):
+        if not isinstance(requirement,dict):continue
+        indices=_rows(requirement.get('beats'))
+        # A condition assigned to several beats is shared scope, not proof that
+        # every one of those beats belongs to the scene containing its wording.
+        if len(indices)!=1:continue
+        matches=[i for i,s in enumerate(sections) if source_quote_match(requirement.get('sourceQuote'),s['text'])]
+        if len(matches)!=1:continue
+        priority=2 if requirement.get('kind') in ('action','dialogue') else 1 if requirement.get('kind')=='camera' else 0
+        if not priority:continue
+        index=indices[0]
+        if type(index) is int:votes.setdefault(index,{}).setdefault(priority,set()).add(matches[0])
+    for index,levels in votes.items():
+        candidates=levels[max(levels)]
+        if evidence is not None:evidence[index]=set(candidates)
+        if len(candidates)!=1 or not 0<=index<len(result.get('beats',[])):continue
+        card=next(iter(candidates));beat=result['beats'][index]
+        if beat.get('card')!=card:
+            changes.append({'beat':index,'reason':'source_section_membership','before':beat.get('card'),'after':card})
+            beat['card']=card
+    return result,changes
+
+
 def _camera_orbit_quote(request):
     # Require camera context in the same sentence; circular actor motion is not
     # evidence for a camera orbit. Preserve the model's path, not guessed angles.
@@ -55,7 +93,7 @@ def _camera_orbit_quote(request):
 def _faces_camera(text):
     if re.search(r'(?:do\s+not|don.t|never)\s+(?:face|look)|(?:바라보|응시)지\s*(?:않|말)', str(text or ''), re.I):
         return False
-    return bool(re.search(r'(?:카메라|렌즈)(?:를|을)?\s*(?:정면으로\s*)?(?:바라|응시|향해\s*(?:몸을\s*)?(?:돌|서))|'
+    return bool(re.search(r'(?:카메라|렌즈)(?:를|을)?\s*(?:정면으로\s*)?(?:바라|응시|향해\s*(?:나란히\s*)?(?:몸을\s*)?(?:돌|서|선))|'
                           r'fac(?:e|es|ing)\s+(?:the\s+)?camera|look\w*\s+(?:at|toward)\s+(?:the\s+)?camera',
                           str(text or ''), re.I))
 
@@ -70,30 +108,167 @@ def _source_transition(text):
     return None
 
 
+def source_camera_transition(request,card):
+    """A source scene heading is not permission to invent an editorial cut."""
+    from .scenario.contract import scene_directive
+    sections=source_scene_sections(request)
+    if not str(request or '').strip():return None
+    if sections and (type(card) is not int or not 0<=card<len(sections)):return None
+    prefix=str(request)[:str(request).find(sections[0]['text'])] if sections else ''
+    local=sections[card]['text'] if sections else str(request)
+    def camera_lines(scope):
+        return '\n'.join(line for line in scope.splitlines()
+            if (scene_directive(line) or (None,))[0]=='camera' or
+            (not re.search(r'[:：]\s*["“]',line) and re.search(
+                r'컷\s*(?:전환|편집|없이)|교차\s*편집|연속\s*촬영|\b(?:camera|shot|continuous|seamless)\b|'
+                r'\b(?:no|without|use)\b[^.\n]*\bcut\b|\bcut\s+(?:at|to|between)\b',line,re.I)))
+    return _source_transition(camera_lines(local)) or _source_transition(camera_lines(prefix)) or 'continuous'
+
+
+def _protect_source_opening_camera(result, request, changes):
+    """Keep a literal group opening ahead of a model's endpoint-only focus."""
+    sections=source_scene_sections(request);beats=_rows(result.get('beats'));seen=set()
+    from .scene_execution_links import _mentions_entity
+    for index,beat in enumerate(beats):
+        if not isinstance(beat,dict):continue
+        card=beat.get('card')
+        if not (type(card) is int and 0<=card<len(sections)):
+            card=index if len(sections)==len(beats) else None
+        if card is None or card in seen:continue
+        seen.add(card);section=sections[card]['text']
+        from .scenario.contract import scene_directive
+        lines=[line.strip() for line in section.splitlines() if (scene_directive(line) or (None,))[0]=='camera']
+        if len(lines)!=1:continue
+        quote=lines[0];opening=re.split(r'에서|부터|\bfrom\b',quote,maxsplit=1,flags=re.I)[0]
+        if not re.search(r'전체|두\s*사람|세\s*사람|투샷|그룹|\bboth\b|\bgroup\b|two[ -]shot',opening,re.I):continue
+        if re.search(r'제외|말고|아닌|않|\b(?:not|except|without)\b',opening,re.I):continue
+        if re.search(r'중에서|중\s|한\s*사람|단독|\bonly\b|\bone of\b',opening,re.I):continue
+        actors=[s for s in _rows(result.get('subjects')) if isinstance(s,dict)
+            and s.get('kind')=='human' and _mentions_entity(section,s)]
+        if len(actors)<2:continue
+        count=re.search(r'(두|세|\d+)\s*(?:사람|명)',opening)
+        if count and ({'두':2,'세':3}.get(count[1],int(count[1]) if count[1].isdigit() else None)!=len(actors)):continue
+        camera=beat.get('camera')
+        if not isinstance(camera,dict):continue
+        before={k:deepcopy(camera.get(k)) for k in ('focus','framing')}
+        props=[s['id'] for s in _rows(result.get('subjects')) if s.get('kind')!='human' and _mentions_entity(opening,s)]
+        camera['focus']=[s['id'] for s in actors]+props
+        framing=next((kind for pattern,kind in [(r'미디엄|medium','medium'),(r'풀\s*샷|full[ -]?shot','full'),(r'와이드|wide','wide')]
+            if re.search(pattern,opening,re.I)),None)
+        if framing:camera['framing']=framing
+        after={k:deepcopy(camera.get(k)) for k in ('focus','framing')}
+        if before!=after:changes.append({'beat':index,'reason':'source_opening_camera_priority','source':'user',
+            'sourceQuote':quote,'before':before,'after':after})
+        tail=quote[len(opening):]
+        end=[s['id'] for s in actors if _mentions_entity(tail,s)]
+        if len(end)==1 and re.search(r'얼굴|클로즈업|접근|줌|face|close|zoom',tail,re.I):
+            changes.append({'beat':index,'reason':'source_camera_transition_requires_execution_support',
+                'source':'user','sourceQuote':quote,'unresolved':{'kind':'camera_target_transition',
+                    'startSubjects':camera['focus'][:],'endSubjects':end,
+                    'status':'unverified','reason':'single_focus_execution_contract'}})
+
+
+def normalize_initial_facing_references(subjects):
+    """Reuse reference normalization before registry gating and adaptation."""
+    changes=[]
+    from .scene_relations import object_reference_candidates
+    for index,subject in enumerate(subjects):
+        initial=subject.get('initialState')
+        if not isinstance(initial,dict) or not isinstance(initial.get('facingTarget'),str):continue
+        original=initial['facingTarget'];matches=object_reference_candidates(subjects,original)
+        resolved=next(iter(matches)) if len(matches)==1 else None
+        if resolved==subject.get('id'):resolved=None
+        if resolved!=original:
+            initial['facingTarget']=resolved
+            changes.append({'path':f'subjects[{index}].initialState.facingTarget','before':original,'after':resolved,
+                'reason':'unique_registered_reference' if resolved else 'initial_facing_reference_unresolved',
+                'status':'resolved' if resolved else 'unverified',
+                'allowedObjectIds':[s['id'] for s in subjects], 'candidates':sorted(matches)})
+    return changes
+
+
 def prepare_authored_direction(value, request):
     result, changes = deepcopy(value), []
     if not isinstance(result, dict):
         return result, changes
+    from .asset_object_bindings import source_identity_subjects
+    if isinstance(result.get('subjects'),list):
+        result['subjects'],identity_changes=source_identity_subjects(result['subjects'],request)
+        changes.extend(identity_changes)
+    from .scene_relations import object_reference_candidates
+    subjects=_rows(result.get('subjects'))
+    changes.extend(normalize_initial_facing_references(subjects))
     # Reuse an unambiguous source-linked camera requirement when the optional focus is omitted.
     # Explicit camera choices are never replaced by action subjects or requirement conflicts.
     beats = _rows(result.get('beats'))
-    sections = source_scene_sections(request)
-    # Recover scene membership only from unique verbatim requirement evidence.
-    # Multiple shots within one authored scene share that scene's time budget.
-    section_evidence = {}
-    for requirement in _rows(result.get('requirements')):
-        if not isinstance(requirement, dict):continue
-        quote = requirement.get('sourceQuote')
-        matches = [i for i,s in enumerate(sections) if source_quote_match(quote,s['text'])]
-        if len(matches) == 1:
-            for index in _rows(requirement.get('beats')):
-                if type(index) is int:section_evidence.setdefault(index,set()).add(matches[0])
-    for index, candidates in section_evidence.items():
-        if len(candidates)==1 and 0<=index<len(beats):
-            card=next(iter(candidates))
-            if beats[index].get('card')!=card:
-                changes.append({'beat':index,'reason':'source_section_membership','before':beats[index].get('card'),'after':card})
-                beats[index]['card']=card
+    for i,beat in enumerate(beats):
+        for n,action in enumerate(_rows(beat.get('actions'))):
+            for field in ('subject','target'):
+                original=action.get(field)
+                if original in (None,'camera'):continue
+                matches=object_reference_candidates(subjects,original)
+                if len(matches)==1:
+                    resolved=next(iter(matches))
+                    if resolved!=original:
+                        action[field]=resolved;changes.append({'path':f'beats[{i}].actions[{n}].{field}',
+                            'before':original,'after':resolved,'reason':'unique_registered_reference'})
+        camera=beat.get('camera') or {}
+        for n,original in enumerate(camera.get('focus') or []):
+            matches=object_reference_candidates(subjects,original)
+            if len(matches)==1:
+                resolved=next(iter(matches))
+                if resolved!=original:
+                    camera['focus'][n]=resolved;changes.append({'path':f'beats[{i}].camera.focus[{n}]',
+                        'before':original,'after':resolved,'reason':'unique_registered_reference'})
+    for index,beat in enumerate(beats):
+        if not isinstance(beat,dict):continue
+        intent=str(beat.get('intent') or '')
+        # Only an explicit source-backed bow may replace a crouch. An intent
+        # alone, a greeting without a bow, or an intentional low pose is not evidence.
+        sections=source_scene_sections(request)
+        card=beat.get('card')
+        source=sections[card]['text'] if type(card) is int and 0<=card<len(sections) else request
+        explicit_bow=next((line.strip() for line in str(source).splitlines()
+            if re.search(r'\bbows?\b|허리(?:를)?\s*숙',line,re.I)
+            and not re.search(r'하지\s*않|하지\s*말|do\s+not|never',line,re.I)),None)
+        if not (source_quote_match(intent,request) or explicit_bow):continue
+        if (not re.search(r'\bbows?\b|허리(?:를)?\s*숙|고개(?:를)?\s*숙여\s*인사',intent,re.I)
+                or re.search(r'\bcrouch|\bsquat|쪼그|웅크|무릎',intent,re.I)):continue
+        for action in _rows(beat.get('actions')):
+            if isinstance(action,dict) and action.get('action')=='crouch':
+                action['action']='bow'
+                changes.append({'beat':index,'subject':action.get('subject'),'before':'crouch','after':'bow',
+                                'reason':'transient_bow_not_crouching','sourceQuote':explicit_bow or intent})
+    for index, beat in enumerate(beats):
+        if not isinstance(beat, dict): continue
+        continuity=beat.get('continuity')
+        if isinstance(continuity,dict):
+            if continuity.get('mode')!='continue' and not source_quote_match(continuity.get('sourceQuote'), request):
+                changes.append({'beat':index,'reason':'scene_discontinuity_evidence_unconfirmed',
+                                'unresolved':deepcopy(continuity)})
+                continuity['mode']='continue'
+            goals=[]
+            for goal in _rows(continuity.get('endStates')):
+                if isinstance(goal,dict) and source_quote_match(goal.get('sourceQuote'), request):
+                    if goal.get('target') is None and isinstance(goal.get('position'),list) and goal.get('offset')==[0,0,0]:
+                        goal['offset']=None
+                        changes.append({'beat':index,'subject':goal.get('subject'),
+                            'reason':'unused_offset_with_absolute_endpoint','before':[0,0,0],'after':None})
+                    goals.append(goal)
+                else:changes.append({'beat':index,'reason':'flow_end_state_evidence_unconfirmed','unresolved':deepcopy(goal)})
+            continuity['endStates']=goals
+        retained = []
+        for change in _rows(beat.get('appearanceChanges')):
+            if isinstance(change, dict) and source_quote_match(change.get('sourceQuote'), request):
+                retained.append(change)
+            else:
+                changes.append({'beat':index, 'reason':'appearance_change_evidence_unconfirmed',
+                                'unresolved':deepcopy(change)})
+        if 'appearanceChanges' in beat: beat['appearanceChanges'] = retained
+    section_evidence={}
+    result,membership_changes=resolve_scene_membership(result,request,evidence=section_evidence)
+    changes.extend(membership_changes);beats=result.get('beats',[])
+    sections=source_scene_sections(request)
     ids = {s.get('id') for s in _rows(result.get('subjects')) if isinstance(s,dict)}
     for requirement in _rows(result.get('requirements')):
         if not isinstance(requirement,dict) or requirement.get('kind')!='camera' or requirement.get('value')!='close':
@@ -157,8 +332,14 @@ def prepare_authored_direction(value, request):
             sections=source_scene_sections(request)
             card=beat.get('card')
             section=sections[card]['text'] if type(card) is int and 0<=card<len(sections) else ''
-            matching=[s['text'] for s in sections if source_quote_match(camera.get('directionEvidence'),s['text'])]
-            if len(matching)==1:section=matching[0]
+            matching=[n for n,s in enumerate(sections) if source_quote_match(camera.get('directionEvidence'),s['text'])]
+            camera_card=matching[0] if len(matching)==1 else card
+            if len(matching)==1:section=sections[camera_card]['text']
+            requested_transition=source_camera_transition(request,camera_card)
+            if requested_transition and camera.get('transition')!=requested_transition:
+                before=camera.get('transition');camera['transition']=requested_transition
+                changes.append({'beat':i,'reason':'source_camera_transition_policy','before':before,
+                    'after':requested_transition,'source':'user' if requested_transition=='cut' else 'continuous_default'})
             smooth=next((line.strip() for line in section.splitlines()
                 if re.search(r'카메라|camera|투샷|\bshot\b',line,re.I)
                 and _source_transition(line)=='continuous'),None)
@@ -204,9 +385,12 @@ def prepare_authored_direction(value, request):
             if isinstance(action, dict) and isinstance(action.get('subject'), str):
                 # A fixed world yaw cannot express facing a moving camera.
                 # Only bind the named turn/performer, never every observer.
-                action.pop('faceCamera', None)
-                if (_faces_camera(request) and _faces_camera(beat.get('intent'))
-                        and action in turns and (len(turns) == 1 or action.get('target') == 'camera')):
+                requested_facing=action.pop('faceCamera', None) is True
+                scoped=sections[beat['card']]['text'] if type(beat.get('card')) is int and 0<=beat['card']<len(sections) else request
+                collective=(len(turns)==2 and bool(re.search(r'두\s*사람|남녀|\bboth\b',scoped,re.I)) or
+                    bool(re.search(r'모두|\ball\b|everyone',scoped,re.I)))
+                if (_faces_camera(scoped) and (_faces_camera(beat.get('intent')) or requested_facing)
+                        and action in turns and (len(turns) == 1 or action.get('target') == 'camera' or collective)):
                     action['faceCamera'] = True
                     changes.append({'beat': i, 'subject': action['subject'], 'reason': 'camera_relative_facing', 'source': 'user'})
                 if action.get('bodyPart')!='head':
@@ -251,6 +435,10 @@ def prepare_authored_direction(value, request):
                 camera[key] = value
                 changes.append({'beat': index, 'reason': 'source_camera_constraint', 'source': 'user',
                                 'sourceQuote': quote, 'field': key, 'before': before, 'after': value})
+    _protect_source_opening_camera(result,request,changes)
+    from .character_direction import recover_authored_appearance
+    result,appearance_changes=recover_authored_appearance(result,request)
+    changes.extend(appearance_changes)
     return result, changes
 
 
@@ -262,7 +450,10 @@ def assess_intent(direction, design, runtime, request, *, corrections=(), measur
     beats = _rows(direction.get('beats'))
     tracks, scenes = design.get('tracks', []), design.get('scenes', [])
     duration = max((s.get('end', 0) for s in scenes), default=0)
-    expected = direction_candidate(direction, duration) if beats else {'tracks': [], 'scenes': []}
+    expected = direction_candidate(direction, duration,source_text=request) if beats else {'tracks': [], 'scenes': []}
+    if beats:
+        from .scene_adapter_completion import reserve_source_scene_windows
+        expected=reserve_source_scene_windows({'direction':direction,'execution':expected,'adjustments':[]},request,duration)['execution']
     from .scene_execution_audit import audit_action_plan, audit_source_evidence, audit_execution_measurements
     action_audit=audit_action_plan(expected,design,corrections)
     issues.extend(action_audit['issues'])

@@ -32,6 +32,7 @@ async def create_scenario(service, body, *, model, request_id, admission_cache):
                     request_id=request_id,
                     usage_sink=usage.capture,
                     admission_cache=admission_cache,
+                    content_filter_enabled=body.get("contentFilterEnabled", True),
                 )
         except PromptFilterError as error:
             raise ScenarioGenerationError(str(error), error.status_code) from None
@@ -47,6 +48,8 @@ async def create_scenario(service, body, *, model, request_id, admission_cache):
                          "chatbotid": body.get("chatbotid", "")},
         }, session_id=session_id)
         result['job_id'] = scenario_job_id
+        logger.info('[scenario-voice-link] request=%s job=%s session=%s scenes=%d',
+                    request_id,scenario_job_id,session_id,len(result['scenes']))
         usage.annotate_result(result)
         stage_state = 'completed'
         return result

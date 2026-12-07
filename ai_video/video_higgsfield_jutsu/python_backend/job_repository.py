@@ -1,6 +1,8 @@
 """Local SQLite video jobs and character voice registry."""
 
 from contextlib import contextmanager
+from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -10,6 +12,46 @@ from uuid import uuid4
 
 
 class VideoJobs:
+
+    PROMPT_COPIES = (('deliveryDirection','prompt'), ('deliveryDiagnostics','fullInputPrompt'),
+                     ('inputValidation','resolvedPrompt'), ('promptConsolidation','prompt'))
+
+    @classmethod
+    def encode_metadata(cls, value):
+        original = json.dumps(value,ensure_ascii=False)
+        prompt = value.get('submittedPrompt')
+        if not isinstance(prompt,str) or not prompt or '_promptTextReferences' in value:
+            return original
+        compact = deepcopy(value)
+        references = []
+        for owner, field in cls.PROMPT_COPIES:
+            if isinstance(compact.get(owner),dict) and compact[owner].get(field)==prompt:
+                del compact[owner][field]
+                references.append([owner,field])
+        if not references:
+            return original
+        compact['_promptTextReferences'] = {'format':'video-prompt-refs-v1',
+            'sha256':hashlib.sha256(prompt.encode()).hexdigest(),'paths':references}
+        encoded = json.dumps(compact,ensure_ascii=False)
+        return encoded if len(encoded)<len(original) else original
+
+    @classmethod
+    def decode_metadata(cls, value):
+        metadata = json.loads(value) if isinstance(value,str) else deepcopy(value)
+        marker = metadata.get('_promptTextReferences')
+        if not isinstance(marker,dict) or marker.get('format')!='video-prompt-refs-v1':
+            return metadata
+        prompt = metadata.get('submittedPrompt')
+        paths = marker.get('paths')
+        if (not isinstance(prompt,str) or hashlib.sha256(prompt.encode()).hexdigest()!=marker.get('sha256')
+                or not isinstance(paths,list) or any(not isinstance(path,list) or tuple(path) not in cls.PROMPT_COPIES for path in paths)):
+            raise ValueError('Stored prompt references failed integrity validation')
+        for owner, field in paths:
+            if not isinstance(metadata.get(owner),dict) or field in metadata[owner]:
+                raise ValueError('Stored prompt reference conflicts with existing data')
+            metadata[owner][field] = prompt
+        metadata.pop('_promptTextReferences')
+        return metadata
 
     def __init__(self, path, *, label="영상모델", completion_message=None):
         self.label = label
@@ -78,7 +120,7 @@ class VideoJobs:
                 record = json.loads(row["data"])
                 if record["voice_description"] and (
                     record["voice_description"] != profile["voice_description"]
-                    or record["voice_language"] != profile["voice_language"]
+                    or (record["voice_language"] != "none" and record["voice_language"] != profile["voice_language"])
                 ):
                     raise ValueError("Reuse the stored voice setting for " + profile["character_id"])
                 if profile["voice_language"] == "none":
@@ -92,7 +134,7 @@ class VideoJobs:
             return None
         data = dict(row)
         for key in ("source", "options", "metadata"):
-            data[key] = json.loads(data[key])
+            data[key] = self.decode_metadata(data[key]) if key=='metadata' else json.loads(data[key])
         return data
 
     def create(self, request_id, source, options, *, initial_metadata=None):
@@ -128,7 +170,7 @@ class VideoJobs:
                         f"{self.label} 생성 준비 중입니다.",
                         0,
                         time.time(),
-                        json.dumps(initial_metadata or {}, ensure_ascii=False),
+                        self.encode_metadata(initial_metadata or {}),
                     ),
                 )
             except sqlite3.IntegrityError:
@@ -170,6 +212,28 @@ class VideoJobs:
 
     def for_source(self, source_id):
         return self.for_sources([source_id])
+
+    def reusable_guides(self, source, fingerprint, policy, *, include_failed=False):
+        with self.db() as db:
+            states="('completed','failed')" if include_failed else "('completed')"
+            rows = db.execute("SELECT id,metadata,options FROM wan_jobs WHERE state IN "+states+" AND source=? "
+                "AND json_extract(metadata,'$.spatialGuides.fingerprint')=? "
+                "AND json_extract(metadata,'$.spatialGuides.reusePolicySha256')=? ORDER BY created DESC LIMIT 5",
+                (json.dumps(source,sort_keys=True),fingerprint,policy)).fetchall()
+        return [{'jobId':row['id'],'bundle':self.decode_metadata(row['metadata'])['spatialGuides'],
+                 'assets':json.loads(row['options']).get('assets',[])} for row in rows]
+
+    def reusable_input_review(self, source, fingerprint, version):
+        with self.db() as db:
+            rows = db.execute("SELECT id,metadata FROM wan_jobs WHERE state='completed' AND source=? "
+                "AND json_extract(metadata,'$.inputValidation.fingerprint')=? "
+                "AND json_extract(metadata,'$.inputValidation.version')=? ORDER BY created DESC LIMIT 5",
+                (json.dumps(source,sort_keys=True),fingerprint,version)).fetchall()
+        for row in rows:
+            report = self.decode_metadata(row['metadata'])['inputValidation']
+            if report.get('status')=='passed' and not report.get('issues') and not report.get('imageCorrections'):
+                return {'sourceJobId':row['id'],'report':report}
+        return None
 
     def for_sources(self, source_ids):
         if not source_ids:
@@ -217,13 +281,13 @@ class VideoJobs:
             candidate.replace(target)
             completed = time.time()
             metadata = {
-                **json.loads(row[0]),
+                **self.decode_metadata(row[0]),
                 "completedAt": completed,
                 "expiresAt": None,
             }
             db.execute(
                 "UPDATE wan_jobs SET state='completed',message=?,lease=0,metadata=? WHERE id=?",
-                (self.completion_message, json.dumps(metadata), job_id),
+                (self.completion_message, self.encode_metadata(metadata), job_id),
             )
             return True
 
@@ -242,7 +306,7 @@ class VideoJobs:
         if not values or not set(values) <= allowed:
             raise ValueError("Invalid video job fields")
         if "metadata" in values:
-            values["metadata"] = json.dumps(values["metadata"])
+            values["metadata"] = self.encode_metadata(values["metadata"])
         with self.db() as db:
             condition = " AND owner=? AND lease>?" if owner is not None else ""
             arguments = (

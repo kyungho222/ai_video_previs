@@ -169,7 +169,8 @@ def create_previs_router(service):
                                  (revision_base or {}).get('duration', '-'))
             pipeline_logger.info("[요청 %s] 프리비즈 프롬프트 검사 시작", request.state.pipeline_id)
             prompt_filter = await filter_user_prompts(
-                baseline_prompt, message, model=model, api_key=service.config.get("OPENAI_API_KEY"),
+                baseline_prompt, message, model=model,
+                content_filter_enabled=body.get("contentFilterEnabled", True), api_key=service.config.get("OPENAI_API_KEY"),
                 transport=service.transport, usage_sink=inspection_usage.append, allow_fallback=True, combined=True,
             )
             # The scenario is already in the completed baseline; persist only the
@@ -253,6 +254,7 @@ def create_previs_router(service):
                 "version",
                 "baseVersion",
                 "request",
+                "scenePrompt",
                 "plan",
                 "sceneDesign",
                 "sceneState",
@@ -264,8 +266,13 @@ def create_previs_router(service):
                 "rawSceneModelResponse",
                 "normalizedSceneDirection",
                 "normalizationChanges",
+                "objectRegistry",
+                "objectRegistryValidation",
                 "canonicalSceneStatus",
                 "intentQuality",
+                "generationOutcome",
+                "completionStatus",
+                "requestCompliance",
                 "pipeline",
                 "designValidation",
                 "projectCreation",

@@ -1,6 +1,6 @@
 """Single provider-neutral policy; video_prompt re-exports legacy names."""
 from ..character_asset_policy import SINGLE_CHARACTER_RULE
-from ..audio_policy import VOICE_PERFORMANCE_RULES
+from ..audio_policy import VOICE_CONTENT_RULES, VOICE_PERFORMANCE_RULES
 
 PREVIS_RULES = 'PREVIS: Preserve camera path, viewpoint, shot size, speed, timing, character root positions, routes, formation and major event order. Reconstruct detailed articulation naturally; proxy poses are not performance. Latest user edits win.'
 
@@ -10,9 +10,10 @@ INDEPENDENT_REACTION_RULES = 'Characters react independently and causally. Prese
 
 BACKGROUND_REFERENCE_RULES = 'BACKGROUND REFERENCE: Background assets guide setting character, time of day, lighting, palette and atmosphere, unless the user explicitly requests exact reproduction. Explicit user location and spatial requirements take priority. Reconstruct a coherent environment around the established staging; do not copy the reference camera, flat photo composition, incidental vehicles, signs or exact layout. Match perspective, human scale, support surfaces, contact and lighting; keep the reconstructed environment continuous across shots.'
 
-ASSET_AUTHORITY_RULES = 'ASSET PRIORITY: Assigned uploaded assets are authoritative for character identity, appearance and props. If scene text, an older concept or inferred descriptions conflict with an assigned asset, use that asset for those attributes. Preserve actions, dialogue, timing, camera geometry and explicit scene transitions; apply each asset only to its assigned role and scene, without guessing unverified identity details.' + ' ' + BACKGROUND_REFERENCE_RULES
+ASSET_AUTHORITY_RULES = 'ASSET PRIORITY: A linked character asset defines the actual face, age, gender, body, hair and clothing of its assigned role. Scenario character descriptions are role variables, not competing appearance instructions. Use prompt appearance only for roles without an assigned asset; do not mix old scenario appearance into an assigned asset. Preserve role IDs, actions, speech ownership, timing, props and camera geometry. Never swap assets between roles or infer appearance changes from a cut. Use only the supplied reference and verified asset facts, never guessed identity details.' + ' ' + BACKGROUND_REFERENCE_RULES
 
-ASSET_REBUILD_RULES = 'Replace proxy characters and props completely with their matching assets. Keep identity, anatomy, wardrobe, style and object count through all viewpoints; no mixed proxy shapes.'
+ASSET_REBUILD_BASE_RULES = 'Replace proxy characters and props completely with their matching assets. Keep identity, object count and resolved appearance through all viewpoints; no mixed proxy shapes.'
+ASSET_REBUILD_RULES = ASSET_REBUILD_BASE_RULES
 ASSET_REBUILD_RULES += ' '+SINGLE_CHARACTER_RULE
 ASSET_REBUILD_RULES += ' '+ASSET_AUTHORITY_RULES
 
@@ -20,8 +21,8 @@ CONTINUITY_RULES = 'Maintain connected space, persistent objects, contact states
 
 MOTION_RULES = 'GENERATION: Latest permitted user requirements win. Use asset-defined identity, materials and style; preserve explicit animation styles. Keep every body connected with consistent limb count, anatomy and proportions. Coordinate head, torso, pelvis and limbs during turns and occlusion. Generate natural weight transfer, foot support, hand/object contact, anticipation and follow-through around the established root paths. Preserve required actions, targets, facing, event counts and timing. Do not invent people, objects, plot events or text. Reference sheets are not scene objects.'
 
-SPEECH_LANGUAGE_RULES = "VOICE/AUDIO: Generate only requested voices; singing alone does not authorize backing music. Add music/effects only when requested; preserve silence and supplied audio. Explicit speaker language wins; otherwise cartoon/stylized and explicitly East Asian characters use Korean, explicitly foreign/non-East-Asian humans English, unspecified Korean. Never infer nationality from appearance. Assign persistent distinct voices and lip sync to named speakers. Preserve user-specified dialogue and lyrics verbatim, with their speakers, timing and order. Translate only under applicable language instructions when compatible with wording constraints; conflicting exact-wording and translation requests remain unresolved, never silently rewrite them. Requested music defaults to fitting Korean style unless specified otherwise."
-SPEECH_LANGUAGE_RULES += "\n" + VOICE_PERFORMANCE_RULES
+SPEECH_LANGUAGE_BASE_RULES = "VOICE/AUDIO: Generate only requested voices; singing alone does not authorize backing music. Add music/effects only when requested; preserve silence and supplied audio. Explicit speaker language wins; otherwise cartoon/stylized and explicitly East Asian characters use Korean, explicitly foreign/non-East-Asian humans English, unspecified Korean. Never infer nationality from appearance. Assign persistent distinct voices and lip sync to named speakers. Preserve user-specified dialogue and lyrics verbatim, with their speakers, timing and order. Translate only under applicable language instructions when compatible with wording constraints; conflicting exact-wording and translation requests remain unresolved, never silently rewrite them. Requested music defaults to fitting Korean style unless specified otherwise."
+SPEECH_LANGUAGE_RULES = SPEECH_LANGUAGE_BASE_RULES + "\n" + VOICE_CONTENT_RULES + "\n" + VOICE_PERFORMANCE_RULES
 
 PREVIS_VIDEO_EDIT_RULES = (
     'Edit the supplied reference_video into the finished video. Preserve its existing shot sequence, '
@@ -29,3 +30,51 @@ PREVIS_VIDEO_EDIT_RULES = (
     'Replace blocking-proxy appearance using the registered assets; improve expression, fine articulation, '
     'lighting and requested audio. Do not generate a new storyboard or replace the confirmed staging.'
 )
+
+
+# Compact delivery-only policy; legacy prompt exports keep their original wording.
+DELIVERY_SPEECH_LANGUAGE_RULES = (
+    'VOICE/AUDIO: Only requested audio; singing alone adds no backing music. '
+    'Preserve supplied audio and explicit silence. Explicit speaker language wins; '
+    'otherwise cartoon/stylized and explicitly East Asian roles use Korean, explicitly '
+    'foreign/non-East-Asian humans English, unspecified Korean. Never infer nationality from appearance. '
+    'Keep distinct persistent speaker voices and lip sync. Preserve exact dialogue/lyrics, '
+    'speakers, order and timing. Translate only when compatible with explicit wording constraints; '
+    'record conflicts without silently rewriting. Requested music defaults to fitting Korean style '
+    'unless specified otherwise.'
+)
+
+
+def delivery_voice_rules(*, has_speech=False):
+    """One owner for model-facing speech rules; legacy policy exports stay intact."""
+    rules = [
+        'Speak only assigned cue text verbatim; preserve speakers/order/repeats. '
+        'Dialogue/lyrics stay offscreen unless display is requested.',
+        VOICE_CONTENT_RULES,
+        'SCENE FLOW/STATE CONTINUITY/USER CONTEXT are non-spoken. '
+        "voiceRefs uses each speaker's CAST voice, in order. Never narrate the brief. "
+        'Speak only in cue windows; explicit narration/vocals remain separate.',
+        DELIVERY_SPEECH_LANGUAGE_RULES,
+        VOICE_PERFORMANCE_RULES.replace('utterance deliveryContext', 'utterance expression direction'),
+    ]
+    if has_speech:
+        rules.append('Named speakers use lip sync; never substitute a narrator.')
+    return '\n'.join(rules)
+
+
+def delivery_common_policies(*, asset_rules, presentation='', audio_rule='', reference_edit=False):
+    """Assemble visual policy once; audio_mode remains the request-specific scope."""
+    from ..creative_policy import KOREAN_ATMOSPHERE_RULE
+    rules = [MOTION_RULES, INDEPENDENT_REACTION_RULES, CONTINUITY_RULES,
+             asset_rules, KOREAN_ATMOSPHERE_RULE, presentation, audio_rule]
+    if reference_edit:
+        rules.insert(0, PREVIS_VIDEO_EDIT_RULES)
+    # Deduplicate exact policy blocks only, never summarize user wording.
+    seen = set()
+    result = []
+    for rule in rules:
+        key = ' '.join(rule.split()) if rule else ''
+        if key and key not in seen:
+            seen.add(key)
+            result.append(rule)
+    return result

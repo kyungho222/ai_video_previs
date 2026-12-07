@@ -137,7 +137,7 @@ def validate_environment_execution(plan, frames):
             status='unverified';distance=None
             if point and surface and surface.get('planar',True) and surface.get('horizontal',True) and surface.get('height') is not None:
                 distance=abs(point[2]-surface['height'])
-                status='observed' if (target.get('rendered') is True and distance<=.06
+                status='observed' if (target.get('rendered') is True and distance<=.06+1e-8
                     and _surface_contains(point,surface.get('footprint',[]))) else 'missing'
             checks.append({'kind':'support_contact','subject':relation['subject'],'target':relation['target'],
                            'time':time,'status':status,'verticalError':distance})

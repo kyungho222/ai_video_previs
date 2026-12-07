@@ -2,6 +2,7 @@
 import json
 import logging
 import re
+from pathlib import Path
 from ..spatial_guides import GuideError, SpatialGuideBuilder, OpenAIGuideImageEditor
 from ..scene_flow import FIRST_SCENE_CONTINUITY, continuous_guides
 from ..camera_reference import source_scene_reference
@@ -11,7 +12,7 @@ from ..previs_timeline import endpoint_guides, timeline_prompt
 from ..prompt_filter import apply_presentation_rules
 from .results import LostLease
 from ..guide_gate import guide_decision, guide_gate_diagnostic, GATE_POLICY_VERSION
-from ..asset_object_bindings import AssetObjectBindings
+from ..asset_object_bindings import AssetObjectBindings, casting_role_order
 from ..previs_reference import opening_contract_prompt, derive_execution_object_links
 
 
@@ -37,6 +38,7 @@ async def _prepare_spatial_guides(
     guide_directory,
     scene_prompt,
     generation_prompt,
+    appearance_repairs=None,
     metadata,
     update,
 ):
@@ -151,6 +153,20 @@ async def _prepare_spatial_guides(
     if confirmed:
         scenario_guides = [{'index':0, 'title':'Confirmed opening', 'fraction':0.0}] if spatial_input == 'references' else []
         metadata['guidePolicy'] = {'count':1, 'sourceTime':0.0, 'requestedInput':requested_spatial_input, 'usedInput':spatial_input}
+    casting_reference = source_scene_reference(self.service, job["source"]) or {}
+    casting_scope = casting_reference.get("sessionId") or casting_reference.get("sceneId") or json.dumps(job["source"], sort_keys=True)
+    def reuse_lookup(fingerprint, policy):
+        lookup = getattr(self.store, 'reusable_guides', None)
+        if lookup is None:
+            return []
+        keys = ('id','role','label','appearance','intro','sourceObjectId','characterLayout','bbox','sourceIndex')
+        facts = lambda items:[{key:item.get(key) for key in keys} for item in items]
+        candidates=(lookup(job['source'], fingerprint, policy,include_failed=True)
+                    if options.get('allowUnverifiedGuides') is True else lookup(job['source'], fingerprint, policy))
+        return [{**row, 'directory':self.service.archive.safe_path(
+                    Path('runtime/wan')/row['jobId']/'guides')}
+                for row in candidates
+                if facts(row.get('assets',[]))==facts(asset_files)]
     bundle = await builder.build(
         reference,
         asset_files,
@@ -158,6 +174,10 @@ async def _prepare_spatial_guides(
         job_id=job_id,
         count=1 if confirmed else options.get("spatialGuideCount", 3),
         input_format=spatial_input,
+        appearance_contract=(confirmed or {}).get("execution"),
+        appearance_repairs=appearance_repairs,
+        casting_scope=casting_scope if confirmed else None,
+        casting_order=casting_role_order(confirmed["execution"]["subjects"], confirmed.get("samples", [])) if confirmed else None,
         brief="\n".join(dict.fromkeys((scene_prompt, generation_prompt))) + (
             "\n" + timeline_prompt(metadata["previsTranscript"]["plan"],
                                     metadata["previsTranscript"]["sourceDuration"],
@@ -166,14 +186,16 @@ async def _prepare_spatial_guides(
         ),
         scene_manifest=native,
         execution_contract=confirmed,
-        binding_store=AssetObjectBindings(self.root / 'runtime/data/asset-object-bindings.sqlite3') if native else None,
+        reuse_lookup=reuse_lookup,
+        binding_store=AssetObjectBindings(self.root / 'runtime/data/asset-object-bindings.sqlite3') if native or confirmed else None,
         binding_source=json.dumps(job['source'],sort_keys=True),
         progress=progress,
         check_owner=owner_check,
         selection='uniform' if confirmed else options.get("spatialGuideSelection", "uniform"),
         **({"scenario_frames": scenario_guides} if scenario_guides else {}),
+        user_request=generation_prompt or scene_prompt,
         mapping_request="\n".join(dict.fromkeys((scene_prompt,generation_prompt))),
-        opening_state=opening_contract_prompt(metadata.get('executionContract')) or
+        opening_state=opening_contract_prompt(metadata.get('executionContract'), source_text=generation_prompt or scene_prompt) or
             next(iter(((source_scene_reference(self.service, job['source']) or {}).get('sceneDesign') or {}).get('scenes',[])),{}).get('description',''),
     )
     if not bundle.get('guides'):
@@ -258,4 +280,208 @@ async def _prepare_spatial_guides(
             metadata["guideFallback"]["usedInput"],
         )
     bundle = {**bundle, "guides": accepted}
+    if confirmed:
+        spatial_input, reference_selection = select_character_reference_input(
+            confirmed, bundle, asset_files, input_format=spatial_input, mode=mode,
+            capabilities=capabilities, object_links=metadata.get('executionObjectLinks'))
+        metadata['characterReferenceDelivery'] = reference_selection
+        metadata['guidePolicy']['usedInput'] = spatial_input
+        if reference_selection['action'] != 'unchanged':
+            logging.getLogger('uvicorn.error').info(
+                '[character-reference] job=%s action=%s input=%s later=%s images=%s reason=%s',
+                job_id, reference_selection['action'], spatial_input, reference_selection['laterObjects'],
+                reference_selection.get('imageCount'), reference_selection['reason'])
+        update(metadata=metadata)
     return bundle, mode, spatial_input
+
+
+def guide_appearance_repairs(report, images, bundle, timeline, *, time_scale=1):
+    """Use only explicit, source-matched attribute findings for actual guide images."""
+    from pathlib import Path
+    findings = report.get('imageCorrections', [])
+    if not isinstance(findings, list) or report.get('imageCorrectionStatus') != 'reported':
+        return []
+    result, seen = [], set()
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        number = finding.get('imageIndex')
+        if type(number) is not int or not 1 <= number <= len(images):
+            continue
+        image = images[number-1]
+        if image.get('role') != 'composition' or not image.get('path'):
+            continue
+        matched = [g for g in bundle.get('guides', []) if g.get('name') == Path(image['path']).name]
+        if len(matched) != 1:
+            continue
+        guide = matched[0]
+        time = guide.get('time', 0)*time_scale
+        scenes = [s for s in (timeline or {}).get('scenes', []) if s['time'][0] <= time < s['time'][1]]
+        if len(scenes) != 1:
+            continue
+        assigned = [o for o in scenes[0]['objects'] if o['object'] == finding.get('objectId')]
+        states = [s for s in (timeline or {}).get('states', [])
+                  if len(assigned) == 1 and s['id'] == assigned[0]['state'] and s['object'] == finding.get('objectId')]
+        if len(states) == 1 and states[0].get('appearanceAuthority') == 'registered_asset':
+            continue
+        attribute = finding.get('attribute')
+        expected, observed = finding.get('expected'), finding.get('observed')
+        if (not isinstance(attribute, str) or attribute == 'identityReference' or len(states) != 1
+                or not isinstance(expected, str) or not expected.strip()
+                or not isinstance(observed, str) or not observed.strip() or expected == observed
+                or states[0].get('appearance', {}).get(attribute) != expected):
+            continue
+        key = (guide['index'], finding['objectId'], attribute)
+        if key not in seen:
+            seen.add(key)
+            result.append({'index': guide['index'], **{k: finding[k] for k in
+                          ('objectId', 'attribute', 'expected', 'observed')}})
+    return result
+
+
+async def resolve_guide_appearance_review(*, report, images, bundle, timeline, input_format,
+                                        force, repair, recheck, save, check_owner, time_scale=1, previous=None):
+    """Repair only selected stills, sharing the builder's persisted attempt budget."""
+    from ..spatial_guides import ENDPOINT_GENERATION_ATTEMPTS, GUIDE_GENERATION_ATTEMPTS
+    from .validation import exclude_linked_asset_corrections
+    report = exclude_linked_asset_corrections(report, timeline)
+    excluded = report.get('appearanceReviewExclusions', [])
+    if (previous and previous.get('findings') and excluded
+            and all(row.get('objectId') in excluded for row in previous['findings'])):
+        save({'status': 'skipped_registered_assets', 'findings': [],
+              'excludedObjectIds': excluded, 'previous': previous, 'forced': bool(force)})
+        previous = None
+    if previous and previous.get('status') in ('repairing', 'rechecking', 'failed', 'unresolved'):
+        check_owner()
+        record = dict(previous, forced=bool(force))
+        clean = (report.get('status') not in (None, 'unavailable')
+                 and report.get('imageCorrectionStatus') == 'reported' and not report.get('imageCorrections'))
+        record['status'] = 'resolved' if clean else 'unresolved'
+        record['reason'] = 'resume_recheck_passed' if clean else 'previous_appearance_attempt_unconfirmed'
+        save(record)
+        if not clean:
+            if not force:
+                raise GuideError('이전 가이드 외형 보정의 완료를 확인하지 못했습니다. 중복 생성하지 않습니다. 확인 후 강제 진행을 선택할 수 있습니다.')
+            report['status'] = 'issues_found'
+            report.setdefault('issues', []).append('이전 가이드 외형 보정이 미확인 상태입니다.')
+        return bundle, report
+    findings = guide_appearance_repairs(report, images, bundle, timeline, time_scale=time_scale)
+    if not findings:
+        if report.get('imageCorrections') and report.get('imageCorrectionStatus') == 'reported':
+            save({'status': 'unverified', 'reason': 'appearance_correction_target_unconfirmed',
+                  'findings': [], 'reportedFindings': report['imageCorrections'], 'forced': bool(force)})
+            if not force:
+                raise GuideError('가이드 외형 불일치의 대상·요구값을 확정하지 못했습니다. 확인 후 강제 진행을 선택할 수 있습니다.')
+        return bundle, report
+    limit = ENDPOINT_GENERATION_ATTEMPTS if input_format in ('first_frame', 'first_last') else GUIDE_GENERATION_ATTEMPTS
+    targets = [g for g in bundle['guides'] if any(r['index'] == g['index'] for r in findings)]
+    record = {'status': 'pending', 'findings': findings, 'generationLimit': limit,
+              'generationAttempts': {str(g['index']): g.get('generationAttempts', 0) for g in targets},
+              'forced': bool(force)}
+    check_owner()
+    if any(g.get('generationAttempts', limit) >= limit for g in targets):
+        record['status'] = 'budget_exhausted'
+        save(record)
+        if force:
+            return bundle, report
+        raise GuideError('시작 가이드의 사용자 지정 외형이 일치하지 않고 보정 횟수가 소진됐습니다. 확인 후 강제 진행을 선택할 수 있습니다.')
+    record['status'] = 'repairing'
+    save(record)
+    try:
+        bundle = await repair(findings)
+        check_owner()
+        record['generationAttemptsAfter'] = {str(g['index']): g.get('generationAttempts', 0)
+                                             for g in bundle['guides'] if any(r['index'] == g['index'] for r in findings)}
+        record['status'] = 'rechecking'
+        save(record)
+        updated = exclude_linked_asset_corrections(await recheck(bundle), timeline)
+        record['recheck'] = {'status': updated.get('status'),
+                             'imageCorrectionStatus': updated.get('imageCorrectionStatus'),
+                             'findings': updated.get('imageCorrections', [])}
+        remaining = guide_appearance_repairs(updated, images, bundle, timeline, time_scale=time_scale)
+        confirmed = (updated.get('status') not in ('unavailable', None)
+                     and updated.get('imageCorrectionStatus') == 'reported'
+                     and not updated.get('imageCorrections') and not remaining)
+        record['status'] = 'resolved' if confirmed else 'unresolved'
+        if not confirmed:
+            updated['modelStatus'] = updated.get('status')
+            updated['status'] = 'unavailable' if updated.get('status') == 'unavailable' else 'issues_found'
+            updated.setdefault('issues', []).append('시작 가이드 외형 보정이 아직 확인되지 않았습니다.')
+        save(record)
+        if not confirmed and not force:
+            raise GuideError('시작 가이드의 사용자 지정 외형 보정 결과를 확인하지 못했습니다. 결과 확인 후 강제 진행을 선택할 수 있습니다.')
+        updated['priorAppearanceFindings'] = findings
+        return bundle, updated
+    except Exception:
+        if record['status'] not in ('resolved', 'unresolved'):
+            record['status'] = 'failed'
+            save(record)
+        raise
+
+
+def select_character_reference_input(contract, bundle, assets, *, input_format, mode, capabilities, object_links=None):
+    """Use existing multi-image delivery only for measured, linked late human cast."""
+    report = {'policyVersion': 'late-cast-references-v1', 'requestedInput': input_format,
+              'usedInput': input_format, 'action': 'unchanged', 'reason': 'not_required',
+              'laterObjects': [], 'referenceImages': [], 'firstFrameGuaranteed': input_format == 'first_frame'}
+    if not contract or mode != 'spatial' or input_format != 'first_frame':
+        return input_format, report
+    opening_guides = [g for g in (bundle or {}).get('guides', []) if g.get('index') == 0 and g.get('time') == 0]
+    if len(opening_guides) != 1 or len(bundle.get('guides', [])) != 1:
+        report['reason'] = 'opening_guide_unconfirmed'
+        return input_format, report
+    subjects = {s['id']: s for s in contract.get('execution', {}).get('subjects', [])}
+    samples = contract.get('samples', [])
+    openings = [s for s in samples if s.get('time') == 0]
+    if len(openings) != 1:
+        report['reason'] = 'opening_measurement_missing'
+        return input_format, report
+    opening = {s['id']: s for s in openings[0].get('subjects', [])}
+    parts = bundle.get('assetParts') or [{'sourceIndex': i} for i in range(1, len(assets)+1)]
+    entities = bundle.get('mapping', {}).get('entities', [])
+    rows = []
+    for index, asset in enumerate(assets, 1):
+        matched = [e for e in entities if any(type(i) is int and 0 < i <= len(parts)
+                    and parts[i-1].get('sourceIndex') == index for i in e.get('assetIndices', []))]
+        roots = list(dict.fromkeys((object_links or {}).get(i, i) for e in matched
+                    for i in (e.get('executionObjectIds') or e.get('sourceObjectIds') or [])))
+        rows.append({'imageIndex': index, 'assetId': asset.get('id'), 'role': asset.get('role'),
+                     'objectIds': roots if len(matched) == 1 and len(roots) == 1 and roots[0] in subjects else []})
+    report['referenceImages'] = rows
+    for row in rows:
+        roots = row['objectIds']
+        if (row['role'] != 'character' or len(roots) != 1 or subjects[roots[0]].get('kind') != 'human'
+                or sum(roots == r['objectIds'] for r in rows) != 1):
+            continue
+        ident = roots[0]
+        entity = next(e for e in entities if any(type(i) is int and 0 < i <= len(parts)
+                        and parts[i-1].get('sourceIndex') == row['imageIndex'] for i in e.get('assetIndices', [])))
+        observations = [f for f in entity.get('frames', []) if f.get('index') == 0]
+        measured = opening.get(ident, {})
+        absent = any(measured.get(k) is False for k in ('rendered', 'inFront', 'intersectsFrame'))
+        if len(observations) != 1 or observations[0].get('visible') is not False or not absent:
+            continue
+        for sample in samples:
+            time = sample.get('time')
+            if type(time) not in (int, float) or not 0 < time <= contract.get('duration', 0):
+                continue
+            visible = [s for s in sample.get('subjects', []) if s.get('id') == ident
+                       and all(s.get(k) is True for k in ('rendered', 'inFront', 'intersectsFrame'))
+                       and (s.get('headVisible') is True or s.get('visible') is True)]
+            if len(visible) == 1:
+                report['laterObjects'].append(ident)
+                break
+    if not report['laterObjects']:
+        return input_format, report
+    if 'references' not in capabilities.spatial_inputs:
+        report.update(action='unavailable', reason='references_not_supported')
+        return input_format, report
+    count = len(assets) + len(bundle['guides'])
+    report['imageCount'] = count
+    if count > capabilities.reference_image_limit:
+        report.update(action='unavailable', reason='reference_image_limit_exceeded', limit=capabilities.reference_image_limit)
+        return input_format, report
+    report.update(action='use_references', reason='linked_cast_enters_after_opening', usedInput='references',
+                  openingGuideImageIndex=len(assets)+1, firstFrameGuaranteed=False,
+                  openingUse='composition_reference_only', identityStatus='references_provided_not_output_verified')
+    return 'references', report

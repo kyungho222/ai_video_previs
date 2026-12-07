@@ -103,7 +103,9 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
     selection.addEventListener('change', updateSelection);
     heading.append(selection, element('h2', 'Job ' + item.jobId));
     const date = new Date(item.createdAt * 1000).toLocaleString('ko-KR');
-    heading.append(element('span', date + ' · ' + (stateLabels[item.state] || item.state)));
+    const completion = item.state === 'completed' ?
+      ({incomplete:'미완성 · 파일 저장됨',unverified:'파일 저장됨 · 연출 미검증'}[item.completionStatus]) : null;
+    heading.append(element('span', date + ' · ' + (completion || stateLabels[item.state] || item.state)));
     if (openHistoryJob) {
       const open = element('button','프리비즈 탭에서 불러오기');
       open.type = 'button';

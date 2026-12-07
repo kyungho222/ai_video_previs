@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import re
+import sqlite3
 import time
 from .contract_validation import contract_issues
 from pathlib import Path
@@ -22,7 +23,7 @@ from .prompt_filter import MODEL_INPUT_GUARD, attach_presentation_rules
 from .sheet_layout import detect_sheet_layout
 from .character_sheet_adapter import compare_sheet_layout
 from .analysis_sheet import create_analysis_sheets, analysis_image_max_side
-from .asset_mapping_inventory import build_asset_inventory, assess_asset_inventory, complement_mapping_from_native
+from .asset_mapping_inventory import build_asset_inventory, assess_asset_inventory, complement_mapping_from_native, attach_environment_references, refresh_mapping_quality
 from .asset_diagnostics import asset_rows, log_asset_event, log_mapping_attempt
 from .asset_analysis_contract import build_asset_analysis_contract, asset_mapping_schema, normalize_asset_mapping
 from .asset_object_bindings import (asset_key, binding_scope as make_binding_scope, explicit_bindings,
@@ -30,7 +31,21 @@ from .asset_object_bindings import (asset_key, binding_scope as make_binding_sco
 from .character_asset_policy import SINGLE_CHARACTER_RULE, single_character_parts
 from .video.policy import ASSET_AUTHORITY_RULES
 
-GUIDE_VERSION = "spatial-guides-v7-measured-opening-composition"
+
+# Compatibility exports: existing callers retain the spatial_guides interface.
+from .video.errors import GuideError
+from .spatial_guide_frames import (sample_frames, scene_candidates, spatial_guide_budget,
+    SCENE_CRITERIA, SCENE_REASON_LABELS, SCENE_SELECTION_SCHEMA, select_key_scenes, prepare_guide_frames)
+from .spatial_guide_verification import (read_json_response, _response_diagnostic_error,
+    guide_verification_diagnostic, VERIFY_SCHEMA, verify_guide_response, guide_measurement_format_only)
+from .spatial_guide_generation import (OpenAIGuideImageEditor, ACTIVITY_SPACE_RULES,
+    guide_activity_context, generate_guide_frames)
+from .spatial_guide_storage import (replace_guide_manifest, reuse_guide_bundle,
+    invalidate_visibility_guides, prepare_guide_bundle, save_guide_bundle, guide_implementation_digest)
+
+GUIDE_VERSION = "spatial-guides-v9-opening-facing-ownership"
+
+
 GUIDE_GENERATION_ATTEMPTS = 3
 ENDPOINT_GENERATION_ATTEMPTS = 2
 MAPPING_REPAIR_ATTEMPTS = 2
@@ -46,36 +61,10 @@ VIDEO_ONLY_MAPPING_RULES = (
 )
 
 
-class GuideError(VideoError):
-    pass
 
 
-def _response_diagnostic_error(message, code, response, *, json_error=None):
-    error = GuideError(message)
-    status = response.get('status') if isinstance(response, dict) else None
-    output = response.get('output') if isinstance(response, dict) else None
-    output = output if isinstance(output, list) else []
-    parts = [part for item in output if isinstance(item, dict)
-             for part in (item.get('content') if isinstance(item.get('content'), list) else [])
-             if isinstance(part, dict) and part.get('type') == 'output_text']
-    error.guide_diagnostic = {'code': code,
-        'responseStatus': status if status in ('completed', 'incomplete', 'failed', 'in_progress', 'queued') else None,
-        'outputItems': len(output), 'textParts': len(parts)}
-    if isinstance(json_error, json.JSONDecodeError):
-        error.guide_diagnostic['jsonErrorPosition'] = json_error.pos
-    return error
 
 
-def guide_verification_diagnostic(error, *, model, index):
-    result = {'stage': 'guide_verification', 'index': index, 'model': model,
-              'errorType': type(error).__name__, 'code': 'verification_error'}
-    details = getattr(error, 'guide_diagnostic', {})
-    for key in ('code', 'responseStatus', 'outputItems', 'textParts', 'jsonErrorPosition', 'missingFields', 'invalidFields', 'responseShape', 'structuralKeys', 'wrapperKeys', 'checkValues'):
-        if key in details:
-            result[key] = details[key]
-    if isinstance(error, httpx.HTTPStatusError):
-        result['httpStatus'] = error.response.status_code
-    return result
 
 
 def normalize_model_mapping(value):
@@ -184,192 +173,16 @@ def image_data_url(path, max_side=1536):
     return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode()
 
 
-def read_json_response(response):
-    if response.get("status") not in (None, "completed"):
-        raise _response_diagnostic_error("공간 가이드 분석 응답이 완료되지 않았습니다.", 'response_incomplete', response)
-    try:
-        text = "".join(
-            part.get("text", "")
-            for item in response.get("output", [])
-            for part in item.get("content", [])
-            if part.get("type") == "output_text"
-        )
-        return json.loads(text)
-    except (ValueError, AttributeError, TypeError) as error:
-        raise _response_diagnostic_error("공간 가이드 분석 응답을 해석할 수 없습니다.", 'invalid_json', response, json_error=error) from None
 
 
-def sample_frames(source, directory, count, input_format, *, frame_indices=None, frame_fractions=None):
-    import cv2
-
-    if type(count) is not int or not 1 <= count <= 64:
-        raise GuideError("공간 가이드는 1~64장으로 지정하세요.")
-    count = 1 if input_format == "first_frame" else 2 if input_format == "first_last" else count
-    cap = cv2.VideoCapture(str(source))
-    try:
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        if total < 1 or not fps or not math.isfinite(fps):
-            raise GuideError("프리비즈에서 공간 가이드 프레임을 읽을 수 없습니다.")
-        if frame_fractions is not None:
-            frame_indices = [min(total - 1, int(fraction * total)) for fraction in frame_fractions]
-        result = []
-        if frame_indices is not None:
-            count = len(frame_indices)
-        for index in range(count):
-            frame = (
-                frame_indices[index]
-                if frame_indices is not None
-                else round(index * (total - 1) / (count - 1)) if count > 1 else 0
-            )
-            if type(frame) is not int or not 0 <= frame < total:
-                raise GuideError("선택한 공간 가이드 프레임이 올바르지 않습니다.")
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame)
-            ok, pixels = cap.read()
-            if not ok:
-                raise GuideError("공간 가이드의 원본 프레임을 읽지 못했습니다.")
-            path = directory / f"layout-{index}.png"
-            if not cv2.imwrite(str(path), pixels):
-                raise GuideError("공간 가이드 원본 프레임 저장에 실패했습니다.")
-            result.append(
-                {
-                    "index": index,
-                    "frame": frame,
-                    "time": round(frame / fps, 4),
-                    "path": path,
-                    "width": pixels.shape[1],
-                    "height": pixels.shape[0],
-                }
-            )
-        return result
-    finally:
-        cap.release()
 
 
-SCENE_CRITERIA = (
-    "scene_transition",
-    "camera_change",
-    "character_appearance",
-    "staging_change",
-    "final_framing",
-)
-SCENE_REASON_LABELS = {
-    "scene_transition": "씬 전환",
-    "camera_change": "카메라 변화",
-    "character_appearance": "캐릭터 등장·재등장",
-    "staging_change": "배치 변화",
-    "final_framing": "최종 구도",
-}
 
 
-def spatial_guide_budget(asset_count, requested="auto", *, image_limit=10):
-    capacity = image_limit - asset_count
-    if capacity < 1:
-        raise GuideError(f"원본 에셋과 공간 가이드 합계가 모델 한도 {image_limit}장을 초과합니다.")
-    if requested == "auto":
-        return capacity
-    if type(requested) is not int or not 1 <= requested <= 64 or requested > capacity:
-        raise GuideError(f"에셋과 공간 가이드 합계를 모델 한도 {image_limit}장 이내로 설정하세요.")
-    return requested
 
 
-def scene_candidates(source, directory, *, maximum=64):
-    """Survey the entire clip; retain temporal coverage plus strong visual-change candidates."""
-    import cv2
-    import numpy as np
-
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    cap = cv2.VideoCapture(str(source))
-    try:
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        if total < 1 or not math.isfinite(fps) or fps <= 0:
-            raise GuideError("주요 씬 분석용 프리비즈를 읽을 수 없습니다.")
-        # All of the clip is surveyed; bound analysis work for very long uploads.
-        step = max(1, round(fps * 0.5), math.ceil(total / 4096))
-        changes = []
-        previous = None
-        for frame in range(0, total, step):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame)
-            ok, pixels = cap.read()
-            if not ok:
-                continue
-            small = cv2.resize(pixels, (160, 90))
-            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            hist = cv2.calcHist([small], [0, 1, 2], None, [8, 8, 8], [0, 256, 0, 256, 0, 256])
-            cv2.normalize(hist, hist)
-            if previous is not None:
-                score = (
-                    float(cv2.compareHist(previous[1], hist, cv2.HISTCMP_BHATTACHARYYA))
-                    + 0.5 * float(np.mean(cv2.absdiff(previous[0], gray))) / 255
-                )
-                if score > 0.12:
-                    changes.append((score, frame))
-            previous = (gray, hist)
-        uniform_count = min(maximum, total, max(3, math.ceil(total / (fps * 0.5)) + 1))
-        anchors = (
-            {round(i * (total - 1) / (uniform_count - 1)) for i in range(uniform_count)}
-            if uniform_count > 1
-            else {0}
-        )
-        if len(anchors) >= maximum:
-            anchors = {round(i * (total - 1) / (maximum // 2 - 1)) for i in range(maximum // 2)}
-        for score, frame in sorted(changes, reverse=True):
-            if len(anchors) >= maximum:
-                break
-            if all(abs(frame - other) > max(1, fps * 0.15) for other in anchors):
-                anchors.add(frame)
-        result = []
-        for index, frame in enumerate(sorted(anchors)):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame)
-            ok, pixels = cap.read()
-            if not ok:
-                raise GuideError("주요 씬 후보 프레임을 읽지 못했습니다.")
-            h, w = pixels.shape[:2]
-            pixels = cv2.resize(
-                pixels,
-                (
-                    max(1, round(w * min(1, 512 / max(w, h)))),
-                    max(1, round(h * min(1, 512 / max(w, h)))),
-                ),
-            )
-            path = directory / f"candidate-{index}.png"
-            if not cv2.imwrite(str(path), pixels):
-                raise GuideError("주요 씬 후보 저장에 실패했습니다.")
-            result.append(
-                {"index": index, "frame": frame, "time": round(frame / fps, 4), "path": path}
-            )
-        return result
-    finally:
-        cap.release()
 
 
-SCENE_SELECTION_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "scenes": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "candidateIndex": {"type": "integer"},
-                    "reasons": {
-                        "type": "array",
-                        "items": {"type": "string", "enum": list(SCENE_CRITERIA)},
-                    },
-                    "label": {"type": "string"},
-                    "importance": {"type": "number"},
-                },
-                "required": ["candidateIndex", "reasons", "label", "importance"],
-                "additionalProperties": False,
-            },
-        },
-        "coverageNotes": {"type": "string"},
-    },
-    "required": ["scenes", "coverageNotes"],
-    "additionalProperties": False,
-}
 
 CAST_SHEET_SCHEMA = {
     "type": "object",
@@ -581,146 +394,12 @@ MAPPING_SCHEMA = {
     "required": ["cameraSummary", "entities"],
     "additionalProperties": False,
 }
-VERIFY_SCHEMA = {
-    "type": "object",
-    "properties": {
-        **{
-            name: {"type": "boolean"}
-            for name in (
-                "assetIdentityPreserved",
-                "cameraCompositionPreserved",
-                "proxyShapesRemoved",
-                "castCountPreserved",
-                "locationContinuityPreserved",
-                "sceneStatePreserved",
-            )
-        },
-        "issues": {"type": "array", "items": {"type": "string"}},
-    },
-    "required": [
-        "assetIdentityPreserved",
-        "cameraCompositionPreserved",
-        "proxyShapesRemoved",
-        "castCountPreserved",
-        "locationContinuityPreserved",
-        "sceneStatePreserved",
-        "issues",
-    ],
-    "additionalProperties": False,
-}
 
 
-async def verify_guide_response(analyze, prompt, images, *, model, index, expected_geometry=None):
-    """Inspect the single response; never infer a missing check passed."""
-    attempts = []
-    schema = deepcopy(VERIFY_SCHEMA)
-    if expected_geometry:
-        schema['properties']['observations'] = {'type':'array','items':{
-            'type':'object','properties':{'id':{'type':'string'},'visible':{'type':'boolean'},
-            'bbox':{'type':'array','items':{'type':'number','minimum':0,'maximum':1},'minItems':4,'maxItems':4}},
-            'required':['id','visible','bbox'],'additionalProperties':False}}
-        schema['required'].append('observations')
-        prompt += (' Measure each listed entity IN THE GENERATED GUIDE independently: return observations '
-            'with the same id, visible and normalized xyxy bbox; EACH coordinate must be between 0 and 1, '
-            'never pixel coordinates or 0..1000 mapping coordinates. Enclose the ENTIRE VISIBLE person, '
-            'including hair/head, shoulders, torso and every visible limb; never measure only trousers or a lower-body panel. '
-            'Do not copy source boxes. '
-            'Compare current-frame framing and relative spacing; do not widen a medium shot into a full shot. '
-            'Source geometry: '+json.dumps(expected_geometry,ensure_ascii=False))
-    for attempt in (1,):
-        value = await analyze('spatial_guide_verification', schema, prompt, images)
-        required = schema['required']
-        path = []
-        wrappers = ('result', 'verification', 'data', 'analysis', 'output')
-        structural_keys = ('type', 'properties', 'required', 'additionalProperties', 'schema', '$schema',
-                           'checks', 'results', 'assessment', 'summary', 'reason', 'status')
-        present_structure = [key for key in structural_keys if isinstance(value, dict) and key in value]
-        response_shape = ('schema_definition' if isinstance(value, dict) and value.get('type') == 'object'
-                          and isinstance(value.get('properties'), dict) else 'other')
-        wrapper_keys = [key for key in wrappers if isinstance(value, dict) and key in value]
-        # A wrapper is unambiguous only when it contains one fully-typed result
-        # and the outer object does not itself provide partial verification data.
-        if isinstance(value, dict) and not (set(value) & set(required)):
-            candidates = []
-            def visit(node, parent):
-                if not isinstance(node, dict) or len(parent) > 2:
-                    return
-                if all(key in node for key in required) and not contract_issues(node,schema,allow_extra=True):
-                    candidates.append((parent, node))
-                    return
-                if set(node) & set(required):
-                    return
-                for key in wrappers:
-                    if key in node:
-                        visit(node[key], parent + [key])
-            visit(value, [])
-            if len(candidates) == 1:
-                path, value = candidates[0]
-        missing = [key for key in required if not isinstance(value, dict) or key not in value]
-        schema_issues = contract_issues(value, schema, allow_extra=True)
-        invalid = [key for key in required if key not in missing and any(
-            issue['path'] == key or issue['path'].startswith(key + '[') for issue in schema_issues)]
-        attempt_info = {'attempt': attempt, 'missingFields': missing, 'invalidFields': invalid,
-                        'contractIssues': schema_issues,
-                        'wrapperKeys': wrapper_keys,
-                        'responseShape': response_shape, 'structuralKeys': present_structure,
-                        'checkValues': {key: value[key] for key in required if key != 'issues'
-                                        and isinstance(value, dict) and type(value.get(key)) is bool},
-                        'extraFieldCount': len(set(value) - set(required)) if isinstance(value, dict) else 0}
-        if path:
-            attempt_info['normalizationPath'] = path
-        attempts.append(attempt_info)
-        if not schema_issues:
-            if expected_geometry:
-                observed={row['id']:row for row in value['observations']}
-                geometry={'status':'matched_estimates','issues':[],
-                    'modelCameraCompositionPreserved':value['cameraCompositionPreserved'],
-                    'evidence':'model_estimated_result_bbox_vs_python_projection_not_calibrated_result_measurement'}
-                for source in expected_geometry:
-                    row=observed.get(source['id']);issue=None
-                    if row is None or row['visible']!=source['visible']:
-                        issue='visibility or observation missing'
-                    elif row['visible']:
-                        a=source['bbox'];b=row['bbox']
-                        if (not all(0<=v<=1 for v in b) or b[2]<=b[0] or b[3]<=b[1]):
-                            issue='invalid generated bbox'
-                        else:
-                            center=max(abs((a[i]+a[i+2]-b[i]-b[i+2])/2) for i in (0,1))
-                            scale=(b[3]-b[1])/max(.001,min(1,a[3])-max(0,a[1]))
-                            if center>.12 or not .65<=scale<=1.5:
-                                geometry['status']='unverified'
-                                geometry['issues'].append({'id':source['id'],'kind':'estimated_geometry_disagreement',
-                                    'sourceBox':a[:],'observedBox':b[:],'centerDelta':round(center,6),
-                                    'heightRatio':round(scale,6),'allowedCenterDelta':.12,'allowedHeightRatio':[.65,1.5]})
-                    if issue:
-                        value['cameraCompositionPreserved']=False
-                        value['issues'].append(source['id']+': '+issue+'; restore source composition')
-                value['geometryReview']=geometry
-            return value, attempts
-        logging.getLogger('uvicorn.error').warning(
-            '[spatial-guide-verification] 검증 응답 형식 오류 · %s',
-            json.dumps({'index': index, 'model': model, **attempt_info}, ensure_ascii=False))
-    error = GuideError('공간 가이드 검증 응답 형식이 올바르지 않습니다.')
-    error.guide_diagnostic = {'code': 'invalid_verification_format',
-                              'missingFields': attempts[-1]['missingFields'],
-                              'invalidFields': attempts[-1]['invalidFields'],
-                              'responseShape': attempts[-1]['responseShape'],
-                              'structuralKeys': attempts[-1]['structuralKeys'],
-                              'wrapperKeys': attempts[-1]['wrapperKeys'],
-                              'checkValues': attempts[-1]['checkValues']}
-    error.verification_attempts = attempts
-    raise error
 
 
-def replace_guide_manifest(temporary, target):
-    """Keep atomic writes, tolerating short Windows scanner/sharing locks only."""
-    for attempt in range(4):
-        try:
-            temporary.replace(target)
-            return
-        except PermissionError:
-            if attempt==3:raise
-            time.sleep(.02*2**attempt)
+
+
 
 
 def mapping_field_issues(value, schema=None, path="$"):
@@ -853,65 +532,10 @@ def validate_mapping(mapping, assets, frames, scene_manifest, *, allow_ambiguous
     return warnings
 
 
-class OpenAIGuideImageEditor:
-    def __init__(self, api_key, *, model="gpt-image-2", transport=None, presentation_rules=""):
-        self.api_key = api_key
-        self.model = model
-        self.transport = transport
-        self.presentation_rules = presentation_rules
-
-    async def __call__(self, body):
-        if not self.api_key:
-            raise GuideError("공간 가이드 이미지 생성에 OPENAI_API_KEY가 필요합니다.")
-        prompt = body.get("prompt", "")
-        if not prompt.startswith(MODEL_INPUT_GUARD):
-            body = {**body, "prompt": MODEL_INPUT_GUARD + "\n\n" + prompt}
-        body = {**body, "prompt": attach_presentation_rules(body["prompt"], self.presentation_rules)}
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(240, connect=15),
-            transport=self.transport,
-            trust_env=False,
-            follow_redirects=False,
-        ) as http:
-            response = await http.post(
-                "https://api.openai.com/v1/images/edits",
-                headers={"Authorization": "Bearer " + self.api_key},
-                json={**body, "model": self.model},
-            )
-        from .ai_usage import report_usage, usage_row
-        from .stage_usage import STAGE_USAGE_SINK
-        try:
-            usage_response = response.json()
-        except ValueError:
-            usage_response = {}
-        receipt = usage_row('openai', self.model, usage_response,
-                            status='completed' if response.is_success else 'failed',
-                            provider_request_id=response.headers.get('x-request-id'))
-        if receipt is not None:
-            report_usage(STAGE_USAGE_SINK.get(), {**receipt, 'modality': 'image'})
-        if not response.is_success:
-            raise GuideError(f"공간 가이드 이미지 생성 실패 (HTTP {response.status_code}).")
-        try:
-            content = base64.b64decode(response.json()["data"][0]["b64_json"], validate=True)
-            if not 0 < len(content) <= 20 * 1024 * 1024:
-                raise ValueError("image too large")
-            with Image.open(BytesIO(content)) as image:
-                image.verify()
-            return content
-        except (ValueError, KeyError, IndexError, TypeError, OSError):
-            raise GuideError("공간 가이드 이미지 결과를 확인할 수 없습니다.") from None
 
 
-def invalidate_visibility_guides(bundle, report):
-    """A changed visible cast invalidates its derived image, without resetting budgets."""
-    changes=[c for row in report for c in row.get('visibilityCorrections',[])]
-    for guide in bundle.get('guides',[]):
-        affected=[c for c in changes if c['index']==guide['index']]
-        if not affected or guide.get('status') not in ('generated','verified','unverified'):continue
-        guide.setdefault('sourceVisibilityCorrections',[]).extend(deepcopy(affected))
-        guide['status']='invalid'
-        guide.setdefault('verification',{}).setdefault('issues',[]).append(
-            'Source visibility was corrected from measured unoccluded geometry. Restore the now-visible cast from the original layout.')
+
+
 
 
 class SpatialGuideBuilder:
@@ -1102,13 +726,12 @@ class SpatialGuideBuilder:
             "Asset images follow layouts and supply identity only, not object positions. "
             "For appearance describe ONLY the referenced asset's face, clothing, anatomy and materials. "
             "Never describe a layout's gray/wooden proxy as the final asset appearance. "
-            "assetIndices refer to the asset IDs listed in the contract, NOT image numbers. "
-            "Map each supplied asset exactly once. Hidden objects use visible=false and [0,0,0,0]. "
+            "Return each requested assetMappings key exactly once; Python assigns its registered asset index. "
+            "Hidden objects use visible=false and [0,0,0,0]. "
             "Background/environment references are required assets too: map their intended regions "
-            "as entities even when they are not a discrete foreground object. Multiple complementary "
-            "references may belong to one environment entity. Verify that the union of assetIndices "
-            "contains every contract asset index exactly once before returning. "
-            "EVERY entity, including backgrounds and props, MUST have exactly one sample for EACH "
+            "under their registered asset key even when they are not a discrete foreground object. "
+            "Multiple complementary references may share one stable identity. "
+            "EVERY requested asset analysis MUST have exactly one sample for EACH "
             "layout index listed in layoutIndices, including index 0. Never omit unchanged, hidden, "
             "or offscreen samples. Inspect each layout independently for visibility and position; "
             "do not copy another frame's box or treat missing observations as hidden. "
@@ -1119,7 +742,7 @@ class SpatialGuideBuilder:
             numbering_rules += (
                 ' After the layout images, asset references are ANALYSIS CONTACT SHEETS, '
                 'not one image per asset. Use analysisSheetReferences to locate each numbered '
-                'asset by imageNumber and bbox. assetIndices always refer to assetIndex, '
+                'asset by imageNumber and bbox. assetIndex identifies the registered asset, '
                 'never contact sheet number. Preserve distinct identities. '
             )
         contract = {
@@ -1229,10 +852,8 @@ class SpatialGuideBuilder:
                     request_contract['analysisSheetReferences'] = [row for row in request_contract['analysisSheetReferences']
                                                                   if row.get('assetIndex') in target_indices]
                 request_schema['properties']['entities']['items']['properties']['assetIndices']['items']['enum'] = target_indices
-                request_rules = request_rules.replace('Map each supplied asset exactly once.',
-                                                      'Map each targeted asset exactly once.')
-                feedback = ('\nAnalyze ONLY the missing asset indices. Return entities only for these indices; '
-                            'do not repeat or change already mapped entities. '
+                feedback = ('\nAnalyze ONLY the missing asset indices. Return assetMappings only for their requested keys; '
+                            'do not repeat or change already mapped analyses. '
                             'Provide a separate observation for every requested layout frame. '
                             'Do not guess visibility or positions.')
                 if target_frames and target_entity:
@@ -1241,8 +862,8 @@ class SpatialGuideBuilder:
                     frame_spec = request_schema['properties']['entities']['items']['properties']['frames']
                     frame_spec.update(minItems=len(target_frames), maxItems=len(target_frames))
                     frame_spec['items']['properties']['index']['enum'] = target_frames
-                    feedback = ('\nAnalyze ONLY the missing layout frames for entity ' + target_entity['id'] +
-                                '. Return that entity with the same id and assetIndices, and only the missing frame observations. '
+                    feedback = ('\nAnalyze ONLY the missing layout frames for identity ' + target_entity['id'] +
+                                '. Return the requested assetMappings keys with the same id and only the missing frame observations. '
                                 'Do not guess visibility or positions.')
             if target_indices:
                 request_contract['pythonAssetFacts'] = {key: value for key, value in asset_facts.items()
@@ -1543,260 +1164,15 @@ class SpatialGuideBuilder:
     async def select_key_scenes(
         self, source, directory, *, limit, brief="", scene_manifest=None, on_sampled=None
     ):
-        if type(limit) is not int or not 1 <= limit <= 64:
-            raise GuideError("주요 씬 가이드 한도는 1~64장입니다.")
-        directory = Path(directory)
-        directory.mkdir(parents=True, exist_ok=True)
-        candidates = await asyncio.to_thread(scene_candidates, source, directory / "candidates")
-        if on_sampled:
-            on_sampled()
-        descriptions = [
-            {key: value for key, value in frame.items() if key != "path"} for frame in candidates
-        ]
-        native = []
-        for candidate in candidates:
-            values = (scene_manifest or {}).get("frames", [])
-            if values:
-                nearest = min(
-                    values, key=lambda value: abs(value.get("time", 0) - candidate["time"])
-                )
-                native.append(
-                    {
-                        "candidateIndex": candidate["index"],
-                        "camera": nearest.get("camera"),
-                        "subjects": nearest.get("subjects", []),
-                    }
-                )
-        prompt = (
-            "Select the major SPATIAL guide scenes from the ENTIRE chronological previs survey, not equally spaced instants. "
-            "Use exactly these criteria: scene_transition = a new setting/background/location; "
-            "camera_change = substantial viewpoint or shot-size change such as front to side or wide to close; "
-            "character_appearance = first entry or reappearance after occlusion/offscreen absence; "
-            "staging_change = major change in relative character/object placement; final_framing = ending composition. "
-            "Select the clearest frame at/just after each change so the new scene/cast is visible. "
-            "Do not select minor joint pose changes or near-duplicate views. One frame may cover several criteria. "
-            f"The image budget is {limit}; opening and final frames will be reserved when budget permits. "
-            "Rank additional scenes by importance and coverage of distinct cast, settings, viewpoints and reappearances. "
-            "Do not fill unused slots with duplicates. If important events exceed capacity, choose representative scenes and explain omitted coverage in coverageNotes. "
-            "Return only valid candidateIndex values, one entry per candidate, with reasons and short labels. "
-            "Frame images are ordered exactly as candidate indices. Data: "
-            + json.dumps(
-                {"brief": brief, "candidates": descriptions, "native": native}, ensure_ascii=False
-            )
-        )
-        selected = await self.analyze(
-            "spatial_scene_selection",
-            SCENE_SELECTION_SCHEMA,
-            prompt,
-            [frame["path"] for frame in candidates],
-        )
-        scenes = selected.get("scenes")
-        seen = set()
-        if not isinstance(scenes, list) or not isinstance(selected.get("coverageNotes"), str):
-            raise GuideError("주요 씬 선택 응답이 올바르지 않습니다.")
-        for scene in scenes:
-            idx = scene.get("candidateIndex")
-            score = scene.get("importance")
-            reasons = scene.get("reasons")
-            if (
-                type(idx) is not int
-                or not 0 <= idx < len(candidates)
-                or idx in seen
-                or type(score) not in (int, float)
-                or not math.isfinite(score)
-                or not 0 <= score <= 1
-                or not isinstance(scene.get("label"), str)
-                or not isinstance(reasons, list)
-                or not reasons
-                or any(reason not in SCENE_CRITERIA for reason in reasons)
-            ):
-                raise GuideError("주요 씬 선택의 프레임 번호·선정 사유가 올바르지 않습니다.")
-            seen.add(idx)
-        by_index = {scene["candidateIndex"]: scene for scene in scenes}
-        final = len(candidates) - 1
-        reserved = [final] if limit == 1 else list(dict.fromkeys([0, final]))
-        for idx in reserved:
-            if idx not in by_index:
-                by_index[idx] = {
-                    "candidateIndex": idx,
-                    "reasons": ["final_framing" if idx == final else "camera_change"],
-                    "label": "최종 구도" if idx == final else "시작 구도",
-                    "importance": 1,
-                }
-        if "final_framing" not in by_index[final]["reasons"]:
-            by_index[final]["reasons"].append("final_framing")
-        additional = sorted(
-            (scene for idx, scene in by_index.items() if idx not in reserved),
-            key=lambda scene: (-scene["importance"], scene["candidateIndex"]),
-        )
-        indices = sorted(
-            reserved
-            + [scene["candidateIndex"] for scene in additional[: max(0, limit - len(reserved))]]
-        )
-        frames = await asyncio.to_thread(
-            sample_frames,
-            source,
-            directory,
-            len(indices),
-            "references",
-            frame_indices=[candidates[idx]["frame"] for idx in indices],
-        )
-        for frame, idx in zip(frames, indices):
-            frame.update(
-                {key: by_index[idx][key] for key in ("reasons", "label", "importance")},
-                candidateIndex=idx,
-            )
-        report = {
-            "policy": "key_scenes_v1",
-            "budget": limit,
-            "candidateCount": len(candidates),
-            "coverageNotes": selected["coverageNotes"],
-            "omittedCandidateCount": len(set(by_index) - set(indices)),
-            "scenes": [
-                {key: value for key, value in frame.items() if key != "path"} for frame in frames
-            ],
-        }
-        return {"frames": frames, "report": report}
+        return await select_key_scenes(
+            self, source, directory, limit=limit, brief=brief,
+            scene_manifest=scene_manifest, on_sampled=on_sampled,
+            sample_frames=sample_frames, scene_candidates=scene_candidates)
 
-    async def build(
-        self,
-        source,
-        assets,
-        directory,
-        *,
-        count=3,
-        brief="",
-        input_format="references",
-        scene_manifest=None,
-        progress=None,
-        check_owner=None,
-        selection="uniform",
-        scenario_frames=None,
-        opening_state="",
-        mapping_request=None,
-        job_id=None,
-        binding_store=None,
-        binding_source=None,
-        execution_contract=None,
-    ):
-        generation_limit = ENDPOINT_GENERATION_ATTEMPTS if input_format in ("first_frame", "first_last") else GUIDE_GENERATION_ATTEMPTS
-        directory = Path(directory)
-        directory.mkdir(parents=True, exist_ok=True)
-        if directory.is_symlink():
-            raise GuideError("공간 가이드 저장 경로가 올바르지 않습니다.")
-        if not assets:
-            raise GuideError("공간 가이드를 만들 캐릭터·배경 에셋을 등록하세요.")
-        signature = {
-            "characterLayoutPolicy": self.character_layout+'-v1',
-            "version": GUIDE_VERSION,
-            "openingState": opening_state,
-            "executionContract": execution_contract.get('sha256') if execution_contract else None,
-            "mappingRequest": mapping_request,
-            "model": self.model,
-            "imageModel": self.image_model,
-            "brief": brief,
-            "count": count,
-            "inputFormat": input_format,
-            "source": hashlib.sha256(Path(source).read_bytes()).hexdigest(),
-            "assets": [
-                (
-                    asset["id"],
-                    asset["role"],
-                    hashlib.sha256(Path(asset["path"]).read_bytes()).hexdigest(),
-                )
-                for asset in assets
-            ],
-            "sceneManifest": scene_manifest,
-        }
-        if selection != "uniform":
-            signature["selection"] = selection
-        if not execution_contract:
-            signature.pop('executionContract')
-        if scenario_frames:
-            signature["scenarioFrames"] = scenario_frames
-        fingerprint = hashlib.sha256(
-            json.dumps(signature, sort_keys=True, ensure_ascii=False).encode()
-        ).hexdigest()
-        log_asset_event('guide_inputs',job_id=job_id,originalAssetCount=len(assets),
-                        assets=[{**row,'sha256':signature['assets'][i][2]}
-                                for i,row in enumerate(asset_rows(assets))],fingerprint=fingerprint)
-        manifest_path = directory / "manifest.json"
-        bundle = (
-            json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
-        )
-        log_asset_event('cache',job_id=job_id,previousJobId=bundle.get('jobId'),
-                        fingerprint=fingerprint,previousFingerprint=bundle.get('fingerprint'),
-                        decision=('mismatch_rejected' if bundle.get('fingerprint')!=fingerprint else 'reused') if bundle else 'new',
-                        reusedAssetParts=bool(bundle.get('assetParts')) and bundle.get('fingerprint')==fingerprint,
-                        reusedMapping=bool(bundle.get('mapping')) and bundle.get('fingerprint')==fingerprint,
-                        cachedAttemptCount=len(bundle.get('mappingAttempts',[])))
-        if bundle and bundle.get("fingerprint") != fingerprint:
-            raise GuideError(
-                "저장된 공간 가이드 입력과 현재 요청이 다릅니다. 새 요청 ID를 사용하세요."
-            )
-        bundle = bundle or {
-            "version": GUIDE_VERSION,
-            "fingerprint": fingerprint,
-            "sourceType": "blender_native" if scene_manifest else "video_2d_analysis",
-            "status": "mapping",
-            "guides": [],
-        }
-        bundle['jobId']=job_id or bundle.get('jobId')
-
-        def save():
-            temporary = manifest_path.with_suffix(".tmp")
-            temporary.write_text(json.dumps(bundle, ensure_ascii=False), encoding="utf-8")
-            replace_guide_manifest(temporary,manifest_path)
-            if progress:
-                progress(bundle)
-
-        if scenario_frames and input_format == "references":
-            frames = await asyncio.to_thread(
-                sample_frames, source, directory, len(scenario_frames), input_format,
-                frame_fractions=[scene["fraction"] for scene in scenario_frames],
-            )
-            for frame, scene in zip(frames, scenario_frames):
-                frame.update(label=scene["title"], scenarioSceneIndex=scene["index"])
-        elif selection == "key_scenes_v1" and input_format == "references":
-            if "selection" not in bundle:
-                chosen = await self.select_key_scenes(
-                    source,
-                    directory,
-                    limit=count,
-                    brief=brief,
-                    scene_manifest=scene_manifest,
-                    on_sampled=save,
-                )
-                bundle["selection"] = chosen["report"]
-                save()
-                frames = chosen["frames"]
-            else:
-                chosen = bundle["selection"]["scenes"]
-                frames = await asyncio.to_thread(
-                    sample_frames,
-                    source,
-                    directory,
-                    len(chosen),
-                    "references",
-                    frame_indices=[item["frame"] for item in chosen],
-                )
-                for frame, item in zip(frames, chosen):
-                    frame.update(
-                        {
-                            key: item[key]
-                            for key in ("reasons", "label", "importance", "candidateIndex")
-                        }
-                    )
-        else:
-            frames = await asyncio.to_thread(sample_frames, source, directory, count, input_format)
-        timeline_directory = directory / "timeline"
-        timeline_directory.mkdir(exist_ok=True)
-        timeline = (
-            []
-            if input_format == "first_frame"
-            else await asyncio.to_thread(sample_frames, source, timeline_directory, 3, "references")
-        )
-        save()  # Retain/register sampled files even if subsequent mapping fails.
+    async def _prepare_guide_mapping(self, *, assets, directory, frames, timeline, bundle,
+            scene_manifest, signature, brief, mapping_request, user_request, job_id,
+            binding_store, binding_source, casting_scope, casting_order,
+            appearance_contract, execution_contract, save, check_owner):
         original_assets = assets
         if 'inputAssetInventory' not in bundle:
             bundle['inputAssetInventory'] = build_asset_inventory(original_assets)
@@ -1922,328 +1298,128 @@ class SpatialGuideBuilder:
                 binding_store=binding_store,
                 binding_scope=make_binding_scope(binding_source or signature['source'], scene_manifest) if scene_manifest else None,
             )
+        if casting_scope and appearance_contract:
+            from .asset_object_bindings import apply_automatic_casting
+            from .previs_reference import derive_execution_object_links
+            cast_links = derive_execution_object_links(
+                [s['id'] for s in appearance_contract.get('subjects', [])], scene_manifest) if scene_manifest else {}
+            bundle['mapping'], bundle['automaticCasting'] = apply_automatic_casting(
+                bundle['mapping'], assets, appearance_contract, store=binding_store, scope=casting_scope,
+                role_order=casting_order, object_links=cast_links,
+                confirmed_bindings=bundle.get('assetObjectBindings', []),
+                request=brief if user_request is None else user_request)
+            save()
+            logging.getLogger('uvicorn.error').info('[asset-casting] job=%s linked=%s unresolved=%s', job_id,
+                sum(r['status'] == 'linked' for r in bundle['automaticCasting']),
+                sum(r['status'] != 'linked' for r in bundle['automaticCasting']))
         if execution_contract:
             from .asset_object_bindings import apply_execution_geometry
             bundle['mapping'],bundle['executionLinkStatus']=apply_execution_geometry(
-                bundle['mapping'],execution_contract,frames)
+                bundle['mapping'],execution_contract,frames,assets=assets,
+                request=brief if user_request is None else user_request)
             invalidate_visibility_guides(bundle,bundle['executionLinkStatus'])
             save()
+        # Normalize cached and newly returned mappings on the delivery copy.
+        # Original AI candidates remain in mappingAttempts/rawCandidate.
+        bundle['mapping'] = attach_environment_references(bundle['mapping'], assets, reference_request=brief if user_request is None else user_request)
         validate_mapping(bundle["mapping"], assets, frames, scene_manifest,
                          allow_ambiguous=bool(bundle.get("mappingWarnings")))
         bundle['assetMappingInventory'] = assess_asset_inventory(
             build_asset_inventory(assets), bundle['mapping'], frames, scene_manifest)
-        unresolved = [{'index': row['index'], 'assetId': row['assetId'],
-                       'registrationStatus': row['registrationStatus'],
-                       'linkStatus': row['linkStatus'], 'analysisStatus': row['analysisStatus']}
-                      for row in bundle['assetMappingInventory']
-                      if row['registrationStatus'] != 'registered' or row['linkStatus'] != 'linked'
-                      or row['analysisStatus'] != 'complete']
+        unresolved = refresh_mapping_quality(bundle)
         if unresolved:
-            bundle['mappingStatus'] = 'ready_with_warnings'
-            bundle['mappingQualityWarnings'] = {'unresolvedAssets': unresolved}
             save()
             logging.getLogger('uvicorn.error').warning('[asset-mapping] 연결·공간 분석 조건 미달 · 경고 기록 후 계속 진행 · %s',
                                                        json.dumps(unresolved, ensure_ascii=False))
         save()
-        for frame in frames:
-            index = frame["index"]
-            entry = next((item for item in bundle["guides"] if item["index"] == index), None)
-            if entry is None:
-                entry = {
-                    key: frame[key]
-                    for key in ("index", "frame", "time", "width", "height", "reasons", "label", "scenarioSceneIndex")
-                    if key in frame
-                }
-                entry.update(name=f"spatial-{index}.png", status="pending")
-                bundle["guides"].append(entry)
-            target = directory / entry["name"]
-            previous = next((item for item in bundle["guides"]
-                             if item["index"] == index - 1 and item.get("status") in ("verified", "unverified", "invalid", "excluded")
-                             and item.get("sha256")), None)
-            previous_path = directory / previous["name"] if previous else None
-            if previous_path is not None and (
-                not previous_path.is_file()
-                or hashlib.sha256(previous_path.read_bytes()).hexdigest() != previous.get("sha256")
-            ):
-                raise GuideError("직전 씬의 공간 가이드 이미지가 변경되거나 누락되었습니다.")
-            while entry["status"] not in ("excluded", "unknown", "requesting"):
-                if (
-                    entry["status"] == "invalid"
-                    and entry.get("generationAttempts", 1) >= generation_limit
-                ):
-                    entry["status"] = "excluded"
-                    save()
-                    break
-                if entry["status"] in ("verified","unverified") and (
-                    not target.is_file()
-                    or hashlib.sha256(target.read_bytes()).hexdigest() != entry.get("sha256")
-                ):
-                    raise GuideError("저장된 공간 가이드 이미지가 변경되거나 누락되었습니다.")
-                if entry['status']=='unverified' and entry.get('generationAttempts',0)<generation_limit:
-                    entry['status']='invalid'  # Existing bounded image repair, never silent approval.
-                if entry["status"] not in ("generated", "verified", "unverified"):
-                    if check_owner:
-                        check_owner()
-                    entry["generationAttempts"] = entry.get("generationAttempts", 0) + 1
-                    entry["status"] = "requesting"
-                    save()
-                    width, height = frame["width"], frame["height"]
-                    if not 1 / 3 <= width / height <= 3:
-                        raise GuideError("공간 가이드 이미지 비율은 1:3~3:1이어야 합니다.")
-                    scale = 1536 / max(width, height)
-                    size = (
-                        max(16, round(width * scale / 16) * 16),
-                        max(16, round(height * scale / 16) * 16),
-                    )
-                    entities = []
-                    visible_indices = set()
-                    hidden = []
-                    for entity in bundle["mapping"]["entities"]:
-                        sample = next(
-                            sample for sample in entity["frames"] if sample["index"] == index
-                        )
-                        if not sample["visible"]:
-                            hidden.append(entity["label"])
-                            continue
-                        visible_indices.update(entity["assetIndices"])
-                        entities.append(
-                            {
-                                **{
-                                    key: entity[key]
-                                    for key in ("id", "label", "assetIndices")
-                                },
-                                "bbox": sample["bbox"],
-                            }
-                        )
-                    environment_refs=bundle['mapping'].get('environmentReferences',[])
-                    visible_indices.update(ref['assetIndex'] for ref in environment_refs)
-                    visible_assets = [
-                        (i, asset) for i, asset in enumerate(assets, 1) if i in visible_indices
-                    ]
-                    asset_limit = 13 if previous_path else 14
-                    if len(visible_assets) > asset_limit:
-                        # Reserve layout, preceding scene, and rejected candidate on repair.
-                        parent_indices = sorted(
-                            {asset["sourceIndex"] for _, asset in visible_assets}
-                        )
-                        visible_assets = [
-                            (number, original_assets[number - 1]) for number in parent_indices
-                        ]
-                        if len(visible_assets) > asset_limit:
-                            raise GuideError("공간 가이드의 에셋 수가 이미지 참조 한도를 초과합니다.")
-                        edit_indices = {
-                            index: parent_indices.index(assets[index - 1]["sourceIndex"]) + 2
-                            for index in visible_indices
-                        }
-                        for entity in entities:
-                            entity["sheetPanels"] = [
-                                {
-                                    "image": edit_indices[index],
-                                    "label": assets[index - 1]["label"],
-                                    "bbox": assets[index - 1]["bbox"],
-                                }
-                                for index in entity["assetIndices"]
-                                if "bbox" in assets[index - 1]
-                            ]
-                    else:
-                        edit_indices = {
-                            original: position + 2
-                            for position, (original, _) in enumerate(visible_assets)
-                        }
-                    for entity in entities:
-                        entity['assetReferences'] = [
-                            {'image': image_number, 'role': role}
-                            for image_number, role in sorted({
-                                (edit_indices[value], assets[value - 1]['role'])
-                                for value in entity['assetIndices']
-                            })
-                        ]
-                        entity["editImageNumbers"] = sorted(
-                            {edit_indices[value] for value in entity.pop("assetIndices")}
-                        )
-                    prompt = (
-                        (SINGLE_CHARACTER_RULE+' ' if self.character_layout=='single' else '') +
-                        ASSET_AUTHORITY_RULES + ' ' +
-                        "Edit Image 1 as an exact camera-layout reconstruction at this SINGLE instant. "
-                        "Resolve input conflicts by these separate authorities, before considering scene descriptions: "
-                        "1. ASSET APPEARANCE: Character and prop references are authoritative for identity, face, hair, clothing, anatomy and materials. "
-                        "Rebuild each visible entity from its assetReferences/editImageNumbers. Image 1 supplies NO final character appearance. "
-                        "Replace its neutral proxy bodies completely; do not retain proxy geometry with a texture applied. "
-                        "2. LAYOUT GEOMETRY: Image 1 alone is authoritative for camera viewpoint, framing, facing direction, subject centers, "
-                        "approximate bounding-box scale, poses, supports, contact and occlusion. "
-                        "Never copy the asset images' subject scale, position or pose. "
-                        "Use background references for atmosphere, time, lighting and palette; reconstruct the setting for the scene, "
-                        "not as a pasted photo or copied source layout. Keep a coherent support surface, human scale, perspective "
-                        "and contact lighting around the established actors. Preserve Image 1's front/side/back view. "
-                        "3. SCENE STATE: Use sceneBrief for location and action at this timestamp within those appearance and layout constraints. "
-                        "Keep a perched animal perched if perched in Image 1. Do not execute later actions or invent a more dramatic composition. "
-                        "Maintain connected indoor/outdoor geography and persistent doorway, wall and prop structures across endpoints. "
-                        "An exterior appearance reference can establish the adjacent building while the current layout remains indoors. "
-                        "The normalized bbox for each entity is a spatial constraint: retain its screen center and approximate extent with natural asset proportions. "
-                        "Rebuild this instant's environment from sceneBrief, replacing neutral proxy backgrounds. "
-                        "Only listed visible story entities may appear; environment dressing must not add foreground actors or interfere with their actions. "
-                        "Excluded/offscreen story entities MUST remain absent, even when in the overall story. "
-                        "No panels, labels, text annotations or reference sheets. "
-                        "Snapshot constraints: "
-                        + json.dumps(
-                            {
-                                "time": frame["time"],
-                                "sceneBrief": scene_brief_for_frame(index, opening_state, brief),
-                                "cameraSummary": "Use the exact camera of Image 1.",
-                                "visibleEntities": entities,
-                                'environmentAppearanceReferences':[
-                                    {'image':edit_indices[ref['assetIndex']], 'role':ref['role'],
-                                     'spatialStatus':'unresolved; use current layout and scene brief for geometry'}
-                                    for ref in environment_refs],
-                                "excludedEntities": hidden,
-                            },
-                            ensure_ascii=False,
-                        )
-                    )
-                    body = {
-                        "images": [{"image_url": image_data_url(frame["path"])}]
-                        + [
-                            {"image_url": image_data_url(asset["path"])}
-                            for original, asset in visible_assets
-                        ],
-                        "prompt": prompt,
-                        "quality": "medium",
-                        "size": f"{size[0]}x{size[1]}",
-                        "output_format": "png",
-                        "n": 1,
-                        "background": "opaque",
-                    }
-                    if previous_path:
-                        body["images"].append({"image_url": image_data_url(previous_path)})
-                        body["prompt"] += (
-                            f" Image {len(body['images'])} is the PREVIOUS SCENE continuity reference. "
-                            "Inherit its actual environment architecture, landmarks, materials, lighting, wardrobe, "
-                            "prop identity and physical state. Evolve character positions, facing, contacts and camera "
-                            "naturally toward the CURRENT Image 1 layout and action phase; do not freeze or copy "
-                            "the previous pose or reset the environment. Original assets remain authoritative for identity. "
-                            "Allow explicit location changes, cuts and time jumps stated in the scene brief; "
-                            "otherwise preserve the same connected space and persistent objects."
-                        )
-                        entry["continuityReference"] = {"index": previous["index"], "sha256": previous["sha256"]}
-                    if entry.get("verification"):
-                        body["prompt"] += (
-                            " REPAIR INSTRUCTIONS: Compare the original layout (Image 1) with the rejected last image. "
-                            "Fix each verification issue using the original camera angle, depth order, relative sizes, "
-                            "bounding boxes and occlusion. For an oblique lineup, keep its diagonal recession and "
-                            "overlap where shown. Preserve the asset identity and keep the original layout as the target. "
-                            "Verification issues: "
-                            + json.dumps({'issues':entry["verification"]["issues"],
-                                          'geometryReview':entry['verification'].get('geometryReview')}, ensure_ascii=False)
-                            + " Resolve uncertain composition against Image 1: retain its crop and subject size, "
-                              "and keep performers on their source support surface, never in front of it. "
-                              "Camera motion must not be replaced with actor locomotion."
-                        )
-                        body["images"].append({"image_url": image_data_url(target)})
-                    try:
-                        content = await self.image_editor(body)
-                        with Image.open(BytesIO(content)) as image:
-                            image.verify()
-                    except (httpx.HTTPError, GuideError, OSError, ValueError) as error:
-                        entry.update(status="unknown", generationIssue=type(error).__name__)
-                        save()
-                        break
-                    if check_owner:
-                        check_owner()
-                    temporary = target.with_suffix(".part")
-                    temporary.write_bytes(content)
-                    temporary.replace(target)
-                    with Image.open(target) as image:
-                        entry.update(width=image.width, height=image.height)
-                    entry.update(status="generated", sha256=hashlib.sha256(content).hexdigest())
-                    save()
-                if entry["status"] not in ("verified","unverified"):
-                    try:
-                        verify_sheets, verify_refs = await asyncio.to_thread(
-                            create_analysis_sheets, assets, directory / 'verification-analysis',
-                            max_sheets=2-int(previous_path is not None))
-                        verification, verification_attempts = await verify_guide_response(
-                            self.analyze,
-                            "Verify the edited guide: first image=rough layout, next "
-                            + str(len(verify_sheets))
-                            + "=numbered asset contact sheets, then an optional previous-scene reference, final image=generated spatial guide. "
-                            "Contact sheet regions and source references: " + json.dumps(verify_refs, ensure_ascii=False) + ". "
-                            "Check only entities expected visible in this frame; preserve hidden/offscreen state. Judge asset identity/proportions/materials, camera composition/positions, removal of proxy geometry, and intended cast count. "
-                            "Use character/prop images as the appearance authority and source layout as geometry/camera authority; mapping text cannot override their identity. "
-                            "For backgrounds judge atmosphere compatibility, not exact landmarks or source framing, unless exact reproduction is explicitly requested. "
-                            "Check environmental perspective, human scale, support/contact and lighting together with actor staging; report observed contradictions in sceneStatePreserved and issues. "
-                            "A textured proxy or extra mannequin is a failure. Do not require an off-screen entity to appear. For each issue specify the correction needed from the original layout, including perspective and overlap when relevant. "
-                            "Check locationContinuityPreserved against the scene brief and source layout: retain the indoor/outdoor "
-                            "location and connected doorways at this timestamp. Use the previous-scene reference, when present, "
-                            "to check architecture, landmarks, lighting and persistent prop continuity. Allow explicit location changes "
-                            "and time jumps in the brief. Do not require identical screen positions or poses: use the current layout "
-                            "and action phase to judge natural state progression. Check sceneStatePreserved for the exact action phase, "
-                            "cast positions, carrying/supporting contacts and prop/lid state; a carrier standing outside a bin remains outside. "
-                            "Identify the specific image correction for a disagreement. Keep the source action sequence intact. "
-                            "Mapping and frame: "
-                            + json.dumps(
-                                {"mapping": bundle["mapping"], "index": index, "time": frame["time"],
-                                 "sceneBrief": scene_brief_for_frame(index, opening_state, brief), "previousSceneIncluded": previous_path is not None,
-                                 "previousSceneIndex": previous["index"] if previous else None},
-                                ensure_ascii=False,
-                            ),
-                            [frame["path"]] + list(verify_sheets)
-                            + ([previous_path] if previous_path else [])
-                            + [target], model=self.model, index=index,
-                            expected_geometry=[{'id':entity['id'],
-                                **{k:next(s for s in entity['frames'] if s['index']==index)[k] for k in ('visible','bbox')}}
-                                for entity in bundle['mapping']['entities']
-                                if any(assets[i-1].get('role')=='character' for i in entity['assetIndices'])],
-                        )
-                        entry['verificationAttempts'] = verification_attempts
-                    except (httpx.HTTPError, RuntimeError) as error:
-                        diagnostic = guide_verification_diagnostic(error, model=self.model, index=index)
-                        if getattr(error, 'verification_attempts', None):
-                            entry['verificationAttempts'] = error.verification_attempts
-                        entry.update(status="excluded", verificationIssue=type(error).__name__, verificationDiagnostic=diagnostic)
-                        logging.getLogger('uvicorn.error').warning('[spatial-guide-verification] 검증 실패 · %s', json.dumps(diagnostic, ensure_ascii=False))
-                        save()
-                        break
-                    valid = all(
-                        verification.get(key) is True
-                        for key in (
-                            "assetIdentityPreserved",
-                            "cameraCompositionPreserved",
-                            "proxyShapesRemoved",
-                            "castCountPreserved",
-                            "locationContinuityPreserved",
-                            "sceneStatePreserved",
-                        )
-                    )
-                    entry.update(
-                        status=("unverified" if verification.get('geometryReview',{}).get('status')=='unverified' else "verified") if valid else "invalid",
-                        verification=verification
-                    )
-                    if not valid:
-                        checks = ('assetIdentityPreserved', 'cameraCompositionPreserved', 'proxyShapesRemoved',
-                                  'castCountPreserved', 'locationContinuityPreserved', 'sceneStatePreserved')
-                        diagnostic = {'stage': 'guide_verification', 'index': index, 'model': self.model,
-                                      'code': 'verification_rejected',
-                                      'failedFields': [key for key in checks if verification.get(key) is False],
-                                      'missingFields': [key for key in checks if key not in verification],
-                                      'invalidFields': [key for key in checks if key in verification and type(verification[key]) is not bool]}
-                        entry['verificationDiagnostic'] = diagnostic
-                        logging.getLogger('uvicorn.error').warning('[spatial-guide-verification] 검증 불일치 · %s', json.dumps(diagnostic, ensure_ascii=False))
-                    else:
-                        entry.pop('verificationDiagnostic', None)
-                        if entry['status']=='unverified':
-                            entry['verificationDiagnostic']={'stage':'guide_verification','index':index,'model':self.model,
-                                'code':'geometry_measurement_unconfirmed','failedFields':[],
-                                'geometryReview':verification['geometryReview']}
-                            logging.getLogger('uvicorn.error').warning('[spatial-guide-verification] 측정 불확실 · %s',
-                                json.dumps(entry['verificationDiagnostic'],ensure_ascii=False))
-                    save()
-                    if not valid:
-                        continue
-                    if entry['status']=='unverified' and entry.get('generationAttempts',0)<generation_limit:
-                        entry['status']='invalid'
-                        save()
-                        continue
-                break
+        return assets
+
+    async def build(
+        self,
+        source,
+        assets,
+        directory,
+        *,
+        count=3,
+        brief="",
+        input_format="references",
+        scene_manifest=None,
+        progress=None,
+        check_owner=None,
+        selection="uniform",
+        scenario_frames=None,
+        opening_state="",
+        mapping_request=None,
+        user_request=None,
+        job_id=None,
+        binding_store=None,
+        binding_source=None,
+        appearance_contract=None,
+        appearance_repairs=None,
+        casting_scope=None,
+        casting_order=None,
+        execution_contract=None,
+        reuse_lookup=None,
+    ):
+        generation_limit = ENDPOINT_GENERATION_ATTEMPTS if input_format in ("first_frame", "first_last") else GUIDE_GENERATION_ATTEMPTS
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        if directory.is_symlink():
+            raise GuideError("공간 가이드 저장 경로가 올바르지 않습니다.")
+        if not assets:
+            raise GuideError("공간 가이드를 만들 캐릭터·배경 에셋을 등록하세요.")
+        bundle, signature, manifest_path = await prepare_guide_bundle(
+            self, source=source, assets=assets, directory=directory, brief=brief,
+            input_format=input_format, count=count, scene_manifest=scene_manifest,
+            selection=selection, scenario_frames=scenario_frames, opening_state=opening_state,
+            mapping_request=mapping_request, user_request=user_request, job_id=job_id,
+            appearance_contract=appearance_contract, appearance_repairs=appearance_repairs,
+            casting_scope=casting_scope, casting_order=casting_order,
+            execution_contract=execution_contract, reuse_lookup=reuse_lookup,
+            implementation_digest=guide_implementation_digest(), guide_version=GUIDE_VERSION,
+            asset_authority_rules=ASSET_AUTHORITY_RULES, activity_space_rules=ACTIVITY_SPACE_RULES,
+            single_character_rule=SINGLE_CHARACTER_RULE, reuse_guide_bundle=reuse_guide_bundle)
+
+        def save():
+            save_guide_bundle(bundle, manifest_path, progress, replace=replace_guide_manifest)
+
+        frames, timeline = await prepare_guide_frames(
+            self, source=source, directory=directory, count=count, input_format=input_format,
+            scenario_frames=scenario_frames, selection=selection, brief=brief,
+            scene_manifest=scene_manifest, bundle=bundle, save=save, sample_frames=sample_frames)
+        save()  # Retain/register sampled files even if subsequent mapping fails.
+        original_assets = assets
+        assets = await self._prepare_guide_mapping(
+            assets=assets, directory=directory, frames=frames, timeline=timeline, bundle=bundle,
+            scene_manifest=scene_manifest, signature=signature, brief=brief,
+            mapping_request=mapping_request, user_request=user_request, job_id=job_id,
+            binding_store=binding_store, binding_source=binding_source, casting_scope=casting_scope,
+            casting_order=casting_order, appearance_contract=appearance_contract,
+            execution_contract=execution_contract, save=save, check_owner=check_owner)
+        from .character_direction import resolve_scene_appearance, recover_authored_appearance, guide_appearance_at
+        from .previs_reference import derive_execution_object_links
+        appearance_design,appearance_recovery = recover_authored_appearance(
+            appearance_contract or {},brief if user_request is None else user_request)
+        bundle['appearanceRecovery']=appearance_recovery
+        appearance_scenes = appearance_design.get('scenes', [])
+        requested_timeline = (resolve_scene_appearance(appearance_design, [], appearance_scenes[-1]['end'])
+                              if appearance_scenes else {'states': [], 'scenes': []})
+        appearance_links = derive_execution_object_links(
+            [s['id'] for s in appearance_design.get('subjects', [])], scene_manifest) if scene_manifest else {}
+
+        def requested_appearance(frame):
+            return guide_appearance_at(frame, timeline=requested_timeline,
+                mapping=bundle['mapping'], object_links=appearance_links, design=appearance_design)
+
+        await generate_guide_frames(
+            self, frames=frames, bundle=bundle, directory=directory, assets=assets,
+            original_assets=original_assets, generation_limit=generation_limit,
+            requested_appearance=requested_appearance, appearance_repairs=appearance_repairs,
+            execution_contract=execution_contract, opening_state=opening_state, brief=brief,
+            user_request=user_request, save=save, check_owner=check_owner,
+            image_data_url=image_data_url, create_analysis_sheets=create_analysis_sheets,
+            verify_guide_response=verify_guide_response,
+            guide_measurement_format_only=guide_measurement_format_only)
         bundle["status"] = (
             "ready"
             if all(guide["status"] == "verified" for guide in bundle["guides"])

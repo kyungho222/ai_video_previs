@@ -83,6 +83,7 @@ async def _review_completed_video(self, job, owner, reference, candidate, folder
                             if current["metadata"].get("characterDirection") else None,
         execution_contract=current['metadata'].get('executionContract'),
         output_duration=options['duration'],
+        appearance_timeline=(current['metadata'].get('deliveryDirection') or {}).get('appearanceTimeline'),
     )
     if missing_assets:
         output_report["missingAssetIds"] = missing_assets
@@ -92,8 +93,23 @@ async def _review_completed_video(self, job, owner, reference, candidate, folder
         output_report['referenceIntegrityError'] = reference_error
         if output_report['status'] == 'passed':
             output_report['status'] = 'incomplete'
+    request_compliance = {
+        'status': ('violated' if output_report['status']=='issues_found' else
+                   'matched_samples' if output_report['status']=='passed' else 'unverified'),
+        'scope': 'sampled_visual_requirements',
+        'checks': {c['category']: c['status'] for c in output_report['checks']},
+        'issues': [c for c in output_report['checks'] if c['status']=='issue'],
+        'audio': (output_report.get('audioVerification') or {}).get('status', 'not_assessed'),
+    }
+    source_conflicts=(current['metadata'].get('deliveryDiagnostics') or {}).get('conflicts') or []
+    if source_conflicts:
+        request_compliance['sourceConflicts']=source_conflicts
+        request_compliance['sourceContractStatus']='requires_review'
+        if request_compliance['status']=='matched_samples':
+            request_compliance['status']='unverified'
     update(metadata={**current["metadata"], "outputValidation": output_report,
                      'generationOutcome': 'succeeded',
+                     'requestCompliance': request_compliance,
                      'directionCompliance': output_report.get('directionCompliance', {'status':'unverified'})})
     compliance = output_report.get('directionCompliance') or {}
     reasons = list(compliance.get('incompleteReasons') or [])
@@ -112,6 +128,7 @@ async def _review_completed_video(self, job, owner, reference, candidate, folder
         json.dumps({'direction':compliance.get('status','unverified'),
             'reasons':list(dict.fromkeys(reasons)), 'coverage':compliance.get('coverageDetails'),
             'error':output_report.get('error'),
+            'requestCompliance': request_compliance['status'],
             'audio':(output_report.get('audioVerification') or {}).get('status','not_assessed')}, ensure_ascii=False),
         json.dumps(output_report["checks"], ensure_ascii=False),
     )

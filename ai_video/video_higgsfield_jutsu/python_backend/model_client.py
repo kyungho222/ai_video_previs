@@ -19,7 +19,7 @@ async def request_openai(http, api_key, path, body, emit, *, stage_label=None, s
                          usage_sink=None, job_id=None, session_id=None, allow_fallback=True):
     if path == 'responses' and 'max_output_tokens' not in body:
         stage = body.get('text',{}).get('format',{}).get('name','')
-        limits = {'shortform_scenario':1600, 'previs_scene_design':5000,
+        limits = {'shortform_scenario':1600, 'previs_scene_design':20000,
                   'character_direction':2200, 'video_input_review':900,
                   'video_output_review':2400, 'spatial_guide_verification':1000}
         body = {**body, 'max_output_tokens':limits.get(stage,3000)}

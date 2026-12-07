@@ -8,7 +8,364 @@ from .resources.scene_motion import initial_posture_action
 class RelationError(ValueError):
     pass
 
+_PLACEMENT_RELEASE = re.compile(r'내려놓|놓으|놓는|올려두|얹|\b(?:puts?|putting|places?|placed|placing|set(?:s|ting)?\s+down)\b',re.I)
+
 _RELATIONS = {'left_of': (0, -1), 'right_of': (0, 1), 'behind': (1, -1), 'in_front_of': (1, 1)}
+
+
+def source_has_coordinates(quote, position, source):
+    """A source quotation is not evidence of arbitrary model-authored numbers."""
+    if not isinstance(quote,str) or not quote.strip() or quote not in str(source):return False
+    number=r'(-?\d+(?:\.\d+)?)'
+    triples=re.findall(r'[\[(]\s*'+number+r'\s*,\s*'+number+r'\s*,\s*'+number+r'\s*[\])]',quote)
+    named=re.search(r'\bx\s*[:=]\s*'+number+r'.*?\by\s*[:=]\s*'+number+r'.*?\bz\s*[:=]\s*'+number,quote,re.I)
+    if named:triples.append(named.groups())
+    return any(all(abs(float(a)-b)<1e-6 for a,b in zip(values,position)) for values in triples)
+
+
+def _source_prop_manipulation(text, prop, *, handheld=False):
+    """A verb elsewhere in a card is not manipulation evidence for this item."""
+    label=prop.get('label','')
+    if not isinstance(label,str) or not label.strip():return False
+    from .resources.scene_props import scene_prop_key
+    key=scene_prop_key(label)
+    names=[label,*CATALOG[key][0]] if key else [label]
+    noun='(?:'+'|'.join(r'\s*'.join(re.escape(part) for part in name.split()) for name in names)+')'
+    verbs=r'잡|쥐|들어|들고|든(?:\s|채|다)|들려' if handheld else r'잡|쥐|들어|들고|든(?:\s|채|다)|들려|깎|마신|마시|넣|놓|올려두|얹'
+    for match in re.finditer(noun+r'(?:을|를)\s*([^.!?\n]{0,100})',str(text),re.I):
+        tail=match[1];verb=re.search(verbs,tail)
+        if verb and not re.search(r'바라|쳐다|응시|(?:을|를)\s',tail[:verb.start()]):return True
+    if re.search(noun+r'(?:이|가)\s*(?:손에\s*)?(?:들려|쥐어져)\s*있',str(text),re.I):return True
+    if not handheld and re.search(noun+r'(?:으)?로\s*(?:쓸|닦|깎|문질|저어)',str(text),re.I):return True
+    english='hold|lift|grasp' if handheld else 'hold|lift|grasp|carve|put|place|insert|drink'
+    return bool(re.search(r'\b(?:'+english+r')\w*\s+'
+        +r'(?:(?:a|an|the|small|up|down)\s+){0,3}'+noun+r'\b',str(text),re.I))
+
+
+def repair_manipulation_roles(direction, source, *, diagnostics=None):
+    """Recover a prop-as-actor only from unique source and ownership evidence."""
+    from .scene_intent import source_scene_sections
+    from .scenario.contract import scene_directive
+    from .asset_object_bindings import character_role_terms
+    from .scene_execution_links import _mentions_entity
+    from .scene_contract import action_channel
+    from .previs_diagnostics import record_recovery_decision
+    result = deepcopy(direction); changes = []; prior = []
+    objects = {s['id']: s for s in result.get('subjects', [])}
+    people = [s for s in objects.values() if s.get('kind') == 'human']
+    positions = {s['id']: s.get('position') for s in people}
+    yaws = {s['id']: s.get('yaw', 0) for s in people}
+    sections = source_scene_sections(source)
+    for index, beat in enumerate(result.get('beats', [])):
+        card = beat.get('card', index)
+        context = sections[card]['text'] if type(card) is int and 0 <= card < len(sections) else (source if not sections else '')
+        lines = []; action_scope = True
+        for line in str(context).splitlines():
+            directive = scene_directive(line.strip())
+            if directive: action_scope = directive[0] == 'action'
+            if action_scope and not re.match(r'^\s*(?:장면|scene|shot)\s*\d+', line, re.I): lines.append(line)
+        quote = '\n'.join(lines).strip()
+        named = {s['id'] for s in people if _mentions_entity(quote, s)}
+        terms = character_role_terms(quote)
+        actors = named or {s['id'] for s in people
+            if character_role_terms(s.get('label', '') + ' ' + s['id'])
+            and character_role_terms(s.get('label', '') + ' ' + s['id']) <= terms}
+        def decision(phase,slot,status,reason,**details):
+            if diagnostics is not None:
+                start=str(source).find(quote) if quote else -1
+                record_recovery_decision(diagnostics,{'phase':phase,'path':f'beats[{index}].actions[{slot}]',
+                    'sourceCard':card,'status':status,'reason':reason,'actorCandidates':sorted(actors),
+                    'sourceSpan':[start,start+len(quote)] if start>=0 else None,**details})
+        actions=beat.get('actions',[]);removed=set()
+        # Some responses describe one manipulation twice: an actor command with
+        # no item, followed by the item's own hold command. Pair only matching
+        # structured commands and literal source evidence, never array order alone.
+        for ai,action in enumerate(actions):
+            prop=action.get('subject')
+            if objects.get(prop,{}).get('kind')!='prop' or action.get('action') not in ('hold','reach'):continue
+            checks={'targetAbsent':action.get('target') is None,'motionAbsent':action.get('motion') is None,
+                'uniqueSourceActor':len(actors)==1,'literalContext':bool(quote) and quote in str(source),
+                'propMentioned':bool(quote) and _mentions_entity(quote,objects[prop]),
+                'noExplicitCoordinates':not source_has_coordinates(quote,action.get('position') or [],source),
+                'noProhibition':not bool(re.search(r'(?:잡|쥐|들|깎|쓸|마시|넣|놓|올려두|얹)[^.!?\n]{0,20}(?:않|말아|금지|안\s*(?:된|되))|\b(?:do\s+not|never)\b',quote,re.I))}
+            if not all(checks.values()):
+                decision('paired',ai,'skipped','eligibility_failed',checks=checks,objectId=prop)
+                continue
+            owner=next(iter(actors));destination=action.get('releaseTarget')
+            pairs=[(i,a) for i,a in enumerate(actions[:ai]) if i not in removed
+                and a.get('subject')==owner and a.get('action') in ('reach','hold')
+                and a.get('target') in (None,prop,destination)
+                and a.get('position')==action.get('position') and a.get('yaw',0)==action.get('yaw',0)
+                and a.get('hand')==action.get('hand') and a.get('hand') in ('left','right')
+                and a.get('motion') is None
+                and (a.get('ownership')==action.get('ownership') or a.get('action')=='reach' and a.get('ownership') is None)
+                and a.get('releaseTarget')==destination]
+            if len(pairs)!=1:
+                decision('paired',ai,'skipped','matching_actor_command_not_unique',objectId=prop,pairCount=len(pairs),
+                    actorCommands=[{'index':i,**{k:a.get(k) for k in ('action','target','position','yaw','hand','ownership','releaseTarget')}}
+                                   for i,a in enumerate(actions[:ai]) if a.get('subject')==owner and a.get('action') in ('hold','reach')])
+                continue
+            pi,pair=pairs[0]
+            links=[r for r in result.get('initialOwnership',[]) if r.get('prop')==prop]
+            if links and (len(links)!=1 or links[0].get('owner')!=owner or not links[0].get('evidence')
+                          or links[0]['evidence'] not in str(source)):
+                decision('paired',ai,'skipped','ownership_evidence_conflict',ownershipLinks=links);continue
+            if any(a.get('ownership') in ('release','transfer') and prop in (a.get('subject'),a.get('target')) for a in prior):
+                decision('paired',ai,'skipped','prior_release_or_transfer');continue
+            hand_scope='\n'.join(sentence for sentence in re.split(r'[.!?\n]+',quote)
+                                 if _mentions_entity(sentence,objects[prop]))
+            explicit={h for h,pattern in [('left',r'왼손|왼팔|\bleft\s+(?:hand|arm)\b'),('right',r'오른손|오른팔|\bright\s+(?:hand|arm)\b')]
+                      if re.search(pattern,hand_scope,re.I)}
+            both=bool(re.search(r'양손|두\s*손|\bboth\s+hands\b',hand_scope,re.I))
+            if not both and re.search(r'양손|두\s*손|\bboth\s+hands\b',quote,re.I):
+                decision('paired',ai,'skipped','bimanual_scope_unresolved');continue
+            if explicit and explicit!={pair['hand']}:
+                decision('paired',ai,'skipped','explicit_hand_conflict',expectedHands=sorted(explicit),actualHand=pair['hand']);continue
+            if links and links[0].get('hand')!=pair['hand'] and not both:
+                decision('paired',ai,'skipped','ownership_hand_conflict',expectedHand=links[0].get('hand'),actualHand=pair['hand']);continue
+            if not (_source_prop_manipulation(quote,objects[prop]) or links and
+                    _source_prop_manipulation(links[0]['evidence'],objects[prop])):
+                decision('paired',ai,'skipped','prop_manipulation_source_missing');continue
+            if destination is not None:
+                if (objects.get(destination,{}).get('kind')!='prop' or destination==prop
+                        or action.get('ownership')!='release' or not any(
+                            _mentions_entity(sentence,objects[prop]) and _mentions_entity(sentence,objects[destination])
+                            and _PLACEMENT_RELEASE.search(sentence) for sentence in re.split(r'[.!?\n]+',quote))):
+                    decision('paired',ai,'skipped','release_destination_or_source_invalid',releaseTarget=destination,ownership=action.get('ownership'));continue
+            elif action.get('ownership') in ('release','transfer'):
+                decision('paired',ai,'skipped','release_destination_missing');continue
+            if not isinstance(positions.get(owner),list) or len(positions[owner])!=3:
+                decision('paired',ai,'skipped','actor_root_missing');continue
+            before=deepcopy([pair,action])
+            # A same-action pair is redundant only if every other execution
+            # field agrees. Different metadata must not disappear in a merge.
+            ignored={'subject','target','position','yaw'}
+            merge=pair.get('action')==action.get('action') and all(
+                pair.get(k)==action.get(k) for k in set(pair)|set(action) if k not in ignored)
+            if pair.get('action')==action.get('action') and not merge:
+                decision('paired',ai,'skipped','nonidentical_execution_metadata');continue
+            pair.update(target=prop,position=positions[owner][:],yaw=yaws[owner])
+            if merge:removed.add(ai)
+            else:action.update(subject=owner,target=prop,position=positions[owner][:],yaw=yaws[owner])
+            changes.append({'beat':index,'subject':owner,'prop':prop,'before':before,
+                'after':deepcopy([pair] if merge else [pair,action]),'sourceQuote':quote,
+                'reason':'source_backed_paired_manipulation','mergedDuplicate':merge})
+            decision('paired',ai,'applied','source_backed_paired_manipulation',actor=owner,objectId=prop,pairIndex=pi,mergedDuplicate=merge)
+            if both:changes.append({'beat':index,'subject':owner,'target':prop,
+                'requestedHands':['left','right'],'sourceQuote':quote,'status':'unverified',
+                'reason':'bimanual_grip_not_measured','implementation':'single_grip_proxy'})
+        if removed:beat['actions']=[a for i,a in enumerate(actions) if i not in removed]
+        for action in beat.get('actions',[]):
+            actor=action.get('subject');motion=action.get('motion') or {};evidence=motion.get('evidence') or ''
+            if (actor in actors and action.get('action')=='move' and motion.get('reference')=='absolute'
+                    and motion.get('distance')==0 and evidence.strip() and evidence in str(source)
+                    and re.search(r'(?:으)?로\s*(?:쓸|닦|깎|문질|저어)|\b(?:sweep|wipe|scrub|stir)\w*',evidence,re.I)
+                    and not re.search(r'이동|걸어|걷|다가|전진|후진|\b(?:walk|run|approach|travel|step)\b',quote,re.I)
+                    and not source_has_coordinates(quote,action.get('position') or [],source)
+                    and isinstance(positions.get(actor),list) and action.get('position')!=positions[actor]):
+                before=deepcopy(action)
+                action.update(position=positions[actor][:],yaw=yaws[actor])
+                changes.append({'beat':index,'subject':actor,'before':before,'after':deepcopy(action),
+                    'sourceQuote':evidence,'reason':'source_tool_motion_keeps_root','status':'unverified',
+                    'implementation':'stationary_tool_use_proxy'})
+        continuity_removed=set()
+        for slot,action in enumerate(beat.get('actions', [])):
+            prop = action.get('subject'); previous = prior[:]; prior.append(action)
+            if objects.get(prop, {}).get('kind') != 'prop' or action.get('action') not in ('hold', 'reach'):continue
+            checks={'targetAbsent':action.get('target') is None,'uniqueSourceActor':len(actors)==1,
+                'literalContext':bool(quote) and quote in str(source),'propMentioned':bool(quote) and _mentions_entity(quote,objects[prop]),
+                'motionAbsent':action.get('motion') is None,
+                'noBimanualOrProhibition':not bool(re.search(r'양손|두\s*손|\bboth\s+hands\b|(?:잡|쥐|들|마시|넣|놓)[^.!?\n]{0,20}(?:않|말아|금지|안\s*(?:된|되))|\b(?:do\s+not|never)\s+(?:hold|grasp|put|place|insert)',quote,re.I)),
+                'manipulationVerbPresent':bool(re.search(r'잡|쥐|들어|들고|든\s*채|들려|마신|마시|넣|놓|\b(?:hold|pick|grasp|put|place|insert|drink)\w*',quote,re.I)),
+                'noExplicitCoordinates':not source_has_coordinates(quote,action.get('position') or [],source)}
+            if not all(checks.values()):
+                decision('unpaired',slot,'skipped','eligibility_failed',objectId=prop,checks=checks)
+                continue
+            owner = next(iter(actors))
+            if any(a.get('subject')==owner and a.get('action') in ('reach','hold')
+                   and (a.get('target') is None or a.get('target')!=prop
+                        and a.get('position')==action.get('position') and a.get('hand')==action.get('hand'))
+                   for a in beat.get('actions',[]) if a is not action):
+                decision('unpaired',slot,'skipped','unmatched_actor_item_command');continue
+            links = [r for r in result.get('initialOwnership', []) if r.get('prop') == prop]
+            reaches = [r for r in previous if r in beat.get('actions', []) and r.get('subject') == owner
+                       and r.get('action') in ('reach', 'hold') and r.get('target') == prop]
+            if any(r.get('ownership') in ('release', 'transfer') and prop in (r.get('subject'), r.get('target')) for r in previous):
+                decision('unpaired',slot,'skipped','prior_release_or_transfer');continue
+            if links and (len(links) != 1 or links[0].get('owner') != owner
+                    or not links[0].get('evidence') or links[0]['evidence'] not in str(source)):
+                decision('unpaired',slot,'skipped','ownership_evidence_conflict',ownershipLinks=links);continue
+            prop_sentences=[s for s in re.split(r'[.!?\n]+',quote) if _mentions_entity(s,objects[prop])]
+            stated_hands={h for h,pattern in [('left',r'왼손|왼팔|\bleft\s+(?:hand|arm)\b'),
+                ('right',r'오른손|오른팔|\bright\s+(?:hand|arm)\b')]
+                if any(re.search(pattern,s,re.I) for s in prop_sentences)}
+            if stated_hands and stated_hands!={action.get('hand')}:
+                decision('unpaired',slot,'skipped','explicit_hand_conflict',expectedHands=sorted(stated_hands),actualHand=action.get('hand'));continue
+            if any(_PLACEMENT_RELEASE.search(s) for s in prop_sentences) and action.get('ownership') not in ('release','transfer'):
+                decision('unpaired',slot,'skipped','source_releases_this_prop');continue
+            if (links and action.get('action')=='hold' and action.get('ownership')=='keep' and action.get('hand')==links[0].get('hand')
+                    and not any(re.search(r'들어\s*올|들어\s*내|높이|옮기|건네|전달|\b(?:lift|raise|move|handover)\w*',s,re.I) for s in prop_sentences)):
+                continuity_removed.add(id(action))
+                changes.append({'beat':index,'subject':owner,'prop':prop,'hand':links[0]['hand'],
+                    'before':deepcopy(action),'after':None,'sourceQuote':quote,
+                    'reason':'owned_prop_continuity_retained','implementation':'existing_ownership_continuity_only',
+                    'status':'unverified'})
+                decision('unpaired',slot,'applied','owned_prop_continuity_retained',actor=owner,objectId=prop,hand=links[0]['hand'])
+                continue
+            hands = {r.get('hand') for r in (links or reaches) if r.get('hand') in ('left', 'right')}
+            source_grip=_source_prop_manipulation(quote,objects[prop],handheld=True)
+            if not links and not reaches and source_grip:
+                grip_targets=[s['id'] for s in objects.values() if s.get('kind')=='prop'
+                              and _source_prop_manipulation(quote,s,handheld=True)]
+                if grip_targets==[prop] and action.get('hand') in ('left','right'):hands={action['hand']}
+            explicit = {hand for hand, pattern in [('right', r'오른손|오른팔|\bright\s+(?:hand|arm)\b'),
+                         ('left', r'왼손|왼팔|\bleft\s+(?:hand|arm)\b')] if re.search(pattern, quote, re.I)}
+            if (not links and not reaches and not source_grip) or len(hands) != 1 or explicit and explicit != hands:
+                decision('unpaired',slot,'skipped','grip_or_hand_evidence_unresolved',sourceGrip=source_grip,
+                    ownershipLinkCount=len(links),priorReachCount=len(reaches),candidateHands=sorted(hands),expectedHands=sorted(explicit));continue
+            hand = next(iter(hands)); destination = action.get('releaseTarget')
+            ownership = action.get('ownership')
+            if destination is not None:
+                if (objects.get(destination, {}).get('kind') != 'prop' or destination == prop
+                        or ownership not in ('release', 'transfer') or not _mentions_entity(quote, objects[destination])
+                        or not any(_mentions_entity(sentence, objects[prop])
+                                   and _mentions_entity(sentence, objects[destination])
+                                   and re.search(r'넣|놓|\b(?:put|place|insert|set\s+down)\w*', sentence, re.I)
+                                   for sentence in re.split(r'[.!?\n]+', quote))):
+                    decision('unpaired',slot,'skipped','release_destination_or_source_invalid',releaseTarget=destination,ownership=ownership);continue
+                ownership = 'release'  # Placing in/on a container is not transfer to a person.
+            elif ownership in ('release', 'transfer'):
+                decision('unpaired',slot,'skipped','release_destination_missing');continue
+            if not isinstance(positions.get(owner), list) or len(positions[owner]) != 3:
+                decision('unpaired',slot,'skipped','actor_root_missing');continue
+            before = deepcopy(action)
+            action.update(subject=owner, target=prop, position=positions[owner][:], yaw=yaws[owner], hand=hand,
+                          ownership=ownership)
+            changes.append({'beat':index, 'subject':owner, 'before':before, 'after':deepcopy(action),
+                            'sourceQuote':quote, 'reason':'source_backed_manipulation_roles_recovered'})
+            decision('unpaired',slot,'applied','source_backed_manipulation_roles_recovered',actor=owner,objectId=prop,hand=hand)
+        if continuity_removed:beat['actions']=[a for a in beat['actions'] if id(a) not in continuity_removed]
+        for action in beat.get('actions', []):
+            if action.get('subject') in positions and action_channel(action.get('action'), action.get('bodyPart')) in ('movement', 'posture'):
+                positions[action['subject']] = action.get('position')
+                yaws[action['subject']] = action.get('yaw', yaws[action['subject']])
+    kept=[]
+    for relation in result.get('relations',[]):
+        prop,owner=relation.get('subject'),relation.get('target')
+        relation_kind=relation.get('kind')
+        if relation_kind in ('hold','holds','holding'):
+            owner,prop=prop,owner
+        links=[l for l in result.get('initialOwnership',[]) if l.get('prop')==prop and l.get('owner')==owner]
+        if (relation_kind in ('held_by','hold','holds','holding') and relation.get('scope')=='initial'
+                and objects.get(prop,{}).get('kind')=='prop' and objects.get(owner,{}).get('kind')=='human'
+                and links and all(l.get('hand') in ('left','right') for l in links)
+                and relation.get('evidence') and relation['evidence'] in str(source)
+                and all(l.get('evidence') and l['evidence'] in str(source) for l in links)
+                and relation.get('referenceFrame','world')=='world' and relation.get('distance') is None
+                and not set(relation)-{'subject','target','kind','scope','evidence','referenceFrame','distance'}):
+            changes.append({'before':deepcopy(relation),'after':None,'sourceQuote':relation['evidence'],
+                'reason':'redundant_initial_held_by_ownership','prop':prop,'subject':owner})
+        else:kept.append(relation)
+    if 'relations' in result:result['relations']=kept
+    return result, changes
+
+
+def repair_authored_destinations(direction, source):
+    """Replace only a contradictory no-op with a unique source-named target."""
+    from .scene_execution_links import _mentions_entity
+    from .scene_contract import action_channel
+    result,changes=repair_manipulation_roles(direction,source)
+    objects={s['id']:s for s in result.get('subjects',[])}
+    origins={key:s['position'][:] for key,s in objects.items()}
+    yaws={key:s.get('yaw',0) for key,s in objects.items()}
+    previous_actions=[]
+    for index,beat in enumerate(result.get('beats',[])):
+        for action in beat.get('actions',[]):
+            motion=action.get('motion') or {};evidence=motion.get('evidence') or ''
+            actor=action.get('subject');position=action.get('position')
+            prior=previous_actions[:];previous_actions.append(action)
+            receiving=action.get('releaseTarget')
+            links=[link for link in result.get('initialOwnership',[]) if isinstance(link,dict) and link.get('prop')==actor]
+            if (objects.get(actor,{}).get('kind')=='prop' and action.get('action')=='move'
+                    and action.get('ownership')=='release' and receiving==action.get('target')
+                    and receiving!=actor and objects.get(receiving,{}).get('kind')=='prop'
+                    and len(links)==1 and objects.get(links[0].get('owner'),{}).get('kind')=='human'
+                    and links[0].get('hand') in ('left','right')
+                    and action.get('hand') in (None,links[0]['hand'])
+                    and links[0].get('evidence') and links[0]['evidence'] in str(source)
+                    and evidence.strip() and evidence in str(source) and _mentions_entity(evidence,objects[actor])
+                    and _PLACEMENT_RELEASE.search(evidence) and motion.get('distance') in (None,0)
+                    and not source_has_coordinates(evidence,position,source)):
+                owner=links[0]['owner']
+                changed_owner=any(a.get('target')==actor and (a.get('ownership') in ('release','transfer')
+                    or a.get('ownership')=='keep' and a.get('subject')!=owner) for a in prior)
+                moving_owner=any(a is not action and a.get('subject')==owner
+                    and action_channel(a.get('action'),a.get('bodyPart')) in ('movement','posture')
+                    and (a.get('position')!=origins[owner] or a.get('yaw')!=yaws[owner]) for a in beat.get('actions',[]))
+                if not changed_owner and not moving_owner:
+                    before=deepcopy(action)
+                    action.update(subject=owner,action='hold',target=actor,hand=links[0]['hand'],
+                                  position=origins[owner][:],yaw=yaws[owner],motion=None)
+                    changes.append({'beat':index,'subject':owner,'before':before,'after':deepcopy(action),
+                                    'sourceQuote':evidence,'reason':'owned_prop_release_actor_recovered'})
+                    actor=owner;position=action['position'];motion={};evidence=''
+            if (action.get('action') in ('walk','run','move') and motion.get('reference')=='target'
+                    and motion.get('mode')!='follow' and evidence.strip() and evidence in str(source)
+                    and re.search(r'다가|접근|\bapproach',evidence,re.I)):
+                amounts=re.findall(r'(\d+(?:\.\d+)?)\s*(?:m\b|미터)',evidence,re.I)
+                step=bool(re.search(r'한\s*걸음|\bone\s+step\b',evidence,re.I))
+                resolved=float(amounts[0]) if len(amounts)==1 else .6 if step else None
+                if motion.get('distance')!=resolved:
+                    changes.append({'beat':index,'subject':actor,'reason':'source_bounded_approach_distance',
+                        'before':motion.get('distance'),'after':resolved,'sourceQuote':evidence})
+                    action['motion']={**motion,'distance':resolved};motion=action['motion']
+            if (action.get('action') in ('walk','run','move') and motion.get('reference')=='target'
+                    and not action.get('target') and evidence.strip() and evidence in str(source)
+                    and not re.search(r'다가가지\s*않|접근하지\s*않|(?:do\s+not|never)\s+(?:approach|move)',evidence,re.I)):
+                # Scope identity matching to the destination phrase, excluding
+                # the actor and the prop mentioned earlier in the same sentence.
+                phrases=re.findall(r'([^\s.!?\n]{1,60}?)(?:에게|한테|쪽으로)\s*(?:다가|접근)',evidence)
+                phrases+=re.findall(r'\b(?:towards?|approach(?:es|ing)?)\s+([^.!?\n]+)',evidence,re.I)
+                candidates={s['id'] for phrase in phrases for s in objects.values()
+                    if s['id']!=actor and _mentions_entity(phrase.rsplit(',',1)[-1],s)}
+                if len(candidates)==1:
+                    before=deepcopy(action)
+                    amount=re.search(r'(\d+(?:\.\d+)?)\s*(?:m\b|미터)',evidence,re.I)
+                    action.update(target=next(iter(candidates)),motion={**motion,
+                        'distance':float(amount[1]) if amount else None})
+                    changes.append({'beat':index,'subject':actor,'before':before,'after':deepcopy(action),
+                        'sourceQuote':evidence,'reason':'unique_source_movement_target'})
+            if (action.get('action') not in ('walk','run','move') or motion.get('reference')!='absolute'
+                    or position!=origins.get(actor) or not motion.get('distance')
+                    or not evidence.strip() or evidence not in str(source)
+                    or source_has_coordinates(evidence,position,source)):continue
+            candidates=[s['id'] for s in objects.values() if s['id']!=actor and _mentions_entity(evidence,s)]
+            if len(candidates)!=1:continue
+            before=deepcopy(action)
+            amount=re.search(r'(\d+(?:\.\d+)?)\s*(?:m\b|미터)',evidence,re.I)
+            action.update(target=candidates[0],motion={**motion,'reference':'target',
+                'distance':float(amount[1]) if amount else None})
+            changes.append({'beat':index,'subject':actor,'before':before,'after':deepcopy(action),
+                'sourceQuote':evidence,'reason':'unique_source_destination_replaces_noop'})
+        for action in beat.get('actions',[]):
+            if action_channel(action.get('action'),action.get('bodyPart')) in ('movement','posture'):
+                origins[action['subject']]=action['position'][:]
+                yaws[action['subject']]=action.get('yaw',yaws.get(action['subject'],0))
+    return result,changes
+
+
+def object_reference_candidates(subjects, value, *, kind=None):
+    if not isinstance(value,str):return set()
+    objects={s['id']:s for s in subjects}
+    if value in objects:return {value} if kind is None or objects[value].get('kind')==kind else set()
+    key=lambda text:' '.join(text.split()).casefold()
+    aliases={}
+    for ident,subject in objects.items():
+        if kind is not None and subject.get('kind')!=kind:continue
+        label=subject.get('label','')
+        for name in (ident,label,*re.split(r'[_\s/·,():：]+',ident+' '+label)):
+            if len(name.strip())>=2:aliases.setdefault(key(name),set()).add(ident)
+    return aliases.get(key(value),set())
 
 
 def normalize_relation_references(design, relations):
@@ -26,11 +383,16 @@ def normalize_relation_references(design, relations):
         else:
             for field in ('subject','target'):
                 value=relation.get(field)
-                matches=({value} if isinstance(value,str) and value in objects else
-                         aliases.get(key(value),set()) if isinstance(value,str) else set())
+                expected=({'subject':'prop','target':'human'} if relation.get('kind')=='held_by' else {}).get(field)
+                exact=({ident for ident in aliases.get(key(value),set())
+                    if expected is None or objects[ident].get('kind')==expected} if isinstance(value,str) else set())
+                matches=(object_reference_candidates(list(objects.values()),value,kind=expected)
+                    if isinstance(value,str) and value in objects or not exact else exact)
                 candidates[field]=sorted(matches)
+                if expected and isinstance(value,str) and value in objects and objects[value].get('kind')!=expected:
+                    reason='reference_kind_mismatch'
                 if len(matches)!=1:
-                    reason='ambiguous_reference' if len(matches)>1 else reason or 'unknown_reference'
+                    reason=reason or ('ambiguous_reference' if len(matches)>1 else 'unknown_reference')
                 else:
                     ident=next(iter(matches));relation[field]=ident
                     if ident!=value:changes.append({'path':f'relations[{index}].{field}',
@@ -76,6 +438,107 @@ def prioritize_relations(design, relations, request):
     return kept,{'status':'classified','relations':rows,'suppressed':suppressed,'distances':distances}
 
 
+def normalize_initial_ownership(design, request=''):
+    """Repair only explicit registered references and source-backed initial roles."""
+    result=deepcopy(design);changes=[]
+    rows=result.get('initialOwnership')
+    if not isinstance(rows,list):return result,changes
+    subjects=[s for s in result.get('subjects',[]) if isinstance(s,dict)]
+    objects={s.get('id'):s for s in subjects if isinstance(s.get('id'),str)}
+    from .scene_intent import source_scene_sections
+    from .scene_execution_links import _mentions_entity
+    sections=source_scene_sections(request)
+    initial=sections[0]['text'] if sections else str(request or '')
+    def resolve(value,kind):
+        if isinstance(value,dict) and set(value)=={'id'}:value=value['id']
+        if not isinstance(value,str):return value
+        if value in objects:return value
+        matches=[s['id'] for s in subjects if s.get('kind')==kind and any(isinstance(s.get(k),str)
+            and s[k].strip().casefold()==value.strip().casefold() for k in ('id','label'))]
+        return matches[0] if len(matches)==1 else value
+    def terms(subject):
+        from .resources.scene_props import scene_prop_key
+        key=scene_prop_key(subject.get('label'))
+        return [t for t in [subject.get('id'),subject.get('label'),*(CATALOG[key][0] if key else ())] if t]
+    def quote(prop,owner,holding=False,unique=False):
+        matches=[]
+        for line in re.split(r'[\n.!?]',initial):
+            if not _mentions_entity(line,prop) or not _mentions_entity(line,owner):continue
+            if re.search(r'않|금지|아닌|(?:안|못)\s*(?:들고|쥐고|잡고)|\b(?:not|never|without)\b',line,re.I):continue
+            if holding:
+                hold=re.search(r'들고|쥐고|잡고|\bhold(?:s|ing)?\b|\bcarrying\b',line,re.I)
+                if hold:
+                    prefix=line[:hold.start()]
+                    actors=re.findall(r'([^\s,]+?)(?:은|는|이|가)\s',prefix)
+                    people=[s for s in subjects if s.get('kind')=='human']
+                    named=[a for a in actors if any(_mentions_entity(a,s) for s in people)]
+                    owners=[s['id'] for s in people if named and _mentions_entity(named[-1],s)]
+                    if (owners==[owner['id']] or not named and any(
+                            re.search(re.escape(t)+r'\s+(?:is\s+)?$',prefix,re.I) for t in terms(owner))):matches.append(line.strip())
+            else:
+                a='(?:'+'|'.join(map(re.escape,terms(owner)))+')'
+                b='(?:'+'|'.join(map(re.escape,terms(prop)))+')'
+                if re.search(a+r'\s*(?:의\s*)?(?:위|상단|표면)(?:에|에서)?[^\n.!?]{0,80}'+b,line,re.I) or re.search(b+r'[^\n.!?]{0,80}(?:\bon\s+(?:the\s+)?'+a+'|'+a+r'\s*(?:의\s*)?(?:위|상단|표면))',line,re.I):matches.append(line.strip())
+        matches=list(dict.fromkeys(matches))
+        return matches[0] if matches and (not unique or len(matches)==1) else None
+    kept=[]
+    for index,original in enumerate(rows):
+        if not isinstance(original,dict):kept.append(original);continue
+        link=deepcopy(original)
+        for key,kind in (('prop','prop'),('owner','human')):link[key]=resolve(link.get(key),kind)
+        prop,owner=objects.get(link.get('prop')) if isinstance(link.get('prop'),str) else None,objects.get(link.get('owner')) if isinstance(link.get('owner'),str) else None
+        reason='registered_ownership_reference'
+        if prop and owner and prop['kind']=='human' and owner['kind']=='prop' and quote(owner,prop,True):
+            link['prop'],link['owner']=link['owner'],link['prop'];prop,owner=owner,prop
+            reason='source_backed_ownership_roles'
+        if prop and owner and prop['id']!=owner['id'] and prop['kind']==owner['kind']=='prop':
+            evidence=quote(prop,owner)
+            if evidence:
+                relation={'subject':prop['id'],'target':owner['id'],'kind':'supported_by','scope':'initial','referenceFrame':'world'}
+                if 'beats' in result:
+                    relation['evidence']=evidence
+                    target=result.setdefault('relations',[])
+                else:
+                    context=result.setdefault('spatialContext',{})
+                    target=context.setdefault('relations',[]) if isinstance(context,dict) else None
+                if isinstance(target,list):
+                    if relation not in target:target.append(relation)
+                    changes.append({'path':f'initialOwnership[{index}]','before':original,'after':relation,
+                        'reason':'ownership_to_initial_support'})
+                    continue
+        if prop and owner and prop['kind']=='prop' and owner['kind']=='human' and link.get('hand') not in ('left','right'):
+            evidence=quote(prop,owner,True)
+            hands=set(re.findall(r'왼손|오른손|left hand|right hand',evidence or '',re.I))
+            values={('left' if h.casefold() in ('왼손','left hand') else 'right') for h in hands}
+            if len(values)==1:
+                link['hand']=values.pop();link['evidence']=evidence;reason='explicit_initial_ownership_hand'
+        if (prop and owner and prop['kind']=='prop' and owner['kind']=='human'
+                and not (isinstance(link.get('evidence'),str) and link['evidence'] and link['evidence'] in request)):
+            evidence=quote(prop,owner,True,unique=True)
+            competing=any(other is not original and isinstance(other,dict) and other.get('owner')==link['owner']
+                and other.get('prop')!=link['prop'] and other.get('prop') in objects
+                and evidence and _mentions_entity(evidence,objects[other['prop']]) for other in rows)
+            if evidence and not competing:
+                link['evidence']=evidence;reason='unique_source_ownership_evidence'
+        if link!=original:changes.append({'path':f'initialOwnership[{index}]','before':original,'after':deepcopy(link),'reason':reason})
+        kept.append(link)
+    result['initialOwnership']=kept
+    if isinstance(result.get('relations'),list):
+        relations=[]
+        for index,relation in enumerate(result['relations']):
+            redundant=(isinstance(relation,dict) and relation.get('kind')=='initialOwnership'
+                and relation.get('scope')=='initial' and relation.get('evidence') and relation['evidence'] in request
+                and isinstance(relation.get('subject'),str) and isinstance(relation.get('target'),str)
+                and any({relation.get('subject'),relation.get('target')}=={link.get('owner'),link.get('prop')}
+                    and link.get('evidence') and link['evidence'] in request for link in kept if isinstance(link,dict)))
+            if redundant:
+                changes.append({'path':f'relations[{index}]','before':deepcopy(relation),
+                    'after':None,'reason':'redundant_initial_ownership_relation'})
+            else:relations.append(relation)
+        result['relations']=relations
+    return result,changes
+
+
 def prepare_initial_ownership(design,relations,request):
     result=deepcopy(design);objects={s['id']:s for s in result['subjects']}
     links=[];remaining=[];changes=[];warnings=[]
@@ -90,7 +553,7 @@ def prepare_initial_ownership(design,relations,request):
         releases=[t for t in result['tracks'] if t.get('target')==prop.get('id')
                   and t.get('ownership')=='release' and any(l['prop']==prop.get('id') and l['owner']==t['subject'] for l in links)]
         if (r.get('kind')=='supported_by' and owner.get('kind')=='prop' and releases
-                and e and e in request and re.search(r'내려놓|놓으|놓는|put|place|set down',e,re.I)):
+                and e and e in request and _PLACEMENT_RELEASE.search(e)):
             supports={v['target'] for v in relations if v.get('subject')==prop['id'] and v.get('kind')=='supported_by'}
             if len(supports)==1:
                 for t in releases:t['releaseTarget']=owner['id']
@@ -103,6 +566,26 @@ def prepare_initial_ownership(design,relations,request):
             if not any(l['prop']==link['prop'] for l in links):links.append(link)
             changes.append({'before':r,'after':link,'reason':'initial_hand_ownership_not_support_plane'})
         else:remaining.append(r)
+    # A source-confirmed hand owner drives the prop through grip execution.
+    # Neither end of that pair may simultaneously drive the other's root.
+    owned={frozenset((link['owner'],link['prop'])) for link in links}
+    retained=[]
+    for relation in remaining:
+        if (relation.get('kind') in ('attached_to','moves_with') and
+                frozenset((relation.get('subject'),relation.get('target'))) in owned):
+            changes.append({'before':deepcopy(relation),'after':None,
+                            'reason':'hand_ownership_supersedes_root_attachment'})
+        else:retained.append(relation)
+    remaining=retained
+    execution_links=result.get('executionLinks')
+    if isinstance(execution_links,dict):
+        retained=[]
+        for attachment in execution_links.get('attachments',[]):
+            if frozenset((attachment.get('subject'),attachment.get('parent'))) in owned:
+                changes.append({'before':deepcopy(attachment),'after':None,
+                                'reason':'hand_ownership_supersedes_cached_attachment'})
+            else:retained.append(attachment)
+        execution_links['attachments']=retained
     if links or 'initialOwnership' in result:result['initialOwnership']=links
     return result,remaining,{'changes':changes,'warnings':warnings}
 
@@ -158,6 +641,23 @@ def recalculate_relative_execution(design,request):
                 and other['start']<t['end'] and other['end']>t['start']
                 and other.get('target') in objects and other.get('target')!=t['subject']
                 and other['action'] in ('point','reach','turn','handshake','push','pull')}
+            evidence=motion.get('evidence') or ''
+            if not candidates and evidence and evidence in request and re.search(r'다가|접근|\bapproach',evidence,re.I):
+                from .asset_object_bindings import character_role_terms
+                for other in result['subjects']:
+                    if other['id']==t['subject'] or other['kind']!='human':continue
+                    names=[other['id'],*re.split(r'[\s/·,():：]+',other.get('label',''))]
+                    if any(len(name)>=2 and not character_role_terms(name) and re.search(
+                        r'(?<![A-Za-z가-힣])'+re.escape(name)+r'(?=$|[^A-Za-z가-힣]|[은는이가을를와과]|에게)',evidence,re.I)
+                           for name in names):candidates.add(other['id'])
+                if len(candidates)>1:
+                    origin=sample_track(result,t['subject'],t['start'])['position']
+                    # An approach to a named group ends at its nearest boundary,
+                    # not through the group at an arbitrary member's centre.
+                    nearest=min(candidates,key=lambda ident:math.dist(origin,sample_track(result,ident,t['start'])['position']))
+                    changes.append({'subject':t['subject'],'target':nearest,'group':sorted(candidates),
+                                    'reason':'source_named_group_nearest_boundary','sourceQuote':evidence})
+                    candidates={nearest}
             if len(candidates)==1:
                 t['target']=next(iter(candidates))
             else:
@@ -178,6 +678,23 @@ def recalculate_relative_execution(design,request):
         actor=objects[t['subject']];partner=objects[t['target']]
         dx,dy=target[0]-origin[0],target[1]-origin[1];distance=math.hypot(dx,dy)
         clearance=max(.2,(actor['size'][0]+partner['size'][0])*.25+.15)
+        evidence=motion.get('evidence') or ''
+        following=(motion.get('mode')=='follow' or bool(evidence and evidence in request
+            and re.search(r'뒤를?\s*따라|따라(?:가|오|서|\s)|\bfollow(?:s|ing)?\b',evidence,re.I)
+            and not re.search(r'따라가지\s*않|do\s+not|never',evidence,re.I)))
+        if following:
+            target_end=sample_track(result,t['target'],t['end'])['position']
+            travel=[target_end[i]-target[i] for i in range(2)]
+            norm=math.hypot(*travel)
+            if norm>1e-6:
+                gap=max(clearance,distance)
+                offset=([origin[i]-target[i] for i in range(2)] if distance>=clearance
+                        else [-v*gap/norm for v in travel])
+                endpoint=[target_end[i]+offset[i] for i in range(2)]+[origin[2]]
+                before=deepcopy(t);t.update(position=endpoint,motion={**motion,'mode':'follow'})
+                changes.append({'subject':t['subject'],'target':t['target'],'before':before,'after':deepcopy(t),
+                    'reason':'target_follow_endpoint_and_spacing','clearance':clearance})
+                continue
         requested=motion.get('distance')
         # Leave room for an explicitly bounded approach when only inferred initial
         # staging crowded a stationary, unconstrained partner. Never move a locked,
@@ -203,6 +720,11 @@ def recalculate_relative_execution(design,request):
         endpoint=[origin[0]+dx*amount/max(distance,1e-9),origin[1]+dy*amount/max(distance,1e-9),origin[2]]
         before=deepcopy(t);end=t['end']
         t.update(position=endpoint,motion=deepcopy(motion))
+        quote=motion.get('evidence') or ''
+        if (motion.get('mode')=='approach' and quote and quote in request
+                and not re.search(r'뒤로|뒷걸음|옆으로|드리프트|backward|sideways|drift',quote,re.I)):
+            from .resources.scene_motion import face_camera_yaw
+            t['yaw']=face_camera_yaw(origin,target,t['yaw'])
         # Reserve the remainder for a completed stop, without delaying concurrent speech.
         stop=min(end-1/24,t['start']+max(.25,amount/(1.6 if t['action']=='run' else .9)))
         if stop-t['start']>=1/24:

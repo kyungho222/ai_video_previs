@@ -3,6 +3,8 @@
 import re
 from urllib.parse import quote, urlparse
 import logging
+import hashlib
+import json
 import httpx
 from .video_errors import (
     AUDIO_MEDIA_TYPES, MAX_AUDIO_BYTES, MAX_AUDIO_CLIPS, MAX_IMAGE_BYTES,
@@ -100,6 +102,8 @@ class WanClient:
         model=MODEL,
         regions=tuple(REGIONS),
         reference_audio_limit=MAX_AUDIO_CLIPS,
+        voice_id_support=False,
+        audio_reference_control="general_reference_not_speaker_bound",
     )
     build_media = staticmethod(wan_guide_media)
 
@@ -280,6 +284,14 @@ class WanClient:
                 "prompt_extend": PROMPT_EXTEND,
             },
         }
+        # Fingerprint the actual HTTP body prompt; never log credentials or signed media URLs.
+        payload_trace={'stage':'provider_payload','provider':'wan','model':body['model'],
+            'promptSha256':hashlib.sha256(body['input']['prompt'].encode('utf-8')).hexdigest(),
+            'promptCharacters':len(body['input']['prompt']),
+            'promptUtf8Bytes':len(body['input']['prompt'].encode('utf-8')),
+            'mediaTypes':[item['type'] for item in body['input']['media']],
+            'parameters':body['parameters'],'outputAudioAssessment':'not_assessed'}
+        logging.getLogger('uvicorn.error').info('[voice-provider-trace] %s',json.dumps(payload_trace,ensure_ascii=False))
         try:
             async with self.http() as http:
                 response = await http.post(
@@ -301,6 +313,8 @@ class WanClient:
             raise WanError(
                 "Wan 작업 ID를 확인할 수 없습니다. 자동 재요청하지 않았습니다. 공급사 작업 내역을 확인하세요."
             )
+        logging.getLogger('uvicorn.error').info('[voice-provider-trace] stage=provider_accepted taskId=%s promptSha256=%s',
+            task_id,payload_trace['promptSha256'])
         return task_id
 
     async def poll(self, task_id, region):

@@ -12,7 +12,8 @@ _action = deepcopy(SCENE_SCHEMA['properties']['tracks']['items'])
 _action['properties'].pop('sourceBeat', None)
 _action['properties'].pop('channel', None)
 _action['properties'].pop('initialPosture', None)
-_action['properties'].pop('releaseTarget', None)
+_action['properties'].pop('flowOwned', None)
+_action['properties'].pop('sourceCard', None)
 for _key in ('start', 'end'):
     del _action['properties'][_key]
     _action['required'].remove(_key)
@@ -67,22 +68,80 @@ DIRECTION_SCHEMA['properties']['subjects']['items']['properties'].pop('geometryL
 DIRECTION_SCHEMA['properties']['subjects']['items']['properties']['sizeMode']={'type':['string','null'],'enum':[None,'scale','dimensions']}
 DIRECTION_SCHEMA['properties']['relations']['items']['properties']['distance']={'type':['number','null'],'minimum':0}
 DIRECTION_SCHEMA['properties']['relations']['items']['properties']['kind']['enum'].append('distance')
+DIRECTION_SCHEMA['properties']['appearanceDefaults'] = deepcopy(SCENE_SCHEMA['properties']['appearanceDefaults'])
+for _key in ('appearanceDefaults', 'appearanceChanges'):
+    DIRECTION_SCHEMA['properties']['beats']['items']['properties'][_key] = deepcopy(
+        SCENE_SCHEMA['properties']['scenes']['items']['properties'][_key])
+DIRECTION_SCHEMA['properties'] = {'flow':deepcopy(SCENE_SCHEMA['properties']['flow']), **DIRECTION_SCHEMA['properties']}
+DIRECTION_SCHEMA['properties']['beats']['items']['properties']['continuity'] = deepcopy(
+    SCENE_SCHEMA['properties']['scenes']['items']['properties']['continuity'])
+# Partial-completion-only camera sequence. It produces ordinary execution shots,
+# while the parent beat still owns one continuous set of action tracks.
+DIRECTION_SCHEMA['properties']['beats']['items']['properties']['cameraShots'] = {
+    **array(obj({'camera':deepcopy(_camera),'weight':{'type':'number','minimum':.001,'maximum':100}})),
+    'minItems':2,'maxItems':4}
 
 
-def direction_wire_schema():
-    result = deepcopy(DIRECTION_SCHEMA)
+def direction_wire_schema(*,source=None,object_registry=None):
+    # Shared Python schema fragments are separate JSON fields on the wire.
+    # deepcopy preserves aliases, so field-specific enums could restrict labels.
+    def detach(value):
+        if isinstance(value,dict):return {key:detach(child) for key,child in value.items()}
+        if isinstance(value,list):return [detach(child) for child in value]
+        return value
+    result = detach(DIRECTION_SCHEMA)
+    # Keep provider-facing numeric ranges aligned with the execution validator.
+    # Homogeneous vectors remain provider compatible: per-axis ground checks and
+    # cross-field actor/ownership rules still run in Python after normalization.
+    def execution_ranges(schema):
+        for key,child in schema.get('properties',{}).items():
+            if key in ('size','color','background','position') and child.get('items',{}).get('type')=='number':
+                bounds=({'exclusiveMinimum':0,'maximum':20} if key=='size' else
+                        {'minimum':0,'maximum':1} if key in ('color','background') else
+                        {'minimum':-50,'maximum':50})
+                child['items'].update(bounds)
+            if key=='yaw' and child.get('type')=='number':child.update(minimum=-720,maximum=720)
+            execution_ranges(child)
+        if isinstance(schema.get('items'),dict):execution_ranges(schema['items'])
+    execution_ranges(result)
+    from .scene_intent import source_scene_sections
+    sections=source_scene_sections(source)
+    if sections and len(sections)<=result['properties']['beats'].get('maxItems',40):
+        result['properties']['beats']['minItems']=len(sections)
+        result['properties']['beats']['items']['properties']['card']['enum']=list(range(len(sections)))
+    result.get('properties',{}).get('beats',{}).get('items',{}).get('properties',{}).pop('cameraShots',None)
+    if object_registry is not None:
+        ids = [row['id'] for row in object_registry['objects']] + object_registry['candidateIds']
+        props = [row['id'] for row in object_registry['objects'] if row['kind']=='prop'] + object_registry['candidateIds']
+        people = [row['id'] for row in object_registry['objects'] if row['kind']=='human'] + object_registry['candidateIds']
+        result['properties']['subjects']['items']['properties']['id']['enum'] = ids
+        def restrict(schema):
+            for key, child in schema.get('properties', {}).items():
+                types=child.get('type',[])
+                types=[types] if isinstance(types,str) else types
+                if key in ('subject','target','owner','prop','parent','releaseTarget','facingTarget') and 'string' in types:
+                    allowed = props if key in ('prop','releaseTarget') else people if key=='owner' else ids
+                    if not allowed and 'null' not in types:allowed=ids
+                    child['enum'] = list(allowed) + (['camera'] if key in ('target','facingTarget') else []) + ([None] if 'null' in types else [])
+                if key in ('focus','subjects') and 'array' in types and child.get('items',{}).get('type')=='string':
+                    child['items']['enum'] = ids[:]
+                restrict(child)
+            if isinstance(schema.get('items'),dict):restrict(schema['items'])
+        restrict(result)
     def require_all(schema):
-        if schema.get('type') == 'object':
+        types = schema.get('type', [])
+        types = [types] if isinstance(types, str) else types
+        if 'object' in types:
             schema['required'] = list(schema['properties'])
             for child in schema['properties'].values():
                 require_all(child)
-        elif schema.get('type') == 'array':
+        elif 'array' in types:
             require_all(schema['items'])
     require_all(result)
     return result
 
 
-def sequential_grasp_actions(beat):
+def sequential_grasp_actions(beat, *, source=None, subjects=()):
     """A reach followed by acquisition uses one hand sequentially, not two overlays."""
     groups={}
     for index,action in enumerate(beat.get('actions', [])):
@@ -90,27 +149,66 @@ def sequential_grasp_actions(beat):
             key=(action.get('subject'),action.get('hand') or 'right',action.get('target'))
             groups.setdefault(key,[]).append(index)
     actions=beat.get('actions',[])
-    return {i:(slot,len(indices)) for key,indices in groups.items()
-            if key[2] and [actions[i].get('action') for i in indices]==['reach','hold']
+    slots={i:(slot,len(indices)) for key,indices in groups.items()
+            if key[2] and (len(indices)>=2 and (actions[indices[0]].get('action')=='reach'
+                          or actions[indices[0]].get('action')=='hold' and actions[indices[-1]].get('ownership')=='release')
+                          and all(actions[i].get('action')=='hold' for i in indices[1:])
+                          and all(actions[i].get('ownership')!='release' for i in indices[:-1]))
             for slot,i in enumerate(indices)}
+    if not source:return slots
+    from .scene_intent import source_scene_sections
+    from .scenario.contract import scene_directive
+    from .scene_execution_links import _mentions_entity
+    from .scene_relations import _PLACEMENT_RELEASE
+    sections=source_scene_sections(source);card=beat.get('card')
+    text=sections[card]['text'] if type(card) is int and 0<=card<len(sections) else source if not sections else ''
+    lines=[];in_action=True
+    for line in str(text).splitlines():
+        directive=scene_directive(line.strip())
+        if directive:in_action=directive[0]=='action'
+        if in_action:lines.append(line)
+    text='\n'.join(lines)
+    if re.search(r'동시에|동시|면서|simultaneously|at the same time|\b(?:while|whilst)\b',text,re.I) or not _PLACEMENT_RELEASE.search(text):return slots
+    objects={s['id']:s for s in subjects}
+    actors={a.get('subject') for a in actions}
+    for actor in actors:
+        indices=[i for i,a in enumerate(actions) if a.get('subject')==actor
+                 and action_channel(a.get('action'),a.get('bodyPart'))=='gesture']
+        people=[s['id'] for s in subjects if s.get('kind')=='human' and _mentions_entity(text,s)]
+        if people!=[actor] or len(indices)<2 or any(actions[i].get('action') not in ('hold','reach')
+                or actions[i].get('target') not in objects or objects[actions[i]['target']]['kind']!='prop'
+                or actions[i].get('ownership')=='transfer' for i in indices):continue
+        targets=[]
+        for i in indices:
+            target=actions[i]['target']
+            if not targets or target!=targets[-1]:targets.append(target)
+        if len(targets)<2 or len(set(targets))!=len(targets):continue
+        locations=[text.find(objects[t].get('label','')) for t in targets]
+        if any(p<0 for p in locations) or len(set(locations))!=len(locations) or locations!=sorted(locations):continue
+        # Every change of manipulated item requires a preceding explicit release.
+        if any(next(a for a in reversed([actions[i] for i in indices]) if a['target']==t).get('ownership')!='release'
+               for t in targets[:-1]):continue
+        for slot,i in enumerate(indices):slots[i]=(slot,len(indices))
+    return slots
 
 
 def sequential_root_actors(beat):
     intent = beat.get('intent', '')
     if not isinstance(intent, str) or re.search(r'simultaneously|at the same time|동시에', intent, re.I):
         return set()
-    if not re.search(r'\b(?:then|after|before)\b|and\s+(?:leans?|crouches?|sits?|kneels?|bends?)\b|이후|고 나서|나온 뒤|한 뒤', intent, re.I):
-        return set()
-    counts = {}
+    roots = {}
     for action in beat.get('actions', []):
         if isinstance(action, dict) and action_channel(action.get('action'),action.get('bodyPart')) in ('movement','posture'):
             actor = action.get('subject')
             if isinstance(actor, str):
-                counts[actor] = counts.get(actor, 0) + 1
-    return {actor for actor, count in counts.items() if count > 1}
+                roots.setdefault(actor,[]).append(action)
+    # Distinct structured root commands preserve list order even when free text
+    # uses separate sentences. Identical duplicates remain validation conflicts.
+    return {actor for actor,rows in roots.items() if len(rows)>1 and len({
+        (r.get('action'),repr(r.get('position')),r.get('yaw')) for r in rows})>1}
 
 
-def compile_direction(value, duration, titles=(), *, adjustments=None):
+def compile_direction(value, duration, titles=(), *, adjustments=None, source=None):
     """Validate one direction; derive synchronous intervals and focus in Python.
 
     Explicit seconds are reserved first. Remaining beats share the remaining
@@ -142,6 +240,10 @@ def compile_direction(value, duration, titles=(), *, adjustments=None):
             fail(path + '.intent', 'nonempty intent required')
         camera = beat.get('camera')
         focus = camera.get('focus') if isinstance(camera,dict) else None
+        for shot_index,shot in enumerate(beat.get('cameraShots',[])):
+            shot_focus=(shot.get('camera') or {}).get('focus')
+            if not shot_focus or any(ident not in ids for ident in shot_focus) or len(set(shot_focus))!=len(shot_focus):
+                fail(path+f'.cameraShots[{shot_index}].camera.focus','explicit registered camera subjects required')
         if isinstance(focus,list):
             if any(isinstance(ident,str) and ident not in ids for ident in focus):
                 fail(path + '.camera.focus', 'unknown camera subject; focus must reference scene object IDs')
@@ -151,6 +253,7 @@ def compile_direction(value, duration, titles=(), *, adjustments=None):
         actor_roots = {}
         sequential = sequential_root_actors(beat)
         actions = beat.get('actions') if isinstance(beat.get('actions'), list) else []
+        gesture_slots=sequential_grasp_actions(beat,source=source,subjects=value.get('subjects',[]))
         for row, action in enumerate(actions):
             if not isinstance(action, dict):
                 continue
@@ -168,7 +271,7 @@ def compile_direction(value, duration, titles=(), *, adjustments=None):
                     fail(p + '.position', 'simultaneous channels require the same root position and yaw')
                 else:
                     actor_roots[actor] = root
-                if (actor, channel) in actors and not ordered_root and row not in sequential_grasp_actions(beat):
+                if (actor, channel) in actors and not ordered_root and row not in gesture_slots:
                     fail(p + '.subject', 'overlapping actions in the same channel are unsupported')
                 if not ordered_root and channel in ('movement', 'posture') and any((actor, x) in actors for x in ('movement', 'posture')):
                     fail(p + '.subject', 'simultaneous movement and posture changes are unsupported')
@@ -199,14 +302,17 @@ def compile_direction(value, duration, titles=(), *, adjustments=None):
     spans = [b['seconds'] if b['seconds'] is not None else remaining * b['weight'] / weight for b in beats]
     if any(span < 1 / 24 - 1e-9 for span in spans):
         raise SceneValidationError([{'path': 'beats', 'message': 'every performance needs at least one frame within the requested duration'}])
-    scene = direction_candidate(value, duration, titles, spans=spans)
+    scene = direction_candidate(value, duration, titles, spans=spans,adjustments=adjustments,source_text=source)
+    from .scene_state import resolve_scene_flow
+    scene, flow_report = resolve_scene_flow(scene,source=source)
     try:
         return validate_scene(scene, duration)
     except SceneValidationError as error:
         origins = [f'beats[{i + removed_count}].actions[{j}]' for i, b in enumerate(beats) for j, a in enumerate(b['actions'])]
         remapped = []
         for issue in error.issues:
-            path = re.sub(r'^tracks\[(\d+)\]', lambda m: origins[int(m[1])], issue['path'])
+            path = re.sub(r'^tracks\[(\d+)\]', lambda m: origins[int(m[1])] if int(m[1])<len(origins)
+                          else 'execution.'+m[0], issue['path'])
             def origin(match):
                 index = int(match[1])
                 if removed_count and len(scene['scenes']) > len(beats):
@@ -243,6 +349,8 @@ def prepare_direction(value, adjustments=None):
             break
         if re.search(r'prepar|review|observ|준비|검토|관찰',str(first.get('intent','')),re.I):
             break
+        if first.get('appearanceDefaults') or first.get('appearanceChanges') or first.get('continuity',{}).get('endStates'):
+            break  # Do not discard a presentation state boundary as an empty introduction.
         actions = first.get('actions')
         if not isinstance(actions, list) or not actions or not all(isinstance(a, dict) and a.get('action') == 'idle' for a in actions):
             break
@@ -256,7 +364,7 @@ def prepare_direction(value, adjustments=None):
     return result
 
 
-def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=None):
+def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=None,source_text=None):
     """Project beats before existing bounded completion repair, keeping useful data.
 
     Normal planning supplies validated spans. The exhausted-budget path projects
@@ -294,6 +402,11 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
         if subject.get('sizeMode') is None:subject.pop('sizeMode',None)
     cursor = 0
     owners={v['prop']:v['owner'] for v in source.get('initialOwnership',[]) if isinstance(v,dict) and 'prop' in v and 'owner' in v}
+    held_hands={v['prop']:v.get('hand') or 'right' for v in source.get('initialOwnership',[]) if isinstance(v,dict) and 'prop' in v}
+    humans={s['id'] for s in subjects if s.get('kind')=='human'}
+    from .scene_intent import source_scene_sections
+    source_sections=source_scene_sections(source_text)
+    possessed={(owner,prop) for prop,owner in owners.items()}
     for index, (beat, span) in enumerate(zip(beats, spans)):
         source_index = index + len(source.get('_introductions', []))
         end = duration if index == len(beats) - 1 else cursor + span
@@ -303,17 +416,69 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
         for donor in actions:
             if donor.get('action') not in ('reach','hold') or donor.get('ownership') not in ('release','transfer'):continue
             props=[prop for prop,owner in owners.items() if owner==donor.get('subject') and (
-                donor.get('target')==prop or any(a.get('subject')==donor.get('target') and a.get('action')=='hold'
-                    and a.get('target')==prop for a in actions))]
+                donor.get('target')==prop or donor.get('target') in humans and (
+                    donor.get('releaseTarget')==prop or any(a.get('subject')==donor.get('target')
+                    and a.get('action') in ('hold','reach') and a.get('target') in (prop,donor['subject']) for a in actions)))]
             if len(props)!=1:continue
             prop=props[0]
-            receivers=[a for a in actions if a.get('action')=='hold' and a.get('target')==prop
-                       and a.get('subject')!=donor['subject'] and a.get('ownership') in (None,'keep','transfer')]
+            receivers=[a for a in actions if a.get('action') in ('hold','reach')
+                       and (a.get('target')==prop or a.get('action')=='reach' and a.get('target')==donor['subject'])
+                       and a.get('subject') in humans and a.get('subject')!=donor['subject']
+                       and (donor.get('target') not in humans or a['subject']==donor['target'])
+                       and a.get('ownership') in (None,'keep','transfer')]
             if len(receivers)==1:
-                donor.update(action='hold',target=prop,ownership='keep',motion=None)
-                receivers[0]['ownership']='transfer'
-                if adjustments is not None:adjustments.append({'beat':index,'reason':'transfer_on_receiving_holder','prop':prop,'receiver':receivers[0]['subject']})
-        gesture_slots=sequential_grasp_actions({'actions':actions})
+                receiver=receivers[0]
+                # releaseTarget is a placement surface, never a recipient. Recover
+                # only null/reciprocal person fields with one known owner/receiver;
+                # an explicit surface or ambiguous reference must not be erased.
+                if (donor.get('releaseTarget') not in (None,receiver['subject'],prop)
+                        or receiver.get('releaseTarget') not in (None,donor['subject'],prop)):
+                    continue
+                before=deepcopy([donor,receiver])
+                occupied={held_hands.get(p,'right') for p,owner in owners.items() if owner==receiver['subject'] and p!=prop}
+                free={'left','right'}-occupied
+                preferred=receiver.get('hand') or 'right'
+                # Preserve a source-specified receiving hand. An AI default is
+                # not permission to hold two different props in the same hand.
+                card=beat.get('card')
+                excerpt=source_sections[card]['text'] if type(card) is int and 0<=card<len(source_sections) else str(source_text or '')
+                from .scene_execution_links import _mentions_entity
+                person=next(s for s in subjects if s['id']==receiver['subject'])
+                explicit=set()
+                for line in re.split(r'[\n.!?;]',excerpt):
+                    if not _mentions_entity(line,person):continue
+                    for match in re.finditer(r'(왼손|오른손|left hand|right hand)(?:(?!왼손|오른손|left hand|right hand).){0,40}(?:받|receiv|accept|catch)',line,re.I):
+                        explicit.add('left' if match[1].lower() in ('왼손','left hand') else 'right')
+                if len(explicit)==1:preferred=next(iter(explicit))
+                if len(explicit)>1 or not free or explicit and preferred not in free:
+                    if adjustments is not None:adjustments.append({'beat':index,'reason':'handover_hand_unavailable',
+                        'subject':receiver['subject'],'prop':prop,'occupiedHands':sorted(occupied)})
+                    continue
+                if preferred not in free:preferred=next(iter(sorted(free)))
+                donor.update(action='hold',target=prop,ownership='keep',motion=None,releaseTarget=None,
+                             hand=held_hands.get(prop,donor.get('hand') or 'right'))
+                receiver.update(action='hold',target=prop,ownership='transfer',releaseTarget=None,hand=preferred)
+                if adjustments is not None:adjustments.append({'beat':index,'reason':'transfer_on_receiving_holder',
+                    'prop':prop,'receiver':receiver['subject'],'before':before,'after':deepcopy([donor,receiver])})
+        expanded=[]
+        for action in actions:
+            pair=(action.get('subject'),action.get('target'))
+            if (action.get('action')=='hold' and action.get('ownership')=='release'
+                    and action.get('releaseTarget') in object_ids and pair not in possessed):
+                # Proxy prerequisites do not teleport the prop or prove contact.
+                reached=any(a.get('subject')==pair[0] and a.get('target')==pair[1]
+                            and a.get('action')=='reach' and (a.get('hand') or 'right')==(action.get('hand') or 'right') for a in expanded)
+                if not reached:expanded.append({**deepcopy(action),'action':'reach','ownership':None,'releaseTarget':None})
+                expanded.append({**deepcopy(action),'ownership':'keep','releaseTarget':None})
+                if adjustments is not None:adjustments.append({'beat':index,'subject':pair[0],'target':pair[1],
+                    'reason':'release_acquisition_prerequisite','implementation':'approximation',
+                    'validation':'requires_measured_grip_and_release_support'})
+            expanded.append(action)
+            if action.get('action')=='hold':
+                if action.get('ownership')=='release':possessed.discard(pair)
+                else:possessed.add(pair)
+        actions=expanded
+        gesture_slots=sequential_grasp_actions({**beat,'actions':actions},source=source_text,subjects=subjects)
         primary = [a for a in actions if a.get('role') in ('performer', 'speaker') or
                    (a.get('role') is None and a.get('action') != 'idle')]
         performers = [a['subject'] for a in primary if isinstance(a.get('subject'), str)]
@@ -340,22 +505,31 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
             # A stationary/wait beat still needs a camera; never invent a speaker.
             focus = cast or [s['id'] for s in subjects if isinstance(s, dict) and isinstance(s.get('id'), str)]
         sequential = sequential_root_actors(beat)
-        root_counts = {actor: sum(a.get('subject') == actor and action_channel(a.get('action'),a.get('bodyPart')) in ('movement', 'posture') for a in actions)
-                       for actor in sequential}
-        root_indices = dict.fromkeys(sequential, 0)
+        ordered_indices={actor:[i for i,a in enumerate(actions) if a.get('subject')==actor and (
+            action_channel(a.get('action'),a.get('bodyPart')) in ('movement','posture') or i in gesture_slots)]
+            for actor in sequential}
         for action_index,action in enumerate(actions):
             start, finish = cursor, end
             actor = action.get('subject')
-            if actor in sequential and action_channel(action.get('action'),action.get('bodyPart')) in ('movement', 'posture'):
-                slot = root_indices[actor]
-                start, finish = cursor + span * slot / root_counts[actor], cursor + span * (slot + 1) / root_counts[actor]
-                root_indices[actor] += 1
-            if action_index in gesture_slots:
+            if actor in ordered_indices and action_index in ordered_indices[actor]:
+                slot=ordered_indices[actor].index(action_index);count=len(ordered_indices[actor])
+                start,finish=cursor+span*slot/count,cursor+span*(slot+1)/count
+            elif action_index in gesture_slots:
                 slot,count=gesture_slots[action_index]
                 start,finish=cursor+span*slot/count,cursor+span*(slot+1)/count
+            if (action.get('ownership')=='release' and action.get('releaseTarget')
+                    and abs(finish-duration)<1e-9 and finish-start>=3/24):
+                # Also covers a standalone release of an initially held prop.
+                finish-=2/24
             tracks.append({**{k: deepcopy(v) for k, v in action.items() if k in SCENE_SCHEMA['properties']['tracks']['items']['properties']},
-                           'start': start, 'end': finish, 'sourceBeat': source_index, 'channel': action_channel(action.get('action'),action.get('bodyPart'))})
-            if action.get('action')=='hold' and action.get('ownership')=='transfer':owners[action.get('target')]=actor
+                           'start': start, 'end': finish, 'sourceBeat': source_index,
+                           'sourceCard':beat.get('card',0), 'channel': action_channel(action.get('action'),action.get('bodyPart'))})
+            if action.get('action')=='hold' and action.get('ownership')=='transfer':
+                previous_owner=owners.get(action.get('target'))
+                if previous_owner:possessed.discard((previous_owner,action['target']))
+                owners[action.get('target')]=actor;held_hands[action.get('target')]=action.get('hand') or 'right'
+            elif action.get('ownership')=='release' and owners.get(action.get('target'))==actor:
+                owners.pop(action['target'],None);held_hands.pop(action['target'],None)
         camera = {k: deepcopy(v) for k, v in raw_camera.items() if k in CAMERA['properties'] and k != 'focus'}
         camera['focus'] = focus
         camera['directionPolicy'] = camera_execution_policy(raw_camera, focus)
@@ -382,14 +556,32 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
             if span >= 2 / 24:
                 shot_start = cursor + min(.5, max(1 / 24, span * .25))
                 scenes.append({'title': intro_title, 'description': intro_description,
-                               'start': cursor, 'end': shot_start, 'camera': intro_camera, 'sourceBeat': 0})
+                               'start': cursor, 'end': shot_start, 'camera': intro_camera, 'sourceBeat': 0,
+                               'sourceCard':introductions[0].get('card',0)})
             else:
                 # A one-frame action cannot hold two shots: merge both cards.
                 title = (intro_title + ' / ' + title)[:120]
                 description, camera = intro_description, intro_camera
-        scenes.append({'title': title, 'description': description, 'start': shot_start, 'end': end, 'camera': camera, 'sourceBeat': source_index})
+        scenes.append({'title': title, 'description': description, 'start': shot_start, 'end': end,
+                       'camera': camera, 'sourceBeat': source_index,'sourceCard':beat.get('card',0)})
+        for key in ('appearanceDefaults', 'appearanceChanges', 'continuity'):
+            if beat.get(key): scenes[-1][key] = deepcopy(beat[key])
+        if beat.get('cameraShots'):
+            parent=scenes.pop();total=sum(s['weight'] for s in beat['cameraShots']);at=shot_start
+            for shot_index,shot in enumerate(beat['cameraShots']):
+                finish=end if shot_index==len(beat['cameraShots'])-1 else at+(end-shot_start)*shot['weight']/total
+                if finish-at<1/24-1e-9:
+                    raise SceneValidationError([{'path':f'beats[{index}].cameraShots','message':'each camera segment needs one frame'}])
+                setup=shot['camera'];compiled={k:deepcopy(v) for k,v in setup.items() if k in CAMERA['properties']}
+                compiled['directionPolicy']=camera_execution_policy(setup,compiled['focus'])
+                scenes.append({**deepcopy(parent),'start':at,'end':finish,'camera':compiled})
+                # End-state goals belong to the whole beat, not every camera cut.
+                if shot_index<len(beat['cameraShots'])-1:scenes[-1].pop('continuity',None)
+                at=finish
         cursor = end
     return {'description': source.get('description'), 'subjects': deepcopy(subjects),
+            **({'flow':deepcopy(source['flow'])} if source.get('flow') else {}),
+            **({'appearanceDefaults':deepcopy(source['appearanceDefaults'])} if source.get('appearanceDefaults') else {}),
             **({'initialOwnership':deepcopy(source['initialOwnership'])} if source.get('initialOwnership') else {}),
             'background': deepcopy(source.get('background')), 'tracks': tracks, 'scenes': scenes}
 

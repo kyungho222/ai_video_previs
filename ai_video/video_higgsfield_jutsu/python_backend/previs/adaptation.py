@@ -42,6 +42,30 @@ def prepare_execution(design, job, emit):
         prepared['unresolved'].extend(issues)
         prepared['sceneState']['warnings'].extend(issues)
         if issues:prepared['relationQuality'].update(status='unresolved_references',passed=False)
+    for adjustment in job.get('directionAdjustments') or []:
+        if adjustment.get('reason')=='initial_facing_reference_unresolved':
+            prepared['unresolved'].append(adjustment)
+            prepared['sceneState']['warnings'].append(adjustment)
+        elif adjustment.get('reason')=='source_backed_passive_environment_recovery':
+            warning={**adjustment,'stage':'object_registry','status':'unverified'}
+            prepared['unresolved'].append(warning)
+            prepared['sceneState']['warnings'].append(warning)
+        elif adjustment.get('reason') in ('bimanual_grip_not_measured','source_tool_motion_keeps_root','owned_prop_continuity_retained'):
+            warning={**adjustment,'stage':'manipulation','status':'unverified'}
+            prepared['unresolved'].append(warning)
+            prepared['sceneState']['warnings'].append(warning)
+    for warning in job.get('pythonValidationWarnings',[]):
+        pending={'stage':'python_validation','reason':'validation_unmet','status':'unverified',**warning}
+        prepared['unresolved'].append(pending)
+        prepared['sceneState']['warnings'].append(pending)
+    finalization=job.get('semanticFinalization') or {}
+    if finalization.get('status') not in (None,'repaired'):
+        for issue in finalization.get('remainingIssues',finalization.get('issues',[])):
+            warning={**issue,'stage':'semantic_finalization','reason':issue['reason'],'path':issue['path'],
+                     'status':'unverified','repairStatus':finalization['status']}
+            prepared['unresolved'].append(warning)
+            prepared['sceneState']['warnings'].append(warning)
+    if finalization:job.setdefault('sceneAdapter',{})['semanticFinalization']=finalization
     reference_report=prepared['relationQuality'].get('referenceValidation') or {}
     if reference_report.get('issues') or reference_report.get('changes') or context_reports:
         emit('log','[previs-reference] '+json.dumps({'references':reference_report,'context':context_reports},ensure_ascii=False))
@@ -83,7 +107,14 @@ def prepare_execution(design, job, emit):
     design = validate_scene(design, job['duration'], scene_count)
     from ..scene_direction import direction_candidate
     from ..scene_execution_audit import audit_execution_fields
-    expected=direction_candidate(job['sceneDirection'],job['duration']) if job.get('sceneDirection') else design
+    expected=direction_candidate(job['sceneDirection'],job['duration'],
+        source_text=job.get('scenePrompt') or job.get('request','')) if job.get('sceneDirection') else design
+    if job.get('sceneDirection'):
+        from ..scene_adapter_completion import reserve_source_scene_windows
+        expected=reserve_source_scene_windows({'direction':job['sceneDirection'],'execution':expected,'adjustments':[]},
+            job.get('scenePrompt') or job.get('request',''),job['duration'])['execution']
+    from ..scene_state import resolve_scene_flow
+    expected,_=resolve_scene_flow(expected)
     if job.get('sceneDirection'):
         resolved_relations,_=normalize_relation_references(design,job['sceneDirection'].get('relations') or [])
         _,provenance=prioritize_relations(design,resolved_relations,job.get('scenePrompt') or job.get('request',''))

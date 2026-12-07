@@ -1,6 +1,7 @@
 """Conservatively add explicitly requested catalog props missing from a scene."""
 from copy import deepcopy
 import re
+import hashlib
 from .resources.scene_props import CATALOG, scene_prop_parts
 from .prop_layout import default_prop_spec, prop_position, add_environment_backdrop
 
@@ -9,13 +10,80 @@ EXCLUDED_ALIASES = {'camera', '카메라'}
 NEGATION = re.compile(r'^(?:\s|[이가은는을를도와과,])*?(?:없(?:다|는|이|고|음|어)|빼|제외|제거|치우|놓지\s*않|두지\s*않|만들지\s*않)', re.I)
 # Linguistic roles, separate from independent prop instances and mesh definitions.
 MATERIAL_MODIFIERS = {'나무','돌','wood','stone','glass','metal','유리','철'}
-REFERENCE_NOUNS = {'document':('자료','서류','문서','document','paper'), 'pen':('펜','pen')}
+REFERENCE_NOUNS = {'document':('자료','서류','문서','document','paper'), 'pen':('펜','pen'),
+                   'spoon':('숟가락','spoon'),
+                   'cup':(*CATALOG['cup'][0],'잔','찻잔','술잔','커피잔','커피 잔')}
+# Spatial source terms authorize a proposed environment object; they do not
+# require an extra executable object in every scene mentioning that location.
+CONTEXT_OBJECT_NOUNS = {'window':('창가','창밖')}
 
 
-def _mentions(text, *, include_unmodeled=False):
+def _visual_inventory_source(text):
+    """Sound descriptions are preserved in the prompt, not visual prop declarations."""
+    from .scenario.contract import scene_directive
+    lines=[]; sound=False
+    for line in str(text or '').splitlines():
+        directive=scene_directive(line.strip())
+        if directive:sound=directive[0]=='sound'
+        elif not line.strip() or re.match(r'^\s*(?:장면|scene|shot)\s*\d+',line,re.I):sound=False
+        if not sound:lines.append(line)
+    return '\n'.join(lines)
+
+
+def _seat_reference_resolutions(text):
+    """Resolve only a generic leaning reference after one actor returns to a seat.
+
+    This does not equate furniture types: an independently mentioned chair, a
+    second actor, a new destination or a paragraph boundary keeps both objects.
+    """
+    people_text = re.sub(r'(남성|남자|여성|여자)(?=[이가은는을를와과도의에](?:\s|$))', r'\1 ', text)
+    if len(extract_requested_people(people_text)) != 1 or re.search(
+            r'(?:두|세|네|여러|다수의)\s*(?:명|인|사람)|(?:남성|남자|여성|여자)\s*(?:두|세|네|여러)', text):
+        return []
+    mentions = list(re.finditer(r'의자|\bchairs?\b', text, re.I))
+    if not mentions:
+        return []
+    aliases = {alias: role for role in ('sofa', 'bench') for alias in CATALOG[role][0]
+               if not alias.isascii()}
+    anchor = re.compile('(' + '|'.join(map(re.escape, aliases)) + r')(?:으로|로)\s*(?:다시\s*)?돌아(?:와|온|오|가|간)')
+    resolutions = []
+    for mention in mentions:
+        start = max((m.end() for m in re.finditer(r'\n\s*\n', text[:mention.start()])), default=0)
+        end_match = re.search(r'\n\s*\n', text[mention.end():])
+        end = mention.end() + end_match.start() if end_match else len(text)
+        before, after = text[start:mention.start()], text[mention.end():end]
+        anchors = list(anchor.finditer(before))
+        if not anchors or len({aliases[m[1]] for m in anchors}) != 1:
+            return []
+        previous = anchors[-1]
+        bridge = before[previous.end():]
+        subject_pattern = r'(?<![가-힣A-Za-z])([가-힣A-Za-z]+?)(?:은|는|이|가)(?=\s)'
+        actors = re.findall(subject_pattern, before[:previous.start()])
+        subsequent = re.findall(subject_pattern, bridge)
+        if not actors or any(actor != actors[-1] for actor in subsequent):
+            return []
+        if any(alias in bridge and role != aliases[previous[1]] for alias, role in aliases.items()):
+            return []
+        # Only unqualified generic wording, followed by the same seated lean.
+        if (mention[0] != '의자' or len(bridge) > 200
+                or re.search(r'다른|새로운|별도|옆|각각|옮겨|이동|일어나', bridge)
+                or not re.search(r'(?:며|고|와|다시|같은|그|여성[이가은는]|남성[이가은는])\s*$', before)
+                or not re.match(r'에\s*(?:(?![.!?\n]).){0,60}몸을\s*기(?:대|댄)', after)):
+            return []
+        resolutions.append({'role': aliases[previous[1]], 'label': previous[1],
+                            'start': mention.start(), 'end': mention.end(),
+                            'sourceQuote': text[start + previous.start():mention.end() + re.search(r'[.!?\n]|$', after).start()],
+                            'reason': 'same_actor_returned_seating_reference'})
+    return resolutions
+
+
+def _mentions(text, *, include_unmodeled=False, include_context=False):
+    text = _visual_inventory_source(text)
     matches = []
     vocabulary={key:value[0] for key,value in CATALOG.items()}
     if include_unmodeled:vocabulary.update(REFERENCE_NOUNS)
+    if include_context:
+        for key,terms in CONTEXT_OBJECT_NOUNS.items():vocabulary[key]=(*vocabulary.get(key,()),*terms)
     for key, aliases in vocabulary.items():
         for alias in aliases:
             if alias in EXCLUDED_ALIASES:
@@ -25,11 +93,31 @@ def _mentions(text, *, include_unmodeled=False):
             elif len(alias) == 1:
                 pattern = r'(?<![가-힣])' + re.escape(alias) + r'(?=이|가|을|를|은|는|과|와|도|에|으로|의|[\s,.!?]|$)'
             else:
-                pattern = re.escape(alias)
+                # A catalog noun embedded in another Korean word is not literal
+                # evidence of a separate object. Retain normal case particles.
+                particle=r'(?:들)?(?:으로부터|으로|에서|에게|까지|부터|처럼|보다|하고|랑|와|과|의|이|가|을|를|은|는|도|에|로|만|다)?(?:은|는|도|만)?'
+                pattern = r'(?<![가-힣A-Za-z])' + re.escape(alias) + r'(?='+particle+r'(?:[^가-힣A-Za-z0-9_]|$))'
             for match in re.finditer(pattern, text, re.I):
+                # Korean 책장 is both a bookcase and a page. A page-turning
+                # predicate is not evidence for a separate furniture instance.
+                if alias == '책장' and re.match(
+                    r'(?:을|를|이|가)?\s*(?:(?:천천히|빠르게|조심스럽게|한\s*장씩)\s*)*(?:넘기|넘긴|넘겨|넘겼|넘김|넘어가)',
+                    text[match.end():]):
+                    continue
                 matches.append((match.start(), match.end(), key, match.group()))
+    resolutions = {row['start']: row for row in _seat_reference_resolutions(text)}
     selected = []
     for start, end, key, word in sorted(matches, key=lambda m: (m[0], -(m[1] - m[0]))):
+        if word.lower() in MATERIAL_MODIFIERS and re.match(
+                r'\s+(?:조각|토막|톱밥|가루|파편|판자|칩|(?:pieces?|chips?|fragments?|dust|planks?)(?![a-z]))', text[end:], re.I):
+            # A material fragment is its own source-backed prop, not the whole
+            # catalog tree/rock from which the material originated.
+            continue
+        if word.lower() in MATERIAL_MODIFIERS and re.match(
+                r'(?:으로|로)\s*(?:된|만든|만들어진|제작된|제작한)(?=\s|$)', text[end:]):
+            # Explicit material grammar remains an attribute even when unknown
+            # adjectives or a non-catalog noun follow it; it is not a new prop.
+            continue
         if word.lower() in MATERIAL_MODIFIERS and any(
             other_start>=end and other_key!=key and other_start-end<=12 and
             re.fullmatch(r'(?:\s|제|재질|소재|으로|로|만든|된|의)*',text[end:other_start])
@@ -37,7 +125,9 @@ def _mentions(text, *, include_unmodeled=False):
             continue
         if any(start < old[1] and end > old[0] for old in selected):
             continue
-        selected.append((start, end, key, word))
+        resolved = resolutions.get(start) if key == 'chair' else None
+        selected.append((start, end, resolved['role'] if resolved else key,
+                         resolved['label'] if resolved else word))
     # The last explicit mention is used for revisions; ambiguous negative phrases are ignored.
     result = {}
     for start, end, key, word in selected:
@@ -47,7 +137,10 @@ def _mentions(text, *, include_unmodeled=False):
 
 PERSON_TYPES = {'남성': 'male', '남자': 'male', '여성': 'female', '여자': 'female',
                 'man': 'male', 'men': 'male', 'woman': 'female', 'women': 'female'}
-PERSON_PATTERN = re.compile(r'(?<![가-힣A-Za-z])(남성|남자|여성|여자|women|woman|men|man)(?![가-힣A-Za-z])(?:\s*(\d+)\s*(명|인)?)?', re.I)
+PERSON_PATTERN = re.compile(
+    r'(?<![가-힣A-Za-z])(남성|남자|여성|여자|women|woman|men|man)'
+    r'(?:(?![가-힣A-Za-z])|(?=(?:인|이며|이고|이다|으로|에게|께서|[이가은는을를와과도의에])(?:\s|[,.:!?()\[\]]|$)))'
+    r'(?:\s*(\d+)\s*(명|인)?)?', re.I)
 
 
 def extract_requested_people(text):
@@ -75,6 +168,555 @@ def _known_person(subject):
     if category not in ('male', 'female'):
         return None
     return category, int(match.group(2))
+
+
+def _registry_source(source):
+    """Inventory evidence excludes titles and spoken/printed quotation contents."""
+    text = re.sub(r'"(?:\\.|[^"\\])*"|“[^”]*”', '', str(source or ''))
+    lines=[]
+    for line in text.splitlines():
+        if re.match(r'^\s*(?:#{1,6}\s*)?(?:제목|title)\s*[:：]',line,re.I):continue
+        heading=re.match(r'^\s*(?:#{1,6}\s*)?(?:장면|scene|shot)\s*\d+\s*[.:：)\-]?\s*(.*)',line,re.I)
+        if heading:
+            tail=heading[1]
+            # A heading-only title is not an object declaration; inline action
+            # sentences and explicitly labeled directions remain source evidence.
+            if not (re.search(r'다[.!?。]?\s*$',tail) or
+                    re.match(r'\(?(?:행동|상황|action)\b',tail,re.I) or
+                    re.search(r'[.!?。]\s*$',tail)):
+                continue
+            line=tail
+        lines.append(line)
+    return '\n'.join(lines)
+
+
+def _neutral_person(text):
+    # Neutral roles supply identity only, never gender, age or plural headcount.
+    return re.search(r'(?<![가-힣A-Za-z])(?:주인공|인물|사람|person|protagonist)(?=[이가은는을를도의에]|[\s,:.!?)]|$)',
+                     str(text or ''),re.I) is not None
+
+
+def _literal_prop_role(label):
+    # Identity only: a literal source noun does not imply a mesh or coordinates.
+    words=str(label or '').strip().split()
+    return 'literal_'+hashlib.sha256(words[-1].casefold().encode('utf-8')).hexdigest()[:12] if words else None
+
+
+def _source_handheld_props(text):
+    """Register positive literal manipulation evidence beyond the mesh catalog."""
+    nonobjects={'마음','생각','기분','감정','용기','희망','시간','기회','관심','시선','자세','균형',
+        '아이','어린이','아기','노인','친구','상대방','동료','직원','동생','형','누나','언니','오빠',
+        '아버지','어머니','엄마','아빠','할머니','할아버지','손자','손녀',
+        '동물','강아지','반려견','고양이','반려묘','토끼','새','새끼','병아리','강아지들',
+        '손','손목','손가락','팔','팔꿈치','어깨','머리','얼굴','목','허리','무릎','다리','발','몸','상체','하체'}
+    pattern=re.compile(r'(?<![가-힣A-Za-z])([가-힣]{2,16})(?:을|를)\s*'
+        r'(?:(?:단단히|가볍게|살짝|조심스럽게|꽉|양손으로|한손으로|왼손으로|오른손으로)\s*)*'
+        r'(?:쥐(?:고|어|었|는|며)|들고|든\s*채)')
+    from .asset_object_bindings import character_role_terms
+    found={}
+    for sentence in re.split(r'[.!?\n]',text):
+        if (not re.search(r'(?:왼|오른|양|두|한)?\s*손(?:에|으로)',sentence)
+                or re.search(r'않|없|금지|말고|\b(?:not|never|without)\b',sentence,re.I)):continue
+        for match in pattern.finditer(sentence):
+            label=match[1]
+            parent=sentence[:match.start()].strip().split()
+            attached=(label in ('손잡이','뚜껑','좌석','등받이','바퀴','문짝','서랍') and parent
+                and bool(_mentions(parent[-1].removesuffix('의'),include_unmodeled=True)))
+            if (label in nonobjects or attached or _mentions(label,include_unmodeled=True)
+                    or character_role_terms(label) or extract_requested_people(label) or _neutral_person(label)):
+                continue
+            found.setdefault(_literal_prop_role(label),{'label':label,'sourceQuote':sentence.strip()})
+    return found
+
+
+def _registry_role(subject):
+    if subject.get('kind') == 'human':
+        numbered=_known_person(subject)
+        if numbered:return numbered
+        people=extract_requested_people(str(subject.get('label','')))
+        return (people[0][0],None) if len(people)==1 else ('person',1) if _neutral_person(subject.get('label')) else None
+    if subject.get('kind') == 'prop':
+        mentions = _mentions(str(subject.get('label', ''))+' '+str(subject.get('id', '')), include_unmodeled=True)
+        return mentions[0][0] if len(mentions) == 1 else _literal_prop_role(subject.get('label')) if not mentions else None
+    return None
+
+
+def build_object_registry(source, *, baseline=None, assets=()):
+    """Freeze supported identity facts, never fabricate execution geometry."""
+    from .scene_contract import KINDS, SceneValidationError
+    text = _visual_inventory_source(_registry_source(source))
+    rows = []
+    for row in (baseline or {}).get('subjects', []):
+        if not isinstance(row, dict) or not isinstance(row.get('id'), str) or row.get('kind') not in KINDS:
+            continue
+        rows.append({'id': row['id'], 'kind': row['kind'], 'label': row.get('label') or row['id'],
+                     'role': _registry_role(row), 'required': True, 'source': 'baseline', 'assetIds': []})
+    # A removal applies only to a literal, uniquely identified object; no pronoun guesses.
+    for row in rows:
+        aliases = [row['id'], row['label']]
+        if row['kind'] == 'prop' and isinstance(row['role'], str) and row['role'] in CATALOG:
+            aliases += list(CATALOG[row['role']][0])
+        for alias in aliases:
+            if sum(alias in (other['id'], other['label']) or
+                   row['role'] is not None and row['role'] == other['role'] for other in rows) > 1:
+                continue
+            if re.search(re.escape(alias)+r'(?:을|를|은|는)?\s*(?:삭제|제거|제외|없애|빼|remove\b|delete\b)',text,re.I):
+                row['required'] = False
+    # Reuse the existing person extractor, allowing ordinary Korean case particles.
+    people_text = re.sub(r'(남성|남자|여성|여자)(?=[이가은는을를와과도의에](?:\s|$))',r'\1 ',text)
+    people = extract_requested_people(people_text)
+    if not people and not any(row['kind']=='human' for row in rows) and _neutral_person(text):
+        people=[('person',1)]
+    facts = [('human', (kind, number), ('여성' if kind == 'female' else '남성' if kind == 'male' else '주인공')+' '+str(number))
+             for kind, number in people]
+    facts += [('prop', role, label) for role, label in _mentions(text, include_unmodeled=True)]
+    handheld = _source_handheld_props(text)
+    facts += [('prop',role,evidence['label']) for role,evidence in handheld.items()]
+    ids = {row['id'] for row in rows}
+    for kind, role, label in facts:
+        matching = [row for row in rows if row['kind'] == kind and row['role'] == role]
+        if not matching and kind=='human':
+            compatible=[row for row in rows if row['kind']=='human' and isinstance(row['role'],tuple)
+                        and row['role'][0]==role[0] and row['role'][1] is None]
+            if len(compatible)==1 and sum(r[0]=='human' and r[1][0]==role[0] for r in facts)==1:
+                matching=compatible
+        if matching:
+            continue
+        token = '_'.join(map(str, role)) if isinstance(role, tuple) else role
+        ident = 'requested_'+token
+        suffix = 2
+        while ident in ids:
+            ident = 'requested_'+token+'_'+str(suffix); suffix += 1
+        rows.append({'id':ident,'kind':kind,'label':label,'role':role,'required':True,
+                     'source':'prompt','assetIds':[]})
+        ids.add(ident)
+        if role in handheld:rows[-1]['registrationEvidence']=deepcopy(handheld[role])
+    for asset in assets or []:
+        ident = asset.get('sourceObjectId')
+        if not ident or asset.get('role') not in ('character','object'):
+            continue
+        row = next((r for r in rows if r['id'] == ident), None)
+        kind = ('prop' if asset['role']=='object' else
+                row['kind'] if row else asset.get('kind'))
+        if kind is None and extract_requested_people(str(asset.get('label',''))+' '+str(asset.get('appearance',''))):kind='human'
+        if kind not in KINDS:
+            raise SceneValidationError([{'path':'objectRegistry','message':'explicit asset object type requires known baseline or declared type','objectId':ident}])
+        if row is None:
+            row = {'id':ident,'kind':kind,'label':asset.get('label') or ident,'role':None,
+                   'required':True,'source':'explicit_asset','assetIds':[]}
+            rows.append(row);ids.add(ident)
+        if row['kind'] != kind or asset['role']=='character' and kind=='prop':
+            raise SceneValidationError([{'path':'objectRegistry','message':'asset role conflicts with fixed object type','objectId':ident}])
+        if asset.get('id') and asset['id'] not in row['assetIds']:
+            row['assetIds'].append(asset['id'])
+    if sum(row['required'] for row in rows) > 24 or len(ids) != len(rows):
+        raise SceneValidationError([{'path':'objectRegistry','message':'object registry exceeds 24 objects or contains duplicate IDs'}])
+    candidates = []
+    for n in range(1, 49):
+        ident = 'candidate_'+str(n)
+        if ident not in ids: candidates.append(ident)
+        if len(candidates) >= 24-sum(row['required'] for row in rows):break
+    registry = {'version':1,'objects':rows,'candidateIds':candidates if sum(row['required'] for row in rows)<24 else []}
+    resolutions = _seat_reference_resolutions(text)
+    if resolutions:
+        registry['sourceResolutions'] = resolutions
+    return registry
+
+
+def _registry_instance_limit(label, kind, source):
+    numbers={'한':1,'두':2,'세':3,'네':4,'다섯':5,'여섯':6,'일곱':7,'여덟':8,'아홉':9,'열':10}
+    count=r'(\d+|'+ '|'.join(numbers) +r')'
+    unit=r'(?:명|인)' if kind=='human' else r'(?:마리)' if kind in ('quadruped','bird') else r'(?:개|권|대|장|채|그루)'
+    patterns=[re.escape(label)+r'\s*'+count+r'\s*'+unit,
+              count+r'\s*'+unit+r'(?:의)?\s*'+re.escape(label)]
+    found=[]
+    for pattern in patterns:
+        for m in re.finditer(pattern,source):
+            value=numbers.get(m[1],int(m[1]) if m[1].isdigit() else 1)
+            if 1<=value<=24:found.append(value)
+    return max(found,default=1)
+
+
+def bind_object_registry(value, registry, source, *, warning_only=False):
+    """Authorize source-backed proposals and bind unambiguous legacy aliases."""
+    from .scene_contract import KINDS, SceneValidationError
+    from .previs_diagnostics import validation_issue_details
+    result = deepcopy(value)
+    report = {'status':'validated','idChanges':[],'candidates':[],'issues':[]}
+    issues = report['issues']
+    rows = result.get('subjects', []) if isinstance(result, dict) else []
+    if not isinstance(result,dict) or not isinstance(rows,list) or any(not isinstance(row,dict) or not isinstance(row.get('id'),str) for row in rows):
+        error=SceneValidationError([{'path':'subjects','message':'registered objects require an array of objects with string IDs'}])
+        report.update(status='unresolved',issues=error.issues,issueDetails=validation_issue_details(result,error.issues,registry));error.object_registry_report=report;raise error
+    known = {row['id']:row for row in registry['objects']}
+    aliases = {}
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):continue
+        ident = row.get('id')
+        if ident in known:continue
+        role = _registry_role(row)
+        matches = [entry for entry in registry['objects'] if entry['source'] == 'prompt'
+                   and entry['kind'] == row.get('kind') and role is not None
+                   and role == (tuple(entry['role']) if isinstance(entry['role'],list) else entry['role'])]
+        if (not matches and row.get('kind')=='human' and isinstance(role,tuple) and role[1] is None):
+            # A named, unnumbered actor may reuse the sole matching human role.
+            # Multiple actors of the same role remain ambiguous; never use order.
+            peers=[other for other in rows if other.get('kind')=='human' and
+                isinstance((other_role:=_registry_role(other)),tuple) and other_role[0]==role[0]]
+            compatible=[entry for entry in registry['objects'] if entry['source']=='prompt'
+                and entry['kind']=='human' and isinstance(entry.get('role'),(tuple,list))
+                and entry['role'][0]==role[0]]
+            if (len(peers)==1 and len(compatible)==1 and
+                    not any(other.get('id')==compatible[0]['id'] for other in rows)):
+                matches=compatible
+        if len(matches) == 1 and ident not in known and isinstance(ident,str):
+            reserved = ident in registry['candidateIds']
+            if reserved:
+                # A reserved ID may have been used for a known object rather
+                # than a new proposal. Never merge two instances or guess which
+                # candidate is the missing registered identity.
+                target = matches[0]
+                peers = [other for other in rows if other.get('kind') == row.get('kind')
+                         and _registry_role(other) == role]
+                if (not target.get('required') or any(other.get('id') == target['id'] for other in rows)
+                        or len(peers) != 1):
+                    continue
+            aliases[ident] = matches[0]['id']
+            report['idChanges'].append({'before':ident,'after':matches[0]['id'],
+                'reason':'reserved_candidate_matches_missing_registered_role' if reserved else 'unique_registered_role'})
+    references = {'subject','target','owner','prop','parent','releaseTarget','facingTarget'}
+    def bind(node):
+        if isinstance(node,dict):
+            for key,item in node.items():
+                if key in references and isinstance(item,str):node[key]=aliases.get(item,item)
+                elif key in ('subjects','focus') and isinstance(item,list) and all(isinstance(v,str) for v in item):
+                    node[key]=[aliases.get(v,v) for v in item]
+                else:bind(item)
+        elif isinstance(node,list):
+            for item in node:bind(item)
+    for row in rows:
+        if isinstance(row,dict):row['id']=aliases.get(row.get('id'),row.get('id'))
+    bind(result)
+    # This repair already runs in authored-direction normalization. Run it at
+    # the earlier registry boundary too, so supported recovery is reachable.
+    from .scene_intent import normalize_initial_facing_references
+    initial_changes=normalize_initial_facing_references(rows)
+    if initial_changes:report.setdefault('normalizationChanges',[]).extend(initial_changes)
+    ids = [row.get('id') for row in rows if isinstance(row,dict)]
+    kinds = {row.get('id'):row.get('kind') for row in rows if isinstance(row,dict)}
+    for i,row in enumerate(rows):
+        if not isinstance(row,dict):continue
+        ident = row.get('id');label = row.get('label','')
+        if ids.count(ident)>1:
+            issues.append({'path':f'subjects[{i}].id','message':'duplicate registered object ID'})
+        if ident in known:
+            if row.get('kind') != known[ident]['kind']:
+                issues.append({'path':f'subjects[{i}].kind','message':'fixed object type changed','expected':known[ident]['kind']})
+            continue
+        evidence = [r.get('sourceQuote','') for r in result.get('requirements', [])
+                    if isinstance(r,dict) and ident in r.get('subjects',[]) and isinstance(r.get('sourceQuote'),str)
+                    and r['sourceQuote'].strip() and r['sourceQuote'] in _registry_source(source)
+                    and isinstance(label,str) and label.strip() and label.casefold() in r['sourceQuote'].casefold()]
+        linked_evidence=[]
+        placement_evidence=[]
+        literal=[]
+        canonical_literal=[]
+        if row.get('kind')=='prop' and isinstance(label,str) and label.strip():
+            # Requirements are not an obligatory duplicate object inventory.
+            # Accept a literal visual-source object only when an existing actor
+            # action or a source-backed relation also connects it to the scene.
+            visual_source=_visual_inventory_source(_registry_source(source))
+            literal=[line.strip() for line in visual_source.splitlines()
+                if any(not NEGATION.match(line[m.end():m.end()+35])
+                    for m in re.finditer(re.escape(label),line,re.I))]
+            role=_registry_role(row)
+            if not literal and role in CONTEXT_OBJECT_NOUNS:
+                canonical_literal=[line.strip() for line in visual_source.splitlines()
+                    if any(key==role for key,_ in _mentions(line,include_unmodeled=True,include_context=True))]
+            actor_link=any(action.get('target')==ident and kinds.get(action.get('subject'))=='human'
+                and action.get('subject') in known and action.get('action') not in (None,'idle','speak')
+                for beat in result.get('beats',[]) if isinstance(beat,dict)
+                for action in beat.get('actions',[]) if isinstance(action,dict))
+            relation_link=any(isinstance(relation,dict) and ident in (relation.get('subject'),relation.get('target'))
+                and any(other in known for other in (relation.get('subject'),relation.get('target')) if other!=ident)
+                and isinstance(relation.get('evidence'),str) and relation['evidence'].strip()
+                and relation['evidence'] in visual_source for relation in result.get('relations',[]))
+            initial_facing_link=any(actor.get('kind')=='human' and actor.get('id') in known
+                and (actor.get('initialState') or {}).get('facingTarget')==ident for actor in rows)
+            from .resources.scene_props import scene_environment_type
+            if literal and (actor_link or relation_link) and scene_environment_type(label)!='floor':
+                linked_evidence=list(dict.fromkeys(literal))
+            elif canonical_literal and (actor_link or relation_link or initial_facing_link):
+                linked_evidence=list(dict.fromkeys(canonical_literal))
+            if literal and scene_environment_type(label)!='floor':
+                from .scene_execution_links import _mentions_entity
+                for sentence in re.split(r'(?<=[.!?])\s+|\n',visual_source):
+                    if (label not in sentence or re.search(r'없|않|제외|금지|\b(?:without|no|not)\b',sentence,re.I)
+                            or not re.search(r'위|옆|안|아래|앞|뒤|\b(?:on|beside|inside|under|near)\b',sentence,re.I)
+                            or not re.search(re.escape(label)+r'\s*(?:이|가|은|는)?[^.!?\n]{0,60}(?:놓여|놓인|놓였|배치되어|있(?:다|습|는))',sentence,re.I)):
+                        continue
+                    if any(entry['kind']=='prop' and _mentions_entity(sentence,entry) for entry in known.values()):
+                        placement_evidence.append(sentence.strip())
+        from .resources.scene_props import scene_environment_type
+        ground_evidence=[]
+        if (row.get('kind')=='prop' and scene_environment_type(label)=='floor'
+                and re.search(r'(?:\b(?:floor|ground)|바닥|지면)$',str(label).strip(),re.I)
+                and sum(scene_environment_type(other.get('label'))=='floor' for other in rows)==1
+                and not re.search(r'(?:바닥|지면)\s*(?:이|은|을|는)?\s*(?:없이|없|제외|제거)|\bfloorless\b|\b(?:no|without(?:\s+(?:a|any|the))?)\s+(?:floor|ground)\b',str(source),re.I)):
+            # A source-backed support relation to an existing object may use the
+            # normal ground plane without inventing a new story prop.
+            ground_evidence=[relation['evidence'] for relation in result.get('relations',[])
+                if isinstance(relation,dict) and relation.get('kind')=='supported_by'
+                and relation.get('target')==ident and relation.get('subject') in known
+                and isinstance(relation.get('evidence'),str) and relation['evidence'].strip()
+                and relation['evidence'] in _registry_source(source)]
+        accepted = ident in registry['candidateIds'] and row.get('kind') in KINDS and (evidence or linked_evidence or placement_evidence or ground_evidence) and label.casefold() not in MATERIAL_MODIFIERS
+        kind_compatible=None;instance_count=None;instance_limit=None
+        if accepted:
+            from .scene_execution_links import _mentions_entity
+            # Reuse existing nonhuman aliases rather than accepting a known
+            # animal noun as a newly invented human performer.
+            animal=_mentions_entity(label,{'id':'','label':'','kind':'quadruped'})
+            physical=_mentions(label,include_unmodeled=True)
+            person=extract_requested_people(label)
+            kind_compatible=not (animal and row['kind']!='quadruped' or physical and row['kind']!='prop' or person and row['kind']!='human')
+            if not kind_compatible:
+                accepted=False
+            equivalent=[other for other in rows if isinstance(other,dict) and other.get('kind')==row.get('kind')
+                        and (other.get('label','').casefold()==label.casefold() or
+                             _registry_role(row) is not None and _registry_role(other)==_registry_role(row))]
+            instance_count=len(equivalent);instance_limit=_registry_instance_limit(label,row['kind'],_registry_source(source))
+            if instance_count>instance_limit:
+                accepted=False
+        report['candidates'].append({'id':ident,'label':label,'kind':row.get('kind'),
+            'status':'source_evidence_checked' if accepted else 'unresolved','sourceQuotes':evidence or linked_evidence or placement_evidence or ground_evidence,
+            'evidenceKind':'literal_object_mention' if evidence else 'canonical_source_and_execution_link' if linked_evidence and canonical_literal else 'literal_source_and_execution_link' if linked_evidence else 'source_backed_static_placement' if placement_evidence else 'source_backed_default_support' if ground_evidence else 'missing',
+            'validationChecks':{'reservedId':ident in registry['candidateIds'],'supportedKind':row.get('kind') in KINDS,
+                'literalVisualMention':bool(literal),'requirementEvidence':bool(evidence),'linkedEvidence':bool(linked_evidence),
+                'canonicalVisualMention':bool(canonical_literal),
+                'staticPlacementEvidence':bool(placement_evidence),'groundEvidence':bool(ground_evidence),
+                'notMaterialOnly':label.casefold() not in MATERIAL_MODIFIERS,'kindCompatible':kind_compatible,
+                'instanceCount':instance_count,'instanceLimit':instance_limit}})
+        if not accepted:
+            issues.append({'path':f'subjects[{i}]','message':'unregistered object proposal requires a reserved ID and literal source evidence'})
+    for ident,row in known.items():
+        if row['required'] and ident not in ids:
+            issues.append({'path':'subjects','message':f"required registered object missing: {row['label']} ({ident})",'objectId':ident})
+    def check(node,path=''):
+        if isinstance(node,dict):
+            for key,item in node.items():
+                p=path+'.'+key if path else key
+                values=([item] if key in references and isinstance(item,str) else
+                        item if key in ('focus','subjects') and isinstance(item,list) and all(isinstance(v,str) for v in item) else [])
+                for ident in values:
+                    if ident not in kinds and not (key=='target' and ident=='camera'):
+                        issues.append({'path':p,'message':'reference requires a registered scene object','objectId':ident})
+                check(item,p)
+        elif isinstance(node,list):
+            for i,item in enumerate(node):check(item,f'{path}[{i}]')
+    check(result)
+    # An unrelated missing registered prop must not suppress independent,
+    # source-proven manipulation repair. Identity/type/unknown-reference errors
+    # still block repair; every unresolved issue remains a final gate failure.
+    isolated_missing_props=all(issue.get('objectId') in known
+        and known[issue['objectId']]['kind']=='prop' and issue['objectId'] not in kinds
+        and (issue['message'].startswith('required registered object missing:')
+             or issue['message']=='reference requires a registered scene object') for issue in issues)
+    report['actionRecovery']={'enabled':not issues or isolated_missing_props,
+        'gateReason':'identity_valid_or_isolated_missing_props' if not issues or isolated_missing_props else 'blocking_identity_or_reference_errors'}
+    if not issues or isolated_missing_props:
+        from .scene_relations import repair_manipulation_roles
+        result, repairs = repair_manipulation_roles(result, source,diagnostics=report['actionRecovery'])
+        if repairs: report.setdefault('normalizationChanges',[]).extend(repairs)
+    for i,beat in enumerate(result.get('beats', [])):
+        for j,action in enumerate(beat.get('actions', [])):
+            p=f'beats[{i}].actions[{j}]'
+            if action.get('action') in ('hold','reach') and kinds.get(action.get('subject')) != 'human':
+                issues.append({'path':p+'.subject','message':'hold/reach requires a registered human actor'})
+            if action.get('ownership') in ('release','transfer') and kinds.get(action.get('target')) != 'prop':
+                issues.append({'path':p+'.target','message':'ownership change requires the registered manipulated prop'})
+    if warning_only and 'initialOwnership' in result:
+        from .contract_validation import contract_issues
+        from .scene_contract import SCENE_SCHEMA
+        links=result['initialOwnership']
+        aliases={'left_hand':'left','right_hand':'right','left hand':'left','right hand':'right',
+                 '왼손':'left','오른손':'right'}
+        for i,link in enumerate(links if isinstance(links,list) else []):
+            if not isinstance(link,dict):continue
+            hand=link.get('hand')
+            normalized=aliases.get(hand.strip().casefold()) if isinstance(hand,str) else None
+            if normalized:
+                link['hand']=normalized
+                report.setdefault('normalizationChanges',[]).append({'path':f'initialOwnership[{i}].hand',
+                    'before':hand,'after':normalized,'reason':'equivalent_hand_name'})
+        issues.extend(contract_issues(links,SCENE_SCHEMA['properties']['initialOwnership'],'initialOwnership'))
+    for i,link in enumerate(result.get('initialOwnership',[]) if isinstance(result.get('initialOwnership',[]),list) else []):
+        if not isinstance(link,dict):continue
+        for field,expected in (('prop','prop'),('owner','human')):
+            if kinds.get(link.get(field))!=expected:
+                issues.append({'path':f'initialOwnership[{i}].{field}',
+                    'message':'ownership reference requires a registered '+expected,
+                    'expected':expected,'actualKind':kinds.get(link.get(field))})
+    report['issueDetails']=validation_issue_details(result,issues,registry)
+    if issues:
+        report['status']='unresolved'
+        if not warning_only:
+            error=SceneValidationError(issues);error.object_registry_report=report;raise error
+        # Keep diagnostic truth and the original command. Do not send an invalid
+        # articulated command to Blender or guess its owner/hand to pass a gate.
+        report['status']='warning'
+        report['deferredActions']=[]
+        for i,beat in enumerate(result.get('beats', [])):
+            kept=[]
+            for j,action in enumerate(beat.get('actions', [])):
+                path=f'beats[{i}].actions[{j}]'
+                action_issues=[issue for issue in issues if issue['path'].startswith(path+'.')]
+                if action_issues:
+                    report['deferredActions'].append({'path':path,'action':deepcopy(action),
+                        'issues':deepcopy(action_issues),'status':'delegated_to_video'})
+                    if action.get('subject') not in kinds:
+                        continue
+                    action.update(action='idle',target=None,hand=None,ownership=None,releaseTarget=None)
+                kept.append(action)
+            beat['actions']=kept
+        if any(issue['path']=='initialOwnership' for issue in issues):
+            report['deferredOwnership']=deepcopy(result.get('initialOwnership'))
+            result['initialOwnership']=[]
+        invalid_links={int(issue['path'].split('[')[1].split(']')[0]) for issue in issues
+                       if issue['path'].startswith('initialOwnership[')}
+        if invalid_links:
+            report['deferredOwnership']=[deepcopy(link) for i,link in enumerate(result.get('initialOwnership',[])) if i in invalid_links]
+            result['initialOwnership']=[link for i,link in enumerate(result.get('initialOwnership',[])) if i not in invalid_links]
+    return result,report
+
+
+def recover_registered_objects(value, registry, source, *, diagnostics=None):
+    """Normalize before the recovery gate; restore only source-backed passive scenery.
+
+    This is not an object/actor generator. Interactive omissions, authored spatial
+    constraints and uncertain identities remain errors at the unchanged gate.
+    """
+    from .common_scene_adapter import _named_axes
+    from .canonical_scene import normalize_scene
+    from .prop_layout import PROFILES
+    from .resources.scene_props import scene_environment_type
+    from .scene_intent import source_scene_sections
+    from .scenario.contract import scene_directive
+    from .previs_diagnostics import record_recovery_decision
+    # Recover mirrored item/actor commands before overlay normalization copies
+    # a root position over the matching actor-side evidence.
+    from .scene_relations import repair_manipulation_roles
+    paired,changes=repair_manipulation_roles(value,source,diagnostics=diagnostics)
+    named,named_changes=_named_axes(paired)
+    changes.extend(named_changes)
+    result,normalized=normalize_scene(named,request=source)
+    changes.extend(normalized)
+    rows=result.get('subjects',[])
+    if not isinstance(rows,list) or not rows or any(not isinstance(s,dict) for s in rows):
+        return result,changes
+    ids={s.get('id') for s in rows}
+    known={r['id']:r for r in registry['objects']}
+    # Existing placement requires a registered, valid actor basis; never invent
+    # a performer or geometry to manufacture that basis.
+    if not any(s.get('id') in known and known[s['id']]['kind']==s.get('kind')=='human'
+               and isinstance(s.get('position'),list) and len(s['position'])==3 for s in rows):
+        record_recovery_decision(diagnostics,{'phase':'passive_environment','status':'skipped','reason':'registered_actor_basis_missing'})
+        return result,changes
+    visual=_visual_inventory_source(_registry_source(source))
+    for entry in registry['objects']:
+        ident,role=entry['id'],entry.get('role')
+        if ident in ids:continue
+        def recovery_decision(status,reason,**details):
+            record_recovery_decision(diagnostics,{'phase':'passive_environment','objectId':ident,
+                'label':entry['label'],'status':status,'reason':reason,**details})
+        eligibility={'required':bool(entry.get('required')),'promptIdentity':entry.get('source')=='prompt',
+            'propKind':entry['kind']=='prop','existingProfile':isinstance(role,str) and role in PROFILES,
+            'passiveEnvironmentType':scene_environment_type(entry['label']) in ('window','wall','door')}
+        if not all(eligibility.values()):
+            recovery_decision('skipped','environment_not_eligible',checks=eligibility)
+            continue
+        facts=[r for r in result.get('requirements',[]) if isinstance(r,dict) and ident in r.get('subjects',[])]
+        evidence=[r['sourceQuote'] for r in facts if r.get('kind')=='setting'
+            and isinstance(r.get('sourceQuote'),str) and r['sourceQuote'].strip()
+            and r['sourceQuote'] in visual and entry['label'] in r['sourceQuote']]
+        # Inspect the source sentence as well as AI links: a response may omit
+        # both the object and its interaction. Such an omission is not scenery.
+        lines=[line for line in re.split(r'(?<=[.!?])\s+|\n',visual) if entry['label'] in line]
+        if not facts:
+            # The original passive description is sufficient evidence. Do not
+            # require the model to duplicate it in a setting requirement or
+            # manufacture a new requirement when none was authored.
+            evidence=[line.strip() for line in lines if line.strip()]
+        interaction=r'연다|열(?:어|고|면|며|었)|닫|만지|잡|쥐|두드|넘어|통과|뛰어|부수|깨뜨|붙이|밀어|민다|당기|다가|접근|\b(?:open|close|touch|grab|push|pull|break|climb|jump|approach|pass)(?:s|es|ed|ing)?\b'
+        # Pronoun-only following sentences may carry the omitted interaction.
+        # Conservatively inspect the source card's action context; do not guess
+        # which noun a pronoun refers to or treat omitted AI actions as evidence.
+        sections=source_scene_sections(source)
+        contexts=[s['text'] for s in sections if entry['label'] in s['text']] if sections else [visual]
+        action_context=[]
+        for context in contexts:
+            in_action=True
+            for line in _visual_inventory_source(context).splitlines():
+                directive=scene_directive(line.strip())
+                if directive:in_action=directive[0]=='action'
+                if in_action:action_context.append(line)
+        noun=re.escape(entry['label'])
+        passive=(noun+r'\s*(?:을|를)\s*(?:바라|쳐다|응시)|'
+            +noun+r'\s*(?:을|를)?\s*통해.{0,45}(?:햇살|햇빛|햇볕|빛|풍경|전경|바람)|'
+            +noun+r'\s*(?:으로|로).{0,35}(?:햇살|햇빛|햇볕|빛)|'
+            +noun+r'\s*(?:이|가|은|는)\s*(?:있|보이)|'
+            +r'\b(?:look\w*|gaze\w*|stare\w*)\s+(?:at|towards?)\s+(?:the\s+|a\s+)?'+noun+r'\b|'
+            +r'\b(?:light|sunlight)\b.{0,35}\bthrough\s+(?:the\s+|a\s+)?'+noun+r'\b')
+        # Explicit dimensions/coordinates/placement cannot be replaced by a
+        # generic background layout, even when no AI evidence field quoted them.
+        spatial=r'좌표|\[[^\]]*\d|\b\d+(?:\.\d+)?\s*(?:m\b|cm\b|미터|센티)|왼쪽|오른쪽|앞쪽|뒤쪽|앞에|뒤에|옆에|위에|아래에|사이에|\b(?:left|right|behind|above|below|beside|between)\b|\bin\s+front\s+of\b'
+        source_checks={'literalEvidence':bool(evidence),'literalObjectSentence':bool(lines),
+            'settingRequirementsOnly':not any(r.get('kind')!='setting' for r in facts),
+            'noSourceInteraction':not any(re.search(interaction,line,re.I) for line in action_context),
+            'passiveSourceOnly':not any(not re.search(passive,line,re.I) or re.search(interaction,line,re.I) for line in lines),
+            'noAuthoredSpatialConstraint':not any(re.search(spatial,line,re.I) for line in lines)}
+        if not all(source_checks.values()):
+            recovery_decision('skipped','passive_source_checks_failed',checks=source_checks,sourceEvidence=evidence,
+                interactionsFound=[m[0] for line in action_context for m in re.finditer(interaction,line,re.I)],
+                spatialConstraintsFound=[m[0] for line in lines for m in re.finditer(spatial,line,re.I)])
+            continue
+        actions=[a for b in result.get('beats',[]) if isinstance(b,dict)
+                 for a in b.get('actions',[]) if isinstance(a,dict)]
+        links=[*actions,*result.get('relations',[]),*result.get('initialOwnership',[])]
+        blockers=[link for link in links if isinstance(link,dict) and ident in [link.get(k) for k in
+                ('subject','target','owner','prop','parent','releaseTarget')]]
+        if blockers:
+            recovery_decision('skipped','referenced_by_action_or_relation',blockingReferences=blockers)
+            continue
+        if any(s.get('kind')=='prop' and _registry_role(s)==role for s in rows):
+            recovery_decision('skipped','existing_identity_or_alias_unresolved')
+            continue  # Aliasing or multiple identities needs the normal binder.
+        projection={'subjects':deepcopy(rows),'tracks':[],
+                    'scenes':[{'camera':(result.get('beats') or [{}])[0].get('camera',{})}]}
+        populated,report=merge_requested_props(entry['label'],projection)
+        additions=[s for s in populated['subjects'] if s['id'] not in ids and _registry_role(s)==role]
+        if len(additions)!=1:
+            recovery_decision('skipped','existing_layout_did_not_create_unique_prop',additionCount=len(additions));continue
+        added=additions[0];added['id']=ident
+        rows.append(added);ids.add(ident)
+        changes.append({'path':'subjects','objectId':ident,'after':deepcopy(added),
+            'sourceQuote':evidence[0],'reason':'source_backed_passive_environment_recovery',
+            'status':'approximated','placementPolicy':'existing_prop_layout',
+            'semanticStatus':'unverified','inventedActions':0})
+        recovery_decision('applied','source_backed_passive_environment_recovery',sourceEvidence=evidence,
+            result={'id':ident,'position':added['position'],'size':added['size']},semanticStatus='unverified')
+    return result,changes
+
+
+def verify_execution_registry(execution, registry, *, warning_only=False):
+    """Normalization and recovery cannot silently discard fixed identities."""
+    from .scene_contract import SceneValidationError
+    known = {row['id']:row.get('kind') for row in execution.get('subjects', [])}
+    issues = [{'path':'subjects','message':'fixed object missing or type changed during execution preparation','objectId':row['id']}
+              for row in registry['objects'] if (row['required'] and row['id'] not in known)
+              or row['id'] in known and known[row['id']] != row['kind']]
+    if issues and not warning_only:raise SceneValidationError(issues)
+    return {'status':'warning' if issues else 'validated','issues':issues}
 
 
 def extract_prompt_hints(text):

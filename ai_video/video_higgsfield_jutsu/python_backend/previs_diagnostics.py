@@ -1,5 +1,62 @@
 """Build explicit, non-fabricated diagnostics for previs API responses."""
 from copy import deepcopy
+import re
+
+
+def record_recovery_decision(trace, decision):
+    """Bound server-only diagnostics, never scene data or execution decisions."""
+    if trace is None:return
+    trace.setdefault('limit',128);trace.setdefault('decisions',[]);trace.setdefault('omitted',0)
+    if len(trace['decisions'])<trace['limit']:trace['decisions'].append(deepcopy(decision))
+    else:trace['omitted']+=1
+
+
+def validation_issue_details(scene, issues, registry=None):
+    """Resolve error paths against this stage's snapshot without altering it."""
+    scene=scene if isinstance(scene,dict) else {}
+    rows=scene.get('subjects',[])
+    objects={r['id']:r for r in rows if isinstance(r,dict) and isinstance(r.get('id'),str)} if isinstance(rows,list) else {}
+    known={r['id']:r for r in (registry or {}).get('objects',[])}
+    def resolve(path):
+        value=scene
+        try:
+            for key,index in re.findall(r'([A-Za-z_][A-Za-z_0-9]*)|\[([0-9]+)\]',path):
+                value=value[key] if key else value[int(index)]
+            return value
+        except (KeyError,IndexError,TypeError):return None
+    def describe(ident):
+        obj=objects.get(ident,{}) if isinstance(ident,str) else {}
+        fixed=known.get(ident,{}) if isinstance(ident,str) else {}
+        return {'id':ident,'label':obj.get('label',fixed.get('label')),'kind':obj.get('kind'),
+            'found':bool(obj),'fixedKind':fixed.get('kind'),'registered':ident in known if isinstance(ident,str) else False,
+            'reservedCandidate':ident in (registry or {}).get('candidateIds',[]) if isinstance(ident,str) else False}
+    result=[]
+    for issue in issues:
+        path=issue.get('path','');actual=resolve(path);expected=deepcopy(issue.get('expected'))
+        action_path=re.match(r'(?:beats\[\d+\]\.actions\[\d+\]|tracks\[\d+\])',path)
+        action=resolve(action_path[0]) if action_path else None
+        detail={'path':path,'message':issue.get('message'),'actual':deepcopy(actual),
+                'expected':expected,'category':'reference','relatedObjects':{}}
+        if path=='subjects' and issue.get('objectId'):
+            ident=issue['objectId'];detail.update(category='object_inventory',actual=describe(ident),expected=deepcopy(known.get(ident)))
+        elif path.startswith('subjects['):
+            row=resolve(path.split(']')[0]+']')
+            detail['category']='object_identity'
+            if isinstance(row,dict):detail['relatedObjects']['subject']=describe(row.get('id'))
+        if isinstance(action,dict):
+            detail['action']={k:deepcopy(action.get(k)) for k in
+                ('subject','action','target','hand','ownership','releaseTarget','position','yaw','bodyPart','tracking','motion')}
+            detail['relatedObjects']={k:describe(action.get(k)) for k in ('subject','target','releaseTarget')}
+            if path.endswith('.subject') and action.get('action') in ('hold','reach'):
+                detail.update(category='actor_role',expected={'kind':'human','reference':'registered_scene_object'})
+            elif path.endswith('.target') and action.get('ownership') in ('release','transfer'):
+                detail.update(category='ownership',expected={'kind':'prop','role':'manipulated_item'})
+            elif path.endswith('.releaseTarget'):
+                detail.update(category='ownership',expected={'kind':'prop','ownership':'release','differentFrom':action.get('target')})
+        if detail['expected'] is None:
+            detail['expected']={'rule':issue.get('message'),'objectId':issue.get('objectId')}
+        result.append(detail)
+    return result
 
 
 def _positions(value):
@@ -58,7 +115,10 @@ def build_previs_diagnostics(job):
             for track in design.get('tracks', [])
             if isinstance(track, dict) and track.get('target') == 'camera'
         ]
-    return {'canonicalNormalization': {'status': job.get('canonicalSceneStatus', 'not_started'),
+    return {'objectRegistryValidation':deepcopy(job.get('objectRegistryValidation')),
+            'pythonValidationWarnings':deepcopy(job.get('pythonValidationWarnings')),
+            'previsFallback':deepcopy(job.get('previsFallback')),
+            'canonicalNormalization': {'status': job.get('canonicalSceneStatus', 'not_started'),
                                        'changes': deepcopy(job.get('normalizationChanges')),
                                        'errors': deepcopy(job.get('designValidation'))},
             'executionAudit':deepcopy(job.get('intentQuality')),
@@ -76,6 +136,8 @@ def build_previs_diagnostics(job):
             'sceneAdapter': deepcopy(job.get('sceneAdapter')),
             'revisionApplication':deepcopy(job.get('revisionApplication')),
             'sceneAdapterCompletion': deepcopy(job.get('sceneAdapterCompletion')),
+            'runtimeCorrectionBudget':deepcopy(job.get('runtimeCorrectionBudget')),
+            'runtimeCorrectionAttempts':deepcopy(job.get('runtimeCorrectionAttempts')),
             'pythonExtraction': deepcopy(job.get('pythonPromptHints')),
             'aiOriginalObjects': deepcopy(raw.get('subjects')) if isinstance(raw, dict) else None,
             'pythonAddedObjects': deepcopy(job.get('objectUnion')),

@@ -5,11 +5,38 @@ import re
 from .resources.scene_props import CATALOG, scene_prop_parts, is_display_prop, scene_environment_type, scene_seat_xy
 
 
-def correct_scene(design):
+def correct_scene(design, *, request=None):
     result = deepcopy(design)
     changes = []
     warnings = []
     subjects = {s['id']: s for s in result['subjects']}
+    # Catalog furniture uses a base anchor. With no elevated placement or
+    # supporting/animation link, a positive base is an unsupported float, not
+    # an invitation to swap coordinate axes. Legacy callers without source
+    # context retain their prior behavior.
+    elevated = request is None or bool(re.search(
+        r'공중|떠\s*있|매달|띄[워운]|부유|높이|고도|좌표|\d+\s*층|'
+        r'[\[(]\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*[\])]|'
+        r'\b(?:float\w*|levitat\w*|suspend\w*|height|altitude|coordinates?|elevated|upper\s+floor)\b',
+        request or '',re.I))
+    relations=(result.get('spatialContext') or {}).get('relations',[])
+    linked={r.get('subject') for r in relations if r.get('kind') in
+            ('supported_by','attached_to','inside','moves_with','rides_with')}
+    linked.update(a.get('subject') for a in result.get('executionLinks',{}).get('attachments',[]))
+    linked.update(a.get('prop') for a in result.get('initialOwnership',[]))
+    for subject in subjects.values():
+        if (elevated or subject['kind']!='prop' or subject.get('geometryLocked')
+                or subject['id'] in linked or any(t['subject']==subject['id'] for t in result['tracks'])
+                or not any(scene_prop_parts(subject.get('label'))==CATALOG[k][1]
+                           for k in ('table','chair','bench','sofa','bed','tree','streetlight'))):continue
+        # Runtime already subtracts the catalog mesh base from every part.
+        # Subject position is the normalized base anchor, not the raw mesh origin.
+        bottom=subject['position'][2]
+        if bottom>.06:
+            before=subject['position'][:]
+            subject['position'][2]-=bottom
+            changes.append({'subject':subject['id'],'field':'position','before':before,
+                            'after':subject['position'][:],'reason':'floor_furniture_base'})
     # Preview identity colors only: independent of AI colors and input ordering.
     # All body parts consume the subject color when the runtime builds the rig.
     people = sorted((s for s in subjects.values() if s['kind'] == 'human'), key=lambda s: s['id'])

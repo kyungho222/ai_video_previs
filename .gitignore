@@ -25,3 +25,6 @@
 
 # Local review artifacts
 /review-artifacts/
+
+# Local speech-recognition verification tools and models
+/.qa8/

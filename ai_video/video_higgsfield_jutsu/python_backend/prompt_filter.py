@@ -278,8 +278,11 @@ def inspection_connection_diagnostic(error, stage):
 
 
 async def filter_user_prompts(*texts, model, api_key=None, transport=None, request=None, cached=None,
-                              usage_sink=None, allow_fallback=True, combined=False):
+                              usage_sink=None, allow_fallback=True, combined=True, content_filter_enabled=True):
     """Reject prohibited text before generation; inspection errors remain retryable."""
+    if type(content_filter_enabled) is not bool:
+        raise ValueError("contentFilterEnabled는 boolean이어야 합니다.")
+    combined = combined and content_filter_enabled
     text = '\n\n'.join(dict.fromkeys(value.strip() for value in texts if value and value.strip()))
     check_local_terms(text, defer_profanity=True)
     profanity_candidates = local_term_matches(text, limit=None)
@@ -288,6 +291,7 @@ async def filter_user_prompts(*texts, model, api_key=None, transport=None, reque
     fingerprint = hashlib.sha256(text.encode()).hexdigest()
     if (isinstance(cached, dict) and cached.get('version') == FILTER_VERSION
             and cached.get('status') == 'passed' and cached.get('fingerprint') == fingerprint
+            and cached.get('contentFilterEnabled', True) is content_filter_enabled
             and cached.get('requestedModel', cached.get('injectionModel')) == model):
         return cached
     actual_models = {}
@@ -417,7 +421,11 @@ async def filter_user_prompts(*texts, model, api_key=None, transport=None, reque
                         'Use actual boolean/integer/string values in the required fields.'}
 
     # Await every branch before admitting work. Inspection errors cannot admit a job.
-    if combined:
+    if not content_filter_enabled:
+        inspection, = await asyncio.gather(
+            checked_send(with_profanity_context(injection_body)), return_exceptions=True)
+        graded, moderated = inspection, None
+    elif combined:
         inspection, moderated = await asyncio.gather(
             checked_send(with_profanity_context(admission_body(model, text))),
             send('moderations', {'model': 'omni-moderation-latest', 'input': text}),
@@ -454,10 +462,10 @@ async def filter_user_prompts(*texts, model, api_key=None, transport=None, reque
         errors.append(graded)
     else:
         try:
-            value = admission_object(graded, 'content_rating_admission')
+            value = admission_object(graded, 'content_rating_admission' if content_filter_enabled else 'prompt_injection_admission')
             if profanity_candidates:
                 blocked_profanity = [profanity_candidates[i] for i in dict.fromkeys(value['blocked_profanity_indices'])]
-            for category in ('sexual', 'violence'):
+            for category in (('sexual', 'violence') if content_filter_enabled else ()):
                 level = value.get(category + '_level')
                 reason = value.get(category + '_reason')
                 if type(level) is not int or level not in range(4) or not isinstance(reason, str):
@@ -468,7 +476,7 @@ async def filter_user_prompts(*texts, model, api_key=None, transport=None, reque
             errors.append(error)
     if isinstance(moderated, BaseException):
         errors.append(moderated)
-    else:
+    elif content_filter_enabled:
         try:
             rows = moderated.get('results')
             if not isinstance(rows, list) or not rows:
@@ -496,7 +504,7 @@ async def filter_user_prompts(*texts, model, api_key=None, transport=None, reque
     if errors:
         branches=[('scene_admission' if combined else 'prompt_injection_admission',inspection),
                   ('moderation',moderated)]
-        if not combined:
+        if not combined and content_filter_enabled:
             branches.append(('content_rating_admission',graded))
         for stage,error in branches:
             if isinstance(error,BaseException):
@@ -504,11 +512,16 @@ async def filter_user_prompts(*texts, model, api_key=None, transport=None, reque
                     json.dumps(inspection_connection_diagnostic(error,stage),ensure_ascii=False))
         logging.getLogger('uvicorn.error').warning('[prompt-filter] inspection unavailable (%s)', type(errors[0]).__name__)
         raise PromptFilterError(unavailable=True)
-    rating['overall'] = max(rating['sexual'], rating['violence'])
-    logging.getLogger('uvicorn.error').info('[prompt-filter] passed sexual=%s violence=%s model=%s',
-                                           rating['sexual'], rating['violence'], model)
+    if content_filter_enabled:
+        rating['overall'] = max(rating['sexual'], rating['violence'])
+    else:
+        rating = {'status':'disabled', 'sexual':None, 'violence':None, 'overall':None, 'reasons':{}}
+        logging.getLogger('uvicorn.error').info('[prompt-filter] content_filter=off injection=passed model=%s', model)
+    if content_filter_enabled:
+        logging.getLogger('uvicorn.error').info('[prompt-filter] passed sexual=%s violence=%s model=%s',
+                                               rating['sexual'], rating['violence'], model)
     return {'version': FILTER_VERSION, 'status': 'passed', 'fingerprint': fingerprint,
-            'injectionCheck': 'passed', 'requestedModel': model,
+            'injectionCheck': 'passed', 'requestedModel': model, 'contentFilterEnabled': content_filter_enabled,
             'injectionModel': actual_models.get('scene_admission' if combined else 'prompt_injection_admission', model),
-            'ratingModel': actual_models.get('scene_admission' if combined else 'content_rating_admission', model),
-            'rating': rating, 'generationRules': presentation_rules(rating), 'ai_usage': inspection_usage}
+            'ratingModel': actual_models.get('scene_admission' if combined else 'content_rating_admission', model) if content_filter_enabled else None,
+            'rating': rating, 'generationRules': presentation_rules(rating) if content_filter_enabled else '', 'ai_usage': inspection_usage}

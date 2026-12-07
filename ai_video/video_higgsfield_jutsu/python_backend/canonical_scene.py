@@ -9,12 +9,12 @@ class CanonicalSceneError(ValueError):
     pass
 
 _ACTIONS = {'walking':'walk', 'running':'run', 'speaking':'speak', 'talking':'speak',
-            'sitting':'sit', 'crouching':'crouch', 'pointing':'point', 'waving':'wave'}
+            'sitting':'sit', 'crouching':'crouch', 'pointing':'point', 'waving':'wave', 'bowing':'bow'}
 _KINDS = {'person':'human', 'object':'prop'}
 _UNITS = {'m': 1, 'meter': 1, 'metre': 1, 'cm': .01, 'mm': .001}
 
 
-def normalize_scene(value):
+def normalize_scene(value, *, request=''):
     if not isinstance(value, dict):
         raise CanonicalSceneError('장면 응답은 JSON 객체여야 합니다.')
     result = deepcopy(value)
@@ -61,6 +61,10 @@ def normalize_scene(value):
                     restore_paths(child, props[key], path+'.'+key if path else key)
     restore_paths(result, DIRECTION_SCHEMA)
     for index, relation in enumerate(result.get('relations', []) if isinstance(result.get('relations'), list) else []):
+        if isinstance(relation,dict) and relation.get('scope') in (None,'all'):
+            before=relation.get('scope');relation['scope']='entire' if before=='all' else 'initial'
+            changes.append({'path':f'relations[{index}].scope','before':before,'after':relation['scope'],
+                            'reason':'relation_scope_default_or_alias'})
         if isinstance(relation, dict) and 'referenceFrame' not in relation:
             relation['referenceFrame'] = 'screen'
             changes.append({'path':f'relations[{index}].referenceFrame', 'after':'screen',
@@ -127,6 +131,9 @@ def normalize_scene(value):
                 item['kind'] = normalized
                 changes.append({'path':f'subjects[{index}].kind','before':kind,'after':normalized,'reason':'object_type_alias'})
     validate_physical_sizes(subjects)
+    from .scene_relations import normalize_initial_ownership
+    result, ownership_changes=normalize_initial_ownership(result,request)
+    changes.extend(ownership_changes)
     beats = result.get('beats', [])
     if not isinstance(beats, list):
         raise CanonicalSceneError('beats는 배열이어야 합니다.')

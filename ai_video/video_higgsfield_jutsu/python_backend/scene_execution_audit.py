@@ -54,6 +54,20 @@ def audit_execution_fields(expected, actual, corrections, source):
             receipt=next((r for r in _history_rows(corrections) if r.get('subject')==ident and r.get('field')==match[3]
                 and r['before']==issue['before'] and r['after']==issue['after']
                 and (not r.get('sourceQuote') or r['sourceQuote'] in source)),None)
+        flow_match=re.fullmatch(r'scenes\[(\d+)\]\.continuity\.endStates\[(\d+)\]',issue['path'])
+        if flow_match and issue['kind']=='execution_record_lost':
+            scene_index,goal_index=map(int,flow_match.groups())
+            goal=expected['scenes'][scene_index]['continuity']['endStates'][goal_index]
+            receipt=next((r for r in _history_rows(corrections)
+                if r['reason'] in ('nonspatial_goal_uses_ownership_track','nonspatial_goal_uses_motion_track') and isinstance(r.get('before'),dict)
+                and goal.get('target') is None and all(r['before'].get(k)==goal.get(k)
+                    for k in ('subject','position','target','sourceQuote'))
+                and goal.get('sourceQuote') and goal['sourceQuote'] in source
+                and any((r['reason']=='nonspatial_goal_uses_ownership_track' and t.get('ownership')=='transfer'
+                    and t.get('target')==(r.get('prop') or goal['subject']) and t['subject']==r.get('owner'))
+                    or (r['reason']=='nonspatial_goal_uses_motion_track' and t['subject']==goal['subject']
+                        and t.get('target')==r.get('motionTarget') and (t.get('motion') or {}).get('reference')=='target')
+                    for t in actual.get('tracks',[]))),None)
         if receipt:approved.append({**issue,'status':'corrected','reason':receipt['reason']})
         else:issues.append(issue)
     return {'passed':not issues,'issues':issues,'corrections':approved,'evidence':'execution_contract_fields_and_correction_history'}
@@ -181,11 +195,26 @@ def audit_execution_measurements(plan, runtime):
                 if kind=='human':
                     pose=human_pose(state);desired[2]+=pose['jump']+.1*pose['fall']
                 errors.append(math.dist(position,desired))
-                if obj.get('worldYaw') is not None and not track.get('faceCamera'):
+                camera_facing=any(t['subject']==track['subject'] and t.get('faceCamera')
+                    and t['action']=='turn' and t.get('bodyPart')!='head'
+                    and t['start']<=row['time']<t['end'] for t in plan.get('tracks',[]))
+                if obj.get('worldYaw') is not None and not camera_facing:
                     yaw_errors.append(abs((obj['worldYaw']-state['yaw']+180)%360-180))
             record('root_execution','unverified' if len(errors)!=len(values) else 'matched' if max(errors)<=.03 else 'mismatch',
                    subject=track['subject'],action=track['action'],sourceBeat=track.get('sourceBeat'),maximumPositionError=max(errors,default=None))
             if yaw_errors:record('root_direction','matched' if max(yaw_errors)<=3 else 'mismatch',subject=track['subject'],maximumError=max(yaw_errors))
+        if track.get('faceCamera') and track['action']=='turn' and track.get('bodyPart')!='head':
+            # Check the settled end of the requested turn, including inherited
+            # head orientation. A concurrent speech/gesture track is not a
+            # competing demand to restore the old absolute body yaw.
+            settled=[(row,obj) for row,obj in values if row['time']>=track['start']+.9*(track['end']-track['start'])]
+            explicit_head=any(t['subject']==track['subject'] and t.get('bodyPart')=='head' and t.get('target')
+                and t['start']<track['end'] and t['end']>track['start'] for t in plan.get('tracks',[]))
+            if not explicit_head:
+                angles=[obj['faceAngle'] for _,obj in settled if type(obj.get('faceAngle')) in (int,float)]
+                record('camera_facing','unverified' if not settled or len(angles)!=len(settled)
+                    else 'matched' if max(angles)<=25 else 'mismatch',subject=track['subject'],
+                    maximumAngle=max(angles,default=None),measuredSamples=len(angles))
         if track.get('tracking') in ('once','continuous') and track.get('target') not in (None,'camera') and values:
             comparisons=[]
             observations=values if track['tracking']=='continuous' else values[-1:]
@@ -209,12 +238,27 @@ def audit_execution_measurements(plan, runtime):
     for link in plan.get('initialOwnership',[]):
         releases=[t['end'] if t.get('releaseTarget') else t['start'] for t in plan.get('tracks',[]) if (t.get('target')==link['prop'] and t.get('ownership')=='release')
                   or (t['subject']==link['prop'] and t['action'] in ('fly','fall','move'))]
+        releases.extend(t['start'] for t in plan.get('tracks',[]) if t.get('target')==link['prop']
+            and t.get('ownership')=='transfer' and t['subject']!=link['owner'])
         until=min(releases,default=float('inf'))
         values=[s for row in frames if row['time']<until for s in row['subjects'] if s['id']==link['prop']]
         observed=[s for s in values if isinstance(s.get('ownership'),list)]
         record('ownership' if observed else 'required_measurement_missing','unverified' if len(observed)!=len(values) or not values else
                'matched' if all(link['owner'] in s['ownership'] for s in observed) else 'mismatch',
                subject=link['prop'],owner=link['owner'],hand=link['hand'],measuredSamples=len(observed))
+    for transfer in [t for t in plan.get('tracks',[]) if t.get('ownership')=='transfer']:
+        changes=[t['start'] for t in plan.get('tracks',[]) if t is not transfer
+            and t.get('target')==transfer.get('target') and t.get('ownership') in ('transfer','release')
+            and t['start']>=transfer['end']]
+        until=min(changes,default=float('inf'))
+        # Final keyed frame can precede the authored endpoint by one 24fps frame.
+        values=[s for row in frames if transfer['end']-1/24-1e-6<=row['time']<until
+            for s in row['subjects'] if s['id']==transfer['target']]
+        observed=[s for s in values if isinstance(s.get('ownership'),list)]
+        status=('unverified' if not values or len(observed)!=len(values) else
+            'matched' if all(set(s['ownership'])=={transfer['subject']} for s in observed) else 'mismatch')
+        record('ownership_transfer',status,subject=transfer['target'],owner=transfer['subject'],
+            hand=transfer.get('hand') or 'right',start=transfer['start'],end=transfer['end'],measuredSamples=len(observed))
     execution_links=plan.get('executionLinks') or {}
     for link in execution_links.get('attachments',[]):
         errors=[];seat_errors=[];tested=0
@@ -279,5 +323,12 @@ def audit_execution_measurements(plan, runtime):
             anchor=(parent.get('anchors') or {}).get(interior['anchor']);camera=(row.get('camera') or {}).get('position')
             if anchor and camera:errors.append(math.dist(anchor,camera))
         record('interior_camera','unverified' if len(errors)!=tested or not tested else 'matched' if max(errors)<=.03 else 'mismatch',subject=interior['parent'],maximumError=max(errors,default=None))
+    from .scene_state import validate_scene_flow_measurements
+    flow=validate_scene_flow_measurements(plan,runtime)
+    for check in flow['checks']:
+        record('scene_flow_endpoint', check['status'], **{k:v for k,v in check.items() if k!='status'})
+    for issue in flow['issues']:
+        if issue not in flow['checks']:
+            record('scene_flow_unresolved',issue['status'],**{k:v for k,v in issue.items() if k!='status'})
     return {'passed':not issues,'status':'unverified' if issues and all(i['status']=='unverified' for i in issues) else 'mismatch' if issues else 'sampled',
             'checks':checks,'issues':issues,'evidence':'evaluated_blender_measurements'}

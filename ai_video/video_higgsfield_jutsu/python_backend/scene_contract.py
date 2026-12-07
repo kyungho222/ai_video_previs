@@ -4,7 +4,7 @@ import math
 import re
 from .contract_validation import contract_issues, preserve_optional_fields
 
-HUMAN_GESTURES = ('salute', 'handshake', 'push', 'pull', 'arms_up', 'kick_left', 'stomp_left', 'step_side', 'step_back', 'foot_tap')
+HUMAN_GESTURES = ('bow', 'salute', 'handshake', 'push', 'pull', 'arms_up', 'kick_left', 'stomp_left', 'step_side', 'step_back', 'foot_tap')
 ACTIONS = HUMAN_GESTURES + ('idle', 'speak', 'walk', 'run', 'wave', 'wave_both', 'hand_heart', 'clap', 'kick', 'stomp', 'dance', 'raise_hand', 'point', 'reach', 'hold',
            'slap', 'turn', 'crouch', 'sit', 'jump', 'fall', 'lie_down', 'fly', 'move')
 KINDS = ('human', 'quadruped', 'bird', 'prop')
@@ -83,7 +83,30 @@ SCENE_SCHEMA['properties']['initialOwnership']=array(obj({'prop':TEXT,'owner':TE
 SCENE_SCHEMA['properties']['executionConstraints']=obj({'distances':array(obj({
     'subject':TEXT,'target':TEXT,'distance':NUMBER}))})
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['initialPosture'] = {'type': 'boolean'}
+SCENE_SCHEMA['properties']['tracks']['items']['properties']['motion']['properties']['mode']={
+    'type':['string','null'],'enum':[None,'approach','follow']}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['faceCamera'] = {'type': 'boolean'}
+
+# Presentation intent is kept separate from measured transforms and voice identity.
+APPEARANCE_RECORD = obj({'subject': TEXT, 'attributes': array(obj({'name': TEXT, 'value': TEXT}))})
+APPEARANCE_CHANGE = copy.deepcopy(APPEARANCE_RECORD)
+APPEARANCE_CHANGE['properties']['sourceQuote'] = TEXT
+APPEARANCE_CHANGE['required'].append('sourceQuote')
+SCENE_SCHEMA['properties']['appearanceDefaults'] = array(APPEARANCE_RECORD)
+SCENE_SCHEMA['properties']['scenes']['items']['properties'].update({
+    'appearanceDefaults': array(APPEARANCE_RECORD), 'appearanceChanges': array(APPEARANCE_CHANGE),
+})
+FLOW = obj({'initialContext':TEXT, 'finalContext':TEXT})
+CONTINUITY = obj({'mode':{'type':'string','enum':['continue','time_jump','location_change']},
+    'sourceQuote':{'type':['string','null']}, 'outcome':TEXT,
+    'endStates':array(obj({'subject':TEXT, 'position':{**VECTOR,'type':['array','null']},
+        'target':{'type':['string','null']}, 'offset':{**VECTOR,'type':['array','null']}, 'sourceQuote':TEXT}))})
+SCENE_SCHEMA['properties']['flow'] = FLOW
+SCENE_SCHEMA['properties']['scenes']['items']['properties']['continuity'] = CONTINUITY
+SCENE_SCHEMA['properties']['flowResolution'] = {'type':'object'}
+SCENE_SCHEMA['properties']['tracks']['items']['properties']['flowOwned'] = {'type':'boolean'}
+SCENE_SCHEMA['properties']['tracks']['items']['properties']['sourceCard'] = {'type':'integer','minimum':0}
+SCENE_SCHEMA['properties']['scenes']['items']['properties']['sourceCard'] = {'type':'integer','minimum':0}
 
 
 CAMERA['properties']['interior']=obj({'parent':TEXT,'anchor':TEXT})
@@ -104,7 +127,7 @@ def action_channel(action, body_part=None):
         return 'vocal'
     if action in ('sit', 'crouch', 'lie_down'):
         return 'posture'
-    if action in ('wave', 'wave_both', 'hand_heart', 'clap', 'raise_hand', 'point', 'reach', 'hold', 'slap', 'salute', 'handshake', 'push', 'pull', 'arms_up'):
+    if action in ('bow', 'wave', 'wave_both', 'hand_heart', 'clap', 'raise_hand', 'point', 'reach', 'hold', 'slap', 'salute', 'handshake', 'push', 'pull', 'arms_up'):
         return 'gesture'
     return 'movement'
 
@@ -222,7 +245,7 @@ def validate_scene(value, duration, scene_count=None):
         if row.get('subject') not in ids or row.get('target') not in ids:fail('executionLinks.contacts','invalid contact reference')
         if finite(row.get('start')) and finite(row.get('end')) and not 0<=row['start']<row['end']<=duration:fail('executionLinks.contacts','invalid interval')
     previous = {}
-    human_actions = HUMAN_GESTURES + ('slap', 'point', 'raise_hand', 'wave', 'wave_both', 'hand_heart', 'clap', 'kick', 'stomp', 'dance', 'sit', 'speak')
+    human_actions = HUMAN_GESTURES + ('slap', 'point', 'raise_hand', 'wave', 'wave_both', 'hand_heart', 'clap', 'kick', 'stomp', 'dance', 'sit', 'speak', 'hold', 'reach')
     for i, t in rows('tracks'):
         if not isinstance(t, dict):
             continue
@@ -234,9 +257,11 @@ def validate_scene(value, duration, scene_count=None):
         if isinstance(target, str) and target not in ids and target != 'camera':
             fail(path + '.target', 'unknown target: ' + target)
         release_target=t.get('releaseTarget')
-        if release_target is not None and (release_target not in ids or kinds.get(release_target)!='prop'
-                or t.get('ownership')!='release'):
+        if release_target is not None and (not isinstance(release_target,str) or release_target not in ids or kinds.get(release_target)!='prop'
+                or t.get('ownership')!='release' or not isinstance(target,str) or kinds.get(target)!='prop' or target==release_target):
             fail(path+'.releaseTarget','release destination requires a registered support prop and release action')
+        if t.get('ownership')=='transfer' and (not isinstance(target,str) or kinds.get(target)!='prop' or t.get('action')!='hold'):
+            fail(path+'.ownership','transfer requires holding a registered prop, not a human recipient')
         if isinstance(actor, str) and target == actor:
             fail(path + '.target', 'action target must be a different entity')
         if known_actor and kinds[actor] in KINDS and kinds[actor] != 'human' and t.get('action') in human_actions:
@@ -255,6 +280,34 @@ def validate_scene(value, duration, scene_count=None):
         if isinstance(pos, list) and len(pos) > 2 and finite(pos[2]) and pos[2] < 0:
             fail(path + '.position[2]', 'track.position.z must be at or above ground')
         number(t.get('yaw'), -720, 720, path + '.yaw')
+    # Intent reservations, not proof of physical grip: a receiving hand cannot
+    # simultaneously own a different prop. Release frees its hand at completion.
+    reservations={(link.get('owner'),link.get('hand')):link.get('prop')
+        for link in value.get('initialOwnership',[]) if isinstance(link,dict)
+        and isinstance(link.get('owner'),str) and isinstance(link.get('prop'),str)
+        and kinds.get(link.get('owner'))=='human' and kinds.get(link.get('prop'))=='prop'
+        and link.get('hand') in ('left','right')}
+    events=[];rejected=set()
+    for i,t in rows('tracks'):
+        if (not isinstance(t,dict) or not isinstance(t.get('subject'),str) or not isinstance(t.get('target'),str)
+                or kinds.get(t.get('subject'))!='human' or kinds.get(t.get('target'))!='prop'
+                or t.get('hand') not in (None,'left','right')
+                or not finite(t.get('start')) or not finite(t.get('end'))):continue
+        if t.get('ownership')=='release':events.append((t['end'],0,i,'release'))
+        elif t.get('action')=='hold' and t.get('ownership')=='transfer':
+            events.extend(((t['start'],2,i,'receive'),(t['end'],3,i,'transfer_end')))
+        elif t.get('action')=='hold':events.append((t['start'],1,i,'hold'))
+    for _,_,i,operation in sorted(events):
+        t=value['tracks'][i];key=(t['subject'],t.get('hand') or 'right');prop=t['target']
+        if operation=='release':
+            for k in [k for k,p in reservations.items() if k[0]==t['subject'] and p==prop]:reservations.pop(k)
+        elif operation in ('hold','receive'):
+            if key in reservations and reservations[key]!=prop:
+                fail(f'tracks[{i}].hand','hand is already holding a different prop; release or use a free hand')
+                rejected.add(i)
+            else:reservations[key]=prop
+        elif i not in rejected:
+            for k in [k for k,p in reservations.items() if p==prop and k[0]!=t['subject']]:reservations.pop(k)
     scenes = value.get('scenes')
     if scene_count and isinstance(scenes, list) and len(scenes) != scene_count:
         fail('scenes', 'scenes must match scenario card count: ' + str(scene_count))
@@ -295,7 +348,10 @@ def validate_scene(value, duration, scene_count=None):
     for i,link in rows('initialOwnership'):
         if not isinstance(link,dict) or not all(isinstance(link.get(k),str) for k in ('prop','owner')):continue
         if kinds.get(link.get('prop'))!='prop' or kinds.get(link.get('owner'))!='human':
-            fail(f'initialOwnership[{i}]','ownership requires a registered prop and human owner')
+            issues.append({'path':f'initialOwnership[{i}]','message':'ownership requires a registered prop and human owner',
+                'value':{'prop':link.get('prop'),'propKind':kinds.get(link.get('prop')),
+                         'owner':link.get('owner'),'ownerKind':kinds.get(link.get('owner'))},
+                'expected':{'propKind':'prop','ownerKind':'human'}})
     context=value.get('spatialContext');relations=context.get('relations') if isinstance(context,dict) else []
     for i,relation in enumerate(relations if isinstance(relations,list) else []):
         if not isinstance(relation,dict) or not all(isinstance(relation.get(k),str) for k in ('subject','target')):continue
@@ -303,6 +359,25 @@ def validate_scene(value, duration, scene_count=None):
             fail(f'spatialContext.relations[{i}]','unknown or self reference: '
                 +f"subject={relation.get('subject')!r}, target={relation.get('target')!r}, "
                 +f"allowedObjectIds={sorted(i for i in ids if isinstance(i,str))!r}")
+    appearance_groups = [('appearanceDefaults', value.get('appearanceDefaults', []))]
+    for index, scene in enumerate(value.get('scenes', [])):
+        if isinstance(scene,dict):
+            appearance_groups += [(f'scenes[{index}].{key}', scene.get(key, []))
+                                  for key in ('appearanceDefaults','appearanceChanges')]
+    for path, records in appearance_groups:
+        attributes = {}
+        for index, record in enumerate(records if isinstance(records,list) else []):
+            if not isinstance(record,dict): continue
+            ident = record.get('subject')
+            if isinstance(ident,str) and ident not in ids:
+                fail(f'{path}[{index}].subject', 'unknown appearance object: '+ident)
+            for attr in record.get('attributes', []) if isinstance(record.get('attributes'),list) else []:
+                if not isinstance(attr,dict) or not isinstance(attr.get('name'),str) or not isinstance(attr.get('value'),str): continue
+                if not attr['value'].strip(): continue
+                key = (ident,attr['name'])
+                if key in attributes and attributes[key]!=attr['value']:
+                    fail(f'{path}[{index}].attributes', 'conflicting appearance attribute: '+attr['name'])
+                attributes[key] = attr['value']
     if issues:
         raise SceneValidationError(issues)
     return copy.deepcopy(value)
@@ -314,8 +389,22 @@ def execution_scene(value, duration, *, titles=(), request=''):
     This is a local data repair, never another AI call or model-code execution.
     The caller keeps the original candidate and validation errors for inspection.
     """
-    source = value if isinstance(value, dict) else {}
-    repairs = []
+    source = copy.deepcopy(value) if isinstance(value, dict) else {}
+    for subject in source.get('subjects',[]) if isinstance(source.get('subjects'),list) else []:
+        if isinstance(subject,dict) and isinstance(subject.get('kind'),str):
+            token=subject['kind'].casefold()
+            subject['kind']={'person':'human','object':'prop'}.get(token,token)
+    supplied_ids=[s.get('id') for s in source.get('subjects',[]) if isinstance(s,dict) and isinstance(s.get('id'),str)] if isinstance(source.get('subjects'),list) else []
+    duplicate_ids={ident for ident in supplied_ids if supplied_ids.count(ident)>1}
+    for index,link in enumerate(source.get('initialOwnership',[]) if isinstance(source.get('initialOwnership'),list) else []):
+        if isinstance(link,dict) and any(isinstance(link.get(k),str) and link[k] in duplicate_ids for k in ('prop','owner')):
+            raise SceneValidationError([{'path':f'initialOwnership[{index}]',
+                'message':'ownership references a duplicate object ID; cannot select an owner or prop safely','value':copy.deepcopy(link)}])
+    from .scene_relations import normalize_initial_ownership
+    source, ownership_changes=normalize_initial_ownership(source,request)
+    ownership_issues=contract_issues(source['initialOwnership'],SCENE_SCHEMA['properties']['initialOwnership'],'initialOwnership') if 'initialOwnership' in source else []
+    if ownership_issues:raise SceneValidationError(ownership_issues)
+    repairs = ['initialOwnership: '+str(c) for c in ownership_changes]
 
     def text(value, default, limit):
         return value.strip()[:limit] if isinstance(value, str) and value.strip() else default[:limit]

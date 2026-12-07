@@ -10,6 +10,11 @@ MAX_FIELDS, MAX_INPUT_CHARS, MAX_OUTPUT_TOKENS = 6, 6000, 1200
 
 
 async def request_missing_fields(request, job, items, audit):
+    if job.get('runtimeRepairDesignBudget',{}).get('used',0):
+        # The one runtime correction request already contains every failure.
+        # Do not silently add another partial-completion AI call inside it.
+        job['runtimeRepairDesignBudget']['partialCompletion']='skipped_runtime_repair_limit'
+        return {}
     if not items or job.get('sceneAdapterCompletion',{}).get('used',0):
         return {}
     if any(not item.get('context',{}).get('source','').strip() for item in items):
@@ -19,6 +24,11 @@ async def request_missing_fields(request, job, items, audit):
         job['sceneAdapterCompletion']={'used':0,'status':'skipped_field_limit'}
         return {}
     fields={}; payload=[]
+    original_sources=list(dict.fromkeys(item['context']['source'] for item in items))
+    # One full source can supply multiple scoped excerpts. Keep each item's
+    # original scope for evidence validation after the reply, not just transport.
+    sources=[source for source in original_sources if not any(
+        source!=other and source in other for other in original_sources)]
     for i,item in enumerate(items):
         nullable=deepcopy(item['schema'])
         types=nullable.get('type')
@@ -26,32 +36,72 @@ async def request_missing_fields(request, job, items, audit):
         if 'enum' in nullable: nullable['enum'].append(None)
         fields[f'field_{i}']={'type':'object','properties':{'confirmed':{'type':'boolean'},'value':nullable,
             'evidence':{'type':'string','maxLength':240}},'required':['confirmed','value','evidence'],'additionalProperties':False}
-        payload.append({'field':f'field_{i}','path':item['path'],'context':item['context']})
-    text=json.dumps(payload,ensure_ascii=False)
+        context=deepcopy(item['context']);source=context.pop('source')
+        source_index=next(n for n,value in enumerate(sources) if source in value)
+        payload.append({'field':f'field_{i}','path':item['path'],'context':context,'sourceIndex':source_index})
+    text=json.dumps({'sources':sources,'fields':payload},ensure_ascii=False,separators=(',',':'))
     output_schema={'type':'object','properties':fields,'required':list(fields),'additionalProperties':False}
-    input_chars=len(text)+len(json.dumps(output_schema,ensure_ascii=False))+500
+    input_chars=len(text)+len(json.dumps(output_schema,ensure_ascii=False,separators=(',',':')))+500
     if input_chars>MAX_INPUT_CHARS:
-        job['sceneAdapterCompletion']={'used':0,'status':'skipped_input_limit'}
+        job['sceneAdapterCompletion']={'used':0,'status':'skipped_input_limit','inputChars':input_chars,
+            'inputLimit':MAX_INPUT_CHARS,'paths':[i['path'] for i in items]}
         return {}
+    output_limit=3000 if any(i['path']=='beats' for i in items) else MAX_OUTPUT_TOKENS
     record={'used':1,'model':job['chatModel'],'status':'requested','paths':[i['path'] for i in items],
-            'inputChars':input_chars,'maxOutputTokens':MAX_OUTPUT_TOKENS,'applied':[]}
+            'inputChars':input_chars,'maxOutputTokens':output_limit,'applied':[],
+            'sourceCharactersRemoved':sum(map(len,original_sources))-sum(map(len,sources))}
     job['sceneAdapterCompletion']=record
     try:
-        response=await request('responses',{'model':job['chatModel'],'max_output_tokens':MAX_OUTPUT_TOKENS,
+        response=await request('responses',{'model':job['chatModel'],'max_output_tokens':output_limit,
             'instructions':'Complete ONLY the requested missing fields from supplied source evidence. '
-            'Do not invent values or redesign the scene. If evidence is insufficient, confirmed=false and value=null. '
-            'For confirmed values, evidence must be a verbatim excerpt of context.source.',
+            'Do not invent values or redesign the scene. Fields may be missing or semantically unresolved. '
+            'If evidence is insufficient, confirmed=false and value=null. '
+            'For confirmed values, evidence must be a verbatim excerpt of sources[field.sourceIndex]. '
+            'A label must retain the exact source name and only explicitly supported role; never infer gender from a name.',
             'input':text,'text':{'format':{'type':'json_schema','name':'scene_adapter_completion','strict':True,
               'schema':output_schema}}},
             stage_label='장면 어댑터 필수값 보완')
         value=extract_scene_object(response)
         record['rawResponse']=deepcopy(value)
-        if contract_issues(value,{'type':'object','properties':fields,'required':list(fields),'additionalProperties':False}):
+        from .scene_relations import object_reference_candidates
+        from .common_scene_adapter import _nullable_defaults
+        for i,item in enumerate(items):
+            answer=value.get(f'field_{i}') if isinstance(value,dict) else None
+            if isinstance(answer,dict) and answer.get('value') is not None:
+                defaults=[]
+                _nullable_defaults(answer['value'],item['schema'],defaults,f'field_{i}.value')
+                if defaults:record.setdefault('normalizations',[]).extend(defaults)
+            if isinstance(answer,dict) and item['path'].endswith('.target') and isinstance(answer.get('value'),str):
+                matches=object_reference_candidates(item['context'].get('subjects',[]),answer['value'])
+                if len(matches)==1:
+                    resolved=next(iter(matches))
+                    if resolved!=answer['value']:
+                        record.setdefault('normalizations',[]).append({'path':item['path'],'before':answer['value'],'after':resolved})
+                        answer['value']=resolved
+        field_issues=contract_issues(value,{'type':'object','properties':fields,'required':list(fields),'additionalProperties':False})
+        if field_issues:
             record['status']='invalid_partial_response'
-            return {}
+            record['fieldIssues']=field_issues
+            if not isinstance(value,dict):return {}
         patches={}
         for i,item in enumerate(items):
-            answer=value[f'field_{i}']; evidence=answer['evidence']
+            answer=value.get(f'field_{i}')
+            if contract_issues(answer,fields[f'field_{i}']):
+                record.setdefault('fieldRejections',[]).append({'path':item['path'],'reason':'invalid_field_schema'})
+                continue
+            evidence=answer['evidence']
+            if item['path'].endswith('.label') and isinstance(answer['value'],str):
+                from .asset_object_bindings import character_role_terms
+                if not character_role_terms(answer['value']) <= character_role_terms(evidence):
+                    continue
+                if item.get('context',{}).get('issue')=='source_name_and_explicit_role_missing':
+                    names={match.group(1).strip() for match in re.finditer(
+                        r'(?m)^([^\n:：]{1,30})[:：]\s*["“]',item['context']['source'])}
+                    tokens=set(re.findall(r'[^\W_]+',answer['value']))
+                    if not any(name in tokens and name in evidence for name in names):
+                        record.setdefault('fieldRejections',[]).append({'path':item['path'],
+                            'reason':'source_speaker_name_not_preserved','value':answer['value']})
+                        continue
             numbers = answer['value'] if isinstance(answer['value'],list) else [answer['value']]
             numeric = [float(v) for v in numbers if type(v) in (int,float)]
             source_numbers = [float(v) for v in re.findall(r'-?[0-9]+(?:\.[0-9]+)?', evidence)]
@@ -60,7 +110,8 @@ async def request_missing_fields(request, job, items, audit):
             if (answer['confirmed'] is True and evidence.strip() and evidence in item['context'].get('source','')
                     and not contract_issues(answer['value'],item['schema'])):
                 patches[item['path']]=deepcopy(answer['value'])
-        record.update(status='completed' if patches else 'unconfirmed',applied=list(patches))
+        record.update(status=('partial' if field_issues or len(patches)<len(items) else 'completed') if patches else
+                      'invalid_partial_response' if field_issues else 'unconfirmed',applied=list(patches))
         return patches
     except (ValueError,TypeError,KeyError,AttributeError,RuntimeError,httpx.HTTPError) as error:
         record.update(status='failed',errorType=type(error).__name__,error=str(error),
@@ -110,7 +161,7 @@ def apply_field_patches(raw, patches):
     return result
 
 
-async def adapt_with_completion(request, response, job, *, source, duration, titles=()):
+async def _adapt_structural_fields(request, response, job, *, source, duration, titles=()):
     from .common_scene_adapter import adapt_scene_response
     from .scene_direction import DIRECTION_SCHEMA
     try:
@@ -119,6 +170,18 @@ async def adapt_with_completion(request, response, job, *, source, duration, tit
         trace=getattr(error,'scene_adapter_trace',None)
         if not trace:
             raise
+        # Complete the deterministic skeleton first. The same semantic pass below
+        # then detects missing source scenes/actions instead of accepting an idle
+        # recovery as a finished interpretation or spending a call per schema error.
+        from .scene_recovery import recover_scene
+        try:
+            recovered=recover_scene(trace['raw'],source=source,duration=duration,titles=titles)
+        except (ValueError,TypeError,KeyError,AttributeError):
+            recovered=None
+        if recovered is not None:
+            job.setdefault('designValidation',[]).append({'stage':'python_structural_recovery',
+                'error':str(error),'issues':deepcopy(getattr(error,'issues',[])),'recovered':True})
+            return recovered
         raw=trace.get('normalized') or trace['raw']
         items=missing_field_items(error,raw,source,DIRECTION_SCHEMA)
         patches=await request_missing_fields(request,job,items,{})
@@ -133,3 +196,356 @@ async def adapt_with_completion(request, response, job, *, source, duration, tit
                             *[{'path':path,'after':value,'reason':'evidence_backed_model_supplement'}
                               for path,value in patches.items()]]
         return adapted
+
+
+def semantic_field_items(direction, source):
+    """Small existing-field repairs only; no full scene redesign or guessed identity."""
+    from .scene_intent import source_scene_sections
+    from .asset_object_bindings import character_role_terms
+    items=[];sections=source_scene_sections(source)
+    subjects=direction.get('subjects',[]);ids=[s['id'] for s in subjects]
+    source_speakers={match.group(1).strip() for match in re.finditer(r'(?m)^([^\n:：]{1,30})[:：]\s*["“]',source)}
+    # Generic translated roles are not missing proper names. Reuse the existing
+    # role vocabulary; additional words in a real name still require preservation.
+    source_speakers={name for name in source_speakers if not all(
+        character_role_terms(token) or token.isdigit() for token in re.findall(r'[^\W_]+',name))}
+    for i,subject in enumerate(subjects):
+        label=subject.get('label','')
+        # Named source speakers require original labels; generic person/role
+        # descriptions do not trigger another call on otherwise normal scenes.
+        tokens=re.findall(r'[^\W_]+',label)
+        identities={subject['id'].casefold(),*(token.casefold() for token in tokens)}
+        if (source_speakers and subject.get('kind')=='human' and label and label not in source
+                and not any(name.casefold() in identities for name in source_speakers)
+                and any(not character_role_terms(token) for token in tokens)
+                and re.search(r'[A-Za-z]',label) and not re.search(r'[가-힣]',label)):
+            items.append({'path':f'subjects[{i}].label','schema':{'type':'string','maxLength':120},
+                'context':{'source':str(source)[:1800],'subjectId':subject['id'],'originalLabel':label,
+                           'issue':'source_name_and_explicit_role_missing'}})
+    for i,beat in enumerate(direction.get('beats',[])):
+        card=beat.get('card');excerpt=sections[card]['text'] if type(card) is int and 0<=card<len(sections) else source
+        for n,action in enumerate(beat.get('actions',[])):
+            if ((action.get('motion') or {}).get('reference')=='target' and not action.get('target')):
+                items.append({'path':f'beats[{i}].actions[{n}].target',
+                    'schema':{'type':['string','null'],'enum':[None,*[v for v in ids if v!=action['subject']]]},
+                    'context':{'source':str(excerpt)[:1800],'subjectId':action['subject'],
+                        'subjects':[{'id':s['id'],'label':s['label']} for s in subjects],
+                        'intent':beat.get('intent',''),'issue':'target_relative_movement_without_target'}})
+    represented={b.get('card') for b in direction.get('beats',[]) if b.get('actions')}
+    missing=[i for i in range(len(sections)) if i not in represented]
+    if missing:
+        from .scene_direction import DIRECTION_SCHEMA
+        from .scene_contract import obj,array
+        props=DIRECTION_SCHEMA['properties']['beats']['items']['properties']
+        action_props=props['actions']['items']['properties']
+        action=obj({k:deepcopy(action_props[k]) for k in
+                    ('subject','action','position','yaw','target','role','hand','ownership','releaseTarget')})
+        camera=deepcopy(props['camera'])
+        camera['required']=list(camera['properties'])
+        # A concise missing-beat proposal; Python owns duration/default channels
+        # and retains all existing beats without asking the model to repeat them.
+        beat=obj({'card':{'type':'integer','enum':missing},'intent':{'type':'string'},
+                  'actions':array(action),'camera':camera})
+        items.append({'path':'beats','schema':{**array(beat),'minItems':len(missing),'maxItems':len(missing)*2},
+            'context':{'source':'\n'.join(sections[i]['text'] for i in missing)[:1800],
+                'missingCards':missing,'subjects':[{'id':s['id'],'label':s['label'],'position':s.get('position')} for s in subjects],
+                'issue':'source_scenes_unrepresented','operation':'append_missing_beats_only'}})
+    return items + internal_beat_items(direction,source)
+
+
+def internal_beat_items(direction, source):
+    """Detect bounded execution contradictions, never infer a complete story."""
+    from .scene_intent import source_scene_sections
+    from .scene_execution_links import _mentions_entity
+    from .scene_direction import DIRECTION_SCHEMA
+    from .scene_contract import obj,array
+    from .scene_relations import source_has_coordinates
+    from .scenario.contract import scene_directive
+    sections=source_scene_sections(source);subjects=direction.get('subjects',[])
+    objects={s['id']:s for s in subjects};items=[]
+    origins={key:s.get('position') for key,s in objects.items()}
+    # Only source-owned action/camera paragraphs qualify. Dialogue and sound
+    # effects cannot authorize new physical actions or camera cuts.
+    for index,beat in enumerate(direction.get('beats',[])):
+        card=beat.get('card')
+        if not (type(card) is int and 0<=card<len(sections)):continue
+        text=sections[card]['text']
+        excerpt='\n'.join(line for line in text.splitlines() if line.strip() and not re.search(
+            r'^(?:대사|dialogue|음향|sound|사운드)\s*[:：]|["“]',line,re.I))[:1800]
+        actions=beat.get('actions',[])
+        cameras=[row[1] for line in text.splitlines() if (row:=scene_directive(line)) and row[0]=='camera']
+        camera_text=' '.join(cameras)
+        sequence=bool(re.search(r'했다가|한\s*뒤|한\s*후|\bthen\b|followed\s+by|(?:앵글|샷|shot|angle)에서',camera_text,re.I))
+        camera_ids=[s['id'] for s in subjects if _mentions_entity(camera_text,s)]
+        clauses=re.split(r'했다가|한\s*뒤|한\s*후|\bthen\b|followed\s+by|(?:앵글|샷|shot|angle)에서',camera_text,flags=re.I)
+        groups=[[s['id'] for s in subjects if _mentions_entity(clause,s)] for clause in clauses if clause.strip()]
+        focus_order=groups if len(groups)>=2 and all(len(group)==1 for group in groups) else None
+        siblings=[b for b in direction.get('beats',[]) if b.get('card')==card]
+        represented=sum(len(b.get('cameraShots') or [b.get('camera')]) for b in siblings)
+        if sequence and len(camera_ids)>=2 and represented<2:
+            schema=deepcopy(DIRECTION_SCHEMA['properties']['beats']['items']['properties']['cameraShots'])
+            camera_schema=schema['items']['properties']['camera']
+            camera_schema['properties']={k:v for k,v in camera_schema['properties'].items()
+                if k in ('focus','framing','movement','transition','directionEvidence')}
+            camera_schema['required']=list(camera_schema['properties'])
+            camera_schema['properties']['focus']['type']='array'
+            camera_schema['properties']['focus']['minItems']=1
+            camera_schema['properties']['focus']['items']={'type':'string','enum':camera_ids}
+            items.append({'path':f'beats[{index}].cameraShots','schema':schema,
+                'context':{'source':excerpt,'issue':'camera_sequence_incomplete',
+                    'subjects':[{'id':key,'label':objects[key]['label']} for key in camera_ids],
+                    'focusOrder':focus_order,
+                    'operation':'camera_only_sequence',
+                    'instruction':'Return the source camera sequence only. Keep action timing unchanged. Weights are relative, not seconds.'}})
+        body='\n'.join(line for line in text.splitlines() if not re.search(
+            r'^(?:카메라|camera|대사|dialogue|음향|sound|남자|여자)\s*[:：]|["“]',line,re.I)
+            and (scene_directive(line) or (None,))[0] not in ('camera','delivery','sound'))
+        for n,action in enumerate(actions):
+            origin=origins.get(action.get('subject'))
+            from .scene_contract import action_channel
+            if action_channel(action.get('action'),action.get('bodyPart')) in ('movement','posture'):
+                origins[action.get('subject')]=action.get('position')
+            target=objects.get(action.get('target'));actor=objects.get(action.get('subject'))
+            if action.get('action') in ('reach','hold') and action.get('ownership')!='release' and actor and target and target['kind']=='prop':
+                # A plain reach is valid. Ownership completion requires source
+                # manipulation evidence in the same physical-action paragraph.
+                manipulation=any(_mentions_entity(line,target) and re.search(
+                    r'내려놓|놓는다|잡고|쥐고|들고|건네|\b(?:put|place|set|hold|grasp|release)\w*\b|\bhand(?:s|ed|ing)?\s+(?:over|to)\b',line,re.I)
+                    and not re.search(r'않|금지|\b(?:not|never|without)\b',line,re.I) for line in body.splitlines())
+                acquired=any(a.get('subject')==action['subject'] and a.get('target')==target['id']
+                             and a.get('action')=='hold' for b in siblings for a in b.get('actions',[]))
+                release_needed=bool(re.search(r'내려놓|놓는다|\b(?:put|place|set|release)\w*\b',body,re.I))
+                released=any(a.get('subject')==action['subject'] and a.get('target')==target['id']
+                             and a.get('ownership')=='release' and a.get('releaseTarget')
+                             for b in siblings for a in b.get('actions',[]))
+                if acquired and action.get('action')=='reach':continue
+                if manipulation and (not acquired or release_needed and not released):
+                    operation=obj({'action':{'type':'string','enum':['hold']},
+                        'hand':{'type':'string','enum':[action.get('hand') or 'right']},
+                        'ownership':{'type':'string','enum':['keep','release']},
+                        'releaseTarget':{'type':['string','null'],'enum':[None,*[s['id'] for s in subjects if s['kind']=='prop' and s['id']!=target['id']]]}})
+                    items.append({'path':f'beats[{index}].actions[{n}]','schema':{**array(operation),'minItems':1,'maxItems':2},
+                        'context':{'source':excerpt,'issue':'prop_manipulation_incomplete','operation':'expand_prop_action',
+                            'subjectId':action['subject'],'prop':target['id'],
+                            'supports':[{'id':s['id'],'label':s['label']} for s in subjects if s['kind']=='prop' and s['id']!=target['id']],
+                            'instruction':'Only add source-supported acquisition and release. Keep the original reach; release needs its support ID. If ownership/order is ambiguous return unconfirmed.'}})
+            motion=action.get('motion') or {}
+            if action.get('action') not in ('move','walk','run') or motion.get('reference')!='absolute':continue
+            position=action.get('position')
+            if not origin or not position or position[:2]!=origin[:2] or not motion.get('distance') or source_has_coordinates(motion.get('evidence'),position,source):continue
+            ids=[key for key in objects if key!=action['subject']]
+            schema=obj({'target':{'type':'string','enum':ids},'motion':obj({
+                'reference':{'type':'string','enum':['target']},'distance':{'type':['number','null'],'minimum':0},
+                'evidence':{'type':'string'},'mode':{'type':['string','null'],'enum':[None,'approach','follow']}})})
+            items.append({'path':f'beats[{index}].actions[{n}].motion','schema':schema,
+                'context':{'source':excerpt,'issue':'movement_destination_unresolved','operation':'resolve_movement_target',
+                    'subjectId':action['subject'],'subjects':[{'id':key,'label':objects[key]['label']} for key in ids],
+                    'instruction':'Resolve only a source-named registered destination. Never invent distance or position. Distance=null unless explicitly stated. No matching object means unconfirmed.'}})
+    return items
+
+
+def semantic_completion_handoff(direction, source):
+    """Keep unresolved source intent distinct from measured previs implementation."""
+    from .scene_intent import source_scene_sections
+    rows=[];sections=source_scene_sections(source)
+    for item in semantic_field_items(direction, source):
+        context=item['context']
+        row={'path':item['path'],'reason':context['issue'],
+             'completionTarget':'final_video_model','implementation':'not_implemented_in_previs',
+             'sourceQuote':context['source']}
+        if context.get('operation') in ('expand_prop_action','camera_only_sequence','resolve_movement_target'):
+            row.update(severity='core',completionTarget='previs_semantic_repair',
+                       delegationAllowed=False)
+        if context.get('missingCards') is not None:row['sourceCards']=context['missingCards'][:]
+        if context.get('missingCards'):
+            # Completion payload limits must not truncate final-model source intent.
+            row['sourceQuote']='\n'.join(sections[card]['text'] for card in context['missingCards'])
+        elif context['issue']=='source_name_and_explicit_role_missing':
+            row['sourceQuote']='\n'.join(match.group(0) for match in re.finditer(
+                r'(?m)^[^\n:：]{1,30}[:：]\s*(?:"[^"\n]*"|“[^”]*”)',source))
+        if context.get('subjectId'):row['subjects']=[context['subjectId']]
+        if context.get('originalLabel'):row['originalLabel']=context['originalLabel']
+        rows.append(row)
+    return rows
+
+
+def reserve_source_scene_windows(adapted,source,duration):
+    """Keep missing source intervals without fabricating their physical actions.
+
+    Only the execution schedule changes. Authored beats remain incomplete, so
+    semantic coverage still requests recovery and never certifies placeholders.
+    """
+    from .scene_intent import source_scene_sections,source_quote_match
+    from .scene_contract import validate_scene
+    sections=source_scene_sections(source)
+    direction=adapted['direction'];execution=deepcopy(adapted['execution'])
+    represented={s.get('sourceCard') for s in execution['scenes']}
+    missing=set(range(len(sections)))-represented
+    if not sections or not missing or len(sections)>40 or duration/len(sections)<1/24:return adapted
+    if any(type(card) is not int or not 0<=card<len(sections) for card in represented):return adapted
+    # Reserve explicit source windows verbatim; inconsistent/gapped timelines are
+    # unresolved rather than silently rescaled. Untimed sources share by card.
+    explicit=[s.get('range') for s in sections]
+    if any(explicit):
+        if not all(explicit) or abs(explicit[0][0])>1e-6 or abs(explicit[-1][1]-duration)>1e-6:return adapted
+        if any(abs(a[1]-b[0])>1e-6 for a,b in zip(explicit,explicit[1:])):return adapted
+        windows=explicit
+    else:
+        fixed={};weights={}
+        for b in direction['beats']:
+            card=b.get('card')
+            if b.get('seconds') is not None:fixed[card]=fixed.get(card,0)+b['seconds']
+            else:weights[card]=weights.get(card,0)+b.get('weight',1)
+        # Mixed fixed/flexible beats in one card cannot safely be re-timed here.
+        if set(fixed)&set(weights):return adapted
+        mean=sum(weights.values())/len(weights) if weights else 1
+        for card in missing:weights[card]=mean
+        remaining=duration-sum(fixed.values());total=sum(weights.values())
+        lengths=[fixed.get(i,remaining*weights.get(i,0)/total if total else 0) for i in range(len(sections))]
+        if any(t<1/24 for t in lengths):return adapted
+        windows=[];at=0
+        for length in lengths:windows.append([at,at+length]);at+=length
+    objects={s['id']:s for s in execution['subjects']}
+    def source_camera(card,base):
+        camera=deepcopy(base)
+        facts=[r for r in direction.get('requirements',[]) if r.get('kind')=='camera'
+            and source_quote_match(r.get('sourceQuote'),sections[card]['text'])
+            and r.get('value') in ('full','medium','wide','close')]
+        if len(facts)==1:
+            fact=facts[0];focus=fact.get('subjects') or []
+            if focus and all(i in objects for i in focus):
+                camera.update(framing=fact['value'],focus=list(dict.fromkeys(focus)))
+                camera.pop('directionPolicy',None)
+        return camera
+    scenes=[]
+    for card,(start,end) in enumerate(windows):
+        old=[s for s in execution['scenes'] if s.get('sourceCard')==card]
+        if old:
+            a,b=old[0]['start'],old[-1]['end'];scale=(end-start)/(b-a)
+            for row in [*old,*[t for t in execution['tracks'] if t.get('sourceCard')==card]]:
+                row['start']=start+(row['start']-a)*scale;row['end']=start+(row['end']-a)*scale
+            for row in old:
+                # Restore a source-backed full/wide environment without adding
+                # an action partner to a close-up or replacing a solo focus.
+                corrected=source_camera(card,row['camera'])
+                if (row['camera'].get('framing') in ('full','wide') and corrected['framing']==row['camera']['framing']
+                        and set(row['camera'].get('focus') or [])<=set(corrected.get('focus') or [])):
+                    row['camera']=corrected
+            scenes.extend(old)
+        else:
+            camera=source_camera(card,scenes[-1]['camera'] if scenes else execution['scenes'][0]['camera'])
+            camera['movement']='locked';camera['transition']='continuous'
+            scenes.append({'title':sections[card]['heading'][:120],
+                'description':'Unimplemented source interval: '+sections[card]['heading'],
+                'start':start,'end':end,'camera':camera,'sourceCard':card})
+    execution['scenes']=scenes
+    validate_scene(execution,duration)
+    result={**adapted,'execution':execution,'adjustments':[*adapted['adjustments'],
+        {'reason':'reserved_unimplemented_source_windows','sourceCards':sorted(missing),
+         'windows':windows,'implementation':'not_implemented_in_previs','inventedActions':0}]}
+    return result
+
+
+async def adapt_with_completion(request, response, job, *, source, duration, titles=()):
+    from .common_scene_adapter import adapt_scene_response
+    adapted=await _adapt_structural_fields(request,response,job,source=source,duration=duration,titles=titles)
+    items=semantic_field_items(adapted['direction'],source)
+    if not items:return adapted
+    # Same single partial-completion budget as structural repair, all detected
+    # semantic fields together; no retries per issue and no normal-path call.
+    job['semanticFinalization']={'issues':[{'path':i['path'],'reason':i['context']['issue']} for i in items],
+                                'status':'unresolved','aiCalls':0,
+                                'remainingIssues':semantic_completion_handoff(adapted['direction'],source)}
+    patches=await request_missing_fields(request,job,items,{})
+    job['semanticFinalization']['aiCalls']=job.get('sceneAdapterCompletion',{}).get('used',0)
+    if not patches:return reserve_source_scene_windows(adapted,source,duration)
+    # Expand small proposals into existing fields; never replace healthy actions
+    # or ask the model to repeat entire beats. Descending indices avoid shifts.
+    expanded=deepcopy(adapted['direction'])
+    special=set()
+    for item in reversed(items):
+        path=item['path'];operation=item['context'].get('operation')
+        if path not in patches or operation not in ('expand_prop_action','resolve_movement_target'):continue
+        special.add(path)
+        indices=[int(i) for i in re.findall(r'\[(\d+)\]',path)]
+        beat=expanded['beats'][indices[0]];old=beat['actions'][indices[1]];proposal=patches[path]
+        if operation=='expand_prop_action':
+            if (old['action']=='reach' and proposal[0]['ownership']!='keep' or any(p['ownership']=='release' and not p.get('releaseTarget') for p in proposal)
+                    or any(p['ownership']=='keep' and p.get('releaseTarget') for p in proposal)):
+                job['sceneAdapterCompletion'].setdefault('fieldRejections',[]).append({'path':path,'reason':'invalid_acquisition_release_order'})
+                patches.pop(path)
+                continue
+            beat['actions'][indices[1]:indices[1]+1]=[deepcopy(old),*[dict(deepcopy(old),**p) for p in proposal]]
+        else:
+            motion=proposal['motion'];distance=motion.get('distance');evidence=motion.get('evidence','')
+            amounts=[float(v) for v in re.findall(r'(?<![\d.])(\d+(?:\.\d+)?)\s*(?:m\b|미터)',evidence,re.I)]
+            if evidence not in item['context']['source'] or distance is not None and distance not in amounts:
+                patches.pop(path)
+                job['sceneAdapterCompletion'].setdefault('fieldRejections',[]).append({'path':path,'reason':'movement_distance_not_source_backed'})
+                continue
+            old.update(target=proposal['target'],motion=deepcopy(motion))
+    for item in items:
+        path=item['path']
+        if path in patches and item['context'].get('operation')=='camera_only_sequence':
+            index=int(re.search(r'\[(\d+)\]',path)[1])
+            parent=expanded['beats'][index]['camera']
+            focus=[shot['camera'].get('focus') for shot in patches[path]]
+            if (len({tuple(group or []) for group in focus})<2 or
+                    item['context'].get('focusOrder') and focus!=item['context']['focusOrder']):
+                patches.pop(path)
+                job['sceneAdapterCompletion'].setdefault('fieldRejections',[]).append({'path':path,'reason':'camera_source_order_not_preserved'})
+                continue
+            patches[path]=[{**shot,'camera':{**deepcopy(parent),**shot['camera']}} for shot in patches[path]]
+    ordinary={k:v for k,v in patches.items() if k not in special}
+    expanded=apply_field_patches(expanded,{k:v for k,v in ordinary.items() if k!='beats'})
+    if 'beats' in patches:
+        missing=next(i['context']['missingCards'] for i in items if i['path']=='beats')
+        extra=patches['beats']
+        if {b.get('card') for b in extra}!=set(missing):
+            patches.pop('beats')
+        else:
+            from .scene_intent import source_scene_sections
+            sections=source_scene_sections(source);completed=[]
+            counts={card:sum(b['card']==card for b in extra) for card in missing}
+            flexible_cards={}
+            for beat in expanded['beats']:
+                if beat.get('seconds') is None:
+                    card=beat.get('card')
+                    flexible_cards[card]=flexible_cards.get(card,0)+beat.get('weight',1)
+            default_weight=sum(flexible_cards.values())/len(flexible_cards) if flexible_cards else 1
+            for beat in extra:
+                card=beat['card'];window=sections[card].get('range')
+                seconds=(window[1]-window[0])/counts[card] if window else None
+                completed.append({**beat,'purpose':'performance','weight':default_weight/counts[card],'seconds':seconds,
+                                  'timingEvidence':sections[card]['heading'] if window else None})
+            retained=[b for b in expanded['beats'] if b.get('actions') or b.get('card') not in missing]
+            expanded['beats']=sorted([*retained,*completed],key=lambda b:b['card'])
+            patches['beats']=deepcopy(expanded['beats'])
+    try:
+        # Reuse the same local recovery boundary as the first adaptation. A
+        # pre-existing root conflict must not discard unrelated camera fixes.
+        # The shared completion budget is already used, so this cannot trigger
+        # another external completion call.
+        repaired=await _adapt_structural_fields(request,{'structuredContent':expanded},job,
+                                              source=source,duration=duration,titles=titles)
+    except (ValueError,TypeError,KeyError,AttributeError) as error:
+        job['sceneAdapterCompletion']['applied']=[]
+        job['semanticFinalization'].update(status='repair_rejected',errorType=type(error).__name__,
+            issuesAfterRepair=deepcopy(getattr(error,'issues',[])))
+        return reserve_source_scene_windows(adapted,source,duration)
+    repaired['raw']=adapted['raw']
+    if adapted.get('errors'):
+        repaired['errors']=[*deepcopy(adapted['errors']),*[e for e in repaired.get('errors',[]) if e not in adapted['errors']]]
+    repaired['changes']=[*adapted['changes'],*repaired['changes'],
+        *[{'path':p,'after':v,'reason':'source_backed_semantic_completion'} for p,v in patches.items()]]
+    remaining=semantic_field_items(repaired['direction'],source)
+    execution_issues=repaired.get('executionRecoveryIssues') or []
+    job['sceneAdapterCompletion']['applied']=list(patches)
+    job['semanticFinalization'].update(status='repaired' if not remaining and not execution_issues else 'partial',
+        repairedPaths=list(patches),remaining=[i['path'] for i in remaining],
+        remainingIssues=semantic_completion_handoff(repaired['direction'],source))
+    if execution_issues:
+        job['semanticFinalization']['remainingIssues'].append({'path':'execution','reason':'execution_direction_unresolved',
+            'severity':'core','implementation':'not_implemented_in_previs','completionTarget':'previs_semantic_repair',
+            'delegationAllowed':False,'issues':deepcopy(execution_issues)})
+    return reserve_source_scene_windows(repaired,source,duration)

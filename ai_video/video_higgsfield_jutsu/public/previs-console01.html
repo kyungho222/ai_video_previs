@@ -105,6 +105,9 @@ h1{font-size:21px;margin:3px 0}
 .stylesheet-item p{font-size:12px;line-height:1.5;margin:0;white-space:pre-wrap}
 .stylesheet-item button{justify-self:start;max-width:100%;white-space:normal}
 @media(max-width:760px){.stylesheet-groups{grid-template-columns:minmax(0,1fr)}.stylesheet-toolbar{align-items:stretch}.stylesheet-toolbar button{width:100%;min-height:44px}.stylesheet-item button{min-height:44px}.stylesheet-items{max-height:300px}}
+.console-header-actions{display:flex;align-items:center;justify-content:flex-end;gap:12px;flex-wrap:wrap}
+.content-filter-toggle{display:inline-flex;align-items:center;gap:6px;font-size:13px;white-space:nowrap;cursor:pointer}
+.content-filter-toggle input{width:auto;min-width:0;margin:0;accent-color:#81a9ff}
 </style><style id="shortform-styles">
 #shortform-panel {
   --sf-muted: #adc0d9;
@@ -211,7 +214,7 @@ h1{font-size:21px;margin:3px 0}
   #sf-status{overflow-wrap:anywhere}
 }
 </style></head><body>
-<main><header><div><small>HIGGSFIELD · 3D JUTSU CLOUD</small><h1>3D Jutsu Previs Console</h1></div><a id="connect" href="https://api-aipro.chatbaram.com/v1/previs/api/jutsu/connect" target="_blank" rel="noopener">Higgsfield 연결</a></header>
+<main><header><div><small>HIGGSFIELD · 3D JUTSU CLOUD</small><h1>3D Jutsu Previs Console</h1></div><div class="console-header-actions"><label class="content-filter-toggle"><input id="content-filter-enabled" type="checkbox" checked aria-label="선정성·폭력성 필터"><span id="content-filter-label">필터 on</span></label><a id="connect" href="https://api-aipro.chatbaram.com/v1/previs/api/jutsu/connect" target="_blank" rel="noopener">Higgsfield 연결</a></div></header>
 <div class="console-status-bar">
 <label id="usage-db-control" hidden style="padding:8px 16px;font-size:13px;white-space:nowrap"><input id="usage-db-enabled" type="checkbox" role="switch"> 사용량 DB 등록 <strong id="usage-db-state">OFF</strong></label>
 <div id="status" role="status">연결 상태 확인중…</div>
@@ -278,12 +281,18 @@ h1{font-size:21px;margin:3px 0}
 const apiBase = ["localhost", "127.0.0.1", "::1"].includes(location.hostname)
   ? "" : "https://api-aipro.chatbaram.com/v1/previs";
 document.getElementById("connect").href = apiBase + "/api/jutsu/connect";
+const contentFilterToggle = document.getElementById("content-filter-enabled");
+const updateContentFilterLabel = () => {
+  document.getElementById("content-filter-label").textContent = contentFilterToggle.checked ? "필터 on" : "필터 off";
+};
+contentFilterToggle.addEventListener("change", updateContentFilterLabel);
+updateContentFilterLabel();
 document.querySelector("nav[aria-label] a").href = apiBase + "/wan-upload.html";
 const [{initUsageHistory}, {renderVideoValidation}, {createApiClient}, {initPrevis}, {initShortform}] = await Promise.all([
   import(apiBase + '/usage-history.js?v=20261201-history-split'),
   import(apiBase + '/video-validation.js'),
   import(apiBase + '/api-client.js'),
-  import(apiBase + '/previs-console.js?v=20261202-generation-debug'),
+  import(apiBase + '/previs-console.js?v=20261204-filter-toggle'),
   import(apiBase + '/shortform.js')
 ]);
 const {
@@ -354,6 +363,7 @@ window.addEventListener('pagehide', saveWorkSettings);
 renderWorkHistory();
 saveWorkSettings();
 const getWorkSettings = (modelId = 'sf-model') => ({
+  contentFilterEnabled: $('content-filter-enabled')?.checked !== false,
   usageLogEnabled: $('usage-db-enabled')?.checked === true,
   model: $(modelId).value,
   db_name: $('sf-db-name').value.trim(),

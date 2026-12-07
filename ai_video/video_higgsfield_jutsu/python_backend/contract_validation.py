@@ -43,6 +43,8 @@ def contract_issues(value, schema, path='', *, allow_extra=False):
         elif finite:
             if not spec.get('minimum',-math.inf) <= v <= spec.get('maximum',math.inf):
                 fail('number outside allowed bounds')
+            elif v <= spec.get('exclusiveMinimum',-math.inf) or v >= spec.get('exclusiveMaximum',math.inf):
+                fail('number outside allowed bounds')
         elif isinstance(v,str):
             if not spec.get('minLength',0) <= len(v) <= spec.get('maxLength',math.inf):
                 fail('text length outside allowed bounds')

@@ -1,6 +1,6 @@
-"""Distinguish estimated geometry warnings from failed required guide checks."""
+"""Keep guide quality warnings advisory while protecting identity and required media."""
 
-GATE_POLICY_VERSION = 'guide-gate-v2-measurement-warning'
+GATE_POLICY_VERSION = 'guide-gate-v3-advisory-quality'
 _CHECKS = ('castCountPreserved', 'assetIdentityPreserved', 'cameraCompositionPreserved',
            'sceneStatePreserved', 'locationContinuityPreserved', 'proxyShapesRemoved')
 _USABLE = ('generated', 'invalid', 'excluded', 'verified', 'unverified')
@@ -11,7 +11,8 @@ def guide_decision(guide, *, force=False, image_available=None):
     verification = verification if isinstance(verification, dict) else {}
     geometry = verification.get('geometryReview')
     geometry = geometry if isinstance(geometry, dict) else {}
-    usable = bool(guide.get('name')) and guide.get('status') in _USABLE and image_available is not False
+    known_image = guide.get('status') == 'unknown' and image_available is True
+    usable = bool(guide.get('name')) and (guide.get('status') in _USABLE or known_image) and image_available is not False
     if not usable:
         return {'action': 'block', 'reason': 'guide_image_unavailable'}
     failed = [key for key in _CHECKS if verification.get(key) is False]
@@ -24,11 +25,24 @@ def guide_decision(guide, *, force=False, image_available=None):
         return {'action': 'override', 'reason': 'geometry_measurement_unconfirmed'}
     if complete and guide.get('status') == 'verified':
         return {'action': 'allow', 'reason': 'verified'}
-    reason = (', '.join(failed) or ('missing_fields: ' + ', '.join(missing) if missing else '')
+    # A malformed observations array must not erase independently typed checks.
+    # Prefer the current complete verification over old diagnostic evidence.
+    diagnostic = guide.get('verificationDiagnostic')
+    diagnostic = diagnostic if isinstance(diagnostic, dict) else {}
+    evidence = verification or diagnostic.get('checkValues') or {}
+    evidence = evidence if isinstance(evidence, dict) else {}
+    critical = [key for key in ('assetIdentityPreserved', 'castCountPreserved')
+                if evidence.get(key) is False]
+    if any(isinstance(issue, str) and 'APPEARANCE_CONFLICT' in issue
+           for issue in (issues if isinstance(issues, list) else [])):
+        critical.append('APPEARANCE_CONFLICT')
+    if critical:
+        return {'action': 'override' if force is True else 'block', 'reason': ', '.join(critical)}
+    reason = (diagnostic.get('code') or ', '.join(failed) or ('missing_fields: ' + ', '.join(missing) if missing else '')
               or ('invalid_fields: ' + ', '.join(invalid) if invalid else '')
               or ('verification_issues' if not clean else '')
               or guide.get('verificationIssue') or 'verification_unconfirmed')
-    return {'action': 'override' if force is True else 'block', 'reason': str(reason)[:600]}
+    return {'action': 'override', 'reason': str(reason)[:600]}
 
 
 def guide_gate_diagnostic(guide, decision, *, force=False, image_available=None):

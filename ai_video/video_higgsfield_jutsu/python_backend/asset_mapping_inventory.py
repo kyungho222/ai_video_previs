@@ -5,21 +5,72 @@ import json
 import math
 
 
-def attach_environment_references(mapping, assets):
-    """Background registration never depends on a guessed foreground bounding box."""
-    result=deepcopy(mapping)
-    if not isinstance(result,dict) or not isinstance(result.get('entities'),list):
-        return result
-    covered={i for e in result['entities'] if isinstance(e,dict) and isinstance(e.get('assetIndices'),list)
-             for i in e['assetIndices'] if type(i) is int}
-    refs=[]
-    for index,asset in enumerate(assets,1):
-        if index in covered or asset.get('role') not in ('background','environment'):
+def background_reference_mode(text):
+    """Retain photos for explicit exact-photo requests, not general asset use."""
+    import re
+    for clause in re.split(r'[\n.!?。]', str(text or '')):
+        if not re.search(r'배경|환경|background|environment', clause, re.I):
             continue
-        refs.append({'assetIndex':index,'assetId':str(asset.get('id') or asset.get('assetId') or f'input-{index}'),
-                     'sourceIndex':asset.get('sourceIndex',index),'role':asset['role'],
-                     'targetType':'environment','spatialStatus':'unresolved','bbox':None,'visible':None})
-    result['environmentReferences']=refs
+        if not re.search(r'사진|원본|구도|랜드마크|실제\s*장소|photo|original|composition|landmark|specific\s+location|복제|재현|copy|reproduce|replicate', clause, re.I):
+            continue
+        for match in re.finditer(r'정확(?:히|하게)?|동일(?:하게|한)?|그대로|exact(?:ly)?|identical(?:ly)?|faithful(?:ly)?|복제|copy|reproduce|replicate', clause, re.I):
+            before, after = clause[max(0,match.start()-24):match.start()], clause[match.end():match.end()+28]
+            atmosphere = r'(?:분위기|느낌|색감|조명|톤|atmosphere|mood|palette|lighting|ambience)'
+            if re.match(r'\s*'+atmosphere, after, re.I) or re.search(atmosphere+r'(?:[을를의은는만])?\s*$', before, re.I):
+                continue
+            if re.search(r'(?:do\s+not|never|not)\s+(?:\w+\s+){0,2}$', before, re.I):
+                continue
+            if re.search(r'(?:하지|쓰지)\s*(?:않|말|마)|아닌|아니라|금지|not\s+(?:copy|reproduce|match)', after, re.I):
+                continue
+            return 'exact'
+    return 'atmosphere'
+
+
+def attach_environment_references(mapping, assets, *, reference_request=None):
+    """Project registered backgrounds out of foreground geometry; retain source evidence."""
+    result = deepcopy(mapping)
+    if not isinstance(result, dict) or not isinstance(result.get('entities'), list):
+        return result
+    backgrounds = {i: a for i, a in enumerate(assets, 1)
+                   if a.get('role') in ('background', 'environment')}
+    existing = {r['assetIndex']: r for r in result.get('environmentReferences', [])
+                if isinstance(r, dict) and type(r.get('assetIndex')) is int}
+    evidence = {i: deepcopy(existing.get(i, {}).get('sourceEntities', [])) for i in backgrounds}
+    foreground = []
+    for entity in result['entities']:
+        if not isinstance(entity, dict) or not isinstance(entity.get('assetIndices'), list):
+            foreground.append(entity)  # Retain malformed data for existing validation.
+            continue
+        indices = entity['assetIndices']
+        environment = [i for i in indices if type(i) is int and i in backgrounds]
+        if not environment:
+            foreground.append(entity)
+            continue
+        for index in environment:
+            if entity not in evidence[index]:
+                evidence[index].append(deepcopy(entity))
+        remaining = [i for i in indices if not (type(i) is int and i in backgrounds)]
+        if remaining:
+            entity['assetIndices'] = remaining
+            foreground.append(entity)
+    result['entities'] = foreground
+    refs = []
+    for index, asset in backgrounds.items():
+        ref = deepcopy(existing.get(index, {}))
+        description = asset.get('appearance') or next((e.get('appearance') for e in evidence[index]
+                        if isinstance(e.get('appearance'), str) and e['appearance'].strip()), '')
+        mode = background_reference_mode(reference_request) if reference_request is not None else ref.get('referenceUse','atmosphere')
+        ref.update(assetIndex=index,
+                   assetId=str(asset.get('id') or asset.get('assetId') or f'input-{index}'),
+                   sourceIndex=asset.get('sourceIndex', index), role=asset['role'],
+                   targetType='environment', spatialStatus='not_applicable', bbox=None, visible=None,
+                   spatialReason='environment_reference_has_no_foreground_bbox',
+                   referenceUse=mode, label=asset.get('label', ''),
+                   appearance=description)
+        if evidence[index]:
+            ref['sourceEntities'] = evidence[index]
+        refs.append(ref)
+    result['environmentReferences'] = refs
     return result
 
 
@@ -114,8 +165,42 @@ def assess_asset_inventory(inventory, mapping, frames, scene_manifest=None):
             row['frames'].append(frame_result)
         row['analysisStatus'] = ('complete' if row['frames'] and all(f['visible'] is not None for f in row['frames'])
                                  and row['linkStatus'] == 'linked' else 'unresolved')
+        row['analysisScope'] = 'foreground_frame_geometry'
+        row['unresolvedFrameIndices'] = [f['index'] for f in row['frames'] if f['visible'] is None]
+        if environment_ref and asset['category'] in ('background','environment') and row['linkStatus']=='linked':
+            # A scene environment reference has no discrete foreground bbox.
+            # This says nothing about actual generated environment suitability.
+            row.update(analysisStatus='not_applicable', nativeObjectStatus='not_applicable',
+                       analysisReason='environment_reference_has_no_foreground_bbox', unresolvedFrameIndices=[])
+        elif row['analysisStatus']=='unresolved':
+            row['analysisReason'] = ('asset_link_'+row['linkStatus'] if row['linkStatus']!='linked' else
+                'environment_reference_missing' if asset['category'] in ('background','environment') and not environment_ref else
+                'no_layout_frames' if not row['frames'] else 'frame_observation_missing_or_invalid')
         output.append(row)
     return output
+
+
+def refresh_mapping_quality(bundle):
+    """Re-evaluate current inventory, clearing stale quality warnings only."""
+    unresolved = []
+    for row in bundle.get('assetMappingInventory', []):
+        applicable_status = (row.get('analysisStatus')=='complete' or
+            row.get('analysisStatus')=='not_applicable' and row.get('targetType')=='environment'
+            and row.get('category') in ('background','environment')
+            and row.get('linkSource')=='registered_environment_reference')
+        if row.get('registrationStatus')=='registered' and row.get('linkStatus')=='linked' and applicable_status:
+            continue
+        unresolved.append({**{key:row.get(key) for key in
+            ('index','assetId','registrationStatus','linkStatus','analysisStatus','analysisReason')},
+            'role':row.get('category'),
+            'unresolvedFrameIndices':deepcopy(row.get('unresolvedFrameIndices', []))})
+    if unresolved:
+        bundle.update(mappingStatus='ready_with_warnings', mappingQualityWarnings={'unresolvedAssets':unresolved})
+    else:
+        bundle.pop('mappingQualityWarnings', None)
+        if not bundle.get('mappingWarnings'):
+            bundle['mappingStatus']='ready'
+    return unresolved
 
 
 def complement_mapping_from_native(mapping, assets, frames, scene_manifest):

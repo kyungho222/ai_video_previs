@@ -60,7 +60,7 @@ async def execute_job(self, job, history):
                 if (
                     kind == "log"
                     and isinstance(value, str)
-                    and value.startswith(("[previs-timing]", "[previs-camera]", "[previs-adapter]"))
+                    and value.startswith(("[previs-timing]", "[previs-camera]", "[previs-adapter]", "[previs-registry]", "[previs-validation]", "[previs-fallback]"))
                 ):
                     logger.info("job=%s %s", job["id"], value)
                 safe_event(kind, value)
@@ -138,7 +138,7 @@ async def execute_job(self, job, history):
             snapshot = self.store.get(job["id"])
             if snapshot:
                 if snapshot["state"] == "completed":
-                    logger.info("[작업 %s] 프리비즈 생성 완료", job["id"])
+                    logger.info("[작업 %s] 프리비즈 파일 처리 완료 · 연출=%s", job["id"],job.get('completionStatus','unverified'))
                 self.usage_history.save_previs(snapshot["data"], snapshot["state"])
         except (OSError, ValueError, sqlite3.Error):
             logger.warning("job=%s 사용기록 저장을 완료하지 못했습니다.", job["id"])

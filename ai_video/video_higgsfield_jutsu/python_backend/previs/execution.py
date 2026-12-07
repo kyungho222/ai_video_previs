@@ -1,6 +1,9 @@
 """Compile and execute a prepared scene, then retain measured execution results."""
 import json
+import logging
 import time
+import httpx
+from copy import deepcopy
 from uuid import uuid4
 from ..cloud_python import prepare_cloud_python
 from .rendering import finalize_current_previs
@@ -28,12 +31,27 @@ def execution_validation_issues(validation):
         if blocked:
             issues.extend({'path': check, 'message': 'Subject visibility failed', **s} for s in blocked)
         else:
-            issues.append({'path': check, 'message': 'Runtime validation failed', 'details': result})
+            details={k:v for k,v in result.items() if k not in ('checks','subjects')}
+            if not details.get('issues'):
+                details['checks']=[r for r in result.get('checks',[]) if isinstance(r,dict)
+                    and r.get('status') not in ('observed','matched','pass','not_applicable')]
+            issues.append({'path': check, 'message': 'Runtime validation failed', 'details': details})
     return issues or [{'path': 'execution', 'message': 'Runtime validation failed', 'details': validation}]
 
-async def run_scene(client, job, design, history, emit):
+async def run_scene(client, job, design, history, emit,*,correction_request=None):
     prepared_started=time.monotonic()
-    design = prepare_execution(design, job, emit)
+    if job.get('previsFallback',{}).get('used'):
+        from ..scene_contract import validate_scene
+        design=validate_scene(design,job['duration'])
+        warning={'kind':'previs_fallback','status':'unverified','reason':'minimum_or_existing_scene',
+                 'mode':job['previsFallback']['mode']}
+        job['sceneAdapter']={'status':'execution_ready_with_warnings','unresolved':[warning],
+                             'executionIntegrity':{'passed':False,'issues':[warning]}}
+        job['serverSceneCorrection']={'runtime':{},'changes':[]}
+        job['sceneState']={'warnings':[warning]}
+        job['relationQuality']={'status':'warning','passed':False}
+    else:
+        design = prepare_execution(design, job, emit)
     emit('log', '[previs-adapter] 공통 장면 변환 완료 · 미확정 ' + str(len(job['sceneAdapter']['unresolved'])) + '건')
     emit('checkpoint', None)
     code = compile_scene(design, job['duration'], job['aspect'], job_id=job['id'])
@@ -117,16 +135,23 @@ async def run_scene(client, job, design, history, emit):
         fresh = [issue for issue in row.get('issues', []) if issue not in seen_projection_issues]
         if fresh:
             seen_projection_issues.update(fresh)
-            emit('log', '[previs-camera] 구도 검사 측정 · ' + json.dumps(row, ensure_ascii=False))
+            labels = {'too_small': '화면 점유 부족', 'too_large': '화면 점유 과다',
+                      'outside_frame': '화면 이탈', 'behind_camera': '카메라 뒤 대상'}
+            summary = ', '.join(labels.get(issue, issue) for issue in fresh)
+            emit('log', f"[previs-camera] 구도 검사 · 프레임 {row.get('frame', '?')} · "
+                 f"{row.get('framing', '?')} · {summary}")
+            logging.getLogger('uvicorn.error').debug(
+                'job=%s [previs-camera] 구도 검사 측정 · %s', job.get('id'),
+                json.dumps(row, ensure_ascii=False))
     motion_warnings = job['serverSceneCorrection']['runtime'].get('cameraMotionWarnings', [])
     if motion_warnings:
         emit('log', f'[previs-correction] 화면 맞춤 추가 이동 {len(motion_warnings)}프레임 · 보정 기록 저장 · 추가 AI 호출 없음')
     if not validation.get('passed'):
         issues = execution_validation_issues(validation)
-        job.setdefault('designExecutionValidation', []).append({'issues': issues, 'validation': validation})
+        job.setdefault('designExecutionValidation', []).append({'issues': issues, 'validation': deepcopy(validation)})
         issue = '장면 구도·가시성 검증 실패: ' + json.dumps(issues, ensure_ascii=False)
         job.setdefault('designExecutionWarnings', []).append(issue)
-        emit('log', '[previs-design] 검증 경고 · 현재 최종 장면으로 렌더링 계속: ' + json.dumps(issues, ensure_ascii=False))
+        emit('log', '[previs-design] 검증 오류 기록 · 보정 가능 여부 확인: ' + json.dumps(issues, ensure_ascii=False))
     job['sceneDesign'], job['plan'] = design, legacy_plan(design)
     job['mutated'] = True
     job['composition']['state'] = 'completed'
@@ -138,6 +163,14 @@ async def run_scene(client, job, design, history, emit):
     recovery_issues = [issue for row in job.get('designValidation', []) for issue in row.get('issues', [])]
     relation_issues = [{'path':'relations', 'message':job['relationQuality']['error']}] if job.get('relationQuality',{}).get('error') else []
     quality['recoveryHistory']=recovery_issues
+    # Rendering already reports these source gaps. Include the same evidence
+    # before the bounded repair decision, so a physically valid partial scene
+    # cannot bypass correction merely because its existing tracks executed.
+    from ..scene_adapter_completion import semantic_completion_handoff
+    missing_execution=semantic_completion_handoff(job.get('sceneDirection'),job.get('request','')) if job.get('sceneDirection') else []
+    if missing_execution:
+        quality['status']='mismatch'
+        quality['issues'].extend(i for i in missing_execution if i not in quality['issues'])
     if relation_issues:
         quality['status'] = 'mismatch'
         quality['issues'].extend(relation_issues)
@@ -159,6 +192,53 @@ async def run_scene(client, job, design, history, emit):
     emit('log', '[previs-intent] 실행 불일치 ' + str(len(quality['issues'])) + '건 · 의미 일치 확인 불가 · 추가 AI 호출 없음')
     if quality['issues']:
         emit('log', '[previs-intent-details] ' + json.dumps(quality['issues'], ensure_ascii=False))
+    budget=job.setdefault('runtimeCorrectionBudget',{'used':0,'limit':1})
+    budget['limit']=1
+    failed=not validation.get('passed') or quality.get('status')=='mismatch'
+    attempts=job.setdefault('runtimeCorrectionAttempts',[])
+    active=attempts[-1] if attempts and attempts[-1].get('status')=='reexecuting' else None
+    if active:
+        active.update(status='remaining_issues' if failed else 'corrected',
+            validationAfter=deepcopy(validation),issuesAfter=deepcopy(quality['issues']),
+            executionOperationId=operation_id)
+        emit('log','[previs-runtime-repair] 재검증 '+('불일치 남음 · 추가 보정 없이 계속' if failed else '통과'))
+        emit('checkpoint',None)
+    if failed and correction_request is not None and budget.get('used',0)<1:
+        # All confirmed failures share one correction request. Never retry a
+        # command with an unknown remote outcome: this branch is reached only
+        # after a successful operation and complete diagnostic collection.
+        feedback=execution_validation_issues(validation) if not validation.get('passed') else []
+        feedback.extend(i for i in quality['issues'] if i not in feedback)
+        budget['used']=1
+        attempt={'attempt':1,'status':'requested','projectId':project_id,
+            'sourceOperationId':operation_id,'issuesBefore':deepcopy(feedback),
+            'validationBefore':deepcopy(validation),'sceneDesignBefore':deepcopy(design),
+            'sceneDirectionBefore':deepcopy(job.get('sceneDirection'))}
+        attempts.append(attempt)
+        emit('log','[previs-runtime-repair] 실행 오류 묶음 보정 1/1 · '+str(len(feedback))+'건')
+        emit('checkpoint',None)
+        # Preserve the last executed scene if the model cannot provide a valid
+        # revision. This snapshot is local only, never part of the AI payload.
+        snapshot=deepcopy(job)
+        from .planning import plan_scene
+        try:
+            job.pop('semanticFinalization',None)
+            repaired=await plan_scene(correction_request,job,history,emit,feedback=feedback)
+            # A fallback to the unchanged design is not a successful repair.
+            from ..scene_contract import validate_scene
+            validate_scene(repaired,job['duration'])
+        except (ValueError,TypeError,KeyError,AttributeError,RuntimeError,OSError,httpx.HTTPError) as error:
+            rejected={k:deepcopy(job.get(k)) for k in ('rawSceneModelResponse','rawSceneDirection','designValidation','runtimeRepairDesignBudget')}
+            job.clear();job.update(snapshot)
+            attempt=job['runtimeCorrectionAttempts'][-1]
+            attempt.update(status='correction_failed',errorType=type(error).__name__,
+                error=str(error),rejectedCorrection=rejected)
+            emit('log','[previs-runtime-repair] 보정 실패 · 마지막 실행 장면으로 계속: '+str(error))
+            emit('checkpoint',None)
+        else:
+            attempt.update(status='reexecuting')
+            emit('checkpoint',None)
+            return await run_scene(client,job,repaired,history,emit,correction_request=correction_request)
     if quality.get('status') == 'mismatch':
         job.setdefault('qualityWarnings', []).append({'stage': 'previs_execution', 'issues': quality.get('issues', [])})
         emit('log', '[previs-quality] 장면 실행 조건 미달 · 경고 기록 후 렌더링 계속')

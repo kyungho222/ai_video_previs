@@ -61,9 +61,12 @@ def adapt_scene_response(response, *, request, duration, titles=()):
         named, changes=_named_axes(raw)
         from .scene_direction import DIRECTION_SCHEMA
         _nullable_defaults(named,DIRECTION_SCHEMA,changes)
-        normalized, normalized_changes=normalize_scene(named)
+        normalized, normalized_changes=normalize_scene(named,request=request)
         direction, adjustments=prepare_authored_direction(normalized, request)
-        execution=compile_direction(direction,duration,titles,adjustments=adjustments)
+        from .scene_relations import repair_authored_destinations
+        direction,destination_changes=repair_authored_destinations(direction,request)
+        adjustments.extend(destination_changes)
+        execution=compile_direction(direction,duration,titles,adjustments=adjustments,source=request)
     except (ValueError,TypeError,KeyError,AttributeError) as error:
         error.scene_adapter_trace = {'version':1, 'raw':raw, 'normalized':normalized,
                                      'direction':direction,'changes':changes+normalized_changes,
@@ -133,7 +136,7 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     if objects['skipped']:
         raise RelationError('필수 객체 수가 씬 한도를 초과합니다: '+str(objects['skipped']))
     before=deepcopy(execution)
-    execution, correction=correct_scene(execution)
+    execution, correction=correct_scene(execution,request=effective_request)
     correction['relationReferences']=reference_report
     from .scene_background import prevent_background_intrusions
     execution, background_placement=prevent_background_intrusions(execution,relations)
@@ -175,6 +178,8 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     if provenance['distances']:
         execution['executionConstraints']={'distances':[{k:r[k] for k in ('subject','target','distance')} for r in provenance['distances']]}
     execution,dependencies=recalculate_relative_execution(execution,effective_request)
+    from .scene_state import resolve_scene_flow
+    execution,flow_resolution=resolve_scene_flow(execution,source=effective_request)
     relation_quality.update(provenance=provenance,relativeExecution=dependencies,
                            distanceCorrections=distance_changes,initialOwnership=ownership,gazeRecovery=gaze_changes)
     if provenance['distances']:
@@ -182,7 +187,7 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     execution, state=resolve_scene_state(execution,usable_supports)
     # Geometry corrected from an actual pose can alter a support's top. Resolve
     # its dependents again before facing and before camera key generation.
-    execution,post_state_geometry=correct_scene(execution)
+    execution,post_state_geometry=correct_scene(execution,request=effective_request)
     if post_state_geometry['changes']:
         correction['changes'].extend(post_state_geometry['changes'])
         execution,state=resolve_scene_state(execution,usable_supports)
@@ -192,9 +197,14 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     execution,refreshed_links=refresh_execution_links(execution)
     from .scene_execution_links import enforce_motion_clearance
     execution,clearance=enforce_motion_clearance(execution,effective_request)
+    execution,late_background=prevent_background_intrusions(execution,relations)
+    correction['backgroundPlacementAfterMotion']=late_background
+    state['warnings'].extend(late_background['warnings'])
     correction['motionClearance']=clearance
     state['warnings'].extend(clearance['issues'])
     state['linkRecalculation']=refreshed_links
+    state['flowResolution']=flow_resolution
+    state['warnings'].extend(flow_resolution['issues'])
     state['initialStates']=initial
     state['relationNormalization']=support_changes
     state['warnings'].extend(unresolved + initial['warnings']+ownership['warnings']+dependencies['warnings']+link_report['issues'])

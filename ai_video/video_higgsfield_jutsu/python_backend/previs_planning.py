@@ -28,6 +28,7 @@ async def _prepare_scene(self, request, job, history, emit):
         *(item["content"] for item in history if item["role"] == "user"), request=request,
         model=job.get("chatModel", self.model),
         cached=job.get("promptFilter"),
+        content_filter_enabled=job.get("promptFilter", {}).get("contentFilterEnabled", True),
     )
     tools = [
         {

@@ -20,6 +20,10 @@ def _mentions_entity(text,subject):
 
 def prepare_execution_links(design,*,relations,request,duration):
     result=deepcopy(design);report={'changes':[],'issues':[],'aiCalls':0}
+    from .scene_relations import prepare_initial_ownership
+    result,relations,ownership=prepare_initial_ownership(result,relations,request)
+    report['changes'].extend(ownership['changes'])
+    report['issues'].extend(ownership['warnings'])
     if 'executionLinks' in result:
         links=result['executionLinks'];old=links.get('duration')
         if old and old!=duration:

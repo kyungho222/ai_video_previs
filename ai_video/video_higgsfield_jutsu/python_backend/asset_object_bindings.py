@@ -51,7 +51,8 @@ class AssetObjectBindings:
             for record in records:
                 # Existing confirmed links survive AI responses; an explicit user link can replace them.
                 sql = ('INSERT INTO asset_object_bindings VALUES(?,?,?) ON CONFLICT(scope,asset_key) '
-                       + ('DO UPDATE SET data=excluded.data' if record.get('origin') == 'explicit' else 'DO NOTHING'))
+                       + ('DO UPDATE SET data=excluded.data' if record.get('origin') == 'explicit' else
+                          "DO UPDATE SET data=excluded.data WHERE json_extract(asset_object_bindings.data,'$.origin')='automatic_cast'" if record.get('origin') == 'automatic_cast' else 'DO NOTHING'))
                 db.execute(sql, (scope, record['assetKey'], json.dumps(record, ensure_ascii=False)))
 
 
@@ -187,16 +188,54 @@ def character_role_terms(text):
            'teacher':'teacher','student':'student'}
     text=re.sub(r'\d+\s*대\s*', '', str(text).casefold())
     text=re.sub(r'[_-]', ' ',text)
-    pattern=r'(?<![a-z가-힣])('+ '|'.join(sorted(words,key=len,reverse=True))+r')(?![a-z가-힣])'
+    pattern=(r'(?<![a-z가-힣])('+ '|'.join(sorted(words,key=len,reverse=True))+
+             r')(?=$|[^a-z가-힣]|(?:이다|입니다|이며|이고|이|가|은|는|을|를|에게|께|과|와|의|도|만|들)(?:$|[^a-z가-힣]))')
     return {part for m in re.finditer(pattern,text,re.I) for part in words[m[0].lower()].split()}
 
 
-def apply_execution_geometry(mapping, contract, frames):
+def source_identity_subjects(subjects, request):
+    """Complete role labels only from a uniquely named source declaration."""
+    rows=deepcopy(subjects);changes=[];names={}
+    for subject in rows:
+        if subject.get('kind')!='human':continue
+        for name in re.split(r'[\s/·,():：]+',subject.get('label','')):
+            if len(name)>=2 and not character_role_terms(name):names.setdefault(name,set()).add(subject['id'])
+    for subject in rows:
+        if subject.get('kind')!='human':continue
+        matches=[]
+        for name,owners in names.items():
+            if owners!={subject['id']}:continue
+            pattern=r'(?<![A-Za-z가-힣])'+re.escape(name)+r'(?:은|는|이|가)\s*([^,.!\n]+)'
+            for match in re.finditer(pattern,str(request or '')):
+                clause=re.split(r'이며|이고|;|；',match[1],maxsplit=1)[0]
+                roles=character_role_terms(clause)
+                if roles:matches.append((match.start(),roles,match[0][:match.start(1)-match.start()+len(clause)]))
+        if not matches:continue
+        _,roles,evidence=max(matches,key=lambda m:m[0])
+        if any(len(roles & axis)>1 for axis in ({'male','female'},{'teacher','student'})):continue
+        previous=character_role_terms(subject['label'])
+        if any(previous & axis and roles & axis and previous & axis != roles & axis
+               for axis in ({'male','female'},{'teacher','student'})):continue
+        missing=roles-previous
+        if missing:
+            before=subject['label'];subject['label']+=' / '+' '.join(sorted(missing))
+            changes.append({'subject':subject['id'],'before':before,'after':subject['label'],
+                            'reason':'source_declared_identity_role','sourceQuote':evidence})
+    return rows,changes
+
+
+def apply_execution_geometry(mapping, contract, frames, *, assets=(), request=''):
     """Link logical execution identities before image generation; never invent native IDs."""
     result=deepcopy(mapping)
-    actors=[{'character_id':e['id'],'label':e.get('label',''),'source_object_ids':[],
+    actors=[{'character_id':e['id'],'label':e.get('label',''),'source_object_ids':e.get('executionObjectIds',[]),
              'analysis_confidence':e.get('confidence',0)} for e in result.get('entities',[])]
-    linked,report=resolve_character_links(actors,contract['execution']['subjects'])
+    for actor,entity in zip(actors,result.get('entities',[])):
+        registered=[assets[i-1] for i in entity.get('assetIndices',[])
+                    if type(i) is int and 0<i<=len(assets) and assets[i-1].get('role')=='character']
+        # Original per-person registration facts, never another image's identity or AI appearance.
+        registered=[a for a in registered if a.get('characterLayout','single')=='single']
+        actor['identity_description']='\n'.join(str(a.get(k) or '') for a in registered for k in ('label','appearance'))
+    linked,report=resolve_character_links(actors,contract['execution']['subjects'],request=request)
     by_id={a['character_id']:a['source_object_ids'] for a in linked}
     for entity in result.get('entities',[]):
         ids=by_id.get(entity['id'],[])
@@ -211,8 +250,16 @@ def apply_execution_geometry(mapping, contract, frames):
             if not observed:continue
             box=observed.get('bbox')
             # Projection determines geometry, not occlusion. Keep image visibility authority.
-            if observed.get('rendered') is False:
+            absent=(observed.get('rendered') is False or observed.get('inFront') is False or
+                    observed.get('intersectsFrame') is False)
+            if absent:
+                if sample.get('visible') is not False or sample.get('bbox')!=[0,0,0,0]:
+                    change={'index':sample['index'],'objectId':ids[0],'before':deepcopy(sample),
+                            'reason':'measured_execution_out_of_frame_or_not_rendered',
+                            'evidence':{k:observed.get(k) for k in ('rendered','inFront','intersectsFrame')}}
+                    next(r for r in report if r['characterId']==entity['id']).setdefault('visibilityCorrections',[]).append(change)
                 sample.update(visible=False,bbox=[0,0,0,0])
+                entity['frameSource']='confirmed_execution_absence'
             elif (sample.get('visible') is False and observed.get('headVisible') is True
                     and observed.get('rendered') is True and observed.get('inFront') is True
                     and observed.get('intersectsFrame') is True
@@ -234,9 +281,10 @@ def apply_execution_geometry(mapping, contract, frames):
     return result,report
 
 
-def resolve_character_links(cast, subjects, object_links=None):
-    """Complete unique explicit role links; never use image order or projected boxes."""
+def resolve_character_links(cast, subjects, object_links=None, *, request='', auto_assign=False, role_order=None):
+    """Resolve existing role links; optionally cast remaining compatible registrations."""
     from .object_union import _known_person
+    subjects,identity_changes=source_identity_subjects(subjects,request)
     categories=character_role_terms
     def key(text):return ' '.join(re.sub(r'[_-]',' ',str(text)).casefold().split())
     known={s['id']:s for s in subjects};result=deepcopy(cast);report=[];proposals={}
@@ -258,11 +306,28 @@ def resolve_character_links(cast, subjects, object_links=None):
         confidence=actor.get('analysis_confidence',1)
         if not candidates and type(confidence) in (int,float) and math.isfinite(confidence) and confidence>=.65:
             role=categories(text);number=_known_person({'label':label})
+            declared=categories(key(actor.get('identity_description','')))
+            if role and role<=declared:
+                role=declared
             if role:
                 candidates=[s['id'] for s in subjects if s.get('kind')=='human'
                     and role <= categories(key(s['id']+' '+s.get('label','')))
                     and (number is None or _known_person(s)==number)]
             reason='unique_explicit_person_role'
+            if declared and role==declared:
+                reason='unique_registered_person_role'
+            if role and not candidates:
+                # Missing role detail is unknown, not contrary evidence. Require
+                # a shared explicit trait and reject contradictions on known axes.
+                # Full role matches above always take precedence over this fallback.
+                axes=({'male','female'}, {'student','teacher'})
+                def compatible(subject):
+                    other=categories(key(subject['id']+' '+subject.get('label','')))
+                    return (bool(role & other) and not any(
+                        role & axis and other & axis and role & axis != other & axis for axis in axes))
+                candidates=[s['id'] for s in subjects if s.get('kind')=='human' and compatible(s)
+                    and (number is None or _known_person(s)==number)]
+                if candidates: reason='compatible_explicit_role_missing_detail'
         proposals[ident]=(candidates,reason)
     occupied={i for r in report if r['status']=='linked' for i in r['objectIds']}
     duplicates={i for i in occupied if sum(i in r.get('objectIds',[]) for r in report)>1}
@@ -270,14 +335,209 @@ def resolve_character_links(cast, subjects, object_links=None):
         if duplicates.intersection(row.get('objectIds',[])):
             row.update(status='unresolved',reason='conflicting_existing_references')
             next(a for a in result if a['character_id']==row['characterId'])['source_object_ids']=[]
+    # A uniquely identified role reserves its slot before resolving remaining candidates.
+    # Two singletons competing for the same slot remain unresolved; no order-based assignment.
+    assignments={}
+    while True:
+        available={ident:[i for i in values[0] if i not in occupied] for ident,values in proposals.items()
+                   if ident not in assignments}
+        singles={ident:ids[0] for ident,ids in available.items() if len(ids)==1}
+        safe={ident:target for ident,target in singles.items() if list(singles.values()).count(target)==1}
+        if not safe:break
+        assignments.update(safe);occupied.update(safe.values())
     for actor in result:
         ident=actor['character_id']
         if ident not in proposals:continue
         candidates,reason=proposals[ident]
-        unique=len(candidates)==1 and candidates[0] not in occupied and sum(candidates[0] in p[0] for p in proposals.values())==1
+        unique=ident in assignments
         if unique:
-            actor['source_object_ids']=candidates
-            if not actor.get('label'):actor['label']=known[candidates[0]].get('label') or candidates[0]
+            actor['source_object_ids']=[assignments[ident]]
+            if not actor.get('label'):actor['label']=known[assignments[ident]].get('label') or assignments[ident]
         report.append({'characterId':ident,'status':'linked' if unique else 'unresolved',
-                       'objectIds':candidates if unique else [],'candidates':candidates,'source':reason})
+                       'objectIds':[assignments[ident]] if unique else [],'candidates':candidates,'source':reason})
+    if auto_assign:
+        _assign_unclaimed_cast(result, subjects, report, role_order)
+    for actor in result:
+        for object_id in actor.get('source_object_ids',[]):
+            subject=known.get(object_id,{})
+            label=subject.get('label','')
+            # Source-language labels preserve named dialogue ownership after
+            # role matching. Ambiguous aliases remain sets in the vocal resolver.
+            names=[label,*re.split(r'[\s/·,():：]+',label)]
+            actor['aliases']=list(dict.fromkeys([*actor.get('aliases',[]),
+                *[name for name in names if isinstance(name,str) and len(name.strip())>=2]]))
+    for row in report:
+        evidence=[c for c in identity_changes if c['subject'] in row.get('objectIds',[])]
+        if evidence:row['identityRecovery']=evidence
     return result,report
+
+
+def casting_role_order(subjects, samples=()):
+    """First measured appearance, then declared object order; never screen left/right."""
+    first = {}
+    for sample in samples:
+        time = sample.get('time')
+        if type(time) not in (int, float) or not math.isfinite(time):
+            continue
+        for row in sample.get('subjects', []):
+            if (row.get('visible') is True or (row.get('rendered') is True
+                    and row.get('inFront') is True and row.get('intersectsFrame') is True)):
+                first[row['id']] = min(time, first.get(row['id'], time))
+    return [s['id'] for _, s in sorted(enumerate(subjects),
+        key=lambda item: (first.get(item[1]['id'], float('inf')), item[0])) if s.get('kind') in ('human', 'bird', 'quadruped')]
+
+
+def _assign_unclaimed_cast(cast, subjects, report, role_order):
+    """Intent assignment, not recognition: stable maximum compatible one-to-one casting."""
+    by_id = {s['id']: s for s in subjects}
+    order = list(dict.fromkeys([*(role_order or []), *by_id]))
+    occupied = {i for row in report if row['status'] == 'linked' for i in row['objectIds']}
+    occupied.update(i for row in report if row.get('reason') == 'conflicting_existing_references'
+                    for i in row.get('objectIds', []))
+    candidates, actors = {}, []
+    for actor in cast:
+        row = next(r for r in report if r['characterId'] == actor['character_id'])
+        if (row['status'] == 'linked' or actor.get('casting_eligible') is False
+                or row.get('reason') in ('invalid_existing_reference', 'conflicting_existing_references')
+                or (row.get('source') == 'exact_role_label' and row.get('candidates'))):
+            continue
+        terms = set(actor.get('casting_roles') or character_role_terms(
+            actor.get('label', '') + ' ' + actor.get('identity_description', '')))
+        kind = actor.get('casting_kind') or ('human' if terms & {'male', 'female', 'student', 'teacher'} else None)
+        # Unknown registration type never becomes an invented human/animal identity.
+        if kind != 'human' or len(terms & {'male', 'female'}) > 1:
+            continue
+        gender = terms & {'male', 'female'}
+        available = []
+        for ident in order:
+            subject = by_id.get(ident)
+            if not subject or ident in occupied or subject.get('kind') != kind:
+                continue
+            other = character_role_terms(subject['id'] + ' ' + subject.get('label', '')) & {'male', 'female'}
+            if gender and other and gender != other and actor.get('appearance_authority') != 'registered_asset':
+                continue
+            available.append(ident)
+        actors.append(actor)
+        if actor.get('appearance_authority') == 'registered_asset':
+            def preference(ident):
+                subject = by_id[ident]
+                other = character_role_terms(subject['id'] + ' ' + subject.get('label', '')) & {'male', 'female'}
+                return bool(gender and other and gender != other)
+            available.sort(key=preference)
+        candidates[actor['character_id']] = available
+
+    def maximum(pool, allowed):
+        owner = {}
+        def visit(ident, seen):
+            for target in candidates[ident]:
+                if target not in allowed or target in seen:
+                    continue
+                seen.add(target)
+                if target not in owner or visit(owner[target], seen):
+                    owner[target] = ident
+                    return True
+            return False
+        for actor in pool:
+            visit(actor['character_id'], set())
+        return len(owner)
+
+    free = set(order) - occupied
+    needed = maximum(actors, free)
+    for index, actor in enumerate(actors):
+        ident = actor['character_id']
+        row = next(r for r in report if r['characterId'] == ident)
+        for target in candidates[ident]:
+            if target in free and 1 + maximum(actors[index+1:], free - {target}) >= needed:
+                actor['source_object_ids'] = [target]
+                actor['casting_source'] = 'automatic_compatible_order'
+                actor['aliases'] = list(dict.fromkeys([*actor.get('aliases', []), target, by_id[target].get('label', target)]))
+                row.update(status='linked', objectIds=[target], source='automatic_compatible_order',
+                           identityVerified=False, assignmentKind='casting_intent', candidates=candidates[ident])
+                free.remove(target)
+                needed -= 1
+                break
+
+
+def apply_automatic_casting(mapping, assets, design, *, store=None, scope=None, role_order=None,
+                            object_links=None, confirmed_bindings=(), request=''):
+    """Persist casting intent in the existing binding table; visibility remains separate."""
+    result = deepcopy(mapping)
+    subjects = design.get('subjects', [])
+    known = {s['id']: s for s in subjects}
+    links = object_links or {}
+    logical = lambda values: list(dict.fromkeys(links.get(i, i) for i in values))
+    namespace = 'casting:' + hashlib.sha256(str(scope).encode()).hexdigest() if scope else None
+    saved = {r['assetKey']: r for r in store.load(namespace, assets)} if store and namespace else {}
+    confirmed = {r['assetKey']: r for r in confirmed_bindings if r.get('origin') == 'explicit'
+                 or (r.get('observationVersion') == 2 and r.get('appearanceStatus') == 'verified')}
+    explicit_targets = {links.get(a['sourceObjectId'], a['sourceObjectId']) for a in assets if a.get('sourceObjectId')}
+    explicit_targets.update(links.get(i, i) for r in confirmed.values() for i in r.get('sourceObjectIds', []))
+    actors, entity_assets, basis = [], {}, {}
+    for entity in result.get('entities', []):
+        indices = entity.get('assetIndices', [])
+        if not indices or not all(type(i) is int and 0 < i <= len(assets) and assets[i-1].get('role') == 'character' for i in indices):
+            continue
+        registered = [assets[i-1] for i in indices]
+        explicit = logical([a['sourceObjectId'] for a in registered if a.get('sourceObjectId')])
+        confirmed_rows = [confirmed[asset_key(a)] for a in registered if asset_key(a) in confirmed]
+        stored_rows = [saved[asset_key(a)] for a in registered if asset_key(a) in saved]
+        source = 'model_reference'
+        given = logical(entity.get('executionObjectIds') or entity.get('sourceObjectIds') or [])
+        if explicit:
+            given, source = explicit, 'registered_explicit'
+        elif confirmed_rows:
+            given = logical([i for r in confirmed_rows for i in r.get('sourceObjectIds', [])])
+            source = 'confirmed_explicit' if any(r.get('origin') == 'explicit' for r in confirmed_rows) else 'confirmed_reference'
+        elif stored_rows:
+            ids = logical([i for r in stored_rows for i in r.get('sourceObjectIds', [])])
+            user_link = any(r.get('origin') == 'explicit' for r in stored_rows)
+            if user_link or (len(ids) == 1 and ids[0] in known and ids[0] not in explicit_targets):
+                given, source = ids, 'saved_casting_assignment'
+            else:
+                given = []
+        if source == 'model_reference' and (any(i not in known for i in given) or any(i in explicit_targets for i in given)):
+            given = []
+        label = ' '.join(dict.fromkeys(a.get('label') or '' for a in registered)).strip() or entity.get('label', '')
+        description = ' '.join(str(a.get('appearance') or '') for a in registered)
+        actor = {'character_id': entity['id'], 'label': label, 'source_object_ids': given,
+                 'aliases': [entity.get('label', '')], 'identity_description': description,
+                 'appearance_authority': 'registered_asset',
+                 'casting_roles': sorted(character_role_terms(re.sub(r'\d+\s*대\s*(?:초(?:반)?|중(?:반)?|후(?:반)?)?\s*', '', label + ' ' + description))),
+                 'analysis_confidence': entity.get('confidence', 0)}
+        actors.append(actor)
+        entity_assets[entity['id']] = registered
+        basis[entity['id']] = source
+    # Conflicting *unconfirmed* model proposals do not reserve all the casting slots.
+    proposed = [tuple(a['source_object_ids']) for a in actors]
+    for actor in actors:
+        ids = tuple(actor['source_object_ids'])
+        if basis[actor['character_id']] == 'model_reference' and ids and proposed.count(ids) > 1:
+            actor['source_object_ids'] = []
+    actors.sort(key=lambda actor: min((a.get('sourceIndex') if type(a.get('sourceIndex')) is int else assets.index(a)+1)
+                                    for a in entity_assets[actor['character_id']]))
+    kwargs = {'auto_assign': True, 'role_order': role_order}
+    resolved, report = resolve_character_links(actors, subjects, links, request=request, **kwargs)
+    by_actor = {a['character_id']: a for a in resolved}
+    records = []
+    for entity in result.get('entities', []):
+        actor = by_actor.get(entity['id'])
+        if not actor:
+            continue
+        if len(actor.get('source_object_ids', [])) != 1:
+            entity.pop('executionObjectIds', None)
+            continue
+        ids = actor['source_object_ids']
+        row = next(r for r in report if r['characterId'] == entity['id'])
+        if basis[entity['id']] == 'saved_casting_assignment':
+            row['source'] = 'saved_casting_assignment'
+        entity['executionObjectIds'] = ids[:]
+        entity['appearanceAuthority'] = 'registered_asset'
+        entity['castingAssignment'] = {'source': row['source'], 'kind': 'casting_intent', 'identityVerified': False}
+        for asset in entity_assets[entity['id']]:
+            records.append({'assetKey': asset_key(asset), 'assetId': asset.get('id') or asset.get('assetId'),
+                'role': 'character', 'entityId': entity['id'], 'sourceObjectIds': ids[:],
+                'origin': 'explicit' if basis[entity['id']] in ('registered_explicit', 'confirmed_explicit') else 'automatic_cast',
+                'assignmentSource': row['source'], 'appearanceStatus': 'unverified'})
+    if store and namespace and records:
+        store.save(namespace, records)
+    return result, report

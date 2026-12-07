@@ -335,6 +335,7 @@ def create_video_router(service):
         if len(audio_assets) > capabilities.reference_audio_limit:
             raise HTTPException(400, detail="선택한 영상모델의 참고 음원 지원 범위를 확인하세요.")
         options = {
+            "contentFilterEnabled": body.get("contentFilterEnabled", True),
             "prompt": prompt.strip(),
             "duration": duration,
             "resolution": resolution,
@@ -542,7 +543,8 @@ def create_video_router(service):
             options["audioMode"] = audio_mode
         try:
             prompt_filter = await filter_user_prompts(
-                prompt, options["scenePrompt"], model=chat_model, api_key=service.config.get("OPENAI_API_KEY"),
+                prompt, options["scenePrompt"], model=chat_model,
+                content_filter_enabled=body.get("contentFilterEnabled", True), api_key=service.config.get("OPENAI_API_KEY"),
                 transport=getattr(service, "transport", None),
                 cached=(previous_job or {}).get("metadata",{}).get("promptFilter"),
             )

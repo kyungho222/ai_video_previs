@@ -118,6 +118,23 @@ def derive_execution_object_links(object_ids, manifest):
     return result
 
 
+def execution_asset_bindings(subjects, cast, object_links=None):
+    """Project cast links onto validated execution IDs without rebuilding samples."""
+    ids = {subject['id'] for subject in subjects}
+    bindings = []
+    for character in cast:
+        native_ids = list(character.get('source_object_ids') or [])
+        linked = list(dict.fromkeys((object_links or {}).get(i, i) for i in native_ids))
+        if any(i not in ids for i in linked):
+            raise ValueError('캐릭터 연결에 실행 원본에 없는 객체 ID가 있습니다.')
+        bindings.append({'characterId': character['character_id'], 'objectIds': linked,
+                         'nativeObjectIds': native_ids,
+                         'assetIds': list(dict.fromkeys(r['asset_id'] for r in character.get('asset_refs', []))),
+                         'assetRefs': deepcopy(character.get('asset_refs', [])),
+                         'status': 'linked' if linked else 'unresolved'})
+    return bindings
+
+
 def build_execution_contract(source, source_identity, *, cast=(), object_links=None):
     """Freeze executed data, never replace missing measurements with authored claims."""
     design = (source or {}).get('sceneDesign')
@@ -128,14 +145,57 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
     if source_job and selected_job and source_job != selected_job:
         raise ValueError('선택한 프리비즈 MP4와 실행 정보의 작업 ID가 다릅니다.')
     design = deepcopy(design)
+    # Older executions retain sourceBeat but not its original scenario card.
+    # Recover provenance from the saved authored sequence without changing any
+    # position, action, measured sample, or original archived execution.
+    authored=(source.get('sceneDirection') or {}).get('beats',[])
+    for row in [*design.get('scenes',[]),*design.get('tracks',[])]:
+        index=row.get('sourceBeat')
+        if ('sourceCard' not in row and type(index) is int and 0<=index<len(authored)
+                and isinstance(authored[index],dict) and type(authored[index].get('card')) is int):
+            row['sourceCard']=authored[index]['card']
     ids = [s.get('id') for s in design['subjects']]
     if any(not isinstance(i, str) or not i for i in ids) or len(ids) != len(set(ids)):
         raise ValueError('실행 객체 ID가 누락되거나 중복됐습니다.')
     duration = design['scenes'][-1]['end']
     if type(duration) not in (int, float) or not math.isfinite(duration) or duration <= 0:
         raise ValueError('실행 시간 범위가 올바르지 않습니다.')
-    from .scene_contract import validate_scene
-    validate_scene(design, duration)
+    from .scene_contract import validate_scene, SceneValidationError
+    legacy_release_issues=[]
+    try:
+        validate_scene(design, duration)
+    except SceneValidationError as error:
+        # This is an already executed reference, not a new render candidate.
+        # Older validators accepted human action targets with a prop release
+        # destination. Preserve that original evidence, mark its semantics as
+        # unverified, and keep all other structural checks strict. Never recompile
+        # the archived plan and pretend the corrected handover was rendered.
+        kinds={s['id']:s.get('kind') for s in design['subjects']}
+        checked=deepcopy(design)
+        for issue in error.issues:
+            path=issue.get('path','')
+            import re
+            match=re.fullmatch(r'tracks\[(\d+)\]\.releaseTarget',path)
+            if not match:raise
+            index=int(match[1]);track=design['tracks'][index]
+            target,destination=track.get('target'),track.get('releaseTarget')
+            if (track.get('ownership')!='release' or track.get('action') not in ('reach','hold')
+                    or not isinstance(target,str) or kinds.get(target)!='human'
+                    or target==track.get('subject') or kinds.get(track.get('subject'))!='human'
+                    or not isinstance(destination,str) or kinds.get(destination)!='prop'):
+                raise
+            checked['tracks'][index]['releaseTarget']=None
+            legacy_release_issues.append({'kind':'unresolved_execution_input','stage':'previs',
+                'purpose':'structure','validationStatus':'unverified',
+                'reason':'legacy_release_metadata_inconsistent',
+                'detail':{'path':path,'original':deepcopy(track),
+                    'message':issue['message'],'executionPreserved':True,
+                    'instruction':'The archived handover metadata is inconsistent; do not treat it as verified transfer or placement.'}})
+        validate_scene(checked,duration)
+        import logging
+        logging.getLogger(__name__).warning('[previs-reference] %s',
+            _contract_json({'reason':'legacy_release_metadata_inconsistent',
+                'sourceJobId':source_job or selected_job,'issues':legacy_release_issues}))
     runtime = ((source or {}).get('serverSceneCorrection') or {}).get('runtime') or {}
     composition = runtime.get('screenComposition') or {}
     measured = deepcopy(composition.get('samples', []))
@@ -196,19 +256,56 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
                 'offscreen' if obj.get('inFront') is True and box is not None and obj.get('intersectsFrame') is False else 'unknown')
             if time <= 1e-6:
                 initial.setdefault(ident, deepcopy(obj))
-    bindings = []
-    for character in cast:
-        native_ids = character.get('source_object_ids') or []
-        linked = list(dict.fromkeys((object_links or {}).get(i, i) for i in native_ids))
-        if any(i not in ids for i in linked):
-            raise ValueError('캐릭터 연결에 실행 원본에 없는 객체 ID가 있습니다.')
-        bindings.append({'characterId': character['character_id'], 'objectIds': linked,
-                         'nativeObjectIds': native_ids,
-                         'assetIds': list(dict.fromkeys(r['asset_id'] for r in character.get('asset_refs', []))),
-                         'assetRefs': deepcopy(character.get('asset_refs', [])),
-                         'status': 'linked' if linked else 'unresolved'})
+    bindings = execution_asset_bindings(design['subjects'], cast, object_links)
     deferred = [deepcopy(r) for r in ((source or {}).get('intentQuality') or {}).get('requirements', [])
                 if r.get('stage') == 'final' or r.get('status') not in ('implemented', 'matched', 'verified')]
+    deferred.extend(legacy_release_issues)
+    # Also cover archived jobs that predate semantic finalization diagnostics.
+    # This is source comparison only, not another AI interpretation stage.
+    from .scene_adapter_completion import semantic_completion_handoff
+    from .scene_intent import resolve_scene_membership
+    scene_source=source.get('scenePrompt') or source.get('request') or ''
+    direction,membership=resolve_scene_membership(source.get('sceneDirection') or {},scene_source)
+    corrected={row['beat']:row['after'] for row in membership}
+    for scene in design.get('scenes',[]):
+        if scene.get('sourceBeat') in corrected:scene['sourceCard']=corrected[scene['sourceBeat']]
+    represented={s.get('sourceCard') for s in design.get('scenes',[])}
+    handoff=semantic_completion_handoff(direction,scene_source) if source.get('sceneDirection') else []
+    for item in handoff:
+        deferred.append({'kind':'unresolved_execution_input','stage':'previs','purpose':'structure',
+                         'validationStatus':'unverified',**deepcopy(item)})
+    fallback=source.get('previsFallback') or {}
+    if fallback.get('used'):
+        deferred.append({'kind':'unresolved_execution_input','stage':'previs','purpose':'structure',
+            'validationStatus':'unverified','reason':'previs_fallback',
+            'completionTarget':fallback.get('delegatedIntent') or scene_source,
+            'implementation':'The proxy is an incomplete skeleton. Reconstruct omitted requested action, relationships and camera intent in the final video.'})
+    for warning in source.get('pythonValidationWarnings',[]):
+        for item in warning.get('deferredActions',[]):
+            deferred.append({'kind':'unresolved_execution_input','stage':'previs','purpose':'structure',
+                'validationStatus':'unverified','reason':'python_validation_unmet',
+                'path':item['path'],'originalAction':deepcopy(item['action']),
+                'completionTarget':'Implement the original action using the user request and asset identities; the proxy used idle because actor/target binding was unresolved.'})
+        ownership=warning.get('deferredOwnership')
+        if ownership:
+            deferred.append({'kind':'unresolved_execution_input','stage':'previs','purpose':'structure',
+                'validationStatus':'unverified','reason':'python_validation_unmet',
+                'originalOwnership':deepcopy(ownership),
+                'completionTarget':'Preserve the requested prop ownership; realize the grip naturally in the final video.'})
+        for issue in warning.get('issues',[]):
+            deferred.append({'kind':'unresolved_execution_input','stage':'previs','purpose':'structure',
+                'validationStatus':'unverified','reason':'python_validation_unmet',
+                'detail':deepcopy(issue)})
+    for issue in (source.get('sceneAdapter') or {}).get('unresolved',[]):
+        if (issue.get('reason')=='source_scenes_unrepresented' and membership
+                and issue.get('sourceCards') and set(issue['sourceCards'])<=represented):continue
+        if issue.get('reason') in ('initial_facing_reference_unresolved','source_scenes_unrepresented',
+                'source_name_and_explicit_role_missing','target_relative_movement_without_target'):
+            if any(row.get('path')==issue.get('path') and row.get('reason')==issue.get('reason') for row in handoff):
+                continue
+            deferred.append({'kind':'unresolved_execution_input','stage':'previs','purpose':'structure',
+                'validationStatus':'unverified','detail':deepcopy(issue),
+                **{key:deepcopy(issue[key]) for key in ('sourceQuote','sourceCards','subjects','completionTarget','implementation') if key in issue}})
     contract = {'version': 1, 'sourceIdentity': deepcopy(source_identity), 'duration': duration,
                 'sourceRevision': {k:source[k] for k in ('sceneId','version') if k in source},
                 'conventions': {'world':'Blender XYZ; +Z up', 'screenBBox':'normalized xyxy; viewer top-left; unclamped',
@@ -224,6 +321,75 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
                                 for row in contacts.get('checks',[]) if row.get('status') != 'observed')
     contract['sha256'] = hashlib.sha256(_contract_json(contract).encode()).hexdigest()
     return contract
+
+
+def continuous_shot_groups(contract, output_duration, *, source=None):
+    """Group proven identical locked views; action beats never imply camera cuts.
+
+    Keep every source scene/index inside the group for traceability. Missing
+    measurements, changed camera intent, cuts and time/location changes split it.
+    """
+    scenes=contract['execution'].get('scenes',[])
+    seconds=lambda t:round(t*output_duration/contract['duration'],6)
+    groups=[];previous_camera=None
+    def same_camera(a,b):
+        try:
+            return (all(type(v) in (int,float) and math.isfinite(v)
+                        for c in (a,b) for key in ('position','rotation') for v in c[key])
+                and len(a['position'])==len(b['position'])==3
+                and len(a['rotation'])==len(b['rotation'])==3
+                and math.dist(a['position'],b['position'])<=.02
+                and all(abs((x-y+math.pi)%(2*math.pi)-math.pi)<=.01 for x,y in zip(a['rotation'],b['rotation']))
+                and abs(a['lens']-b['lens'])<=.05)
+        except (KeyError,TypeError,ValueError):return False
+    from .scene_intent import source_camera_transition
+    for index,scene in enumerate(scenes):
+        setup=scene.get('camera',{})
+        measured=[r.get('camera',{}) for r in contract.get('samples',[]) if r.get('shot')==index]
+        stable=(setup.get('movement')=='locked' and len(measured)>=2
+                and all(same_camera(measured[0],c) for c in measured[1:]))
+        previous=scenes[index-1] if index else None
+        requested=source_camera_transition(source,scene.get('sourceCard')) if source else None
+        same_setup=bool(previous and
+            {k:v for k,v in previous.get('camera',{}).items() if k!='transition'}==
+            {k:v for k,v in setup.items() if k!='transition'})
+        join=bool(groups and stable and previous_camera and same_setup
+            and abs(previous['end']-scene['start'])<=1e-6
+            and scene.get('continuity',{}).get('mode','continue')=='continue'
+            and setup.get('transition','continuous')=='continuous'
+            and same_camera(previous_camera,measured[0]))
+        requested_join=bool(groups and requested=='continuous' and previous
+            and abs(previous['end']-scene['start'])<=1e-6
+            and scene.get('continuity',{}).get('mode','continue')=='continue')
+        if requested_join:
+            join=True
+            groups[-1]['requestedContinuous']=True
+        elif requested=='cut':join=False
+        if join:
+            groups[-1]['scenes'].append(index)
+            groups[-1]['time'][1]=seconds(scene['end'])
+        else:groups.append({'scenes':[index],'time':[seconds(scene['start']),seconds(scene['end'])]})
+        previous_camera=measured[-1] if stable else None
+    return groups
+
+
+def scene_flow_direction(contract, output_duration):
+    design=contract['execution']
+    if not design.get('flow') and not any(s.get('continuity') for s in design['scenes']):return None
+    from .scene_state import validate_scene_flow_measurements
+    review=validate_scene_flow_measurements(design,{'screenComposition':{'samples':contract['samples']}})
+    seconds=lambda time:round(time*output_duration/contract['duration'],6)
+    return {'context':deepcopy(design.get('flow',{})),
+        'rule':'Each scene extends the preceding situation. A camera cut alone never resets people, space, ownership or appearance. Explicit time/location changes are scoped exceptions; unverified goals are intent, not executed evidence.',
+        'scenes':[{'time':[seconds(s['start']),seconds(s['end'])],
+            'mode':s.get('continuity',{}).get('mode','continue'),
+            'outcome':s.get('continuity',{}).get('outcome',s.get('description','')),
+            'conditions':[{'object':g['subject'],'target':g.get('target'),'intent':g['sourceQuote'],
+                'implementation':next((c['status'] for c in review['checks']
+                    if c['scene']==i and c['subject']==g['subject']),'unverified')}
+                for g in s.get('continuity',{}).get('endStates',[])]}
+            for i,s in enumerate(design['scenes'])],
+        'measurementStatus':review['status'], 'issues':deepcopy(review['issues'])}
 
 
 def execution_contract_prompt(contract, output_duration, *, compact=True, record_tables=True):
@@ -291,6 +457,8 @@ def execution_contract_prompt(contract, output_duration, *, compact=True, record
             'actions': actions, 'measuredSamples': samples, 'assetBindings': contract['bindings'],
             'deferredDetails': details, 'unresolvedCoreRequirements': unresolved,
             'sampleEncoding': 'delta; omitted fields retain previous measured values'}
+    flow=scene_flow_direction(contract,output_duration)
+    if flow:data['sceneFlow']=flow
     header = ('CONFIRMED PREVIS EXECUTION — do not redesign\n'
             'Keep IDs, cast, measured opening visibility/pose, relative staging, travel, action order, '
             'contacts and camera targets/framing/motion/cut times. Measured samples override authored '
@@ -332,6 +500,36 @@ def execution_contract_prompt(contract, output_duration, *, compact=True, record
     return header + body
 
 
+def measured_prop_holds(contract, output_duration):
+    """Project measured ownership runs; missing samples never establish ownership."""
+    design=contract['execution'];duration=contract['duration'];scale=output_duration/duration
+    props={s['id'] for s in design['subjects'] if s['kind']=='prop'}
+    rows=sorted(contract.get('samples',[]),key=lambda r:r['time']);result=[]
+    for prop in sorted(props):
+        active=None
+        for row in rows:
+            obj=next((o for o in row.get('subjects',[]) if o['id']==prop),{})
+            owners=obj.get('ownership');owner=owners[0] if isinstance(owners,list) and len(owners)==1 else None
+            hand=None
+            if owner:
+                tracks=[t for t in design.get('tracks',[]) if t['subject']==owner and t.get('target')==prop
+                        and t['start']<=row['time'] and t.get('ownership') in ('keep','transfer') and t.get('hand')]
+                latest=max(tracks,key=lambda t:t['start']) if tracks else None
+                initial=next((i for i in design.get('initialOwnership',[]) if i['prop']==prop and i['owner']==owner),{})
+                hand=latest['hand'] if latest else initial.get('hand')
+            key=(owner,hand)
+            if active and key!=(active['owner'],active.get('hand')):
+                active['time'][1]=round(row['time']*scale,6);active=None
+            if owner and active is None:
+                active={'prop':prop,'owner':owner,**({'hand':hand} if hand else {}),
+                        'time':[round(row['time']*scale,6),round(row['time']*scale,6)]}
+                result.append(active)
+            if active:active['time'][1]=round(row['time']*scale,6)
+        if active and rows and duration-rows[-1]['time']<=.125:
+            active['time'][1]=round(output_duration,6)
+    return [r for r in result if r['time'][1]>r['time'][0]]
+
+
 def select_video_direction(contract, output_duration, *, video_reference=True):
     """Project internal measurements into event-level model direction, not a dump.
 
@@ -346,6 +544,11 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
     scale = output_duration/contract['duration']
     def seconds(value): return round(value*scale,6)
     selected, changes, conflicts = set(), [], []
+    from .resources.scene_props import scene_environment_type
+    active={t['subject'] for t in design.get('tracks',[])} | {
+        ident for shot in design['scenes'] for ident in shot['camera']['focus']}
+    passive_environment={s['id'] for s in design['subjects'] if s['kind']=='prop'
+        and s['id'] not in active and scene_environment_type(s.get('label')) is not None}
     def nearest(time):
         if not samples: return None
         index=min(range(len(samples)),key=lambda i:abs(samples[i]['time']-time))
@@ -361,7 +564,7 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
         if box and presence=='in_frame':
             x,y=(box[0]+box[2])/2,(box[1]+box[3])/2
             value['screen']=('left' if x<.33 else 'right' if x>.67 else 'center') + '/' + ('upper' if y<.33 else 'lower' if y>.67 else 'middle')
-        for key in ('posture','gazeTarget','headYaw','tracking'):
+        for key in ('posture','gazeTarget','tracking'):
             if key in obj.get('state',{}):value[key]=obj['state'][key]
         if 'ownership' in obj:value['ownership']=deepcopy(obj['ownership'])
         if 'contacts' in obj:
@@ -430,7 +633,7 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
             state=next((o.get('state',{}) for o in row['subjects'] if o['id']==track['subject']),{})
             if track['action'] in {state.get('action'),state.get('gesture_action'),state.get('vocal_action'),state.get('posture')}:
                 witnessed.append(row['time'])
-        action['evidence']='sampled execution state; detailed realization not certified' if witnessed else 'execution track; realization unverified'
+        action['evidence']='sampled' if witnessed else 'intent_only'
         # Independent gesture/vocal channels never acquire root travel.
         if track.get('channel') not in ('gesture','vocal','posture') and start is not None and end is not None:
             a,b=object_at(start,track['subject']),object_at(end,track['subject'])
@@ -450,11 +653,11 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
     for index,row in enumerate(samples):
         for obj in row.get('subjects',[]):
             ident=obj['id'];state={}
-            for key in ('posture','gazeTarget','headYaw','tracking'):
+            for key in ('posture','gazeTarget','tracking'):
                 if key in obj.get('state',{}):state[key]=deepcopy(obj['state'][key])
             if 'ownership' in obj:state['ownership']=deepcopy(obj['ownership'])
             if 'rendered' in obj:state['rendered']=obj['rendered']
-            if 'projectionPresence' in obj:state['presence']=obj['projectionPresence']
+            if 'projectionPresence' in obj and ident not in passive_environment:state['presence']=obj['projectionPresence']
             if 'contacts' in obj:
                 state['contact']=[{'target':c.get('target'),'state':'near' if c.get('distance',math.inf)<=.08 else 'separated'} for c in obj['contacts']]
             before=previous.get(ident)
@@ -582,7 +785,12 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
         quote=row.get('sourceQuote')
         if quote and (not row.get('value') or row.get('kind')=='action'):
             value['detail']=quote
-        value['implementation']=row.get('validationStatus',row.get('status','unverified'))
+        value['implementation']=row.get('implementation',row.get('validationStatus',row.get('status','unverified')))
+        for key in ('sourceCards','completionTarget','reason'):
+            if row.get(key) is not None:value[key]=deepcopy(row[key])
+        if row.get('detail') and 'detail' not in value:value['detail']=deepcopy(row['detail'])
+        if row.get('stage')!='final' and value['implementation'] not in ('implemented','matched','verified'):
+            value.setdefault('completionTarget','final_video_model')
         return value
     delegated,unresolved=[],[]
     for row in contract.get('deferred',[]):
@@ -612,18 +820,51 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
                     and root_continuity and root_continuity[-1]['object']==subject['id'] and root_continuity[-1]['time'][1]==a):
                 root_continuity[-1]['time'][1]=b
             else:root_continuity.append({'object':subject['id'],'time':[a,b],'state':'stationary',
-                'anchor':'world position, independent of camera movement',
-                'evidence':'measured samples; gestures, voice and camera changes remain allowed'})
+                'anchor':'world (camera-independent)',
+                'evidence':'sampled'})
             previous_position=positions[-1]
     supports=[{'object':r['subject'],'support':r['target'],'kind':'supported_by',
                'evidence':'execution support relation'} for r in design.get('spatialContext',{}).get('relations',[])
               if r.get('kind')=='supported_by']
+    # Coarse left/center/right buckets cannot distinguish two people in the
+    # same bucket. Retain their measured relative order as continuous intervals.
+    relative_staging=[]
+    people=[s['id'] for s in design['subjects'] if s['kind']=='human']
+    for a_index,a in enumerate(people):
+        for b in people[a_index+1:]:
+            current=None;start=None
+            for index,row in enumerate(samples):
+                first_obj,second_obj=object_at(index,a),object_at(index,b)
+                boxes=[o.get('bbox') for o in (first_obj,second_obj)]
+                order=None
+                if (all(o.get('projectionPresence')=='in_frame' for o in (first_obj,second_obj))
+                        and all(isinstance(box,list) and len(box)==4 for box in boxes)):
+                    delta=(boxes[1][0]+boxes[1][2]-boxes[0][0]-boxes[0][2])/2
+                    if abs(delta)>=.02:order=(a,b) if delta>0 else (b,a)
+                if order!=current:
+                    if current and row['time']>start:
+                        relative_staging.append({'time':[seconds(start),seconds(row['time'])],
+                            'left':current[0],'right':current[1],
+                            'reference':'evaluated camera projection','evidence':'sampled'})
+                    current,start=order,row['time']
+            if current and contract['duration']>start:
+                relative_staging.append({'time':[seconds(start),output_duration],
+                    'left':current[0],'right':current[1],
+                    'reference':'evaluated camera projection','evidence':'sampled'})
     data={'opening':opening,'openingLayout':layout,'actions':actions,'camera':camera,'changes':changes,
         'rootContinuity':root_continuity,'supportRelations':supports,
+        **({'relativeStaging':relative_staging} if relative_staging else {}),
         **({'ownership':ownership} if ownership else {}),
         'continuity':'States persist until an explicit change. Preserve simultaneous channels, action order, prop ownership and contact/release; source video governs continuous paths and actual visibility.' if video_reference else
                      'States persist between listed events. Preserve action order, simultaneous channels, relative staging and prop ownership/contact transitions.',
         'delegatedDetails':delegated,'unresolvedCore':unresolved}
+    flow=scene_flow_direction(contract,output_duration)
+    if flow:
+        data['sceneFlow']=flow
+        for failure in flow['issues']:
+            data['unresolvedCore'].append({'kind':'scene_flow_endpoint_unconfirmed',**deepcopy(failure)})
+    for item in data['unresolvedCore']:
+        item.setdefault('completionTarget','final_video_model')
     from collections import Counter
     expected=Counter((t['subject'],t['action'],seconds(t['start']),seconds(t['end']),t.get('target'),t.get('channel')) for t in design.get('tracks',[]))
     actual=Counter((t['object'],t['action'],*t['time'],t.get('target'),t.get('channel')) for t in actions)
@@ -648,16 +889,44 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
             {'fields':['repeated measured samples'],'reason':'retain critical transitions and continuous reference paths'}]}}
 
 
-def opening_contract_prompt(contract):
+def _opening_source_context(text):
+    """Keep literal opening/global constraints; never guess an unstructured setting."""
+    import re
+    from .scene_intent import source_scene_sections
+    text = str(text or '')
+    sections = source_scene_sections(text)
+    if not sections:
+        return {'scope':'unclassified', 'sourceConstraints':text,
+                'instruction':'Extract setting constraints only; measured opening controls action, pose and time. Do not perform later events.'}
+    first = sections[0]['text']
+    start = text.find(first)
+    common = []
+    # Only explicit globally scoped blocks escape their numbered scene.
+    pattern = r'(?im)^\s*(?:#{1,6}\s*)?(?:공통(?:\s*연출)?(?:\s*조건)?|전체(?:\s*연출)?\s*조건|global(?:\s+conditions)?|common(?:\s+direction|\s+conditions)?)\s*[:：]?\s*$'
+    for section in sections:
+        match = re.search(pattern, section['text'])
+        if match:
+            common.append(section['text'][match.start():])
+            if section is sections[0]:first=first[:match.start()]
+    return {'scope':'opening_and_explicit_common', 'sourcePrefix':text[:max(0,start)],
+            'openingScene':first, 'commonConstraints':common,
+            'instruction':'Preserve stated location, time, spacing and support constraints. Scene action prose is context only; actual first-frame state is authoritative.'}
+
+
+def opening_contract_prompt(contract, *, source_text=None):
     if not contract:
         return ''
     verify_execution_contract(contract)
     first = next((r for r in contract['samples'] if r['time'] <= 1e-6), None)
+    opening=select_video_direction(contract,contract['duration'],video_reference=False)['data']['opening']
     return ('CONFIRMED OPENING ONLY: retain the source first-frame targets, pose, placement, '
             'framing and observed occlusion. Do not expose offscreen objects or borrow a later shot. '
             'Keep each supported subject ON its named support, never on the foreground floor in front of it. '
-            'Projection alone does not prove visibility.\n' + _contract_json({
-                'settingContextOnly': contract['execution']['description'],
+            'Projection alone does not prove visibility. openingSubjects gives Python-computed facing and ownership: '
+            'retain back/profile views rather than turning faces toward the camera. No later acquisition, extra held '
+            'props or duplicated actors may appear at time zero.\n' + _contract_json({
+                'openingSubjects':opening,
+                'settingContextOnly': _opening_source_context(source_text if source_text is not None else contract['execution']['description']),
                 'cameraIntent': contract['execution']['scenes'][0]['camera'],
                 'measuredOpening': first, 'initialState': contract['initialState'],
                 'supportRelations':[r for r in contract['execution'].get('spatialContext',{}).get('relations',[])

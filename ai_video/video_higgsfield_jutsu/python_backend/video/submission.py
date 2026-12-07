@@ -69,6 +69,34 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
                     raise ValueError('최종 입력의 확정 연출 정보가 누락·변경 또는 중복됐습니다.')
         except ValueError as error:
             raise VideoError(str(error)) from None
+    character_selection = metadata.get('characterReferenceDelivery') or {}
+    if character_selection.get('action') == 'use_references':
+        expected = character_selection.get('referenceImages', [])
+        if (not spatial or mode != 'spatial' or spatial_input != 'references' or sends_video
+                or [r.get('assetId') for r in expected] != [a.get('id') for a in asset_files]
+                or [r.get('imageIndex') for r in expected] != list(range(1, len(asset_files)+1))
+                or character_selection.get('openingGuideImageIndex') != len(asset_files)+1
+                or not bundle or len(bundle.get('guides', [])) != 1
+                or bundle['guides'][0].get('time') != 0):
+            raise VideoError('캐릭터 참조 이미지와 확정된 전달 순서가 달라 제출을 중단했습니다.')
+    from ..character_voice import verify_vocal_submission, VoiceContractError
+    try:
+        metadata['voiceContractValidation']=verify_vocal_submission(
+            metadata,prepared['prompt'],duration=options['duration'])
+    except VoiceContractError as error:
+        metadata['voiceContractValidation']={'status':'blocked','stage':'submission_boundary',
+            'issues':error.issues,'scenePreserved':True,'outputAudio':'not_assessed'}
+        update(metadata=metadata)
+        raise VideoError(str(error)) from error
+    metadata['voiceProviderControl']={
+        'internalReference':'CAST text reference, not a provider voice ID',
+        'providerVoiceIdSupported':getattr(capabilities,'voice_id_support',False),
+        'referenceAudioSupport':getattr(capabilities,'audio_reference_control','none'),
+        'outputVoiceIdentity':'not_guaranteed_not_assessed'}
+    if not 1 <= len(prepared["prompt"]) <= capabilities.prompt_limit:
+        raise PromptLengthError(
+            f"통합 프롬프트는 선택 모델 기준 {capabilities.prompt_limit}자 이하여야 합니다."
+        )
     reference_url = await client.upload(model_reference, options["region"]) if sends_video else None
     ratio = options.get('aspect') or "adaptive"
     if (
@@ -128,10 +156,18 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
                                 and getattr(client,'supports_reference_edit',False)
                                 and PREVIS_VIDEO_EDIT_RULES in prepared['prompt'] else 'generative_reference')
     delivery['providerInterpretation'] = 'not_independently_verified'
+    if character_selection.get('action') == 'use_references':
+        delivery.update(characterReferences=character_selection['referenceImages'],
+            effectiveSpatialInput=spatial_input, firstFrameGuaranteed=False,
+            openingGuideImageIndex=character_selection['openingGuideImageIndex'],
+            characterReferenceReason=character_selection['reason'])
+
     if delivery['referenceVideoSent']:
         delivery['modelReferenceSha256'] = (metadata['sourceIdentity'].get('sha256') if model_reference == reference else
             (await asyncio.to_thread(bind_source_identity, job['source'], model_reference))['sha256'])
     metadata['referenceDelivery'] = delivery
+    from ..voice_diagnostics import record_voice_trace
+    record_voice_trace(job_id,options,metadata,prepared['prompt'],stage='submission_boundary',media_types=media_types)
     if metadata.get('deliveryDirection'):
         metadata['deliveryDiagnostics']={**metadata.get('deliveryDiagnostics',{}),
             'actualMedia':{'payloadStatus':'prepared','types':media_types,'referenceVideoSent':delivery['referenceVideoSent'],
@@ -152,10 +188,6 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
             "promptExtend": capabilities.prompt_extend,
         }
     )
-    if not 1 <= len(prepared["prompt"]) <= capabilities.prompt_limit:
-        raise PromptLengthError(
-            f"통합 프롬프트는 선택 모델 기준 {capabilities.prompt_limit}자 이하여야 합니다."
-        )
     await asyncio.to_thread(bind_source_identity, job["source"], reference, metadata["sourceIdentity"])
     if contract:
         try:

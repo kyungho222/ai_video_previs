@@ -16,6 +16,26 @@ def face_camera_yaw(position, camera_position, yaw, weight=1.):
     return yaw + delta * max(0., min(1., weight))
 
 
+def camera_facing_head_yaw(plan,subject,time,head_yaw,weight):
+    """A new camera-facing turn supersedes inherited gaze, not explicit head tracking."""
+    if any(t['subject']==subject and t.get('bodyPart')=='head' and t.get('target')
+           and t['start']<=time<t['end'] for t in plan.get('tracks',[])):
+        return head_yaw
+    return head_yaw*(1-max(0.,min(1.,weight)))
+
+
+def held_prop_pose(center,holder_hands,before,after,yaw_deltas):
+    """Rotate a held prop around its actual hand(s), keeping left/right distinct."""
+    keys=[(owner,hand) for owner,hand in holder_hands.items() if (owner,hand) in before and (owner,hand) in after]
+    if not keys:return list(center),0.
+    count=len(keys)
+    previous=[sum(before[k][i] for k in keys)/count for i in range(3)]
+    current=[sum(after[k][i] for k in keys)/count for i in range(3)]
+    angle=sum(yaw_deltas.get(k[0],0.) for k in keys)/count
+    offset=_scene_rotate_xy([a-b for a,b in zip(center,previous)],angle)
+    return [a+b for a,b in zip(current,offset)],angle
+
+
 def initial_posture_action(subject):
     """Initial poses reuse the same pose states as completed posture actions."""
     if subject.get('kind') != 'human':
@@ -256,6 +276,14 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time):
     # Initial possession is state, not a repeated reach/hold gesture. Preserve it
     # until an explicit release/transfer or independent prop motion.
     for prop,link in links.items():
+        if prop not in moving:
+            releasing={t['subject'] for t in plan['tracks'] if t.get('target')==prop
+                       and t.get('ownership')=='release' and t.get('releaseTarget')
+                       and t['start']<=time<t['end']}
+            # Preserve only already measured holders during the placement arc.
+            # New possession still requires observed hand contact below.
+            held=releasing.intersection(link.get('holders',{}))
+            if held:active.setdefault(prop,set()).update(held)
         if link.get('initial') and prop not in moving:
             ended=any(t['subject']==prop and t['action'] in ('move','fly','fall') and t['start']<=time for t in plan['tracks'])
             ended=ended or any(t.get('target')==prop and t.get('ownership')=='release'
@@ -456,6 +484,7 @@ def human_pose(sample):
     arm_action = sample.get('gesture_action') or (sample.get('vocal_action') if action in ('idle', 'sit', 'crouch', 'walk', 'run', 'move', 'turn') else None) or action
     arm_u = sample.get('gesture_phase', sample.get('vocal_phase', u))
     arm_seconds = sample.get('gesture_seconds', sample.get('vocal_seconds', seconds))
+    bow = .55 * max(0., _scene_math.sin(_scene_math.pi * arm_u)) if arm_action == 'bow' else 0.
     joints = {}
     for side, sign in (('L', -1), ('R', 1)):
         step = gait * sign * (.27 if action == 'run' else .16)
@@ -514,7 +543,12 @@ def human_pose(sample):
         for side in ('L', 'R'):
             key = side + '_Hand'
             joints[key] = _scene_mix(before['joints'][key], joints[key], sample['gesture_blend'])
-    return {'joints': joints, 'crouch': crouch,'legLength':.4255,
+    if bow:
+        for name in ('L_Shoulder','R_Shoulder','L_Hand','R_Hand'):
+            x,y,z=joints[name];height=z-(.93-crouch)
+            joints[name]=[x,y*_scene_math.cos(bow)+height*_scene_math.sin(bow),
+                          .93-crouch+height*_scene_math.cos(bow)-y*_scene_math.sin(bow)]
+    return {'joints': joints, 'crouch': crouch,'legLength':.4255, 'bow':bow,
             'jump': .45 * _scene_math.sin(_scene_math.pi * u) if action == 'jump' else 0,
             'fall': min(1, u * 1.5) if action in ('fall', 'lie_down') else 1 if sample.get('posture') in ('fall','lie_down') else 0}
 

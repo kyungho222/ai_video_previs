@@ -124,18 +124,34 @@ def count_scene_review(job, kind, code, emit):
 
 def completion_result(job, message="프리비즈 MP4 생성이 완료되었습니다."):
     quality = job.get('intentQuality')
-    if quality:
-        count = len(quality.get('issues', []))
-        message += f" 요청·실행 불일치 {count}건 · 의미 일치 확인 불가."
-    return {"message": message, "media": job["media"], "intentQuality": quality}
+    from copy import deepcopy
+    from ..scene_adapter_completion import semantic_completion_handoff
+    issues=deepcopy((quality or {}).get('issues',[]))
+    for warning in job.get('pythonValidationWarnings',[]):
+        issues.append({'kind':'python_validation_unmet',**deepcopy(warning)})
+    remaining=semantic_completion_handoff(job['sceneDirection'],job.get('request','')) if job.get('sceneDirection') else []
+    for issue in remaining:
+        if issue not in issues:issues.append(issue)
+    incomplete=bool(issues or (quality or {}).get('status')=='mismatch')
+    verified=bool(quality and quality.get('semanticStatus') in ('matched','verified') and not incomplete)
+    compliance={'status':'violated' if incomplete else 'matched_samples' if verified else 'unverified',
+                'issues':issues,'scope':'previs_execution_and_available_measurements'}
+    status='incomplete' if incomplete else 'completed' if verified else 'unverified'
+    if incomplete:
+        message=f"미완성 프리비즈 MP4를 저장했습니다. 요청·실행 불일치 또는 미구현 {len(issues)}건이 남아 있습니다."
+    elif not verified:message+=' 요청 연출의 완전한 구현은 아직 확인되지 않았습니다.'
+    outcome={'generationOutcome':'succeeded','completionStatus':status,'requestCompliance':compliance}
+    job.update(deepcopy(outcome))
+    return {"message": message, "media": job["media"], "intentQuality": quality,**outcome}
 
 
 async def finalize_current_previs(client, job, history, emit, *, settled_operation=None):
     """Retrieve a published video, or render the last settled scene, without another AI turn."""
     if job.get("unresolvedValidation"):
+        from .planning import _record_validation_warning
+        _record_validation_warning(job,{'issues':[{'path':'unresolvedValidation',
+            'message':'실행·필수 검증 미충족','details':job['unresolvedValidation']}]},'finalization',emit)
         emit("checkpoint", None)
-        raise RuntimeError("실행·필수 코드 검증 문제가 해결되지 않아 렌더링을 중단합니다: "
-                           + json.dumps(job["unresolvedValidation"], ensure_ascii=False))
     if any(media.get("mediaType") == "video/mp4" for media in job.get("media", [])):
         return completion_result(job)
     projects = job.get("remoteProjects", [])

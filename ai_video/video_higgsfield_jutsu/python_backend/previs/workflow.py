@@ -4,15 +4,56 @@ import httpx
 from ..model_client import request_openai
 from ..prompt_filter import apply_presentation_rules, filter_user_prompts
 from .policy import DESIGN_ATTEMPT_LIMIT, PLAN_INSTRUCTIONS
-from .planning import plan_scene
+from .planning import plan_scene, _record_validation_warning
+from .rendering import finalize_current_previs
+from ..scene_recovery import fallback_previs_scene
 from .execution import run_scene, SceneDesignError, execution_validation_issues
 from .projects import invoke, ensure_project
 from .jobs import execute_job
 
 async def build_scene(request, client, job, history, emit):
-    job['runtimeCorrectionBudget'] = {'used': 0, 'limit': 0}
-    design = await plan_scene(request, job, history, emit)
-    return await run_scene(client, job, design, history, emit)
+    budget=job.setdefault('runtimeCorrectionBudget', {'used': 0, 'limit': 1})
+    budget['limit']=1  # Preserve used count across resume; never grant another repair.
+    recoverable=(ValueError,TypeError,KeyError,AttributeError,RuntimeError,TimeoutError,ConnectionError,httpx.HTTPError)
+    def record(error,stage):
+        _record_validation_warning(job,{'issues':[{'path':stage,'message':str(error),
+            'errorType':type(error).__name__,'status':'unverified'}]},stage,emit)
+        emit('checkpoint',None)
+    try:
+        design = await plan_scene(request, job, history, emit)
+    except recoverable as error:
+        # A provider refusal is not a faulty execution contract to work around.
+        response=job.get('rawSceneModelResponse') or {}
+        if any(p.get('type')=='refusal' for o in response.get('output',[]) for p in o.get('content',[])):
+            raise
+        record(error,'planning')
+        design=fallback_previs_scene(job)
+        emit('log','[previs-fallback] 설계 오류 기록 · 기존 장면 또는 최소 프리비즈로 계속 · 추가 AI 호출 없음')
+    while True:
+        before=len(job.get('codeOperations',[]))
+        try:
+            # Quality warnings no longer trigger a second model design request.
+            return await run_scene(client,job,design,history,emit,correction_request=None)
+        except recoverable as error:
+            record(error,'execution')
+            operations=job.get('codeOperations',[])[before:]
+            if any(op.get('status') not in ('succeeded','failed') for op in operations):
+                # The operation may still be mutating/rendering remotely.
+                raise
+            if operations and operations[-1].get('status')=='succeeded':
+                emit('log','[previs-fallback] 검사·진단 오류 기록 · 확정된 원격 장면으로 렌더링 계속')
+                try:
+                    return await finalize_current_previs(client,job,history,emit)
+                except recoverable as final_error:
+                    record(final_error,'finalization')
+                    raise
+            if job.get('previsFallback',{}).get('used'):
+                # Bounded recovery, no repeated scene rebuilding on the same fault.
+                raise
+            if (job.get('projectCreation') or {}).get('state') in ('submitted','unconfirmed'):
+                raise
+            design=fallback_previs_scene(job,prefer_existing=False)
+            emit('log','[previs-fallback] 실행 오류 기록 · 최소 구성으로 대체 후 렌더링 계속 · 대체 최대 1회')
 
 async def run(agent, job, history, emit):
     started = time.monotonic()
@@ -34,7 +75,8 @@ async def run(agent, job, history, emit):
                                         job_id=job['id'], session_id=job.get('sessionId'))
         job['promptFilter'] = await filter_user_prompts(
             *(i['content'] for i in history if i.get('role') == 'user'), request=request,
-            model=model, cached=job.get('promptFilter'), allow_fallback=True, combined=True)
+            model=model, cached=job.get('promptFilter'), allow_fallback=True, combined=True,
+            content_filter_enabled=job.get('promptFilter', {}).get('contentFilterEnabled', True))
         try:
             return await build_scene(request, agent.client, job, history, emit)
         finally:

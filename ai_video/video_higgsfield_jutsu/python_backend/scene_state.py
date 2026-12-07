@@ -7,6 +7,178 @@ from .scene_contract import action_channel
 from .resources.scene_motion import face_camera_yaw, sample_track, execution_sample_frames
 
 
+def resolve_scene_flow(design, *, source=None):
+    """Connect source-backed endpoint goals using existing root animation tracks.
+
+    A camera cut is never a transform reset. Legacy scenes without flow goals
+    remain untouched. Unsupported discontinuities and conflicts stay explicit.
+    """
+    from .scene_relations import source_has_coordinates
+    result=deepcopy(design)
+    report={'changes':deepcopy(design.get('flowResolution',{}).get('changes',[])), 'issues':[], 'aiCalls':0}
+    objects={s['id']:s for s in result.get('subjects',[])}
+    def issue(index,subject,reason):
+        row={'scene':index,'subject':subject,'reason':reason}
+        if row not in report['issues']:report['issues'].append(row)
+    for index,scene in enumerate(result.get('scenes',[])):
+        flow=scene.get('continuity') or {}
+        flow_start=min((s['start'] for s in result.get('scenes',[])
+                        if scene.get('sourceBeat') is not None and s.get('sourceBeat')==scene['sourceBeat']),default=scene['start'])
+        if flow.get('mode','continue')!='continue':
+            issue(index,None,'explicit_discontinuity_requires_scene_transition')
+            continue
+        goals={}; duplicate=set()
+        retained=[]
+        for goal in flow.get('endStates',[]):
+            ident=goal.get('subject')
+            transfer=next((t for t in result.get('tracks',[]) if t.get('target')==ident and t.get('ownership')=='transfer'
+                and t['start']>=flow_start-1e-6 and t['end']<=scene['end']+1e-6),None)
+            quote=goal.get('sourceQuote') or ''
+            unsupported_coordinate=(source is not None and quote and quote in source and goal.get('target') is None
+                and isinstance(goal.get('position'),list) and not source_has_coordinates(quote,goal['position'],source))
+            motion=next((t for t in result.get('tracks',[]) if t['subject']==ident
+                and t['action'] in ('walk','run','move') and (t.get('motion') or {}).get('reference')=='target'
+                and t.get('target') in objects and (t.get('motion') or {}).get('evidence')==quote
+                and t['start']>=flow_start-1e-6 and t['end']<=scene['end']+1e-6),None)
+            received=next((t for t in result.get('tracks',[]) if t['subject']==ident
+                and t.get('ownership')=='transfer' and t.get('target') in objects
+                and t['start']>=flow_start-1e-6 and t['end']<=scene['end']+1e-6),None)
+            moving=any(t['subject']==ident and t['action'] in ('walk','run','move','fly')
+                and t['start']<scene['end'] and t['end']>flow_start for t in result.get('tracks',[]))
+            if unsupported_coordinate and (motion or (received and not moving)):
+                receipt={'scene':index,'subject':ident,'before':deepcopy(goal),'after':None,
+                    'reason':'nonspatial_goal_uses_motion_track' if motion else 'nonspatial_goal_uses_ownership_track',
+                    'motionTarget':motion['target'] if motion else None,
+                    'owner':ident if received else None,'prop':received['target'] if received else None,
+                    'validation':'existing_measured_target_motion' if motion else 'measured_ownership_transfer_not_world_coordinates'}
+                if receipt not in report['changes']:report['changes'].append(receipt)
+                continue
+            if (source is not None and quote and quote in source and transfer and goal.get('target') is None
+                    and isinstance(goal.get('position'),list) and not source_has_coordinates(quote,goal['position'],source)):
+                receipt={'scene':index,'reason':'nonspatial_goal_uses_ownership_track','before':deepcopy(goal),'after':None,
+                    'subject':ident,'owner':transfer['subject'],'validation':'measured_ownership_transfer_not_world_coordinates'}
+                if receipt not in report['changes']:report['changes'].append(receipt)
+                continue
+            retained.append(goal)
+            if ident in goals:duplicate.add(ident)
+            goals[ident]=goal
+        if 'endStates' in flow:flow['endStates']=retained
+        resolved={}
+        def endpoint(ident,trail=()):
+            if ident in resolved:return resolved[ident]
+            if ident not in objects:
+                issue(index,ident,'unknown_flow_object');return None
+            if ident in trail or ident in duplicate:
+                issue(index,ident,'cyclic_flow_end_state' if ident in trail else 'duplicate_flow_end_state');return None
+            goal=goals.get(ident)
+            if not goal:return sample_track(result,ident,scene['end'])['position'][:]
+            if not isinstance(goal.get('sourceQuote'),str) or not goal['sourceQuote'].strip():
+                issue(index,ident,'flow_end_state_evidence_missing');return None
+            target=goal.get('target');position=goal.get('position');offset=goal.get('offset')
+            if source is not None and not target and position is not None:
+                if not source_has_coordinates(goal['sourceQuote'],position,source):
+                    issue(index,ident,'flow_endpoint_coordinates_unconfirmed');return None
+            if target and position is not None or target and offset is None or not target and offset is not None:
+                issue(index,ident,'ambiguous_flow_endpoint');return None
+            if target:
+                anchor=endpoint(target,trail+(ident,))
+                if anchor is None:return None
+                position=[a+b for a,b in zip(anchor,offset)]
+            if position is None:
+                issue(index,ident,'flow_endpoint_unspecified');return None
+            if (not isinstance(position,list) or len(position)!=3 or
+                    any(type(v) not in (int,float) or not math.isfinite(v) for v in position)):
+                issue(index,ident,'invalid_flow_endpoint');return None
+            roots=[t for t in result['tracks'] if t['subject']==ident and t.get('channel') in ('movement','posture')
+                   and t['start']>=flow_start-1e-6 and t['end']<=scene['end']+1e-6]
+            current=sample_track(result,ident,scene['end'])['position']
+            if math.dist(current,position)>.001:
+                movable=[t for t in roots if t['action'] in ('walk','run','move','fly','idle')]
+                blocked=(any(t['action'] not in ('walk','run','move','fly','idle') for t in roots)
+                    or any(a.get('subject')==ident for a in result.get('executionLinks',{}).get('attachments',[]))
+                    or any(a.get('prop')==ident for a in result.get('initialOwnership',[])))
+                track=max(movable,key=lambda t:t['end']) if movable else None
+                explicit=(track or {}).get('motion') or {}
+                explicit_position=(source is None or source_has_coordinates(explicit.get('evidence'),track['position'],source)) if track else False
+                if track and not track.get('flowOwned') and explicit.get('reference')=='absolute' and explicit.get('evidence') and explicit_position:
+                    issue(index,ident,'explicit_destination_conflict');resolved[ident]=current[:];return current[:]
+                start=sample_track(result,ident,flow_start)
+                if blocked or track is None and start.get('posture') in ('sit','sitting','lie_down','lying_down','crouch','crouching'):
+                    issue(index,ident,'flow_requires_posture_or_attachment_resolution');return None
+                if track is None:
+                    if any(t['subject']==ident and t.get('channel') in ('movement','posture')
+                           and t['start']<scene['end'] and t['end']>flow_start for t in result['tracks']):
+                        issue(index,ident,'cross_scene_root_track_conflict');return None
+                    kind=objects[ident]['kind']
+                    track={'subject':ident,'action':'walk' if kind in ('human','quadruped') else 'fly' if kind=='bird' else 'move',
+                        'start':flow_start,'end':scene['end'],'position':position[:],
+                        'yaw':face_camera_yaw(start['position'],position,start['yaw']),
+                        'target':None,'channel':'movement','sourceBeat':scene.get('sourceBeat',index),'flowOwned':True}
+                    result['tracks'].append(track)
+                    result['tracks'].sort(key=lambda t:(t['start'],t['end']))
+                    reason='missing_root_travel_approximated_from_explicit_endpoint'
+                else:
+                    track.update(position=position[:],flowOwned=True)
+                    if track['action']=='idle':track['action']='walk' if objects[ident]['kind']=='human' else 'move'
+                    reason='flow_endpoint_connected'
+                receipt={'scene':index,'subject':ident,'reason':reason,'position':position[:],
+                    'field':'position','before':current[:], 'after':position[:]}
+                if receipt not in report['changes']:report['changes'].append(receipt)
+            resolved[ident]=position[:]
+            return position[:]
+        for ident in goals:endpoint(ident)
+    if any(s.get('continuity') for s in result.get('scenes',[])):
+        result['flowResolution']=report
+    return result,report
+
+
+def validate_scene_flow_measurements(plan, runtime):
+    """Use actual near-endpoint samples, never authored goal presence as success."""
+    checks=[];issues=[]
+    frames=runtime.get('screenComposition',{}).get('samples',[])
+    for index,scene in enumerate(plan.get('scenes',[])):
+        flow=scene.get('continuity') or {}
+        for goal in flow.get('endStates',[]):
+            row={'scene':index,'subject':goal['subject'],'target':goal.get('target'),'status':'unverified'}
+            unconfirmed=next((i for i in plan.get('flowResolution',{}).get('issues',[])
+                              if i.get('scene')==index and i.get('subject')==goal['subject']
+                              and i.get('reason')=='flow_endpoint_coordinates_unconfirmed'),None)
+            if unconfirmed:
+                row['reason']=unconfirmed['reason'];checks.append(row);issues.append(row)
+                continue
+            known={s['id'] for s in plan['subjects']}
+            if goal['subject'] not in known or goal.get('target') and goal['target'] not in known:
+                checks.append(row);issues.append(row);continue
+            samples=[f for f in frames if scene['start']<=f['time']<=scene['end'] and scene['end']-f['time']<=1/12+1e-6]
+            if samples and flow.get('mode','continue')=='continue':
+                frame=max(samples,key=lambda f:f['time']);objects={s['id']:s for s in frame.get('subjects',[])}
+                actual=objects.get(goal['subject'],{}).get('worldPosition')
+                # Compare actual positions with the compiled path at the same
+                # timestamp; separately check that the path reaches its goal.
+                expected=sample_track(plan,goal['subject'],frame['time'])['position']
+                target=goal.get('target')
+                end=sample_track(plan,goal['subject'],scene['end'])['position']
+                desired=goal.get('position')
+                if target and target in {s['id'] for s in plan['subjects']}:
+                    anchor=sample_track(plan,target,scene['end'])['position']
+                    desired=[a+b for a,b in zip(anchor,goal.get('offset') or [0,0,0])]
+                valid=lambda point: isinstance(point,list) and len(point)==3 and all(type(v) in (int,float) and math.isfinite(v) for v in point)
+                actual_target=objects.get(target,{}).get('worldPosition') if target else None
+                if valid(actual) and desired is not None and (not target or valid(actual_target)):
+                    error=max(math.dist(actual,expected),math.dist(end,desired))
+                    if target:
+                        expected_target=sample_track(plan,target,frame['time'])['position']
+                        error=max(error,math.dist([a-b for a,b in zip(actual,actual_target)],
+                                                 [a-b for a,b in zip(expected,expected_target)]))
+                    row.update(status='matched' if error<=.08 else 'mismatch',time=frame['time'],maximumError=error)
+            checks.append(row)
+            if row['status']!='matched':issues.append(row)
+    issues += [dict(row,status='unverified') for row in plan.get('flowResolution',{}).get('issues',[])]
+    return {'passed':not issues,'status':'mismatch' if any(i.get('status')=='mismatch' for i in issues) else
+            'unverified' if issues else 'sampled' if checks else 'not_applicable',
+            'checks':checks,'issues':issues,'evidence':'evaluated_blender_flow_samples'}
+
+
 def resolve_initial_states(design):
     """Resolve semantic facing only after layout/support correction, without a turn interval."""
     result = deepcopy(design)
@@ -114,7 +286,7 @@ def validate_support_state(design,supports):
             seated=state['action']=='sit' or state.get('posture')=='sit'
             height=state['position'][2]+(.51*actor['size'][2] if seated else scene_geometry_base(actor))
             reason=('outside_support_footprint' if not _support_contains(target,state['position']) else
-                    'support_contact_height_mismatch' if abs(height-support_top(target))>.06 else None)
+                    'support_contact_height_mismatch' if abs(height-support_top(target))>.06+1e-8 else None)
             check={'subject':actor['id'],'target':target['id'],'time':time,'status':'mismatch' if reason else 'matched'}
             checks.append(check)
             if reason:issues.append({**check,'stage':'support_revalidation','reason':reason})
@@ -161,7 +333,8 @@ def resolve_scene_state(design, supports):
             continue
         if actor['kind'] != 'human' and ident not in links:
             continue
-        tracks = sorted((t for t in result['tracks'] if t['subject'] == ident), key=lambda t:t['start'])
+        tracks = sorted((t for t in result['tracks'] if t['subject'] == ident),
+                        key=lambda t:(t['start'],t.get('channel',action_channel(t['action'])) in ('gesture','vocal','gaze')))
         targets = links.get(ident, [])
         support = objects[targets[0]] if len(targets)==1 else None
         if len(targets)>1:
@@ -190,6 +363,14 @@ def resolve_scene_state(design, supports):
                 scene_prop_parts(support.get('label'))==CATALOG[k][1] for k in ('chair','bench','sofa','bed')) else actor['position'][:2]
             change(actor,[*xy,base],ident,'position','initial_seat_alignment' if xy!=actor['position'][:2] else 'support_surface_root')
         seated = seated_initial
+        # An initial seat contact is not a permanent platform for standing.
+        # Retain an explicit entire-scene support, and inherit the seat's own
+        # support when it is on a raised floor instead of dropping to world zero.
+        seat_only = bool(support and seated_initial and any(
+            scene_prop_parts(support.get('label')) == CATALOG[k][1]
+            for k in ('chair','bench','sofa','bed')) and all(
+                r.get('scope','entire')=='initial' for r in supports
+                if r.get('subject')==ident and r.get('target')==support['id']))
         root_position=actor['position'][:]
         root_yaw=actor['yaw']
         for t in tracks:
@@ -201,6 +382,15 @@ def resolve_scene_state(design, supports):
                 change(t,root_position[:],ident,'track.position','turn_preserves_root')
             mode = 'grounded'
             if action == 'sit':
+                seat=objects.get(t.get('target'))
+                if seat and seat['kind']=='prop' and seat.get('shape')=='box' and not any(
+                        x['subject']==seat['id'] and x['position']!=seat['position'] for x in result['tracks']):
+                    support=seat
+                    surface=support_top(seat)
+                    seat_only=any(r.get('subject')==ident and r.get('target')==seat['id']
+                                  and r.get('scope')=='initial' for r in supports) and not any(
+                        r.get('subject')==ident and r.get('target')==seat['id']
+                        and r.get('scope','entire')!='initial' for r in supports)
                 seated = True
                 mode = 'seated'
             elif action in ('fly','fall','lie_down'):
@@ -211,6 +401,16 @@ def resolve_scene_state(design, supports):
                 seated = False
             elif action in ('walk','run','move','dance'):
                 seated = False
+                if seat_only:
+                    previous=support
+                    parents=links.get(previous['id'],[])
+                    support=objects[parents[0]] if len(parents)==1 else None
+                    surface=support_top(support) if support else None
+                    base=max(0,surface-scene_geometry_base(actor)) if support else 0
+                    changes.append({'subject':ident,'field':'supportId','before':previous['id'],
+                        'after':support['id'] if support else None,'start':t['start'],
+                        'reason':'initial_seat_support_released'})
+                    seat_only=False
             elif seated:
                 mode = 'seated'
             grounded = mode in ('grounded','jump_from_support')
@@ -223,7 +423,8 @@ def resolve_scene_state(design, supports):
                 desired=surface-(.51*actor['size'][2] if mode=='seated' else scene_geometry_base(actor)) if support else base
                 change(t,[*t['position'][:2],max(0,desired)],ident,'track.position','grounded_root_on_support')
             state['transitions'].append({'start':t['start'],'end':t['end'],'action':action,'mode':mode,
-                                         'rootPosition':t['position'][:]})
+                                         'rootPosition':t['position'][:],
+                                         'supportId':support['id'] if support else None})
             if t.get('channel') not in ('gesture','vocal','gaze'):
                 root_position=t['position'][:]
                 root_yaw=t['yaw']

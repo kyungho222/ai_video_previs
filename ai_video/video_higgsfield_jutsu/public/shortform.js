@@ -136,8 +136,8 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
       });
       trace(0, 'response', result);
       const generated = result.scenes;
-      if (!Array.isArray(generated) || ![3, 4].includes(generated.length)) {
-        throw new Error('AI가 완성된 씬 3~4개를 반환하지 않았습니다. 다시 시도하세요.');
+      if (!Array.isArray(generated) || generated.length < 3 || generated.length > 40) {
+        throw new Error('AI가 완성된 씬을 최소 3개 반환해야 합니다(최대 40개). 다시 시도하세요.');
       }
       scenes.replaceChildren();
       scenarioSessionId = result.sessionId;

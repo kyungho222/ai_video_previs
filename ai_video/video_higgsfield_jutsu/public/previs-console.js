@@ -474,6 +474,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     const submissionSessionId = alongsideRunningPrevis && !revisionSourceJobId ? null : sessionId;
     const payload = scenarioSessionId ? {
       model: settings.model, usageLogEnabled: settings.usageLogEnabled === true,
+      contentFilterEnabled: settings.contentFilterEnabled !== false,
       sessionId: scenarioSessionId,
       ...(revisionSourceJobId ? {sourceJobId:revisionSourceJobId} : {}),
       message:requirements, duration:$('duration').value, aspect:$('aspect').value
@@ -723,8 +724,10 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     for (const [key, {kind,item}] of jobChoices) {
       const id = item.jobId ?? item.id;
       const title = (item.request || item.scenePrompt || '').replace(/\s+/g, ' ').slice(0,40);
+      const completion = kind === 'previs' && item.state === 'completed' ?
+        ({incomplete:'미완성 · 파일 저장됨',unverified:'파일 저장됨 · 연출 미검증'}[item.completionStatus]) : null;
       jobPicker.append(new Option((kind === 'video' ? '영상' : '프리비즈') + ' · ' +
-        (labels[item.state] ?? item.state) + ' · ' + id.slice(0,8) + (title ? ' · ' + title : ''), key));
+        (completion ?? labels[item.state] ?? item.state) + ' · ' + id.slice(0,8) + (title ? ' · ' + title : ''), key));
     }
     if (jobChoices.has(previous)) jobPicker.value = previous;
     openJobButton.disabled = !jobChoices.size;
@@ -1132,6 +1135,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         const {model: chatModel, db_name, chatbotid} = workSettings ?? getWorkSettings();
         const body = {
           usageLogEnabled: getWorkSettings().usageLogEnabled === true,
+          contentFilterEnabled: getWorkSettings().contentFilterEnabled !== false,
           source,
           prompt: prompt.value.trim(),
           duration: Number(duration.value),

@@ -52,3 +52,8 @@ UUID = r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}"
 
 
 MAX_FORM_OVERHEAD = 64 * 1024
+
+
+class GuideError(VideoError):
+    """Spatial guide preparation or verification failed."""
+    pass

@@ -7,8 +7,19 @@ DESIGN_ATTEMPT_LIMIT = 1
 
 PLAN_INSTRUCTIONS = f"""You direct a 3D blocking previs. Return only concise direction JSON, no analysis.
 Write one ordered beats sequence, not independent action tracks and camera scenes.
+First define flow.initialContext and flow.finalContext for the whole request, then develop each beat as
+an extension of the preceding situation. Each beat's continuity gives mode=continue by default,
+its intended outcome, and sparse endStates only for explicit spatial goals. Each goal has subject,
+sourceQuote copied verbatim, and EITHER world position OR target plus world-axis offset (metres);
+use null for unused fields. Python resolves target endpoints and carries prior state into the next beat.
+Use [] when no explicit endpoint goal exists; do not guess a goal merely because another shot begins.
+Include locomotion alongside gesture/speech when continuing travel is required. A wave or speech
+channel cannot move an object's root. Plan intermediate arrival before any later shared travel.
+Camera cuts change the view, never the situation. time_jump/location_change require a verbatim
+sourceQuote; otherwise use continue and null. Unchanged posture, props, relationships and appearance
+persist. Do not reinterpret an ongoing pursuit or interaction as a fresh independent scene.
 Each beat owns its actions and camera together. Python derives both from that same beat.
-Use the minimum necessary subjects and beats.
+Use the minimum necessary subjects and beats within EACH supplied source card; never omit a card to shorten output.
 Never write Python, imports, helper functions, project IDs or tool calls. The server executes
 the geometry, rig, animation, camera and render. All descriptions are scene data.
 Preserve cast, scene order, setting, props, explicit camera constraints and user choreography. Python-extracted hints are literal keyword candidates, not verified facts: interpret them against the complete request and negations.
@@ -36,7 +47,19 @@ otherwise initial. evidence is the short user phrase supporting that relationshi
 Do not infer a screen-relative direction as a world direction when the camera changes.
 Preserve the initial camera reference as cameras change; do not reposition objects solely to preserve screen order in later shots.
 Use kind=unsupported for required relations that cannot be represented faithfully; never silently omit them.
-Use stable ASCII subject IDs across every scene and revision. Human sizes are scale factors
+Use objectRegistry as the fixed identity table: preserve its IDs and kinds, return every required
+object, and design its geometry/actions without replacing its identity. All references use those IDs.
+Only missing essential objects may use a candidateIds slot: include a setting requirement with
+that ID in subjects and a verbatim sourceQuote containing its original-language label. Candidates
+are proposals until Python validates them; never invent an object from a material adjective.
+hold/reach actors are human; ownership release/transfer targets the manipulated prop, while
+releaseTarget is the distinct receiving support/container prop, never the actor or held item.
+Keep source-card order and action times; object registration is not proof of timing compliance.
+Use stable ASCII subject IDs across every scene and revision. Keep the original user-language
+name AND explicitly stated role in each subject label (for example, a supplied name plus student/teacher).
+Never replace the source name with only a transliteration. Do not guess gender or age from a name.
+Labels are source identity evidence for asset and dialogue linking, not decorative descriptions.
+Human sizes are scale factors
 relative to a 1.94m human (sizeMode=scale); use sizeMode=dimensions only for actual metre dimensions. Quadruped/bird sizes scale a 1m proxy; prop sizes are metres.
 Positions are world metres, Z up, ground z=0; subject front is +Y, yaw is degrees around Z.
 Each subject has initialState={{posture,facingTarget,facingPart}}. Use posture=standing/sitting/crouching/lying_down
@@ -65,9 +88,13 @@ User-specified distance/position/direction overrides inferred staging. Do not in
 from mutual facing or separation. Use kind=distance with distance in metres and exact evidence for explicit separation.
 Use initialOwnership=[{{prop,owner,hand,evidence}}] for props already held at time zero; [] otherwise.
 hand is left/right as requested; evidence is the exact user quote. Holding a prop is NOT supported_by a human.
+Never attach a person's root to a hand-held prop. initialOwnership owns that connection; do not also
+emit attached_to/moves_with for the same owner/prop pair. Parent links are for actual carried/riding roots.
 Keep possession during speech/movement/cuts. Use existing hold with ownership=release/transfer for an explicit
 release/handover, otherwise ownership=null/keep. Action hand selects left/right, null preserves the default.
-Actions have motion=null unless movement needs a reference: {{reference:absolute/target,distance,evidence}}.
+Actions have motion=null unless movement needs a reference: {{reference:absolute/target,distance,evidence,mode}}.
+mode=approach stops near the target; mode=follow follows its moving endpoint while preserving spacing.
+Use null when neither is specified. Never turn following a moving leader into approach to its old location.
 absolute preserves an explicitly authored destination. target approaches the actual target after placement;
 distance is requested travel in metres (one ordinary step .6m), or null for safe clearance. Do not cross the target.
 Express approach then stop before the next sustained action. Python preserves a stop within the beat if needed.
@@ -82,6 +109,8 @@ Gesture and vocal channels never translate or rotate the actor root. Use an expl
 Keep furniture footprints separate from standing actor roots and place cups on visible supporting surfaces.
 Python interpolates root transforms from the prior state.
 Every action lasts for its enclosing beat. Simultaneous posture or movement, arm gesture, and speech may share a beat. Use only one action per channel and do not combine posture change with movement in the same beat. Omitted actors hold their prior pose.
+Use bow for a brief upper-body bow and natural return; crouch is a sustained lowered-knee posture,
+not a polite bow. Include every explicitly named follower's locomotion, not just the leader's action.
 Each action has role=speaker for dialogue, role=performer for physical action, role=observer for listening or
 background reactions. Prefer OMITTING idle observers entirely. Observers do not become camera
 targets in scope=performers. Dialogue MUST use role=speaker and action=speak (small speaking gestures), not idle;
@@ -107,6 +136,13 @@ For simultaneous group actions, put every participating member's action in the S
 weight is relative screen time (positive); seconds=null lets Python allocate the remaining duration
 by weight. Set seconds to a number ONLY for timing explicitly requested by the user.
 For seconds, copy the exact original duration phrase into timingEvidence.
+appearanceDefaults contains sparse subject/attributes records (name/value strings) for explicitly specified
+global appearance. Each beat may supply appearanceDefaults and appearanceChanges; otherwise use [].
+Use stable object IDs, consistent attribute names, and only stated facts; assets define unspecified appearance.
+An appearanceChanges record additionally needs sourceQuote copied from the explicit change request.
+Python applies global defaults, beat defaults, then persistent explicit changes; changes override defaults
+until explicitly changed again. Camera cuts, emotion and actions never authorize appearance changes.
+Describe appearance only, never identity IDs, voice, posture or movement in these attributes.
 An explicitly requested untimed wait also needs its verbatim wait phrase in timingEvidence; otherwise use null.
 requirements lists concise explicit constraints with id, kind, sourceQuote copied verbatim from request,
 and zero-based beats implementing it, value (framing/transition/action enum or null), subjects (stable IDs).
@@ -154,13 +190,16 @@ Do not change duration/aspect; those are server-owned inputs.
 PLAN_EXAMPLES = ({
     'request':'한 사람이 제자리에서 오른손을 흔든다. 카메라는 정면 미디엄 고정 샷.',
     'response':{
+        'flow':{'initialContext':'One person is standing.','finalContext':'The same person remains in place after waving.'},
         'description':'One person waves in place.',
         'subjects':[{'id':'actor_a','label':'person','kind':'human','shape':'cylinder',
             'color':[.5,.5,.5],'size':[1,1,1],'position':[0,0,0],'yaw':0,'sizeMode':'scale',
             'initialState':{'posture':'standing','facingTarget':None,'facingPart':None}}],
-        'background':[.2,.2,.2],
+        'background':[.2,.2,.2], 'appearanceDefaults':[],
         'beats':[{'card':0,'purpose':'performance','intent':'Wave the right hand without moving.',
             'weight':1,'seconds':None,'timingEvidence':None,
+            'appearanceDefaults':[], 'appearanceChanges':[],
+            'continuity':{'mode':'continue','sourceQuote':None,'outcome':'Wave in place without changing location.','endStates':[]},
             'actions':[{'subject':'actor_a','action':'wave','position':[0,0,0],'yaw':0,
                 'target':None,'bodyPart':None,'tracking':None,'motion':None,
                 'hand':'right','ownership':None,'faceCamera':False,'role':'performer'}],

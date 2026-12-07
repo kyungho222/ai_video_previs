@@ -12,11 +12,12 @@ const categoryLabels = {
   motion: '동작',
   staging: '위치·배치',
   camera: '카메라·구도',
+  screen_text: '자막·화면 문구',
 };
 
 export function renderVideoValidation(card, metadata = {}) {
   const reports = [metadata.inputValidation, metadata.outputValidation];
-  const signature = JSON.stringify(reports);
+  const signature = JSON.stringify([reports, metadata.requestCompliance]);
   if (signature === card.validationSignature) return;
   card.validationSignature = signature;
   if (!reports.some(Boolean)) return;
@@ -30,6 +31,11 @@ export function renderVideoValidation(card, metadata = {}) {
   const summary = document.createElement('summary');
   const latest = metadata.outputValidation ?? metadata.inputValidation;
   summary.textContent = '영상 검증 · ' + (statusLabels[latest.status] ?? '확인 중');
+  if (metadata.requestCompliance?.status === 'violated') {
+    summary.textContent = '영상 생성 완료 · 요청 준수 실패';
+  } else if (metadata.outputValidation && metadata.requestCompliance?.status === 'unverified') {
+    summary.textContent = '영상 생성 완료 · 요청 준수 미확인';
+  }
   card.validation.append(summary);
 
   for (const [index, report] of reports.entries()) {

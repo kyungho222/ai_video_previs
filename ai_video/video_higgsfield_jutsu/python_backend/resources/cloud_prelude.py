@@ -268,7 +268,7 @@ def render_previs(*, allow_quality_warnings=True):
     def quality_check(name, validator):
         try:
             return validator(_jutsu_motion_requirements)
-        except PrevisQualityError as error:
+        except Exception as error:
             if not allow_quality_warnings:
                 raise
             warning = {"category": "quality", "action": "continue_with_warning", "check": name, "message": str(error) or type(error).__name__}
@@ -276,7 +276,7 @@ def render_previs(*, allow_quality_warnings=True):
             print("JUTSU_RENDER quality_warning " + name + ": " + warning["message"], flush=True)
             return {"checked": True, "passed": False, "warning": warning["message"]}
 
-    visibility_report = previs_validate_visibility(_jutsu_motion_requirements)
+    visibility_report = quality_check("visibility", previs_validate_visibility)
     build_report = quality_check("scene_build", previs_validate_build_quality)
     motion_report = quality_check("motion", previs_validate_scene_motion)
     camera_report = quality_check("stage_camera", previs_validate_stage_camera)

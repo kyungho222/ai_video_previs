@@ -61,7 +61,11 @@ def effective_chat_model(service, requested):
 
 
 def request_work_metadata(body):
+    if type(body.get("contentFilterEnabled", True)) is not bool:
+        raise ValueError("contentFilterEnabled는 boolean이어야 합니다.")
     metadata = {key: body[key] for key in ("db_name", "chatbotid", "mb_id") if key in body}
+    if "contentFilterEnabled" in body:
+        metadata["contentFilterEnabled"] = body["contentFilterEnabled"]
     if "db_name" in metadata and not isinstance(metadata["db_name"], str):
         raise ValueError("db_name은 문자열이어야 합니다.")
     if "chatbotid" in metadata and type(metadata["chatbotid"]) not in (str, int):
