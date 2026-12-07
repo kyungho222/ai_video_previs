@@ -474,24 +474,27 @@ async def validate_video_request(
     reference_rules=None,
     character_direction=None,
     defer_length_check=False,
+    assembled_delivery=False,
     appearance_timeline=None,
     cached=None,
     cache_lookup=None,
     progress=None,
 ):
-    if images and ASSET_AUTHORITY_RULES not in prompt:
-        prompt = prompt.rstrip() + "\n\n" + ASSET_AUTHORITY_RULES
-    from .policy import DELIVERY_SPEECH_LANGUAGE_RULES
-    if SPEECH_LANGUAGE_RULES not in prompt and DELIVERY_SPEECH_LANGUAGE_RULES not in prompt:
-        prompt = prompt.rstrip() + "\n\n" + SPEECH_LANGUAGE_RULES
+    if not assembled_delivery:
+        if images and ASSET_AUTHORITY_RULES not in prompt:
+            prompt = prompt.rstrip() + "\n\n" + ASSET_AUTHORITY_RULES
+        from .policy import DELIVERY_SPEECH_LANGUAGE_RULES
+        if SPEECH_LANGUAGE_RULES not in prompt and DELIVERY_SPEECH_LANGUAGE_RULES not in prompt:
+            prompt = prompt.rstrip() + "\n\n" + SPEECH_LANGUAGE_RULES
     if not defer_length_check and len(prompt) > prompt_limit:
         raise PromptLengthError("대사 언어 규칙을 포함한 프롬프트가 선택 모델의 입력 한도를 초과합니다.")
     fixed_sections = reference_rules or ((PREVIS_RULES,) if reference is not None else ())
     if isinstance(fixed_sections, str):
         fixed_sections = (fixed_sections,)
-    fixed_sections = (*fixed_sections, CONTINUITY_RULES, SPEECH_LANGUAGE_RULES)
-    if images:
-        fixed_sections = (*fixed_sections, ASSET_AUTHORITY_RULES)
+    if not assembled_delivery:
+        fixed_sections = (*fixed_sections, CONTINUITY_RULES, SPEECH_LANGUAGE_RULES)
+        if images:
+            fixed_sections = (*fixed_sections, ASSET_AUTHORITY_RULES)
     review_appearance, excluded_appearance = appearance_review_scope(appearance_timeline)
     context = {
         "referenceRules": "\n\n".join(section for section in fixed_sections if section not in prompt)

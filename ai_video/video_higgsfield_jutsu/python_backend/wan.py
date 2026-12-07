@@ -284,14 +284,16 @@ class WanClient:
                 "prompt_extend": PROMPT_EXTEND,
             },
         }
-        # Fingerprint the actual HTTP body prompt; never log credentials or signed media URLs.
-        payload_trace={'stage':'provider_payload','provider':'wan','model':body['model'],
-            'promptSha256':hashlib.sha256(body['input']['prompt'].encode('utf-8')).hexdigest(),
-            'promptCharacters':len(body['input']['prompt']),
-            'promptUtf8Bytes':len(body['input']['prompt'].encode('utf-8')),
-            'mediaTypes':[item['type'] for item in body['input']['media']],
-            'parameters':body['parameters'],'outputAudioAssessment':'not_assessed'}
-        logging.getLogger('uvicorn.error').info('[voice-provider-trace] %s',json.dumps(payload_trace,ensure_ascii=False))
+        logger = logging.getLogger('uvicorn.error')
+        media_types = [item['type'] for item in body['input']['media']]
+        if logger.isEnabledFor(logging.DEBUG):
+            # Use the actual HTTP body, with neither prompt text nor media URLs in the log.
+            prompt_bytes = body['input']['prompt'].encode('utf-8')
+            payload_trace = {'stage': 'provider_payload', 'provider': 'wan', 'model': body['model'],
+                'promptSha256': hashlib.sha256(prompt_bytes).hexdigest(), 'promptCharacters': len(prompt),
+                'promptUtf8Bytes': len(prompt_bytes), 'mediaTypes': media_types,
+                'parameters': body['parameters'], 'outputAudioAssessment': 'not_assessed'}
+            logger.debug('[voice-provider-trace] %s', json.dumps(payload_trace, ensure_ascii=False))
         try:
             async with self.http() as http:
                 response = await http.post(
@@ -313,8 +315,9 @@ class WanClient:
             raise WanError(
                 "Wan 작업 ID를 확인할 수 없습니다. 자동 재요청하지 않았습니다. 공급사 작업 내역을 확인하세요."
             )
-        logging.getLogger('uvicorn.error').info('[voice-provider-trace] stage=provider_accepted taskId=%s promptSha256=%s',
-            task_id,payload_trace['promptSha256'])
+        logger.info('[voice-provider-trace] Wan 접수 · task=%s · %s %d초 · 프롬프트 %d자 · 미디어 %s · 오디오 %s',
+                    task_id, body['model'], duration, len(prompt), ','.join(sorted(set(media_types))) or '없음',
+                    '사용' if body['parameters']['audio'] else '미사용')
         return task_id
 
     async def poll(self, task_id, region):

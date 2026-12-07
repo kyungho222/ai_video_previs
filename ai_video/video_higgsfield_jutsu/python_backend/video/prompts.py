@@ -10,8 +10,9 @@ import httpx
 from ..creative_policy import KOREAN_ATMOSPHERE_RULE
 from ..scene_flow import SCENE_FLOW_RULES
 from ..character_voice import (bind_voice_cues, verify_voice_bindings, project_voice_profile,
-                               spoken_cue_rows, performance_expression_notes, validate_vocal_contract)
-from .prompt_sections import normalize_sections, cast_reference_summary, project_direction_owners
+                               timed_voice_overlaps, spoken_cue_rows, performance_expression_notes,
+                               validate_vocal_contract)
+from .prompt_sections import normalize_sections, cast_reference_summary, project_direction_owners, compact_delivery_sections
 from .policy import delivery_common_policies, delivery_voice_rules
 
 from .errors import PromptLengthError
@@ -26,7 +27,7 @@ from .policy import (
     SPEECH_LANGUAGE_RULES,
 )
 
-PROMPT_POLICY_VERSION = "previs-compact-python-v21-object-delivery-defaults"
+PROMPT_POLICY_VERSION = "previs-compact-python-v23-delivery-budget"
 
 
 def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_duration, performances=()):
@@ -516,7 +517,8 @@ async def optimize_video_prompt(
 def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_prompt='', cast=(),
                           voice_plan=None, asset_files=(), bundle=None, reference_mode='video',
                           spatial_input='references', presentation='', audio_rule='', vocal_cues=None,
-                          supports_reference_edit=False, requirements=(), object_links=None, asset_bindings=None):
+                          supports_reference_edit=False, requirements=(), object_links=None, asset_bindings=None,
+                          max_length=None):
     """Assemble selected direction once; all integrity/provenance stays internal."""
     from ..previs_reference import select_video_direction, _contract_json, continuous_shot_groups
     from ..character_direction import resolve_scene_appearance
@@ -866,8 +868,12 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     voice = delivery_voice_rules(has_speech=any(c.get('mode','speech')=='speech' for c in cues)) + '\n'
     if 'narrator' in cue_voices:
         voice+='NARRATOR VOICE (offscreen only)\n'+json.dumps(cue_voices['narrator'],ensure_ascii=False,separators=(',',':'))+'\n'
+    shared_cues = any(len(cue['voiceRefs']) > 1 for cue in cues)
+    grouped_cues = any(cue.get('overlapGroup') for cue in cues)
     if cues:
-        voice+='sceneInterval is availability, not line duration or overlap evidence. Follow order; overlapGroup voices overlap.\n'
+        voice+='sceneInterval is availability only. Follow assigned order and explicit times.\n'
+        if shared_cues or grouped_cues:
+            voice+='Layer separate CAST voices for shared cues and overlapGroup; retain each voice in solo and joint lines.\n'
         wordings=list(dict.fromkeys(c['text'] for c in cues))
         known_names={name for actor in cast for name in
             [actor.get('label',''),*actor.get('aliases',[]),*actor.get('source_object_ids',[])] if name}
@@ -917,11 +923,13 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                 'assignedWordsReferenced':True})
         scripts=[]
         dedup.append({'kind':'structured_cue_wording_shared_with_script','count':len(wordings)})
-    ensembles=[]
-    for group in (vocal_cues or {}).get('ensembles',[]):
-        members=[cast_ids.get(i) for i in group['speaker_ids']]
-        if all(i in known_ids for i in members) and len(set(members))>=2:
-            ensembles.append({'voices':members,'time':[group['start'],group['end']]})
+    ensembles = timed_voice_overlaps(cues)
+    for group in (vocal_cues or {}).get('ensembles', []):
+        members = [cast_ids.get(i) for i in group['speaker_ids']]
+        if all(i in known_ids for i in members) and len(set(members)) >= 2:
+            interval = {'voices': sorted(set(members)), 'time': [group['start'], group['end']]}
+            if interval not in ensembles:
+                ensembles.append(interval)
     if ensembles:
         voice+='SIMULTANEOUS VOCALS: layer these CAST voices at the listed times, not alternating; invent no lyrics.\n'+json.dumps(ensembles,ensure_ascii=False,separators=(',',':'))+'\n'
     # Unassigned source text stays in the existing context, never the audio contract.
@@ -1136,7 +1144,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                       else 'unresolved' if scripts or vocal_ids else 'not_requested'),
         'languageConditions':('provided' if active and all(r['voice'].get('voice_language') not in (None,'none') for r in active)
                               else 'unresolved' if scripts or vocal_ids else 'not_requested'),
-        'simultaneousVocalConditions':'provided' if ensembles or any(c.get('delivery') in ('simultaneous','overlap') for c in cues) else 'not_established',
+        'simultaneousVocalConditions':'provided' if ensembles or shared_cues or grouped_cues
+            or any(c.get('delivery') in ('simultaneous', 'overlap') for c in cues) else 'not_established',
         'timing':deepcopy((vocal_cues or {}).get('timingDiagnostics',[])),
         'ageConditions':[{'cast':row['id'],
                           'status':('provided' if row['voice'].get('age',{}).get('status')=='explicit' else
@@ -1304,7 +1313,28 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                                     'stateChanges':len(data['changes']),'openingObjects':len(data['opening'])}})
     record['sha256']=digest({k:v for k,v in record.items() if k!='sha256'})
     verify_delivery_prompt(contract,record,record['prompt'])
+    if max_length is not None and len(record['prompt']) > max_length:
+        record = compact_delivery_for_budget(record, max_length)
+        verify_delivery_prompt(contract, record, record['prompt'])
     return record
+
+
+def compact_delivery_for_budget(delivery, target):
+    from ..previs_reference import _contract_json
+
+    sections = compact_delivery_sections(delivery['sections'])
+    prompt = '\n\n'.join(row['text'] for row in sections)
+    if len(prompt) >= len(delivery['prompt']):
+        return delivery
+    result = {**delivery, 'sections': sections, 'prompt': prompt}
+    result['budgetProjection'] = {'sourceSections': delivery['sections'], 'sourceHash': delivery['sha256'],
+                                  'sourceDiagnostics': delivery['diagnostics']}
+    result['diagnostics'] = {**delivery['diagnostics'], 'finalCharacters': len(prompt),
+        'sectionCharacters': {row['name']: len(row['text']) for row in sections},
+        'deliveryBudget': {'target': target, 'beforeCharacters': len(delivery['prompt']),
+                           'afterCharacters': len(prompt), 'additionalAiCalls': 0}}
+    result['sha256'] = hashlib.sha256(_contract_json({k:v for k,v in result.items() if k!='sha256'}).encode()).hexdigest()
+    return result
 
 
 def verify_delivery_prompt(contract, delivery, prompt):
@@ -1322,6 +1352,14 @@ def verify_delivery_prompt(contract, delivery, prompt):
         raise ValueError('선별된 전달 연출 정보가 변경됐습니다.')
     if any(prompt.count(s['text'])!=1 for s in delivery['sections'] if s['protected']):
         raise ValueError('선별된 필수 연출 영역이 누락·변경 또는 중복됐습니다.')
+    if projection := delivery.get('budgetProjection'):
+        original = {k:v for k,v in delivery.items() if k!='budgetProjection'}
+        original.update(sections=projection['sourceSections'], sha256=projection['sourceHash'],
+                        diagnostics=projection['sourceDiagnostics'])
+        original['prompt'] = '\n\n'.join(row['text'] for row in original['sections'])
+        if compact_delivery_sections(original['sections']) != delivery['sections'] or prompt != delivery['prompt']:
+            raise ValueError('최종 압축 프롬프트의 내용이 변경됐습니다.')
+        return verify_delivery_prompt(contract, original, original['prompt'])
     # Multiline cue text is encoded once as a JSON string. Verify its decoded
     # value rather than requiring a second raw script copy beside ASSIGNED CUES.
     decoded_spoken=[]

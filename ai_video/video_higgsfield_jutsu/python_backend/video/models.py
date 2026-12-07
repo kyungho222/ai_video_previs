@@ -5,6 +5,13 @@ from typing import Callable, Protocol
 from .errors import VideoError
 
 
+VIDEO_PROMPT_TARGET = 15000
+
+
+def video_prompt_target(prompt_limit):
+    return min(VIDEO_PROMPT_TARGET, prompt_limit)
+
+
 @dataclass(frozen=True)
 class VideoCapabilities:
     provider: str

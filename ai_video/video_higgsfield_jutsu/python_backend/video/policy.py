@@ -78,3 +78,38 @@ def delivery_common_policies(*, asset_rules, presentation='', audio_rule='', ref
             seen.add(key)
             result.append(rule)
     return result
+
+
+def compact_delivery_policy(section, body):
+    """Short forms for known fixed policies. Keep all job-specific lines verbatim."""
+    voice = {
+        "Speak only assigned cue text verbatim; preserve speakers/order/repeats. Dialogue/lyrics stay offscreen unless display is requested.":
+            "Use exact assigned words, speaker order and repeats; display words only if requested.",
+        VOICE_CONTENT_RULES:
+            "Read no directions or labels. Narrate only assigned narration. Voice profiles never authorize speech. Preserve supplied audio and silence.",
+        "SCENE FLOW/STATE CONTINUITY/USER CONTEXT are non-spoken. voiceRefs uses each speaker's CAST voice, in order. Never narrate the brief. Speak only in cue windows; explicit narration/vocals remain separate.":
+            "Use the ordered CAST voices in voiceRefs within cue windows. Keep narration and vocals separate.",
+        DELIVERY_SPEECH_LANGUAGE_RULES:
+            "Explicit language wins; otherwise Korean for East Asian, stylized or unspecified roles, English for explicitly foreign roles. "
+            "Do not infer nationality. Keep exact wording, distinct voices and lip sync.",
+        VOICE_PERFORMANCE_RULES.replace('utterance deliveryContext', 'utterance expression direction'):
+            "Native expressive prosody; stable voice/range; honor explicit age, mode, tempo and timing. Use CAST defaults with per-line expression overrides. "
+            "Natural Korean speech 6–7 syllables/s; vary stress and breathing. Keep solo turns and specified overlap.",
+    }
+    common = {
+        MOTION_RULES: "Honor latest permitted requests. Preserve events, counts, timing, targets and facing. Keep coherent anatomy, grounded motion, weight transfer and contact. Add no unrequested entities, events or text.",
+        CONTINUITY_RULES: "Keep spatial, object, contact and camera continuity. Reach final framing through motion; honor explicit cuts/time jumps.",
+        INDEPENDENT_REACTION_RULES: "React independently and causally; honor synchronization and stillness. Avoid unrequested repeats.",
+        ASSET_REBUILD_RULES: "Replace proxies fully with matching assets. Each sheet shows one character across views. Keep actor IDs and exact asset appearance, age, clothing and style across shots. Use scene descriptions for unbound roles. "
+            "Background assets guide atmosphere, lighting and setting; rebuild coherent perspective, scale and support around staging unless exact reproduction is requested.",
+    }
+    common[ASSET_REBUILD_BASE_RULES + ' ' + ASSET_AUTHORITY_RULES] = common[ASSET_REBUILD_RULES].replace(
+        'Each sheet shows one character across views. ', '')
+    voice.update({
+        'Named speakers use lip sync; never substitute a narrator.': '',
+        'sceneInterval is availability only. Follow assigned order and explicit times.':
+            'sceneInterval is availability; use explicit cue times.',
+    })
+    replacements = voice if section == 'voice_dialogue' else common
+    policy, separator, cues = body.partition('ASSIGNED CUES\n') if section == 'voice_dialogue' else (body, '', '')
+    return '\n'.join(replacements.get(line, line) for line in policy.split('\n')) + separator + cues

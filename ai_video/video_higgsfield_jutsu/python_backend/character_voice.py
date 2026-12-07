@@ -516,6 +516,23 @@ def project_voice_profile(actor, profiles, execution_id):
     return voice,conflicts
 
 
+def timed_voice_overlaps(cues):
+    """Find intervals with distinct voices using explicit utterance times only."""
+    timed = [cue for cue in cues if 'start' in cue and 'end' in cue and cue.get('mode') != 'narration']
+    boundaries = sorted({cue[key] for cue in timed for key in ('start', 'end')})
+    overlaps = []
+    for start, end in zip(boundaries, boundaries[1:]):
+        voices = sorted({voice for cue in timed if cue['start'] < end and start < cue['end']
+                         for voice in cue['voiceRefs']})
+        if len(voices) < 2:
+            continue
+        if overlaps and overlaps[-1]['voices'] == voices and overlaps[-1]['time'][1] == start:
+            overlaps[-1]['time'][1] = end
+        else:
+            overlaps.append({'voices': voices, 'time': [start, end]})
+    return overlaps
+
+
 def spoken_cue_rows(cues):
     """One joint performance for identical, explicitly grouped simultaneous words."""
     rows=[];indices={}

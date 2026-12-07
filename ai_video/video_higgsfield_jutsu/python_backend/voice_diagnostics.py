@@ -134,12 +134,23 @@ def record_voice_trace(job_id, options, metadata, final_prompt, *, stage, media_
         if summary not in history:history.append(summary)
         result.update(trace=trace,traceHistory=history[-8:])
         metadata['voiceDiagnostics']=result
-        logger.info('[voice-trace] job=%s %s',job_id,json.dumps(summary,ensure_ascii=False))
-        if stage=='submission_boundary':
-            logger.info('[voice-trace-cues] job=%s %s',job_id,json.dumps(redact({
-                'cues':trace['cues'],'assignedCues':assigned,'checks':cue_checks,
-                'unresolved':trace['unresolved']}),ensure_ascii=False))
-        logger.debug('[voice-trace-details] job=%s %s',job_id,json.dumps(redact(trace),ensure_ascii=False))
+        if stage == 'submission_boundary':
+            cast = direction.get('cast', [])
+            roots = [root for actor in cast for root in actor.get('source_object_ids') or []]
+            linked = sum(len(ids) == 1 and roots.count(ids[0]) == 1
+                         for actor in cast if (ids := actor.get('source_object_ids')))
+            profiles = sum(bool(actor.get('voice_profile_id') and actor.get('voice_description')
+                                and actor.get('voice_language') not in (None, '', 'none', 'unresolved'))
+                           for actor in cast)
+            transferred = sum(any(match['speakerMatch'] is True and match['voiceProfileChecks']
+                                  and all(value == 'matched' for value in match['voiceProfileChecks'].values())
+                                  and all(value == 'matched' for value in match['fieldMatches'].values())
+                                  for match in check['assignmentCandidates']) for check in cue_checks)
+            cue_summary = f'발화 전달 {transferred}/{len(cues)}' if cues else '발화 큐 없음'
+            logger.info('[voice-trace] job=%s stage=%s · 객체 연결 %d/%d · 보이스 %d/%d · %s · 미확정 %d',
+                        job_id, stage, linked, len(cast), profiles, len(cast), cue_summary, len(trace['unresolved']))
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug('[voice-trace-details] job=%s %s', job_id, json.dumps(redact(trace), ensure_ascii=False))
         return result
     except Exception as error:
         logger.warning('[voice-trace] job=%s stage=%s diagnostic_failed=%s',job_id,stage,type(error).__name__)
@@ -149,7 +160,6 @@ def record_voice_trace(job_id, options, metadata, final_prompt, *, stage, media_
 def log_scenario_voice_trace(request_id, raw_scenes, scenes):
     """Record quoted candidates, not guessed speakers or new dialogue."""
     try:
-        from .store import redact
         rows=[]
         quote=re.compile(r'"([^"\n]*)"|“([^”]*)”')
         for index,(raw,scene) in enumerate(zip(raw_scenes,scenes)):
@@ -160,8 +170,15 @@ def log_scenario_voice_trace(request_id, raw_scenes, scenes):
                 'formattedSha256':hashlib.sha256(after.encode('utf-8')).hexdigest(),
                 'quotedTextCandidates':candidates,
                 'quotedTextChecks':[{'text':text,'preserved':text in after} for text in candidates]})
-        logging.getLogger('uvicorn.error').info('[scenario-voice-trace] request=%s %s',
-            request_id,json.dumps(redact({'version':'voice-trace-v1','scenes':rows}),ensure_ascii=False))
+        logger = logging.getLogger('uvicorn.error')
+        candidates = sum(len(row['quotedTextCandidates']) for row in rows)
+        missing = sum(not check['preserved'] for row in rows for check in row['quotedTextChecks'])
+        logger.info('[scenario-voice-trace] request=%s · 장면 %d · 인용문 후보 %d · 원문 누락 %d · 객체·보이스=후속 단계',
+                    request_id, len(scenes), candidates, missing)
+        if logger.isEnabledFor(logging.DEBUG):
+            from .store import redact
+            logger.debug('[scenario-voice-trace-details] request=%s %s', request_id,
+                         json.dumps(redact({'version': 'voice-trace-v1', 'scenes': rows}), ensure_ascii=False))
     except Exception as error:
         logging.getLogger('uvicorn.error').warning('[scenario-voice-trace] request=%s diagnostic_failed=%s',
             request_id,type(error).__name__)

@@ -1,4 +1,4 @@
-"""Design-sheet endpoints; no FTP content is fetched by metadata reads."""
+"""Design-sheet endpoints; no image content is fetched by metadata reads."""
 import asyncio
 from fastapi import APIRouter, HTTPException, Query
 
