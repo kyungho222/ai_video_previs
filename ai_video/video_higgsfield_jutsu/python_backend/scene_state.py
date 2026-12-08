@@ -2,9 +2,9 @@
 from copy import deepcopy
 import math
 import re
-from .resources.scene_props import CATALOG, scene_prop_parts, scene_support_bounds, scene_geometry_base, scene_seat_xy
+from .resources.scene_props import scene_terrain_height, scene_prop_key, CATALOG, scene_prop_parts, scene_support_bounds, scene_geometry_base, scene_seat_xy
 from .scene_contract import action_channel
-from .resources.scene_motion import face_camera_yaw, sample_track, execution_sample_frames
+from .resources.scene_motion import _scene_rotate_xy, _TERRAIN_MODES, face_camera_yaw, sample_track, execution_sample_frames
 
 
 def resolve_scene_flow(design, *, source=None):
@@ -103,7 +103,7 @@ def resolve_scene_flow(design, *, source=None):
                 if track and not track.get('flowOwned') and explicit.get('reference')=='absolute' and explicit.get('evidence') and explicit_position:
                     issue(index,ident,'explicit_destination_conflict');resolved[ident]=current[:];return current[:]
                 start=sample_track(result,ident,flow_start)
-                if blocked or track is None and start.get('posture') in ('sit','sitting','lie_down','lying_down','crouch','crouching'):
+                if blocked or track is None and start.get('posture') in ('sit','sitting','lie_down','lying_down','crouch','crouching','lie_prone','prone','kneel','kneeling','lean','bend','floor_sitting'):
                     issue(index,ident,'flow_requires_posture_or_attachment_resolution');return None
                 if track is None:
                     if any(t['subject']==ident and t.get('channel') in ('movement','posture')
@@ -211,7 +211,7 @@ def resolve_initial_states(design):
                 # Inherited idle/movement headings must not rotate back to the AI placeholder.
                 # A later authored turn or a different heading remains an explicit state change.
                 for track in sorted((t for t in result['tracks'] if t['subject']==actor['id']),key=lambda t:t['start']):
-                    if track.get('channel') in ('gesture','vocal','gaze'):
+                    if track.get('channel') in ('gesture','vocal','gaze','expression'):
                         continue
                     if track['action']=='turn':
                         # A source turn follows the corrected initial orientation.
@@ -271,6 +271,63 @@ def _support_contains(subject, position):
     return low[0]-.02<=x<=high[0]+.02 and low[1]-.02<=y<=high[1]+.02
 
 
+def _lying_support_xy(support, actor, track):
+    """Fit the length of the proxy to the support in its own coordinates."""
+    reach = actor['size'][2]
+    low, high = [list(v) for v in scene_support_bounds(support)]
+    for shape, center, size, _ in scene_prop_parts(support.get('label')) or ():
+        if shape != 'box' or center[2] + size[2]/2 <= high[2] + .09*reach/support['size'][2]:
+            continue
+        for axis in (0,1):
+            if size[1-axis] < .6 * (high[1-axis] - low[1-axis]):
+                continue
+            begin, end = center[axis] - size[axis]/2, center[axis] + size[axis]/2
+            if begin <= low[axis] + 1e-6 < end < high[axis]:
+                low[axis] = end
+            if end >= high[axis] - 1e-6 > begin > low[axis]:
+                high[axis] = begin
+    yaw = math.radians(support['yaw'])
+    c, s = math.cos(yaw), math.sin(yaw)
+    dx, dy = (a-b for a,b in zip(track['position'][:2],support['position'][:2]))
+    xy = [c*dx+s*dy, -s*dx+c*dy]
+    delta = math.radians(track['yaw']-support['yaw'])
+    axis = [-math.sin(delta),math.cos(delta)]
+    perp = [math.cos(delta),math.sin(delta)]
+    sign = -1 if track['action'] == 'lie_down' else 1
+    for dim in (0,1):
+        head = sign * 1.94 * reach * axis[dim]
+        foot = -sign * .02 * reach * axis[dim]
+        width = .31 * reach * abs(perp[dim])
+        lower = low[dim]*support['size'][dim] - min(head,foot) + width
+        upper = high[dim]*support['size'][dim] - max(head,foot) - width
+        if lower > upper + 1e-8:
+            return None
+        xy[dim] = max(lower,min(upper,xy[dim]))
+    return [support['position'][0]+c*xy[0]-s*xy[1],support['position'][1]+s*xy[0]+c*xy[1]]
+
+
+def _supported_prop_xy(support, prop):
+    """Clamp the prop footprint into the local axes of its planar support."""
+    angle = math.radians(support.get('yaw', 0))
+    c, s = math.cos(angle), math.sin(angle)
+    sx, sy = support['position'][:2]
+    dx, dy = prop['position'][0] - sx, prop['position'][1] - sy
+    local = [c * dx + s * dy, -s * dx + c * dy]
+    relative = math.radians(prop.get('yaw', 0)) - angle
+    rc, rs = abs(math.cos(relative)), abs(math.sin(relative))
+    width, depth = prop['size'][:2]
+    radii = [(rc * width + rs * depth) / 2, (rs * width + rc * depth) / 2]
+    low, high = scene_support_bounds(support)
+    for axis in range(2):
+        start = low[axis] * support['size'][axis] + radii[axis]
+        end = high[axis] * support['size'][axis] - radii[axis]
+        if start > end:
+            return prop['position'][:2]
+        local[axis] = max(start, min(end, local[axis]))
+    x, y = local
+    return [round(sx + c * x - s * y, 6), round(sy + s * x + c * y, 6)]
+
+
 def validate_support_state(design,supports):
     objects={s['id']:s for s in design['subjects']};issues=[];checks=[]
     duration=max((s['end'] for s in design['scenes']),default=0)
@@ -282,16 +339,63 @@ def validate_support_state(design,supports):
             time=(frame-1)/24
             if relation.get('scope')=='initial' and frame!=1:continue
             state=sample_track(design,actor['id'],time)
-            if state['action'] in ('jump','fly','fall','lie_down') or state.get('posture') in ('fall','lie_down'):continue
+            if state['action'] in ('jump','fly','fall','lie_down','lie_prone') or state.get('posture') in ('fall','lie_down','lie_prone'):continue
             seated=state['action']=='sit' or state.get('posture')=='sit'
-            height=state['position'][2]+(.51*actor['size'][2] if seated else scene_geometry_base(actor))
+            height=state['position'][2]+scene_geometry_base(actor)
+            delta=support_top(target)-height
+            contact_can_reach=0<=delta<=.79*actor['size'][2] if seated else abs(delta)<=.06+1e-8
             reason=('outside_support_footprint' if not _support_contains(target,state['position']) else
-                    'support_contact_height_mismatch' if abs(height-support_top(target))>.06+1e-8 else None)
+                    'support_contact_height_mismatch' if not contact_can_reach else None)
             check={'subject':actor['id'],'target':target['id'],'time':time,'status':'mismatch' if reason else 'matched'}
             checks.append(check)
             if reason:issues.append({**check,'stage':'support_revalidation','reason':reason})
     return {'passed':not issues,'status':'sampled' if checks else 'not_applicable',
             'checks':checks,'issues':issues,'evidence':'execution_sampler','aiCalls':0}
+
+
+def resolve_terrain_paths(design):
+    """Keep body paths continuous and foot placement tied to the actual treads."""
+    objects={s['id']:s for s in design['subjects']}
+    warnings=[];changes=[]
+    for track in design['tracks']:
+        mode=(track.get('motion') or {}).get('mode')
+        if mode not in _TERRAIN_MODES or track['action']!='walk':
+            continue
+        actor=objects[track['subject']]
+        support=objects.get(track.get('target'))
+        key='ramp' if mode=='ramp' else 'stairs'
+        if (not support or scene_prop_key(support.get('label'))!=key
+                or any(row['subject']==support['id'] and row['action']!='idle' for row in design['tracks'])):
+            warnings.append({'subject':actor['id'],'reason':'terrain_support_unresolved'})
+            continue
+        origin=sample_track(design,actor['id'],track['start'])['position']
+        end=track['position'][:]
+        def local(point):
+            return _scene_rotate_xy([a-b for a,b in zip(point,support['position'])],-support['yaw'])
+        a,b=local(origin),local(end)
+        dy=b[1]-a[1]
+        if abs(dy)<.01 or mode=='stairs_up' and dy<0 or mode=='stairs_down' and dy>0:
+            warnings.append({'subject':actor['id'],'reason':'terrain_travel_direction_unresolved'})
+            continue
+        sy=support['size'][1]
+        heights=(-.49999,-.4,-.2,0,.2,.4,.49999) if key=='stairs' else (-.49999,0.,.49999)
+        ratios=sorted((h*sy-a[1])/dy for h in heights if 1e-6<(h*sy-a[1])/dy<1-1e-6)
+        points=[[origin[i]+(end[i]-origin[i])*u for i in range(3)] for u in ratios]
+        if (not points or all(abs(local(point)[0])>support['size'][0]/2 for point in points)):
+            warnings.append({'subject':actor['id'],'reason':'terrain_path_outside_support'})
+            continue
+        def surface(point):
+            return [*point[:2],scene_terrain_height(support,*point[:2],point[2])]
+        start_on_surface=surface(origin)
+        if track['start']==0:
+            actor['position']=start_on_surface
+        elif abs(start_on_surface[2]-origin[2])>.035:
+            warnings.append({'subject':actor['id'],'reason':'terrain_entry_height_discontinuity'})
+        track['motionPath']=[surface(point) for point in points]
+        track['position']=surface(end)
+        changes.append({'subject':actor['id'],'start':track['start'],'target':support['id'],
+                        'reason':'terrain_surface_path','waypoints':len(points)})
+    return {'changes':changes,'warnings':warnings,'aiCalls':0}
 
 
 def resolve_scene_state(design, supports):
@@ -334,7 +438,7 @@ def resolve_scene_state(design, supports):
         if actor['kind'] != 'human' and ident not in links:
             continue
         tracks = sorted((t for t in result['tracks'] if t['subject'] == ident),
-                        key=lambda t:(t['start'],t.get('channel',action_channel(t['action'])) in ('gesture','vocal','gaze')))
+                        key=lambda t:(t['start'],t.get('channel',action_channel(t['action'])) in ('gesture','vocal','gaze','expression')))
         targets = links.get(ident, [])
         support = objects[targets[0]] if len(targets)==1 else None
         if len(targets)>1:
@@ -361,7 +465,13 @@ def resolve_scene_state(design, supports):
         if support:
             xy=scene_seat_xy(support,actor['position'],shared=sum(support['id'] in values for values in links.values())>1) if seated_initial and any(
                 scene_prop_parts(support.get('label'))==CATALOG[k][1] for k in ('chair','bench','sofa','bed')) else actor['position'][:2]
-            change(actor,[*xy,base],ident,'position','initial_seat_alignment' if xy!=actor['position'][:2] else 'support_surface_root')
+            reason = 'initial_seat_alignment' if xy != actor['position'][:2] else 'support_surface_root'
+            if (actor['kind'] == 'prop' and not actor.get('geometryLocked')
+                    and all(track['action'] == 'idle' for track in tracks)
+                    and scene_prop_parts(support.get('label')) == CATALOG['table'][1]):
+                xy = _supported_prop_xy(support, actor)
+                reason = 'tabletop_prop_placement'
+            change(actor, [*xy, base], ident, 'position', reason)
         seated = seated_initial
         # An initial seat contact is not a permanent platform for standing.
         # Retain an explicit entire-scene support, and inherit the seat's own
@@ -381,25 +491,37 @@ def resolve_scene_state(design, supports):
             elif action=='turn' and not t.get('motion'):
                 change(t,root_position[:],ident,'track.position','turn_preserves_root')
             mode = 'grounded'
-            if action == 'sit':
+            if action in ('sit','sit_up'):
                 seat=objects.get(t.get('target'))
                 if seat and seat['kind']=='prop' and seat.get('shape')=='box' and not any(
                         x['subject']==seat['id'] and x['position']!=seat['position'] for x in result['tracks']):
                     support=seat
                     surface=support_top(seat)
-                    seat_only=any(r.get('subject')==ident and r.get('target')==seat['id']
-                                  and r.get('scope')=='initial' for r in supports) and not any(
+                    seat_only=not any(
                         r.get('subject')==ident and r.get('target')==seat['id']
                         and r.get('scope','entire')!='initial' for r in supports)
+                elif not t.get('target') and seat_only:
+                    support = None
+                    surface = None
+                    base = 0
+                    seat_only = False
                 seated = True
                 mode = 'seated'
-            elif action in ('fly','fall','lie_down'):
+            elif action in ('fly','fall','lie_down','lie_prone'):
                 mode = 'airborne' if action=='fly' else 'special_posture'
                 seated = False
+                if action in ('lie_down','lie_prone') and t.get('target'):
+                    bed = objects.get(t['target'])
+                    if bed and bed['kind'] == 'prop' and bed.get('shape') == 'box':
+                        xy = _lying_support_xy(bed,actor,t)
+                        if xy is not None:
+                            change(t,[*xy,t['position'][2]],ident,'track.position','lying_support_fit')
+                        else:
+                            warnings.append({'subject':ident,'support':bed['id'],'reason':'lying_support_fit_unresolved'})
             elif action == 'jump':
                 mode = 'jump_from_support'
                 seated = False
-            elif action in ('walk','run','move','dance'):
+            elif action in ('walk','run','move','dance','stand_up','kneel','crouch'):
                 seated = False
                 if seat_only:
                     previous=support
@@ -413,6 +535,12 @@ def resolve_scene_state(design, supports):
                     seat_only=False
             elif seated:
                 mode = 'seated'
+            if action in ('sit_up','press_pedal'):
+                change(t,root_position[:],ident,'track.position','supported_posture_preserves_root')
+                t['yaw']=root_yaw
+            if action == 'stand_up':
+                change(t,root_position[:],ident,'track.position','stand_up_preserves_foot_placement')
+                t['yaw']=root_yaw
             grounded = mode in ('grounded','jump_from_support')
             if grounded and support:
                 if not _support_contains(support,t['position']):
@@ -425,7 +553,7 @@ def resolve_scene_state(design, supports):
             state['transitions'].append({'start':t['start'],'end':t['end'],'action':action,'mode':mode,
                                          'rootPosition':t['position'][:],
                                          'supportId':support['id'] if support else None})
-            if t.get('channel') not in ('gesture','vocal','gaze'):
+            if t.get('channel') not in ('gesture','vocal','gaze','expression'):
                 root_position=t['position'][:]
                 root_yaw=t['yaw']
     return result, {'version':1, 'actors':actors,'supports':deepcopy(supports),

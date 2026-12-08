@@ -70,7 +70,7 @@ def project_identity_references(assets,timeline,bindings,directory):
     return result,report
 
 
-def _filter_unconfirmed_style_defaults(design, humans, asset_objects, sources, notes):
+def _filter_unconfirmed_style_defaults(design, humans, asset_objects, sources, notes, *, common_footer=False):
     from .scene_intent import source_scene_sections
 
     aliases = {}
@@ -85,6 +85,11 @@ def _filter_unconfirmed_style_defaults(design, humans, asset_objects, sources, n
             continue
         scenes = source_scene_sections(source)
         opening = source[:source.find(scenes[0]['text'])] + scenes[0]['text'] if scenes else source
+        if common_footer and scenes:
+            end = source.find(scenes[-1]['text']) + len(scenes[-1]['text'])
+            for section in re.split(r'(?m)(?=^##[ \t]+)', source[end:]):
+                if re.match(r'^##[ \t]+(?:기본 설정|캐릭터(?: 및 보이스)?)[ \t]*\r?\n', section):
+                    opening += '\n' + section
         prose = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”|‘[^’]*’', '', opening)
         for line in re.split(r'[\r\n]+|(?<=[.!?。])\s+', prose):
             if not line.strip() or re.search(r'입지\s*않|착용하지|하지\s*(?:않|말)|\b(?:not|without)\b', line, re.I):
@@ -121,7 +126,7 @@ def _filter_unconfirmed_style_defaults(design, humans, asset_objects, sources, n
             owner['appearanceDefaults'] = [row for row in owner['appearanceDefaults'] if row.get('attributes')]
 
 
-def recover_authored_appearance(design, request, *, change_sources=None, asset_objects=()):
+def recover_authored_appearance(design, request, *, change_sources=None, asset_objects=(), common_footer=False):
     """Recover explicit wardrobe and hairstyle fields without guessing identities.
 
     A shared wardrobe declaration is a baseline, including a trailing common
@@ -135,7 +140,8 @@ def recover_authored_appearance(design, request, *, change_sources=None, asset_o
     humans=[s for s in result.get('subjects',[]) if s.get('kind')=='human']
     if asset_objects:
         _filter_unconfirmed_style_defaults(result, humans, set(asset_objects),
-                                           (request, *(change_sources or ())), notes)
+                                           (request, *(change_sources or ())), notes,
+                                           common_footer=common_footer)
     sections=source_scene_sections(request)
     for original in str(request or '').splitlines():
         line=re.sub(r'^[-*]\s+', '', original.replace('**','').strip())

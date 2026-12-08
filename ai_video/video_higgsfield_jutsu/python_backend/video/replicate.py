@@ -9,7 +9,7 @@ import httpx
 
 from .errors import MAX_REFERENCE_BYTES, PromptLengthError, VideoError
 from .media import download_video, inspect_video
-from .models import VideoCapabilities, validate_video_input
+from .models import VideoCapabilities, provider_checks_prompt_length, validate_video_input
 
 
 API = "https://api.replicate.com/v1"
@@ -141,7 +141,10 @@ class SeedanceAdapter:
                      reference_mode="video", ratio="adaptive", final_prompt=None,
                      guide_frames=None, spatial_input="references"):
         prompt = final_prompt if final_prompt is not None else prompt
-        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > self.capabilities.prompt_limit:
+        if not isinstance(prompt, str) or not prompt.strip() or (
+            len(prompt) > self.capabilities.prompt_limit
+            and not provider_checks_prompt_length(self.capabilities, reference_mode)
+        ):
             raise PromptLengthError("Seedance 최종 영상 프롬프트의 내용과 4,000자 제한을 확인하세요.")
         assets = reference_images or []
         audio = reference_audio or []

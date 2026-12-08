@@ -4,6 +4,9 @@ import {createStylesheetPicker} from './stylesheet-picker.js?v=20261202-styleshe
 export function createPrevisTasks(storage, key) {
   const jobs = new Map();
   const watching = new Map();
+  const retryKey = key + ':retry';
+  let retryDraft = null;
+  try { retryDraft = JSON.parse(storage.getItem(retryKey) || 'null'); } catch {}
   try {
     for (const job of JSON.parse(storage.getItem(key) || '[]')) {
       if (typeof job?.jobId === 'string') jobs.set(job.jobId, job);
@@ -12,10 +15,15 @@ export function createPrevisTasks(storage, key) {
   function persist() {
     try { storage.setItem(key, JSON.stringify([...jobs.values()])); } catch {}
   }
+  function complete(id) {
+    watching.delete(id);
+    jobs.delete(id);
+    persist();
+  }
   return {
     watching,
     saved: () => [...jobs.values()],
-    remember(job) { jobs.set(job.jobId, job); persist(); },
+    remember(job) { jobs.set(job.jobId, {...jobs.get(job.jobId), ...job}); persist(); },
     begin(id) {
       if (watching.has(id)) return null;
       const state = {cursor: -1};
@@ -23,7 +31,21 @@ export function createPrevisTasks(storage, key) {
       return state;
     },
     stop(id) { watching.delete(id); },
-    complete(id) { watching.delete(id); jobs.delete(id); persist(); }
+    complete,
+    fail(id) {
+      const draft = jobs.get(id)?.retryDraft ?? null;
+      if (draft) {
+        retryDraft = draft;
+        try { storage.setItem(retryKey, JSON.stringify(draft)); } catch {}
+      }
+      complete(id);
+      return draft;
+    },
+    retry: () => retryDraft,
+    dismissRetry() {
+      retryDraft = null;
+      try { storage.removeItem(retryKey); } catch {}
+    }
   };
 }
 
@@ -134,6 +156,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   function resetConsole() {
     if (chatSubmitting || shortformBusy || wanSubmitting.size) return;
     editorVersion++;
+    previsTasks.dismissRetry();
     sourceLoadEpoch++;
     sourcesLoading = false;
     if ($('load-previs')) $('load-previs').disabled = false;
@@ -373,9 +396,30 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     previsTasks.remember(job);
   }
 
-  function clearActivePrevis(jobId) {
-    if (activePrevis?.jobId === jobId) activePrevis = null;
-    previsTasks.complete(jobId);
+  function restoreRetryDraft(draft) {
+    if (!draft) return;
+    scenarioPrompt = draft.scenarioPrompt;
+    scenarioSessionId = draft.scenarioSessionId;
+    pendingScenarioTitles = draft.scenarioTitles;
+    revisionSourceJobId = draft.revisionSourceJobId;
+    revisionSettings = draft.revisionSettings;
+    sessionId = revisionSourceJobId ? draft.sessionId : null;
+    if (!$('input').value.trim()) {
+      $('input').value = draft.requirements;
+      applyPrevisDuration(draft.duration);
+      $('aspect').value = draft.aspect;
+    }
+    $('input').placeholder = '이전 프리비즈 입력이 복원됐습니다. 보내기를 눌러 다시 생성할 수 있습니다.';
+  }
+
+  function clearActivePrevis(jobId, failed = false) {
+    if (activePrevis?.jobId !== jobId) {
+      previsTasks.complete(jobId);
+      return;
+    }
+    activePrevis = null;
+    if (failed) restoreRetryDraft(previsTasks.fail(jobId));
+    else previsTasks.complete(jobId);
   }
 
   function pendingPrevis(label) {
@@ -414,7 +458,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         tracker.cursor = entry.sequence;
       }
       if (!['running', 'queued'].includes(data.state)) {
-        clearActivePrevis(job.jobId);
+        clearActivePrevis(job.jobId, data.state === 'failed' || data.state === 'cancelled');
         return;
       }
       await new Promise(resolve => setTimeout(resolve, 1200));
@@ -432,7 +476,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       previsDebugTraces.get(job.jobId)?.('response', debugError(error));
       if (error.status === 404) {
         if (activePrevis?.jobId === job.jobId) sessionId = null;
-        clearActivePrevis(job.jobId);
+        clearActivePrevis(job.jobId, true);
       }
       message(error.message, 'error');
       log(error.message, true);
@@ -445,8 +489,9 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   }
 
   function restorePrevis() {
-    for (const job of previsTasks.saved()) {
-      if (!activePrevis && !scenarioPrompt) activePrevis = job;
+    const saved = previsTasks.saved();
+    if (!activePrevis && !scenarioPrompt && !$('input').value.trim()) activePrevis = saved.at(-1);
+    for (const job of saved) {
       void showPrevis(job, pendingPrevis('프리비즈 ' + job.jobId.slice(0,8) + ' · 작업을 불러오고 있습니다.'));
     }
   }
@@ -495,6 +540,10 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       scenarioTitles:pendingScenarioTitles
     };
     const submittedScenarioSessionId = scenarioSessionId;
+    const retryDraft = {
+      requirements, scenarioPrompt, scenarioSessionId, scenarioTitles:pendingScenarioTitles,
+      revisionSourceJobId, revisionSettings, sessionId:submissionSessionId, duration, aspect:payload.aspect
+    };
     chatSubmitting = true;
     editorVersion++;
     activePrevis = null;
@@ -533,7 +582,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       chatSubmitting = false;
       if (job) {
         $('input').value = '';
-        saveActivePrevis(job);
+        previsTasks.dismissRetry();
+        saveActivePrevis({...job, retryDraft});
         pending.append(document.createTextNode(' · 작업 ' + job.jobId.slice(0,8)));
         void refreshJobPicker();
         setBusy(false);
@@ -553,6 +603,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     }
   });
   void refreshAuthDisplay();
+  restoreRetryDraft(previsTasks.retry());
   restorePrevis();
   void loadSources(false);
   void restoreWanJobs(false);
@@ -655,6 +706,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
             try {
               const context = await request('/api/jobs/' + source.jobId + '/revision-context');
               if (version !== editorVersion) return;
+              previsTasks.dismissRetry();
               revisionSourceJobId = context.sourceJobId;
               revisionSettings = {duration: context.duration, aspect: context.aspect};
               sessionId = context.sessionId;
@@ -747,6 +799,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   async function openHistoryJob(item) {
     if (chatSubmitting) throw new Error('요청 접수가 끝난 후 작업을 선택해 주세요.');
     editorVersion++;
+    previsTasks.dismissRetry();
     $('console-chat-tab').click();
     if (['running','queued'].includes(item.state)) {
       const job = {jobId:item.jobId,sessionId:item.sessionId,version:item.version};

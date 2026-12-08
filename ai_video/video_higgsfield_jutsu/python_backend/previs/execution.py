@@ -2,6 +2,8 @@
 import json
 import logging
 import time
+from pathlib import Path
+from traceback import extract_tb
 import httpx
 from copy import deepcopy
 from uuid import uuid4
@@ -117,7 +119,23 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     validation['executionContract']=integrity
     from ..scene_execution_audit import audit_execution_measurements
     measured_started=time.monotonic()
-    validation['requiredMeasurements']=audit_execution_measurements(design,runtime)
+    measurement_failed = False
+    try:
+        validation['requiredMeasurements'] = audit_execution_measurements(design, runtime)
+    except UnboundLocalError as error:
+        measurement_failed = True
+        frame = extract_tb(error.__traceback__, limit=-1)[0]
+        logging.getLogger('uvicorn.error').error(
+            'job=%s [previs-runtime-validation] 측정 검사 실패 · %s · %s:%d · %s',
+            job['id'], type(error).__name__, Path(frame.filename).name, frame.lineno, frame.name,
+        )
+        issue = {'kind': 'measurement_audit_failed', 'status': 'unverified',
+                 'errorType': type(error).__name__, 'message': '서버 장면 측정 검사를 완료하지 못했습니다.'}
+        validation['requiredMeasurements'] = {'passed': False, 'checks': [], 'issues': [issue]}
+        from .planning import _record_validation_warning
+        _record_validation_warning(job, {'issues': [issue]}, 'server_measurement_validation')
+        emit('log', '[previs-runtime-validation] 측정 검사 미완료 · 완료된 원격 장면으로 렌더링 계속')
+        emit('checkpoint', None)
     job['pipelineTiming']['server_measurement_validation']=time.monotonic()-measured_started
     if not integrity['passed'] or not validation['requiredMeasurements']['passed']:validation['passed']=False
     emit('log', '[previs-runtime-validation] ' + json.dumps(validation, ensure_ascii=False))
@@ -165,7 +183,8 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     verification_started=time.monotonic()
     quality = assess_intent(job.get('sceneDirection'), design, runtime, request_sources(job.get('request', ''), history),
                             corrections=[job.get('serverSceneCorrection'),job.get('sceneState'),job.get('relationQuality')],
-                            measurement_audit=validation['requiredMeasurements'])
+                            measurement_audit=validation['requiredMeasurements'],
+                            dialogue_changes=job.get('sceneAdapter',{}).get('dialogue',{}).get('changes',()))
     recovery_issues = [issue for row in job.get('designValidation', []) for issue in row.get('issues', [])]
     relation_issues = [{'path':'relations', 'message':job['relationQuality']['error']}] if job.get('relationQuality',{}).get('error') else []
     quality['recoveryHistory']=recovery_issues
@@ -213,7 +232,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             executionOperationId=operation_id)
         emit('log','[previs-runtime-repair] 재검증 '+('불일치 남음 · 추가 보정 없이 계속' if failed else '통과'))
         emit('checkpoint',None)
-    if failed and correction_request is not None and budget.get('used',0)<1:
+    if failed and not measurement_failed and correction_request is not None and budget.get('used',0)<1:
         # All confirmed failures share one correction request. Never retry a
         # command with an unknown remote outcome: this branch is reached only
         # after a successful operation and complete diagnostic collection.

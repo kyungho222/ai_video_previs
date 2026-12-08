@@ -23,7 +23,7 @@ def _visual_inventory_source(text):
     from .scenario.contract import scene_directive
     lines=[]; sound=False
     for line in str(text or '').splitlines():
-        directive=scene_directive(line.strip())
+        directive=scene_directive(re.sub(r'^[-*+]\s+', '', line.strip()))
         if directive:sound=directive[0]=='sound'
         elif not line.strip() or re.match(r'^\s*(?:장면|scene|shot)\s*\d+',line,re.I):sound=False
         if not sound:lines.append(line)
@@ -265,10 +265,19 @@ def build_object_registry(source, *, baseline=None, assets=()):
     # Reuse the existing person extractor, allowing ordinary Korean case particles.
     people_text = re.sub(r'(남성|남자|여성|여자)(?=[이가은는을를와과도의에](?:\s|$))',r'\1 ',text)
     people = extract_requested_people(people_text)
+    from .office_layout import needs_second_workstation
+    if len(people) == 1 and needs_second_workstation(text):
+        people.append(('person', 2))
+    from .meeting_layout import meeting_seat_count
+    count = meeting_seat_count(text)
+    people.extend(('person', index) for index in range(len(people)+1, count+1))
     if not people and not any(row['kind']=='human' for row in rows) and _neutral_person(text):
         people=[('person',1)]
     facts = [('human', (kind, number), ('여성' if kind == 'female' else '남성' if kind == 'male' else '주인공')+' '+str(number))
              for kind, number in people]
+    if needs_second_workstation(text):
+        facts = [(kind, role, '직원 2' if kind == 'human' and role == ('person', 2) else label)
+                 for kind, role, label in facts]
     facts += [('prop', role, label) for role, label in _mentions(text, include_unmodeled=True)]
     handheld = _source_handheld_props(text)
     facts += [('prop',role,evidence['label']) for role,evidence in handheld.items()]
@@ -770,7 +779,18 @@ def merge_requested_props(text, design):
         people.append(subjects[-1])
         ids.add(ident)
         added.append({'type': 'person', 'label': f'{category} {number}', 'id': ident})
-    for key, label in _mentions(str(text or '')):
+    visual = _visual_inventory_source(text)
+    mentions = _mentions(visual)
+    # A visible window-side location supplies an architectural landmark even
+    # when the source describes the location without naming the window itself.
+    context = dict(_mentions(visual, include_context=True)).get('window')
+    if (context in CONTEXT_OBJECT_NOUNS['window']
+            and not any(key == 'window' for key, _ in mentions)
+            and not re.search(r'창문\s*(?:이|가|은|는|을|를)?\s*(?:없|제외|제거|생략)'
+                              r'|(?:no|without)(?:\s+a|\s+any)?\s+windows?\b', visual, re.I)
+            and len(subjects) < 24):
+        mentions.append(('window', CATALOG['window'][0][0]))
+    for key, label in mentions:
         if key in represented:
             continue
         if len(subjects) >= 24:
@@ -792,7 +812,7 @@ def merge_requested_props(text, design):
         ids.add(ident)
         represented.add(key)
         added.append({'type': key, 'label': label, 'id': ident})
-    environment = add_environment_backdrop(text, result)
+    environment = add_environment_backdrop(visual, result)
     geometry = []
     for subject in subjects:
         if subject.get('kind') != 'prop':

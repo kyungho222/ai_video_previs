@@ -569,6 +569,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     from .policy import PREVIS_VIDEO_EDIT_RULES
     started=time.monotonic()
     sends_video=reference_mode in ('video','spatial_motion')
+    full_mp4 = (compact_profile == 'seedance-v2' and reference_mode == 'video'
+                and not camera_staging and not opening_conflicts
+                and output_duration == contract['duration'] and bool(contract['samples']))
     selected=select_video_direction(contract,output_duration,video_reference=sends_video)
     data=selected['data'];dedup=[];conflicts=list(selected['diagnostics']['conflicts'])
     for performance in (vocal_cues or {}).get('performances',[]):
@@ -737,7 +740,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                      if len(objects) == 1 and any(a.get('role') == 'character' and
                          any(ref.get('asset_id') == a.get('id') for ref in actor['asset_refs']) for a in asset_files)}
     appearance_design,appearance_recovery=recover_authored_appearance(
-        contract['execution'], user_prompt, change_sources=(scene_prompt,), asset_objects=asset_objects)
+        contract['execution'], user_prompt, change_sources=(scene_prompt,), asset_objects=asset_objects,
+        common_footer=full_mp4)
     cast_rows, appearance_timeline, appearance_projection = project_cast_appearance(
         appearance_design, cast_rows, output_duration, identity_references=identity_references,
         asset_objects=asset_objects)
@@ -958,7 +962,11 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     literals.extend(voice_links['literals'])
     resolved_vocal_requirements=set()
     for requirement in list(data['unresolvedCore']):
-        if requirement.get('kind') not in ('dialogue','speech','lyrics','vocal'):continue
+        spoken_kinds = ('dialogue', 'speech', 'lyrics', 'vocal')
+        is_speech_action = (compact_profile == 'seedance-v2' and requirement.get('kind') == 'action'
+                            and requirement.get('value') == 'speak')
+        if requirement.get('kind') not in spoken_kinds and not is_speech_action:
+            continue
         original=next((r for r in contract.get('deferred',[])
             if r.get('kind')==requirement.get('kind') and r.get('sourceQuote')==requirement.get('detail')),None)
         if not original or not original.get('subjects'):continue
@@ -967,6 +975,12 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         quoted=[next(g for g in match.groups() if g is not None) for match in quote.finditer(original['sourceQuote'])]
         represented=(quoted and all(text in {c['text'] for c in relevant} for text in quoted)
             or any(c.get('deliveryContext')==original['sourceQuote'] for c in relevant))
+        if compact_profile == 'seedance-v2' and not quoted:
+            represented = represented or any(
+                original['sourceQuote'] == cue['text'] and set(original['subjects']) == set(cue['speakers'])
+                for cue in relevant)
+        if is_speech_action:
+            represented = re.fullmatch(r'[^:\n]+:\s*["“][^"”]+["”]', original['sourceQuote']) and represented
         if represented and set(original['subjects'])<=subjects:
             data['unresolvedCore'].remove(requirement)
             continuity['unresolvedCore']=[r for r in continuity.get('unresolvedCore',[]) if r!=requirement]
@@ -1152,7 +1166,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         if item['name'] in ('scene_flow','state_continuity','delegated_details'):
             try:collect_direction_strings(json.loads(item['text'].split('\n',1)[1]),item['name'])
             except (ValueError,IndexError):pass
-    retained_text='\n'.join(block for _,block in retained)
+    retained_text='\n'.join(remaining) if compact_profile == 'seedance-v2' else '\n'.join(block for _,block in retained)
     duplicates={text:area for text,area in represented.items()
         if len(text)>=12 and re.search(r'[.!?。！？]$',text.strip())
         and retained_text.count(text)==1 and not quote.search(text)}
@@ -1160,13 +1174,18 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     def dedup_source_directions(block):
         lines=[]
         for line in block.splitlines():
-            directive=scene_directive(line)
+            source_line = re.sub(r'^\s*[-*]\s+', '', line) if compact_profile == 'seedance-v2' else line
+            directive=scene_directive(source_line)
             if directive and directive[0] in ('action','camera','sound'):
                 for text in duplicates:
                     offset=directive[1].find(text)
                     prefix=directive[1][:offset].rstrip()
                     if offset>=0 and (not prefix or prefix[-1] in '.!?。！？'):
                         line=line.replace(text,'',1);removed_directions.add(text)
+                if compact_profile == 'seedance-v2':
+                    updated = scene_directive(re.sub(r'^\s*[-*]\s+', '', line))
+                    if updated and updated[1] == '' and directive[1]:
+                        continue
             lines.append(line)
         return '\n'.join(lines)
     remaining=[dedup_source_directions(block) for block in remaining]
@@ -1502,15 +1521,17 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     record['sha256']=digest({k:v for k,v in record.items() if k!='sha256'})
     verify_delivery_prompt(contract,record,record['prompt'])
     if max_length is not None and len(record['prompt']) > max_length:
-        record = compact_delivery_for_budget(record, max_length, profile=compact_profile)
+        record = compact_delivery_for_budget(record, max_length, profile=compact_profile,
+                                             mp4_samples=contract['samples'] if full_mp4 else ())
         verify_delivery_prompt(contract, record, record['prompt'])
     return record
 
 
-def compact_delivery_for_budget(delivery, target, *, profile=""):
+def compact_delivery_for_budget(delivery, target, *, profile="", mp4_samples=()):
     from ..previs_reference import _contract_json
 
-    sections = compact_delivery_sections(delivery['sections'], profile=profile)
+    revision = 4 if mp4_samples else 2
+    sections = compact_delivery_sections(delivery['sections'], profile=profile, revision=revision, mp4_samples=mp4_samples)
     prompt = '\n\n'.join(row['text'] for row in sections)
     if len(prompt) >= len(delivery['prompt']):
         return delivery
@@ -1519,11 +1540,17 @@ def compact_delivery_for_budget(delivery, target, *, profile=""):
                                   'sourceDiagnostics': delivery['diagnostics']}
     if profile:
         result['budgetProjection']['profile'] = profile
+    if profile == 'seedance-v2':
+        result['budgetProjection']['revision'] = revision
+    if mp4_samples:
+        result['budgetProjection']['mp4Observations'] = True
     result['diagnostics'] = {**delivery['diagnostics'], 'finalCharacters': len(prompt),
         'sectionCharacters': {row['name']: len(row['text']) for row in sections},
         'deliveryBudget': {'target': target, 'beforeCharacters': len(delivery['prompt']),
                            'afterCharacters': len(prompt), 'targetMet': len(prompt) <= target,
                            'additionalAiCalls': 0}}
+    if mp4_samples:
+        result['diagnostics']['deliveryBudget']['visualAuthority'] = 'reference_mp4'
     result['sha256'] = hashlib.sha256(_contract_json({k:v for k,v in result.items() if k!='sha256'}).encode()).hexdigest()
     return result
 
@@ -1548,7 +1575,10 @@ def verify_delivery_prompt(contract, delivery, prompt):
         original.update(sections=projection['sourceSections'], sha256=projection['sourceHash'],
                         diagnostics=projection['sourceDiagnostics'])
         original['prompt'] = '\n\n'.join(row['text'] for row in original['sections'])
-        if compact_delivery_sections(original['sections'], profile=projection.get('profile', '')) != delivery['sections'] or prompt != delivery['prompt']:
+        if compact_delivery_sections(original['sections'], profile=projection.get('profile', ''),
+                revision=projection.get('revision', 1),
+                mp4_samples=contract['samples'] if projection.get('mp4Observations') else (),
+                ) != delivery['sections'] or prompt != delivery['prompt']:
             raise ValueError('최종 압축 프롬프트의 내용이 변경됐습니다.')
         return verify_delivery_prompt(contract, original, original['prompt'])
     # Multiline cue text is encoded once as a JSON string. Verify its decoded
@@ -1674,7 +1704,7 @@ def verify_delivery_prompt(contract, delivery, prompt):
 
 async def fit_video_prompt(prompt, *, request, model, max_length, required_texts=(),
                            context=None, cached=None, save=None, check_owner=None, progress=None,
-                           protected_sections=(), minimal_context=False):
+                           protected_sections=(), minimal_context=False, provider_length_check=False):
     """Apply the provider limit after all scene and reference sections are assembled."""
     fingerprint = hashlib.sha256(json.dumps({
         "prompt": prompt, "model": model, "limit": max_length,
@@ -1685,6 +1715,9 @@ async def fit_video_prompt(prompt, *, request, model, max_length, required_texts
     }
     if len(prompt) <= max_length:
         return {**record, "status": "ready", "prompt": prompt}
+    if provider_length_check:
+        return {**record, 'status': 'provider_length_check', 'prompt': prompt, 'limit': max_length,
+                'promptCharacters': len(prompt), 'excessCharacters': len(prompt) - max_length}
     if record.get("status") == "ready":
         return record
     fixed_sections = [section for section in (MOTION_RULES, INDEPENDENT_REACTION_RULES,

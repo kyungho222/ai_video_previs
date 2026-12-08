@@ -1,9 +1,66 @@
 """Keep guide quality warnings advisory while protecting identity and required media."""
 
+import re
+
 GATE_POLICY_VERSION = 'guide-gate-v4-assets-on-conflict'
 _CHECKS = ('castCountPreserved', 'assetIdentityPreserved', 'cameraCompositionPreserved',
            'sceneStatePreserved', 'locationContinuityPreserved', 'proxyShapesRemoved')
 _USABLE = ('generated', 'invalid', 'excluded', 'verified', 'unverified')
+_APPEARANCE_SOURCE = re.compile(
+    r'(?P<asset>\basset(?:\s+identity)?\b|에셋)|'
+    r'(?P<role>\b(?:requested[\s_]*appearance|prompt)\b|프롬프트)', re.I)
+_AGE = re.compile(
+    r'(?<!\d)(?P<decade>\d{1,2}0)\s*(?:s\b|대(?!사|화|로))'
+    r'|(?<!\d)(?P<years>\d{1,3})\s*(?:세(?!대|기)|살|[- ]years?[- ]old\b)'
+    r'|(?P<young>\byoung\s+(?:man|woman|adult)\b|젊은\s*(?:남성|여성|남자|여자))'
+    r'|(?P<older>\belderly\b|노년|노인)', re.I)
+
+
+def _age_range(description):
+    match = _AGE.search(description)
+    if not match:
+        return None
+    if match['decade'] or match['years']:
+        number = int(match['decade'] or match['years'])
+        return (number, number + (9 if match['decade'] else 0)) if number <= 120 else None
+    return (18, 39) if match['young'] else (65, 120)
+
+
+def _role_asset_age_conflict(issue):
+    if not isinstance(issue, str):
+        return False
+    sources = list(_APPEARANCE_SOURCE.finditer(issue))
+    ranges = {'asset': set(), 'role': set()}
+    for index, source in enumerate(sources):
+        end = sources[index + 1].start() if index + 1 < len(sources) else len(issue)
+        age = _age_range(issue[source.end():end])
+        if age:
+            ranges[source.lastgroup].add(age)
+    if len(ranges['asset']) != 1 or len(ranges['role']) != 1:
+        return False
+    (asset_low, asset_high), = ranges['asset']
+    (role_low, role_high), = ranges['role']
+    return asset_high < role_low or role_high < asset_low
+
+
+def guide_failure_summary(guide, reason):
+    """Build a user-facing explanation from known checks and supported evidence."""
+    codes = {code.strip() for code in reason.split(',')}
+    if 'guide_image_unavailable' in codes:
+        return '사용할 수 있는 공간 가이드 이미지가 없습니다.'
+    messages = []
+    if codes & {'assetIdentityPreserved', 'APPEARANCE_CONFLICT'}:
+        diagnostic = guide.get('verificationDiagnostic')
+        verification = guide.get('verification')
+        issues = diagnostic.get('issues') if isinstance(diagnostic, dict) else None
+        if not issues and isinstance(verification, dict):
+            issues = verification.get('issues')
+        age_conflict = isinstance(issues, list) and any(_role_asset_age_conflict(issue) for issue in issues)
+        messages.append('프롬프트의 배역과 에셋의 나이가 다릅니다.' if age_conflict else
+                        '공간 가이드의 인물이 배정된 에셋과 일치하지 않습니다.')
+    if 'castCountPreserved' in codes:
+        messages.append('공간 가이드의 인원수가 프롬프트와 다릅니다.')
+    return ' '.join(messages) or '공간 가이드 검증에 실패했습니다.'
 
 
 def confirmed_guide_conflicts(guide):

@@ -573,7 +573,7 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
         for channel,action_key,target_key in (('movement','action','target'),('gesture','gesture_action','gesture_target'),('vocal','vocal_action','target')):
             action=obj.get('state',{}).get(action_key)
             target=obj.get('state',{}).get(target_key)
-            if not action or action in ('idle','sit','crouch','lie_down'):continue
+            if not action or action in ('idle','sit','crouch','lie_down','lie_prone','kneel','lean','bend'):continue
             represented=any(t['subject']==obj['id'] and t['action']==action and t.get('target')==target
                 and t['start']<=row['time']<t['end'] for t in design.get('tracks',[]))
             if not represented:ongoing.append({'action':action,'target':target,'channel':channel})

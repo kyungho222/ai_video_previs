@@ -11,7 +11,9 @@ from ..work_settings import video_analysis_model
 from ..previs_timeline import endpoint_guides, timeline_prompt
 from ..prompt_filter import apply_presentation_rules
 from .results import LostLease
-from ..guide_gate import confirmed_guide_conflicts, guide_decision, guide_gate_diagnostic, GATE_POLICY_VERSION
+from ..guide_gate import (
+    GATE_POLICY_VERSION, confirmed_guide_conflicts, guide_decision, guide_failure_summary, guide_gate_diagnostic,
+)
 from ..asset_object_bindings import AssetObjectBindings, casting_role_order
 from ..previs_reference import opening_contract_prompt, derive_execution_object_links
 
@@ -254,14 +256,17 @@ async def _prepare_spatial_guides(
     metadata.pop('previsConflictFallback', None)
     metadata['guideGate'] = {**gate_context, 'status': 'passed'}
     blocked = [{'index': guide.get('index'), 'reason': decision['reason'],
+                'summary': guide_failure_summary(guide, decision['reason']),
                 **({'diagnostic': guide['verificationDiagnostic']} if guide.get('verificationDiagnostic') else {})}
                for guide, decision in decisions if decision['action'] == 'block']
     if blocked:
         metadata['guideGate'] = {**gate_context, 'status': 'blocked', 'failures': blocked}
         update(metadata=metadata)
-        raise GuideError('공간 가이드 검증에 실패해 영상 생성을 중단했습니다. '
-                         '결과를 확인한 후 강제 진행을 선택해 다시 요청할 수 있습니다. '
-                         + json.dumps(blocked, ensure_ascii=False))
+        summary = ' '.join(dict.fromkeys(failure['summary'] for failure in blocked))
+        retry = (' 가이드 결과를 확인한 후 강제 진행을 선택해 다시 요청할 수 있습니다.'
+                 if all(failure['reason'] != 'guide_image_unavailable' for failure in blocked)
+                 else ' 가이드 이미지를 다시 준비해 주세요.')
+        raise GuideError(summary + ' 영상 생성을 중단했습니다.' + retry)
     overridden = [guide.get('index') for guide, decision in decisions if decision['action'] == 'override']
     if overridden:
         metadata['guideGate'] = {**gate_context, 'status': 'continued_with_warnings', 'indices': overridden,

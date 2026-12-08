@@ -9,7 +9,7 @@ from .scene_correction import correct_scene
 from .scene_relations import (prepare_initial_contacts, reconcile_relations, derive_movement_limits, RelationError,
     prioritize_relations,prepare_initial_ownership,apply_initial_distances,recalculate_relative_execution,connect_legacy_gaze,
     normalize_relation_references)
-from .scene_state import normalize_support_relations, resolve_scene_state, resolve_initial_states, validate_support_state
+from .scene_state import normalize_support_relations, resolve_scene_state, resolve_initial_states, validate_support_state, resolve_terrain_paths
 from .object_union import merge_requested_props
 
 CONVENTIONS = {'positionAxes':['x','y','z'], 'sizeAxes':['width','depth','height'],
@@ -92,7 +92,7 @@ def retain_spatial_context(design, relations, *, diagnostics=None):
     return result
 
 
-def prepare_scene_execution(design, *, relations, request, limits=None, revision_request=None):
+def prepare_scene_execution(design, *, relations, request, limits=None, revision_request=None, allow_camera_split=True):
     # The AI returns a complete revised scene. Do not resurrect its removals
     # from historical nouns or reapply superseded source constraints.
     effective_request=request if revision_request is None else revision_request
@@ -106,6 +106,32 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     initial=sections[0]['text'] if sections else effective_request
     people=[s for s in execution['subjects'] if s['kind']=='human']
     relations,reference_report=normalize_relation_references(execution,relations)
+    from .office_layout import prepare_office_layout
+    generated_objects = {row['id'] for row in objects['added']}
+    execution, relations, office_layout = prepare_office_layout(
+        execution, relations, effective_request, generated_objects)
+    from .meeting_layout import prepare_meeting_layout
+    execution, relations, meeting_layout = prepare_meeting_layout(
+        execution, relations, effective_request, generated_objects, allow_camera_split=allow_camera_split)
+    from .cafe_layout import prepare_cafe_layout
+    execution, relations, cafe_layout = prepare_cafe_layout(execution, relations, effective_request, generated_objects)
+    from .kitchen_layout import prepare_kitchen_layout
+    execution, relations, kitchen_layout = prepare_kitchen_layout(execution, relations, effective_request, generated_objects)
+    from .store_layout import prepare_store_layout
+    execution, relations, store_layout = prepare_store_layout(execution, relations, effective_request, generated_objects)
+    from .park_layout import prepare_park_layout
+    execution, relations, park_layout = prepare_park_layout(execution, relations, effective_request, generated_objects)
+    from .intersection_layout import prepare_intersection_layout
+    execution, relations, intersection_layout = prepare_intersection_layout(
+        execution, relations, effective_request, generated_objects)
+    from .event_layout import prepare_event_layout
+    execution, relations, event_layout = prepare_event_layout(execution, relations, effective_request, generated_objects)
+    from .subway_layout import prepare_subway_layout
+    execution, relations, subway_layout = prepare_subway_layout(execution, relations, effective_request, generated_objects)
+    from .space_layout import prepare_space_layout
+    execution, relations, space_layout = prepare_space_layout(
+        execution, relations, effective_request, generated_objects)
+    people=[s for s in execution['subjects'] if s['kind']=='human']
     for support in execution['subjects']:
         if scene_environment_type(support.get('label')) not in ('stage','floor','road','terrain'):continue
         key=scene_prop_key(support.get('label'));aliases=CATALOG[key][0] if key else (support.get('label',''),)
@@ -138,8 +164,18 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     before=deepcopy(execution)
     execution, correction=correct_scene(execution,request=effective_request)
     correction['relationReferences']=reference_report
+    correction['officeLayout']=office_layout
+    correction['meetingLayout']=meeting_layout
+    correction['cafeLayout']=cafe_layout
+    correction['kitchenLayout']=kitchen_layout
+    correction['storeLayout']=store_layout
+    correction['parkLayout']=park_layout
+    correction['intersectionLayout']=intersection_layout
+    correction['eventLayout']=event_layout
+    correction['subwayLayout']=subway_layout
+    correction['spaceLayout']=space_layout
     from .scene_background import prevent_background_intrusions
-    execution, background_placement=prevent_background_intrusions(execution,relations)
+    execution, background_placement=prevent_background_intrusions(execution, relations, request=effective_request)
     correction['backgroundPlacement']=background_placement
     execution, relations, contacts=prepare_initial_contacts(execution,relations,effective_request)
     execution=retain_spatial_context(execution,relations)
@@ -159,9 +195,10 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
         size=target.get('size') if target else None
         known_surface=bool(target and (scene_environment_type(target.get('label')) in ('floor','road','terrain','room')
                            or any(scene_prop_parts(target.get('label'))==CATALOG[key][1]
-                           for key in ('stage','table','chair','sofa','bench','bed'))))
+                           for key in ('stage','table','counter','retail_shelf','fridge','cutting_board','podium','chair','subway_seat','sofa','bench','bed'))))
         if (target and (not scene_support_is_planar(target) or (target['id'] in generated and not known_surface) or
-                (isinstance(size,list) and len(size)==3 and size[2]>2*min(size[:2])))):
+                (isinstance(size,list) and len(size)==3 and size[2]>2*min(size[:2])
+                    and scene_prop_key(target.get('label')) not in ('retail_shelf','fridge','podium')))):
             unresolved.append({'stage':'support_geometry','subject':relation.get('subject'),
                                'target':target['id'],'size':deepcopy(size),
                                'reason':'support_axes_or_placeholder_geometry_unconfirmed'})
@@ -197,9 +234,21 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     execution,refreshed_links=refresh_execution_links(execution)
     from .scene_execution_links import enforce_motion_clearance
     execution,clearance=enforce_motion_clearance(execution,effective_request)
-    execution,late_background=prevent_background_intrusions(execution,relations)
+    execution,late_background=prevent_background_intrusions(execution, relations, request=effective_request)
+    terrain=resolve_terrain_paths(execution)
+    state['terrain']=terrain
+    state['warnings'].extend(terrain['warnings'])
     correction['backgroundPlacementAfterMotion']=late_background
     state['warnings'].extend(late_background['warnings'])
+    state['warnings'].extend(meeting_layout['issues'])
+    state['warnings'].extend(cafe_layout['issues'])
+    state['warnings'].extend(kitchen_layout['issues'])
+    state['warnings'].extend(store_layout['issues'])
+    state['warnings'].extend(park_layout['issues'])
+    state['warnings'].extend(intersection_layout['issues'])
+    state['warnings'].extend(event_layout['issues'])
+    state['warnings'].extend(subway_layout['issues'])
+    state['warnings'].extend(space_layout['issues'])
     correction['motionClearance']=clearance
     state['warnings'].extend(clearance['issues'])
     state['linkRecalculation']=refreshed_links

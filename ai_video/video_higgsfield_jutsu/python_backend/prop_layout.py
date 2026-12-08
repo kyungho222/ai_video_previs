@@ -2,16 +2,72 @@
 import math
 import re
 from .resources.scene_props import scene_prop_parts, CATALOG
+from .resources.scene_runtime import _scene_view_angles
+from .scene_source_patterns import REAR_WALL_SOURCE as REAR_WALL_SOURCE
 
 # width, depth, height (metres); only used for missing, Python-created props.
 PROFILES = {
+    'bed': ([1.48,2.07,.90],[.57,.48,.40]), 'sofa': ([1.92,.72,.83],[.38,.48,.58]),
+    'nightstand': ([.46,.46,.56],[.58,.47,.33]), 'pillow': ([.62,.33,.092],[.77,.75,.68]),
+    'cushion': ([.32,.25,.18],[.65,.50,.60]), 'tv': ([1.2,.22,1.03],[.17,.22,.30]),
+    'remote': ([.052,.152,.021],[.21,.22,.26]), 'rug': ([2.35,1.70,.02],[.58,.45,.38]),
+    'mirror': ([.77,.032,.70],[.47,.65,.72]), 'faucet': ([.16,.23,.23],[.61,.65,.69]),
+    'soap': ([.08,.054,.034],[.76,.56,.49]), 'toilet': ([.44,.70,.81],[.82,.82,.76]),
+    'shower': ([.91,.97,2.03],[.64,.72,.74]), 'desk_lamp': ([.26,.24,.44],[.52,.48,.31]),
+    'lift_cabin': ([1.68,1.79,2.34],[.49,.53,.58]), 'car_cabin': ([1.62,1.93,1.62],[.28,.30,.33]),
+    'handrail': ([3.2,.13,.86],[.57,.60,.62]), 'driver_seat': ([.56,.58,1.05],[.36,.34,.32]),
+    'steering_wheel': ([.41,.08,.38],[.25,.25,.27]), 'seat_belt': ([.049,.05,.36],[.25,.26,.28]),
+    'gearshift': ([.15,.16,.32],[.29,.30,.34]), 'pedal': ([.095,.14,.05],[.37,.41,.43]),
+    'platform_floor': ([9.6,3.2,.04],[.56,.58,.59]), 'safety_line': ([9.4,.09,.015],[.92,.70,.16]),
+    'train': ([8.6,2.75,2.65],[.55,.66,.70]), 'lane_line': ([.085,18.5,.012],[.82,.76,.53]),
+    'sand': ([16,6,.027],[.79,.67,.49]), 'wave_surface': ([20,7,.065],[.27,.54,.66]),
+    'water': ([20,7,.039],[.34,.59,.67]), 'parasol': ([1.65,1.65,2.03],[.74,.49,.42]),
+    'beach_ball': ([.32,.32,.32],[.88,.68,.41]), 'pitch': ([9,13,.042],[.29,.48,.31]),
+    'goal': ([2.55,.82,1.72],[.74,.76,.68]), 'bleachers': ([1.95,6.2,1.32],[.51,.57,.60]),
+    'weight_rack': ([.87,.38,.73],[.42,.44,.46]), 'sliding_door': ([1.28,.085,2.10],[.51,.57,.61]),
     'blackboard': ([3, .2, 1.5], [.12, .3, .2]),
     'display': ([3.2, .15, 1.8], [.25, .5, .65]),
     'table': ([1.3, .75, .8], [.5, .35, .2]),
     'chair': ([.55, .55, 1], [.4, .35, .3]),
+    'intersection_road': ([5.8,19,.045], [.30,.32,.34]),
+    'sidewalk': ([1.3,6.8,.065], [.66,.67,.65]),
+    'crosswalk': ([5.8,1.18,.008], [.91,.90,.84]),
+    'stop_line': ([5.75,.10,.010], [.91,.90,.84]),
+    'traffic_signal': ([.44,.45,2.95], [.28,.29,.31]),
+    'pedestrian_signal': ([.39,.36,2.38], [.31,.32,.34]),
+    'bollard': ([.22,.22,.78], [.45,.45,.43]),
+    'building': ([3.6,2.6,5.2], [.62,.66,.69]),
+    'guardrail': ([3.2,.22,.88], [.57,.60,.62]),
+    'car': ([1.76,3.55,1.30], [.71,.31,.28]),
+    'subway_floor': ([7.6,3.95,.08], [.33,.39,.43]),
+    'subway_shell': ([7.6,3.05,2.40], [.65,.70,.75]),
+    'subway_seat': ([2.1,.53,.94], [.35,.56,.70]),
+    'subway_strap': ([.23,.10,.55], [.74,.72,.63]),
+    'subway_pole': ([.09,.09,2.24], [.72,.76,.80]),
+    'subway_door': ([1.58,.16,2.08], [.65,.70,.74]),
+    'subway_route_map': ([1.20,.10,.42], [.72,.73,.65]),
+    'podium': ([.64,.49,1.11], [.45,.31,.23]),
+    'award_plaque': ([.17,.07,.22], [.65,.49,.26]),
+    'banner': ([3.8,.10,1.0], [.34,.42,.58]),
+    'bouquet': ([.32,.29,.52], [.65,.32,.46]),
+    'walkway': ([11,1.88,.04], [.67,.62,.52]),
+    'lawn': ([15,10,.018], [.31,.48,.23]),
+    'bench': ([1.65,.73,.94], [.50,.32,.18]),
+    'tree': ([1.65,1.55,3.15], [.24,.48,.24]),
+    'streetlight': ([.57,.39,2.78], [.42,.42,.39]),
+    'flowerbed': ([1.48,.8,.45], [.66,.32,.47]),
+    'trash_bin': ([.39,.39,.72], [.34,.40,.35]),
+    'sign': ([.63,.25,1.47], [.44,.59,.51]),
+    'bicycle': ([.37,1.47,.95], [.42,.37,.32]),
+    'fountain': ([1.85,1.85,1.17], [.53,.62,.65]),
+    'fence': ([5.4,.16,.9], [.48,.42,.36]),
+    'stairs': ([1.35, 2, .75], [.4, .36, .3]),
+    'ramp': ([1.35, 3, .6], [.4, .36, .3]),
     'stage': ([6, 4, .4], [.25, .27, .32]),
     'wall': ([8, .2, 3.2], [.55, .6, .65]),
     'window': ([1.4, .15, 1.6], [.5, .65, .75]),
+    'button': ([.16,.16,.12], [.35,.39,.43]),
+    'drawer': ([.6,.48,.92], [.48,.39,.31]),
     'door': ([.9, .15, 2.1], [.45, .3, .2]),
     'neon': ([3, .1, 2.3], [.4, .6, .9]),
     'graffiti': ([3, .1, 1.6], [.65, .4, .7]),
@@ -20,11 +76,56 @@ PROFILES = {
     'curtain': ([3, .2, 3], [.5, .2, .25]),
     'truss': ([3, .25, 3], [.55, .6, .65]),
     'microphone': ([.12, .12, .3], [.3, .3, .35]),
+    'retail_shelf': ([1.62,.44,1.23], [.48,.48,.47]),
+    'retail_product': ([.17,.13,.25], [.69,.43,.25]),
+    'basket': ([.44,.31,.36], [.29,.54,.37]),
+    'pos_terminal': ([.34,.26,.38], [.30,.33,.35]),
+    'barcode_scanner': ([.15,.12,.27], [.28,.30,.31]),
+    'drink': ([.115,.105,.22], [.37,.66,.63]),
+    'counter': ([2.3,.75,1.02], [.46,.33,.24]),
+    'coffee_machine': ([.47,.42,.46], [.31,.33,.35]),
+    'tray': ([.39,.28,.035], [.37,.29,.24]),
+    'menu_board': ([.83,.11,.56], [.49,.41,.31]),
+    'cake_display': ([.55,.42,.48], [.44,.36,.27]),
+    'napkin': ([.16,.16,.018], [.83,.79,.72]),
+    'fridge': ([.72,.64,1.83], [.76,.79,.81]),
+    'sink': ([.94,.66,.92], [.57,.58,.61]),
+    'cabinet': ([.82,.52,1.52], [.52,.41,.31]),
+    'cutting_board': ([.46,.34,.037], [.69,.47,.27]),
+    'knife': ([.29,.042,.036], [.42,.47,.52]),
+    'plate': ([.31,.31,.075], [.82,.82,.79]),
+    'ingredient': ([.13,.09,.08], [.69,.40,.23]),
+    'pot_can': ([.34,.31,.24], [.45,.49,.54]),
+    'pan': ([.45,.29,.095], [.27,.29,.31]),
     'cup': ([.1, .1, .12], [.65, .65, .7]),
     'bottle': ([.09, .09, .28], [.4, .6, .5]),
     'phone': ([.08, .015, .16], [.3, .3, .35]),
     'book': ([.2, .25, .04], [.5, .3, .25]),
+    'monitor': ([.56, .24, .43], [.15, .18, .21]),
+    'projector': ([.32,.25,.12], [.35,.38,.41]),
+    'fork': ([.04,.025,.19], [.63,.65,.68]),
+    'spoon': ([.045,.03,.18], [.63,.65,.68]),
+    'pen': ([.14,.018,.016], [.2,.24,.28]),
+    'laptop': ([.34,.24,.24], [.25,.28,.33]),
+    'keyboard': ([.41, .14, .025], [.22, .24, .27]),
+    'mouse': ([.065, .11, .038], [.2, .22, .25]),
+    'desk_phone': ([.19, .19, .07], [.19, .21, .24]),
+    'document': ([.21, .29, .015], [.8, .8, .74]),
+    'partition': ([1.35, .3, 1.3], [.58, .64, .67]),
+    'printer': ([.55, .47, .38], [.47, .49, .52]),
+    'drawer': ([.45, .58, .68], [.43, .47, .50]),
+    'shelf': ([.85, .35, 1.75], [.47, .41, .34]),
 }
+
+
+PROFILES.update({
+    'blanket': ([1.35,1.6,.05],[.62,.65,.72]), 'towel': ([.26,.42,.03],[.75,.78,.80]),
+    'toothbrush': ([.18,.026,.028],[.4,.63,.68]), 'swivel_chair': ([.62,.62,1.04],[.33,.36,.4]),
+    'trekking_pole': ([.055,.055,1.18],[.37,.39,.42]), 'rock': ([1.15,.95,.36],[.43,.44,.45]),
+    'flat_rock': ([1.15,.95,.36],[.43,.44,.45]),
+    'dumbbell': ([.31,.15,.15],[.28,.3,.32]), 'barbell': ([1.36,.25,.25],[.28,.3,.32]),
+    'exercise_bench': ([.54,1.48,.48],[.26,.28,.31]), 'treadmill': ([.83,1.66,1.14],[.32,.34,.36]),
+})
 
 
 def default_prop_spec(key):
@@ -39,7 +140,15 @@ def placement_basis(design):
     points += [t['position'] for t in design.get('tracks', []) if t.get('subject') in ids]
     points = points or [[0,0,0]]
     shots = design.get('scenes', [])
-    angle = math.radians(shots[0].get('camera', {}).get('azimuth', 0)) if shots else 0
+    camera = (shots[0].get('camera') or {}) if shots else {}
+    azimuth = camera.get('azimuth', 0)
+    policy = camera.get('directionPolicy') or {}
+    if policy.get('reference') in ('subject', 'group'):
+        people_by_id = {person['id']: person for person in people}
+        focus = [people_by_id[key] for key in camera.get('focus', []) if key in people_by_id]
+        actors = [{'yaw': person.get('yaw', 0)} for person in (focus or people)]
+        azimuth = _scene_view_angles({**camera, 'azimuth': azimuth}, actors)[0]
+    angle = math.radians(azimuth)
     right, depth = [math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]
     xs = [p[0]*right[0]+p[1]*right[1] for p in points]
     ys = [p[0]*depth[0]+p[1]*depth[1] for p in points]
@@ -57,7 +166,9 @@ def prop_position(key, index, design):
     if key == 'stage':
         # Object positions use a base anchor; occupants are placed on the real top.
         x, y, z = basis['center'], basis['centerDepth'], 0
-    elif key in ('blackboard','display','window','graffiti'):
+    elif key == 'window':
+        x, y, z = basis['center'] + min(1.2, basis['width'] * .2), basis['rear'], .8
+    elif key in ('blackboard','display','graffiti'):
         z = .8
     return [x*basis['right'][0]+y*basis['depth'][0],
             x*basis['right'][1]+y*basis['depth'][1],z], basis['yaw']
@@ -66,7 +177,10 @@ def prop_position(key, index, design):
 def add_environment_backdrop(request, design):
     """One open rear wall for explicit interiors; no enclosing box or invented furniture."""
     text = str(request or '')
-    if (not re.search(r'교실|방송국|방송\s*스튜디오|classroom|broadcast(?:ing)? studio', text, re.I)
+    indoor = (r'교실|방송국|방송\s*스튜디오|서재|도서관|거실|작업실|회의실|사무실|카페|커피숍|주방|부엌|편의점|'
+              r'\b(?:classroom|broadcast(?:ing)? studio|library|living room|meeting room|office)\b|'
+              r'\b(?:in|inside)\s+(?:the|a|his|her)\s+study\b')
+    if (not re.search(indoor, text, re.I)
             or re.search(r'벽.{0,12}(?:없|제외|제거)|배경.{0,12}(?:없|제외|제거)|without (?:a )?(?:wall|background)|no walls?', text, re.I)):
         return []
     subjects = design['subjects']

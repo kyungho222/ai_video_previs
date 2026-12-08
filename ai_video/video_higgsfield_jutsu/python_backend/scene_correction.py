@@ -2,7 +2,7 @@
 from copy import deepcopy
 import colorsys
 import re
-from .resources.scene_props import CATALOG, scene_prop_parts, is_display_prop, scene_environment_type, scene_seat_xy
+from .resources.scene_props import CATALOG, scene_prop_parts, is_display_prop, scene_environment_type, scene_prop_key, scene_seat_xy
 
 
 def correct_scene(design, *, request=None):
@@ -24,19 +24,38 @@ def correct_scene(design, *, request=None):
             ('supported_by','attached_to','inside','moves_with','rides_with')}
     linked.update(a.get('subject') for a in result.get('executionLinks',{}).get('attachments',[]))
     linked.update(a.get('prop') for a in result.get('initialOwnership',[]))
+    floor_objects = {'table', 'chair', 'bench', 'sofa', 'bed', 'tree', 'streetlight',
+                     'wall', 'door', 'fence', 'shelf', 'stage', 'partition', 'drawer'}
+    wall_objects = {'window', 'blackboard'}
+    floor_to_ceiling = bool(re.search(r'통유리|바닥부터|floor.to.ceiling', request or '', re.I))
+    animated = {track['subject'] for track in result['tracks'] if track.get('action') != 'idle'}
     for subject in subjects.values():
-        if (elevated or subject['kind']!='prop' or subject.get('geometryLocked')
-                or subject['id'] in linked or any(t['subject']==subject['id'] for t in result['tracks'])
-                or not any(scene_prop_parts(subject.get('label'))==CATALOG[k][1]
-                           for k in ('table','chair','bench','sofa','bed','tree','streetlight'))):continue
-        # Runtime already subtracts the catalog mesh base from every part.
-        # Subject position is the normalized base anchor, not the raw mesh origin.
-        bottom=subject['position'][2]
-        if bottom>.06:
-            before=subject['position'][:]
-            subject['position'][2]-=bottom
-            changes.append({'subject':subject['id'],'field':'position','before':before,
-                            'after':subject['position'][:],'reason':'floor_furniture_base'})
+        ident = subject['id']
+        if elevated or subject['kind'] != 'prop' or subject.get('geometryLocked') or ident in animated:
+            continue
+        role = scene_prop_key(subject.get('label'))
+        bottom = subject['position'][2]
+        mounted_to_wall = any(r.get('subject') == ident and r.get('kind') in ('inside', 'attached_to')
+                              and scene_environment_type(subjects.get(r.get('target'), {}).get('label')) == 'wall'
+                              for r in relations)
+        if role in floor_objects and ident not in linked and bottom > .06:
+            height = 0
+            reason = 'floor_furniture_base'
+        elif (role in wall_objects and (ident not in linked or mounted_to_wall)
+              and (bottom > 1.6 or (role == 'window' and bottom < .35
+                                    and subject['size'][2] < 2.1 and not floor_to_ceiling))):
+            height = 1.0 if role == 'blackboard' else .8
+            reason = 'architectural_mount_height'
+        else:
+            continue
+        before = subject['position'][:]
+        subject['position'][2] = height
+        # Constant idle tracks otherwise put the uncorrected root back on frame one.
+        for track in result['tracks']:
+            if track['subject'] == ident:
+                track['position'][2] = height
+        changes.append({'subject': ident, 'field': 'position', 'before': before,
+                        'after': subject['position'][:], 'reason': reason})
     # Preview identity colors only: independent of AI colors and input ordering.
     # All body parts consume the subject color when the runtime builds the rig.
     people = sorted((s for s in subjects.values() if s['kind'] == 'human'), key=lambda s: s['id'])
@@ -57,7 +76,17 @@ def correct_scene(design, *, request=None):
                             'reason':'environment_proxy_shape','environmentType':environment})
     for subject in subjects.values():
         environment=scene_environment_type(subject.get('label'))
-        if subject['kind'] != 'prop' or environment not in ('stage','floor','road','ceiling','terrain','wall'):
+        if subject['kind'] != 'prop':
+            continue
+        role = scene_prop_key(subject.get('label'))
+        if not elevated and role == 'curtain' and not subject.get('geometryLocked') and subject['id'] not in animated:
+            width, depth, height = subject['size']
+            if height < .15 * min(width, depth):
+                subject['size'] = [width, height, min(depth, 3.2)]
+                changes.append({'subject': subject['id'], 'field': 'size',
+                                'before': [width, depth, height], 'after': subject['size'][:],
+                                'reason': 'vertical_curtain_axes'})
+        if environment not in ('stage','floor','road','ceiling','terrain','wall'):
             continue
         if re.search(r'수직|세워|vertical|upright', str(subject.get('label', '')), re.I):
             continue
@@ -108,12 +137,12 @@ def correct_scene(design, *, request=None):
         support = None;seated_xy=None
         for track in sorted((t for t in result['tracks'] if t['subject'] == actor['id']),
                             key=lambda t: t['start']):
-            if track['action'] in ('move', 'walk', 'run', 'jump', 'fall', 'lie_down', 'fly'):
+            if track['action'] in ('stand_up', 'move', 'walk', 'run', 'jump', 'fall', 'lie_down', 'lie_prone', 'kneel', 'fly'):
                 support = None
             if track['action'] == 'sit':
                 prop = subjects.get(track['target'])
                 support = prop if prop and prop['kind'] == 'prop' and prop['shape'] == 'box' else None
-                if support is None:
+                if support is None and track.get('target'):
                     warnings.append({'subject': actor['id'], 'reason': 'seat_geometry_unknown'})
                 seated_xy=scene_seat_xy(support,actor['position'] if track.get('initialPosture') else track['position'],
                     shared=len(seat_members.get(support['id'],()))>1) if support else None
@@ -126,8 +155,11 @@ def correct_scene(design, *, request=None):
                     support = None
                     continue
                 surface = parts[0][1][2] + parts[0][2][2] / 2 if seating else 1.
+                # Legacy inferred chairs may be undersized; authored geometry and other seats
+                # instead determine the animated pelvis height.
                 minimum_height = .51 * actor['size'][2]
-                if surface * support['size'][2] < minimum_height:
+                if (track.get('initialPosture') and not support.get('geometryLocked')
+                        and parts == CATALOG['chair'][1] and support['size'][2] * surface < minimum_height):
                     old_size = support['size'][:]
                     support['size'][2] = minimum_height / surface
                     changes.append({'subject': support['id'], 'field': 'size', 'before': old_size,

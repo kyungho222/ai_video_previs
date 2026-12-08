@@ -625,7 +625,7 @@ def prepare_authored_direction(value, request, *, duration=None):
     return result, changes
 
 
-def assess_intent(direction, design, runtime, request, *, corrections=(), measurement_audit=None):
+def assess_intent(direction, design, runtime, request, *, corrections=(), measurement_audit=None, dialogue_changes=()):
     """Coverage checks prove executable representation, never full text/video equivalence."""
     from .scene_direction import direction_candidate
     issues, requirements = [], []
@@ -637,12 +637,15 @@ def assess_intent(direction, design, runtime, request, *, corrections=(), measur
     if beats:
         from .scene_adapter_completion import reserve_source_scene_windows
         expected=reserve_source_scene_windows({'direction':direction,'execution':expected,'adjustments':[]},request,duration)['execution']
-    from .scene_execution_audit import audit_action_plan, audit_source_evidence, audit_execution_measurements
+    from .scene_execution_audit import (
+        apply_dialogue_plan_changes, audit_action_plan, audit_source_evidence, audit_execution_measurements,
+    )
+    expected=apply_dialogue_plan_changes(expected,dialogue_changes)
     action_audit=audit_action_plan(expected,design,corrections)
     issues.extend(action_audit['issues'])
     # sourceBeat and verified correction history disambiguate legitimate partial changes.
     for track in expected['tracks']:
-        if track.get('action') == 'idle':
+        if track.get('action') in ('idle','speak'):
             continue
         actor, motion = track.get('subject'), track.get('action')
         matching = [t for t in tracks if t.get('subject') == actor and t.get('action') == motion

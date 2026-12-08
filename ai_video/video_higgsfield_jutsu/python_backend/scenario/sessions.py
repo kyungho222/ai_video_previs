@@ -5,7 +5,8 @@ import re
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from .contract import move_scene_title_time_to_body, order_scenario_sections, scenario_banner, strip_scenario_banner
+from .contract import move_scene_title_time_to_body, scenario_banner, strip_scenario_banner
+from .sections import order_scenario_sections
 
 
 class ScenarioSessions:

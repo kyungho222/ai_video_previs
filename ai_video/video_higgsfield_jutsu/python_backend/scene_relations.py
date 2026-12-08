@@ -4,6 +4,7 @@ import math
 import re
 from .resources.scene_props import CATALOG, scene_prop_parts
 from .resources.scene_motion import initial_posture_action
+from .scene_source_patterns import REAR_WALL_SOURCE
 
 class RelationError(ValueError):
     pass
@@ -382,7 +383,7 @@ def repair_authored_destinations(direction, source):
                                     'sourceQuote':evidence,'reason':'owned_prop_release_actor_recovered'})
                     actor=owner;position=action['position'];motion={};evidence=''
             if (action.get('action') in ('walk','run','move') and motion.get('reference')=='target'
-                    and motion.get('mode')!='follow' and evidence.strip() and evidence in str(source)
+                    and motion.get('mode') not in ('follow','alongside') and evidence.strip() and evidence in str(source)
                     and re.search(r'다가|접근|\bapproach',evidence,re.I)):
                 amounts=re.findall(r'(\d+(?:\.\d+)?)\s*(?:m\b|미터)',evidence,re.I)
                 step=bool(re.search(r'한\s*걸음|\bone\s+step\b',evidence,re.I))
@@ -519,8 +520,11 @@ def normalize_relation_references(design, relations):
 
 def prioritize_relations(design, relations, request):
     """Only source-supported directional constraints may relocate authored staging."""
+    from .resources.scene_props import scene_environment_type
     from .scene_intent import source_scene_sections
 
+    walls = {subject['id'] for subject in design.get('subjects', [])
+             if subject.get('kind') == 'prop' and scene_environment_type(subject.get('label')) == 'wall'}
     directions={'left_of':r'왼|좌측|left','right_of':r'오른|우측|right',
         'behind':r'뒤|후방|behind','in_front_of':r'앞|전방|in front'}
     opposites={'left_of':'right_of','right_of':'left_of','behind':'in_front_of','in_front_of':'behind'}
@@ -536,9 +540,19 @@ def prioritize_relations(design, relations, request):
         quoted=bool(evidence and evidence in request)
         kind=relation.get('kind');pattern=directions.get(kind)
         opposite=opposites.get(kind)
-        if quoted and pattern and not re.search(pattern,evidence,re.I) and re.search(directions[opposite],evidence,re.I):
+        # A phrase naming the rear wall describes the wall, so a foreground
+        # object's relation to that wall is the inverse.
+        wall_is_subject = relation.get('subject') in walls
+        wall_is_target = relation.get('target') in walls
+        wall_evidence = (quoted and kind in ('behind', 'in_front_of')
+                         and wall_is_subject != wall_is_target and REAR_WALL_SOURCE.search(evidence))
+        if wall_evidence:
+            kind = 'behind' if wall_is_subject else 'in_front_of'
+            relation['kind'] = kind
+            pattern = directions[kind]
+        elif quoted and pattern and not re.search(pattern,evidence,re.I) and re.search(directions[opposite],evidence,re.I):
             relation['kind']=kind=opposite;pattern=directions[kind]
-        explicit=quoted and (pattern is None or bool(re.search(pattern,evidence,re.I)))
+        explicit=bool(wall_evidence or (quoted and (pattern is None or re.search(pattern,evidence,re.I))))
         if (explicit and pattern and relation.get('scope')=='entire' and evidence in opening
                 and not re.search(r'끝까지|계속|전\s*구간|내내|throughout|always|remain',evidence,re.I)):
             for track in design.get('tracks',[]):
@@ -765,7 +779,7 @@ def apply_initial_distances(design,distances,limits=None):
 
 def recalculate_relative_execution(design,request):
     """Recompute target-relative paths after placement; absolute paths are untouched."""
-    from .resources.scene_motion import sample_track
+    from .resources.scene_motion import sample_track, face_camera_yaw
     result=deepcopy(design);objects={s['id']:s for s in result['subjects']};changes=[];warnings=[]
     for t in result['tracks'][:]:
         if t['action'] not in ('walk','run','move'):continue
@@ -809,29 +823,47 @@ def recalculate_relative_execution(design,request):
             quote=evidence[0];step=re.search(r'한\s*걸음|one\s+step',quote,re.I)
             amount=re.search(r'(\d+(?:\.\d+)?)\s*(?:m\b|미터)',quote,re.I)
             motion={'reference':'target','distance':.6 if step else float(amount[1]) if amount else None,'evidence':quote}
-        if motion.get('reference')!='target':continue
+        if motion.get('reference')!='target' or motion.get('mode') in (
+                'slow','backward','sideways','detour','stairs_up','stairs_down','ramp'):continue
         origin=sample_track(result,t['subject'],t['start'])['position']
         target=sample_track(result,t['target'],t['start'])['position']
         actor=objects[t['subject']];partner=objects[t['target']]
         dx,dy=target[0]-origin[0],target[1]-origin[1];distance=math.hypot(dx,dy)
         clearance=max(.2,(actor['size'][0]+partner['size'][0])*.25+.15)
         evidence=motion.get('evidence') or ''
-        following=(motion.get('mode')=='follow' or bool(evidence and evidence in request
+        following=(motion.get('mode') in ('follow','alongside') or bool(evidence and evidence in request
             and re.search(r'뒤를?\s*따라|따라(?:가|오|서|\s)|\bfollow(?:s|ing)?\b',evidence,re.I)
             and not re.search(r'따라가지\s*않|do\s+not|never',evidence,re.I)))
         if following:
-            target_end=sample_track(result,t['target'],t['end'])['position']
-            travel=[target_end[i]-target[i] for i in range(2)]
-            norm=math.hypot(*travel)
-            if norm>1e-6:
-                gap=max(clearance,distance)
-                offset=([origin[i]-target[i] for i in range(2)] if distance>=clearance
-                        else [-v*gap/norm for v in travel])
-                endpoint=[target_end[i]+offset[i] for i in range(2)]+[origin[2]]
-                before=deepcopy(t);t.update(position=endpoint,motion={**motion,'mode':'follow'})
-                changes.append({'subject':t['subject'],'target':t['target'],'before':before,'after':deepcopy(t),
-                    'reason':'target_follow_endpoint_and_spacing','clearance':clearance})
+            if distance<=1e-6:
+                warnings.append({'stage':'movement','subject':t['subject'],'target':t['target'],
+                                 'reason':'follow_initial_spacing_unresolved'})
                 continue
+            requested=motion.get('distance')
+            usable_gap=max(clearance, distance if requested is None else requested)
+            if requested is not None and requested<clearance:
+                warnings.append({'stage':'movement','subject':t['subject'],'target':t['target'],
+                                 'reason':'follow_distance_below_clearance','requested':requested,'resolved':usable_gap})
+            target_end=sample_track(result,t['target'],t['end'])['position']
+            offset=[(origin[i]-target[i])*usable_gap/distance for i in range(2)]
+            endpoint=[target_end[i]+offset[i] for i in range(2)]+[origin[2]]
+            before=deepcopy(t);t.update(position=endpoint,motion={**motion,'mode':'alongside' if motion.get('mode')=='alongside' else 'follow','distance':usable_gap})
+            changes.append({'subject':t['subject'],'target':t['target'],'before':before,'after':deepcopy(t),
+                'reason':'target_follow_path_and_spacing','clearance':clearance})
+            continue
+        if motion.get('mode')=='retreat':
+            requested = motion.get('distance')
+            amount = requested if requested is not None else math.dist(origin[:2],t['position'][:2])
+            if distance<=1e-6 or amount<=1e-6:
+                warnings.append({'stage':'movement','subject':t['subject'],'target':t['target'],
+                                 'reason':'retreat_direction_or_distance_unresolved'})
+                continue
+            endpoint=[origin[0]-dx*amount/distance,origin[1]-dy*amount/distance,origin[2]]
+            before=deepcopy(t)
+            t.update(position=endpoint,yaw=face_camera_yaw(target,endpoint,t['yaw']))
+            changes.append({'subject':t['subject'],'target':t['target'],'before':before,
+                            'after':deepcopy(t),'reason':'target_retreat_path'})
+            continue
         requested=motion.get('distance')
         # Leave room for an explicitly bounded approach when only inferred initial
         # staging crowded a stationary, unconstrained partner. Never move a locked,
@@ -860,7 +892,6 @@ def recalculate_relative_execution(design,request):
         quote=motion.get('evidence') or ''
         if (motion.get('mode')=='approach' and quote and quote in request
                 and not re.search(r'뒤로|뒷걸음|옆으로|드리프트|backward|sideways|drift',quote,re.I)):
-            from .resources.scene_motion import face_camera_yaw
             t['yaw']=face_camera_yaw(origin,target,t['yaw'])
         # Reserve the remainder for a completed stop, without delaying concurrent speech.
         stop=min(end-1/24,t['start']+max(.25,amount/(1.6 if t['action']=='run' else .9)))
@@ -947,15 +978,19 @@ def prepare_initial_contacts(design, relations, request):
                 'status':'rejected_relation','sourceQuote':quote})
     added=False
     for actor in people:
-        if initial_posture_action(actor)!='sit':continue
+        if (actor.get('initialState') or {}).get('posture')!='sitting':continue
         initial=[t for t in result.get('tracks',[]) if t['subject']==actor['id'] and t['start']==0]
-        if any(t['action'] in ('sit','walk','run','move','jump','fly','lie_down') for t in initial):continue
+        if any(t['action'] in ('sit','stand_up','walk','run','move','jump','fly','lie_down','lie_prone','kneel') for t in initial):continue
         seats=list(dict.fromkeys(r.get('target') for r in kept if r.get('subject')==actor['id']
             and r.get('kind')=='supported_by' and r.get('target') in objects
             and any(scene_prop_parts(objects[r['target']].get('label'))==CATALOG[k][1]
                     for k in ('chair','bench','sofa','bed'))))
         if len(seats)!=1:continue
         end=min((t['end'] for t in initial),default=result['scenes'][0]['end'])
+        rise=min((t['start'] for t in result.get('tracks',[]) if t['subject']==actor['id']
+                  and t['action']=='stand_up'),default=end)
+        end=min(end,rise)
+        if end < 1/24:continue
         result['tracks'].append({'subject':actor['id'],'action':'sit','channel':'posture',
             'start':0,'end':end,'position':actor['position'][:],'yaw':actor['yaw'],
             'target':seats[0],'initialPosture':True})

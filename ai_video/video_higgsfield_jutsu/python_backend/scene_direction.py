@@ -13,6 +13,7 @@ _action['properties'].pop('sourceBeat', None)
 _action['properties'].pop('channel', None)
 _action['properties'].pop('initialPosture', None)
 _action['properties'].pop('flowOwned', None)
+_action['properties'].pop('motionPath', None)
 _action['properties'].pop('sourceCard', None)
 for _key in ('start', 'end'):
     del _action['properties'][_key]
@@ -95,7 +96,7 @@ def direction_wire_schema(*,source=None,object_registry=None,sections=None):
     # cross-field actor/ownership rules still run in Python after normalization.
     def execution_ranges(schema):
         for key,child in schema.get('properties',{}).items():
-            if key in ('size','color','background','position') and child.get('items',{}).get('type')=='number':
+            if key in ('size','color','background','position','handPosition') and child.get('items',{}).get('type')=='number':
                 bounds=({'exclusiveMinimum':0,'maximum':20} if key=='size' else
                         {'minimum':0,'maximum':1} if key in ('color','background') else
                         {'minimum':-50,'maximum':50})
@@ -120,8 +121,8 @@ def direction_wire_schema(*,source=None,object_registry=None,sections=None):
             for key, child in schema.get('properties', {}).items():
                 types=child.get('type',[])
                 types=[types] if isinstance(types,str) else types
-                if key in ('subject','target','owner','prop','parent','releaseTarget','facingTarget') and 'string' in types:
-                    allowed = props if key in ('prop','releaseTarget') else people if key=='owner' else ids
+                if key in ('subject','target','owner','prop','parent','releaseTarget','interactionTarget','facingTarget') and 'string' in types:
+                    allowed = props if key in ('prop','releaseTarget','interactionTarget') else people if key=='owner' else ids
                     if not allowed and 'null' not in types:allowed=ids
                     child['enum'] = list(allowed) + (['camera'] if key in ('target','facingTarget') else []) + ([None] if 'null' in types else [])
                 if key in ('focus','subjects') and 'array' in types and child.get('items',{}).get('type')=='string':
@@ -480,8 +481,9 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
                 else:possessed.add(pair)
         actions=expanded
         gesture_slots=sequential_grasp_actions({**beat,'actions':actions},source=source_text,subjects=subjects)
-        primary = [a for a in actions if a.get('role') in ('performer', 'speaker') or
-                   (a.get('role') is None and a.get('action') != 'idle')]
+        primary = [a for a in actions if action_channel(a.get('action'))!='expression' and (
+                   a.get('role') in ('performer', 'speaker') or
+                   (a.get('role') is None and a.get('action') != 'idle'))]
         performers = [a['subject'] for a in primary if isinstance(a.get('subject'), str)]
         # Seats are supports, but the visible object being pointed at is part
         # of the shot's meaning. Camera/world reference tokens are not objects.
@@ -509,10 +511,18 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
         ordered_indices={actor:[i for i,a in enumerate(actions) if a.get('subject')==actor and (
             action_channel(a.get('action'),a.get('bodyPart')) in ('movement','posture') or i in gesture_slots)]
             for actor in sequential}
+        expression_slots={}
+        for action_index,action in enumerate(actions):
+            if action_channel(action.get('action'))=='expression':
+                expression_slots.setdefault(action['subject'],[]).append(action_index)
         for action_index,action in enumerate(actions):
             start, finish = cursor, end
             actor = action.get('subject')
-            if actor in ordered_indices and action_index in ordered_indices[actor]:
+            expression_indices=expression_slots.get(actor,())
+            if action_index in expression_indices:
+                slot=expression_indices.index(action_index)
+                start,finish=cursor+span*slot/len(expression_indices),cursor+span*(slot+1)/len(expression_indices)
+            elif actor in ordered_indices and action_index in ordered_indices[actor]:
                 slot=ordered_indices[actor].index(action_index);count=len(ordered_indices[actor])
                 start,finish=cursor+span*slot/count,cursor+span*(slot+1)/count
             elif action_index in gesture_slots:
@@ -522,7 +532,7 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
                     and abs(finish-duration)<1e-9 and finish-start>=3/24):
                 # Also covers a standalone release of an initially held prop.
                 finish-=2/24
-            tracks.append({**{k: deepcopy(v) for k, v in action.items() if k in SCENE_SCHEMA['properties']['tracks']['items']['properties']},
+            tracks.append({**{k: deepcopy(v) for k, v in action.items() if k in _action['properties'] and k != 'role'},
                            'start': start, 'end': finish, 'sourceBeat': source_index,
                            'sourceCard':beat.get('card',0), 'channel': action_channel(action.get('action'),action.get('bodyPart'))})
             if action.get('action')=='hold' and action.get('ownership')=='transfer':

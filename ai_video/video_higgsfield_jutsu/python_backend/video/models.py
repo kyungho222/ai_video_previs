@@ -12,6 +12,10 @@ def video_prompt_target(prompt_limit, target=None):
     return min(VIDEO_PROMPT_TARGET if target is None else target, prompt_limit)
 
 
+def provider_checks_prompt_length(capabilities, mode):
+    return getattr(capabilities, 'prompt_profile', '') == 'seedance-v2' and mode == 'video'
+
+
 @dataclass(frozen=True)
 class VideoCapabilities:
     provider: str

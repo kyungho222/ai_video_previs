@@ -101,7 +101,185 @@ def cast_reference_summary(subjects, cast, bindings):
     return text, details
 
 
-def compact_delivery_sections(sections, *, profile=""):
+def _project_mp4_observations(values, samples, *, deduplicate=False, media_roles=False):
+    """Delegate only measured visual detail to the matching, full-length video."""
+    def expand(value):
+        if isinstance(value, list):
+            return value
+        return [{**value['defaults'], **row} for row in value['records']]
+
+    opening = values.get('opening', {})
+    opening_objects = expand(opening.get('objects', []))
+    for row in opening_objects:
+        if row.get('evidence') == 'measured' and row.get('presence') == 'in_frame':
+            for key in ('screen', 'facingCamera'):
+                row.pop(key, None)
+    if opening_objects:
+        opening['objects'] = opening_objects
+
+    measured_camera = {'views', 'measuredPath', 'travel', 'pace', 'pathChanges', 'viewpointSweep', 'settlesAfter'}
+
+    def project_shots(shots):
+        rows = expand(shots)
+        for shot in rows:
+            if 'checkpoints' in shot:
+                shot['checkpoints'] = project_shots(shot['checkpoints'])
+            if shot.get('measuredMotion'):
+                for key in measured_camera:
+                    shot.pop(key, None)
+                if shot.get('movement') != 'locked' or shot['measuredMotion'] == 'stationary in measured samples':
+                    shot.pop('measuredMotion')
+        return rows
+
+    shots = []
+    if 'camera' in values:
+        camera = values['camera']
+        if isinstance(camera, dict) and 'shots' in camera:
+            camera['shots'] = project_shots(camera['shots'])
+            shots = camera['shots']
+        else:
+            values['camera'] = project_shots(camera)
+            shots = values['camera']
+
+    visible = {}
+    previous = set()
+    for sample in sorted(samples, key=lambda row: row['time']):
+        current = {obj['id'] for obj in sample.get('subjects', [])
+                   if obj.get('projectionPresence') == 'in_frame'}
+        visible[round(sample['time'], 6)] = previous & current
+        previous = current
+    state = values.get('state_continuity', {})
+    if 'changes' in state:
+        travel = {'travel_start', 'travel_stop', 'travel_direction_change'}
+        state['changes'] = [row for row in expand(state['changes']) if not (
+            row.get('kind') in travel
+            and set(row) <= {'kind', 'time', 'object', 'direction'}
+            and row.get('object') in visible.get(row.get('time'), ())
+        )]
+    if media_roles and 'unresolvedCore' in state:
+        # An unresolved framing requirement is still unresolved. Its existing
+        # camera event can carry that status if the subject and scope match.
+        checkpoints = [checkpoint for shot in shots for checkpoint in shot.get('checkpoints', [shot])]
+        pending = []
+        for task in expand(state['unresolvedCore']):
+            matches = []
+            if (task.get('kind') == 'camera' and task.get('subjects')
+                    and task.get('implementation') in ('unknown', 'unverified')
+                    and task.get('completionTarget', 'final_video_model') == 'final_video_model'
+                    and set(task) <= {'kind', 'value', 'subjects', 'time', 'implementation', 'completionTarget'}):
+                matches = [shot for shot in checkpoints
+                           if shot.get('framing') == task.get('value')
+                           and set(shot.get('targets', ())) == set(task['subjects'])
+                           and ('time' not in task or shot.get('time') == task['time'])]
+            if len(matches) == 1:
+                matches[0]['구도확인'] = True
+            else:
+                pending.append(task)
+        if pending:
+            state['unresolvedCore'] = pending
+        else:
+            state.pop('unresolvedCore')
+    if not deduplicate:
+        return {}
+    flow = values.get('scene_flow', {})
+    beats = expand(flow.get('beats', []))
+    outcomes = {tuple(beat['time']): beat['outcome'] for beat in beats
+                if beat.get('time') and isinstance(beat.get('outcome'), str) and not beat.get('completion')}
+    actions = values.get('key_actions', [])
+    groups = actions['groups'] if isinstance(actions, dict) and 'groups' in actions else [actions]
+    owned_outcomes = set()
+    for group in groups:
+        # Keep the action, timing and unconfirmed status. The identical prose
+        # is already carried by the enclosing timed beat.
+        rows = expand(group)
+        for action in rows:
+            if (media_roles and action.get('evidence') == 'sampled'
+                    and action.get('channel') == 'movement' and action.get('travel')
+                    and action['travel'] != 'stationary'
+                    and action.get('action') not in ('stop', 'fall', 'jump')
+                    and not action.get('completion') and not action.get('target')):
+                lo, hi = action['time']
+                span = [sample for sample in samples if lo <= sample['time'] <= hi]
+                if len(span) > 1 and span[0]['time'] == lo and span[-1]['time'] == hi and all(
+                        any(obj['id'] == action['object'] and obj.get('projectionPresence') == 'in_frame'
+                            for obj in sample.get('subjects', ())) for sample in span):
+                    action.pop('travel')
+            completion = action.get('completion')
+            if not isinstance(completion, dict):
+                continue
+            text = completion.get('intent')
+            window = action.get('time')
+            if (media_roles and isinstance(text, str) and window
+                    and outcomes.get(tuple(window)) == text
+                    and any(beat.get('time') == window and beat.get('mode') == 'continue'
+                            and not (set(beat) - {'time', 'mode', 'outcome', 'conditions'})
+                            and not beat.get('conditions') for beat in beats)):
+                owned_outcomes.add((tuple(window), text))
+                continue
+            if isinstance(text, str) and window and any(
+                a <= window[0] <= window[1] <= b and (outcome == text or outcome.startswith(text + ' '))
+                for (a, b), outcome in outcomes.items()
+            ):
+                action['completion'] = {key: value for key, value in completion.items() if key != 'intent'}
+        if isinstance(group, dict):
+            # Materialize defaults so a removed per-action intent cannot be inherited.
+            group.update(defaults={}, records=rows)
+    if owned_outcomes:
+        remaining = [beat for beat in beats if not (
+            beat.get('mode') == 'continue' and not beat.get('conditions')
+            and set(beat) <= {'time', 'mode', 'outcome', 'conditions'}
+            and (tuple(beat.get('time', ())), beat.get('outcome')) in owned_outcomes)]
+        flow['beats'] = remaining
+    return outcomes
+
+
+def _deduplicate_timed_context(body, outcomes, *, duration=None, windows=(), styles=None):
+    import re
+
+    from ..scene_intent import _source_time_range
+
+    cards = re.split(r'(?m)(?=^##[ \t]+(?:씬|장면|연속 행동 구간|scene|shot)[ \t]*\d+\b)', body)
+    for index, card in enumerate(cards[1:], start=1):
+        scene, heading, footer = card.partition('\n## ')
+        times = re.findall(r'(?mi)^-[ \t]*시간[ \t]*:[ \t]*(.+)$', scene)
+        window = _source_time_range(times[0]) if len(times) == 1 else None
+        outcome = outcomes.get(tuple(window)) if window else None
+        if outcome:
+            scene = re.sub(r'(?m)^-[ \t]*행동[ \t]*:[ \t]*' + re.escape(outcome) + r'[ \t]*\r?\n',
+                           '', scene, count=1)
+        if window and tuple(window) in windows and duration is not None:
+            title, _, contents = scene.partition('\n')
+            title_window = _source_time_range(title)
+            if title_window in (None, window):
+                if title_window is None:
+                    title += f' ({window[0]:g}–{window[1]:g}초)'
+                contents = re.sub(r'(?mi)^-[ \t]*시간[ \t]*:[ \t]*' + re.escape(times[0]) +
+                                  r'[ \t]*(?:\r?\n|$)', '', contents, count=1)
+                scene = title + '\n' + contents
+        cards[index] = scene + heading + footer
+    context = ''.join(cards)
+    if duration is not None:
+        context = re.sub(r'(?m)^-[ \t]*영상 길이[ \t]*:[ \t]*' + re.escape(f'{duration:g}') +
+                         r'[ \t]*초[ \t]*\.?[ \t]*(?:\r?\n|$)', '', context)
+    if styles:
+        blocks = re.split(r'(?m)(?=^##[ \t]+)', context)
+        for idx, block in enumerate(blocks):
+            if re.match(r'^##[ \t]+캐릭터(?: 및 보이스)?[ \t]*\r?\n', block):
+                def replace(match):
+                    prefix, label, description = match.groups()
+                    attributes = styles.get(label.strip(), ())
+                    clauses = re.split(r'[,，][ \t]*', description)
+                    kept = [clause for clause in clauses if not any(
+                        clause.strip().rstrip('.。') in (value, value + ' 착용') for value in attributes)]
+                    if kept == clauses:
+                        return match[0]
+                    return prefix + label + ': ' + ', '.join(kept) if kept else ''
+                blocks[idx] = re.sub(r'(?m)^([ \t]*(?:[-*][ \t]+)?)([^:\n]+):[ \t]+([^\r\n]+)', replace, block)
+        context = ''.join(blocks)
+    return context
+
+
+def compact_delivery_sections(sections, *, profile="", revision=2, mp4_samples=()):
     """Project verified source sections into the smaller provider payload."""
     import json
     from collections import Counter
@@ -181,6 +359,40 @@ def compact_delivery_sections(sections, *, profile=""):
             return [project(item) for item in value]
         return value
 
+    media_roles = profile == 'seedance-v2' and bool(mp4_samples) and revision >= 4
+    if mp4_samples:
+        outcomes = _project_mp4_observations(values, mp4_samples, deduplicate=revision >= 3,
+                                             media_roles=media_roles)
+        duration = None
+        camera = values.get('camera', [])
+        shots = camera.get('shots', []) if isinstance(camera, dict) else camera
+        windows = {tuple(checkpoint['time']) for shot in shots for checkpoint in shot.get('checkpoints', [shot])
+                   if checkpoint.get('time')} if media_roles else set()
+        # Rendered timestamps can end one frame short: use the declared output.
+        if media_roles:
+            import re
+            refs = next((row['text'] for row in compact if row['name'] == 'references'), '')
+            output = re.search(r'(?m)^Output (\d+(?:\.\d+)?)s;', refs)
+            duration = float(output[1]) if output else None
+        styles = {}
+        timeline = values.get('appearance_timeline', {})
+        scenes = timeline.get('scenes', [])
+        objects = values.get('opening', {}).get('objects', [])
+        if isinstance(objects, dict):
+            objects = [{**objects['defaults'], **item} for item in objects['records']]
+        labels = Counter(item.get('label') for item in objects)
+        labels_by_id = {item['id']: item.get('label') for item in objects if labels[item.get('label')] == 1}
+        if duration is not None and len(scenes) == 1 and scenes[0].get('time') == [0, duration]:
+            assignments = {(item['object'], item['state']) for item in scenes[0].get('objects', [])}
+            for state in timeline.get('states', []):
+                label = labels_by_id.get(state['object'])
+                if label and (state['object'], state['id']) in assignments:
+                    styles[label] = tuple(value for key, value in state.get('appearance', {}).items()
+                                          if key in ('hair', 'clothing') and isinstance(value, str))
+        for row in compact:
+            if row['name'] == 'user_context':
+                row['text'] = _deduplicate_timed_context(row['text'], outcomes, duration=duration,
+                                                        windows=windows, styles=styles)
     projected = {name: project(value) for name, value in values.items()}
     opening = projected.get('opening', {}).get('objects', [])
     if isinstance(opening, dict):
@@ -237,7 +449,8 @@ def compact_delivery_sections(sections, *, profile=""):
         elif name == 'references':
             if aliases:
                 row['text'] += '\nObject aliases in visual sections: ' + encode({v:k for k,v in aliases.items()})
-            row['text'] += '\nPreserve camera bends at pathChanges times.'
+            if not mp4_samples:
+                row['text'] += '\nPreserve camera bends at pathChanges times.'
             short_refs = {
                 'Structure is defined below; no motion-reference video is supplied.': '',
                 'The starting image fixes the opening and connected setting: continue its actors and architecture, never fade it into a rebuilt duplicate scene. Weather alone does not relocate it; explicit moves/location changes remain allowed.':
@@ -265,13 +478,14 @@ def compact_delivery_sections(sections, *, profile=""):
             '\nIn columns/rows tables, each row value matches its column in order.')
 
     if profile in ('seedance', 'seedance-v2'):
-        compact = seedance_sections(compact)
+        compact = seedance_sections(compact, use_events=profile == 'seedance-v2' and revision >= 2,
+                                    full_mp4=bool(mp4_samples) and revision >= 3, media_roles=media_roles)
     if profile == 'seedance-v2':
-        compact = seedance_final_sections(compact)
+        compact = seedance_final_sections(compact, revision=revision, full_mp4=bool(mp4_samples) and revision >= 3)
     return compact
 
 
-def seedance_sections(sections):
+def seedance_sections(sections, *, use_events=False, full_mp4=False, media_roles=False):
     """Use short lines for visual records while retaining uncommon fields."""
     import json
 
@@ -305,6 +519,145 @@ def seedance_sections(sections):
             lines.append(encode(values))
         return '/'.join(fields) + '/extras\n' + '\n'.join(lines)
 
+    def camera_events(data):
+        shots = records(data.get('shots', data) if isinstance(data, dict) else data)
+        view_defaults = data.get('viewDefaults', {}) if isinstance(data, dict) else {}
+        segments, spans = [], []
+        for shot in shots:
+            shot = dict(shot)
+            children = shot.pop('checkpoints', None)
+            if children:
+                spans.append(shot)
+            for item in records(children) if children else [shot]:
+                item = dict(item)
+                if 'views' in item:
+                    item['views'] = [{**view_defaults, **view} for view in records(item['views'])]
+                # Only identical locked segments may lose an intermediate boundary.
+                if segments and item.get('transition', 'continuous') == 'continuous':
+                    previous = segments[-1]
+                    view0 = [{k: v for k, v in view.items() if k != 'time'}
+                             for view in previous.get('views', [])]
+                    view1 = [{k: v for k, v in view.items() if k != 'time'}
+                             for view in item.get('views', [])]
+                    stable_fields = {'time', 'targets', 'framing', 'movement', 'transition', 'views', 'measuredMotion'}
+                    if (item.get('movement') == previous.get('movement') == 'locked'
+                            and item.get('measuredMotion') in (None, 'stationary in measured samples')
+                            and set(item) <= stable_fields and set(previous) <= stable_fields
+                            and item['time'][0] == previous['time'][1] and view0 == view1 and len(view1) <= 1
+                            and all(previous.get(key) == item.get(key) for key in
+                                    ('targets', 'framing', 'measuredMotion'))
+                            and not any(span['time'][0] == item['time'][0] for span in spans)):
+                        previous['time'] = [previous['time'][0], item['time'][1]]
+                        continue
+                segments.append(item)
+        defaults = {}
+        fields = ('targets', 'framing', 'movement', 'transition')
+        for field in fields:
+            if segments and field in segments[0] and all(item.get(field) == segments[0][field] for item in segments):
+                defaults[field] = segments[0][field]
+        views = [view for item in segments for view in item.get('views', [])]
+        for field in ('view', 'elevation'):
+            if views and field in views[0] and all(view.get(field) == views[0][field] for view in views):
+                defaults[field] = views[0][field]
+        sweeps = [item.get('viewpointSweep') for item in segments if item.get('viewpointSweep')]
+        shared_sweep = sweeps[0] if len(sweeps) > 1 and all(sweep == sweeps[0] for sweep in sweeps) else None
+        if shared_sweep:
+            defaults['표시 구간 회전'] = shared_sweep
+        lines = ['초/카메라. 생략값 상속.' if full_mp4 else '초 구간/카메라. 대상·구도·이동 방식·전환만 상속.']
+        if defaults:
+            lines.append('기본 ' + encode(defaults))
+        for span in spans:
+            # The span is an authored keep-running instruction, not a cut.
+            lines.append('연속 테이크 ' + encode(span['time']) + (' ' + encode(
+                {k: v for k, v in span.items() if k not in ('time', 'continuousTake', 'rule')})
+                if set(span) - {'time', 'continuousTake', 'rule'} else ''))
+            if span.get('rule') not in (None, 'Connect camera checkpoints smoothly; no resets or timing changes.'):
+                lines.append(span['rule'])
+        view_fields = ('time', 'view', 'elevation')
+        previous = {key: defaults[key] for key in fields if key in defaults}
+        motion_terms = {'stationary in measured samples': '정지', 'moving': '이동',
+                        'continuous transition then stationary': '이동 후 정지'}
+        for item in segments:
+            changes = {key: value for key, value in item.items() if key not in (*fields, 'time', 'views')}
+            if 'measuredMotion' in changes:
+                measured = changes.pop('measuredMotion')
+                changes['관측'] = motion_terms.get(measured, measured)
+            if shared_sweep and changes.get('viewpointSweep') == shared_sweep:
+                changes.pop('viewpointSweep')
+                changes['회전'] = True
+            if has_video:
+                # The actual reference owns intermediate path samples, while
+                # explicit segments, cuts, motion direction and bend times remain.
+                changes.pop('measuredPath', None)
+                changes.pop('pace', None)
+            for field in fields:
+                if field in item and item[field] != previous.get(field):
+                    changes[field] = item[field]
+                if field in item:
+                    previous[field] = item[field]
+            if item.get('transition') == 'cut':
+                changes['transition'] = 'cut'
+            view_changes = []
+            for view in item.get('views', []):
+                values = [view.get(field) if field not in defaults else None for field in view_fields]
+                extra = {k: v for k, v in view.items() if k not in view_fields}
+                if extra:
+                    values.append(extra)
+                while len(values) > 1 and values[-1] is None:
+                    values.pop()
+                if len(values) > 1:
+                    view_changes.append(values)
+            if view_changes:
+                changes['views'] = view_changes
+            lines.append(encode([item['time'], changes] if changes else [item['time']]))
+        if any('views' in item for item in segments) and any(
+                k not in defaults for v in views for k in v if k != 'time'):
+            lines.append('views=초/방향/높이/추가')
+        if spans and not full_mp4:
+            lines.append('연속 테이크 내 부드럽게 연결, 리셋 금지.')
+        return '\n'.join(lines)
+
+    def state_events(changes, opening, has_video):
+        previous = {obj['id']: {k: v for k, v in obj.items()
+                    if k in ('posture', 'presence', 'ownership', 'contact', 'rendered')}
+                    for obj in opening}
+        events = []
+        for row in changes:
+            if (row.get('kind') != 'state_change' or set(row) - {'kind', 'time', 'object', 'objects', 'state'}
+                    or not isinstance(row.get('state'), dict)):
+                events.append(row)
+                continue
+            grouped = []
+            for actor in row.get('objects') or [row.get('object')]:
+                prior = previous.setdefault(actor, {})
+                previous_presence = prior.get('presence')
+                delta = {k: v for k, v in row['state'].items()
+                         if not (k == 'presence' and (v == 'unknown' or
+                                 (has_video and (not media_roles or
+                                  (v == 'in_frame' and previous_presence not in ('hidden', 'offscreen'))))))
+                         and (k not in prior or prior[k] != v)}
+                prior.update(delta)
+                if delta:
+                    match = next((item for item in grouped if item[1] == delta), None)
+                    if match:
+                        match[0].append(actor)
+                    else:
+                        grouped.append(([actor], delta))
+            for actors, delta in grouped:
+                event = {'time': row['time'], 'state': delta}
+                event['object'] = actors[0] if len(actors) == 1 else actors
+                events.append(event)
+        return events
+
+    bodies = {row['name']: row['text'].split('\n', 1)[1] for row in sections}
+    opening = records(json.loads(bodies['opening'])['objects']) if 'opening' in bodies else []
+    actions = []
+    if use_events and 'key_actions' in bodies:
+        data = json.loads(bodies['key_actions'])
+        actions = ([item for group in data['groups'] for item in records(group)]
+                   if isinstance(data, dict) and 'groups' in data else records(data))
+    has_video = use_events and any(line.startswith(('Video 1 is the confirmed executed',
+        'Use the reference video for camera framing')) for line in bodies.get('references', '').splitlines())
     result = []
     for row in sections:
         name = row['name']
@@ -325,6 +678,10 @@ def seedance_sections(sections):
                     'Preserve camera bends at pathChanges times.': 'pathChanges 시점의 카메라 방향 전환 유지.',
                     'Continue opening actors and space; change location only as directed.': '첫 구도·인물·공간 유지. 지정 시 장소 전환.',
                 }.get(line, line)
+                if use_events and line.startswith('Video 1 is the confirmed executed staging,'):
+                    line = 'Video 1의 동선·자세·동작 순서·카메라 유지, 외형·세부 연기 개선. 재연출 금지.'
+                if use_events and line == 'pathChanges 시점의 카메라 방향 전환 유지.':
+                    continue  # The entry in CAMERA explicitly gives the bend and time.
                 lines.append(line)
             body = '\n'.join(lines)
         elif name == 'opening':
@@ -339,7 +696,10 @@ def seedance_sections(sections):
             body = table(actions, ('object', 'time', 'action', 'target', 'channel', 'travel', 'tracking', 'completion'))
         elif name == 'camera':
             data = json.loads(body)
-            shots = records(data['shots'] if isinstance(data, dict) else data)
+            if use_events:
+                result.append({**row, 'text': header + '\n' + camera_events(data)})
+                continue
+            shots = records(data.get('shots', data) if isinstance(data, dict) else data)
             if isinstance(data, dict) and data.get('viewDefaults'):
                 views = 'View defaults ' + encode(data['viewDefaults']) + '\n'
             else:
@@ -361,16 +721,103 @@ def seedance_sections(sections):
             if data.get('rule') == 'Persist states, prop contact, staging and timed action order/overlap.':
                 data.pop('rule')
             lines = ['상태·접촉·배치와 행동 순서·겹침 유지.']
+            if use_events:
+                # Posture already established by a same-time explicit action is
+                # owned by KEY ACTIONS. A different measured posture stays visible.
+                for event in changes:
+                    state = event.get('state') or {}
+                    if 'posture' in state and any(action.get('object') == event.get('object')
+                            and action.get('channel') == 'posture' and action['time'][0] == event['time']
+                            and action.get('action') == state['posture'] for action in actions):
+                        state.pop('posture')
+                changes = state_events(changes, opening, has_video)
+                lines = ['초기 상태 유지, 표본 가시성은 관측값.']
+                if data.get('propRule') == ('Hands in heldProps stay occupied for their intervals; gestures never remove, '
+                        'merge or release a prop. Only listed transfers/releases change ownership.'):
+                    data['propRule'] = '소지 손 유지. 지정 전달·놓기만 소유권 변경.'
+                if supports := data.get('supports'):
+                    rows = records(supports)
+                    if all(set(item) == {'object', 'support', 'kind'} and item['kind'] == 'supported_by'
+                           for item in rows):
+                        lines.append('지지(객체/지지물): ' + encode([[item['object'], item['support']] for item in rows]))
+                        data.pop('supports')
+                if has_video and data.get('rule') == ('States persist until an explicit change. Preserve simultaneous channels, '
+                        'action order, prop ownership and contact/release; source video governs continuous paths and actual visibility.'):
+                    data.pop('rule')
+                    lines.append('동시 동작·순서·접촉·소지 유지. 동선·가시성은 Video 1 기준.')
+                staging = data.get('relativeStaging')
+                if has_video and staging and all(
+                        item.get('reference') == 'evaluated camera projection'
+                        and set(item) <= {'time', 'left', 'right', 'reference'}
+                        for item in records(staging)):
+                    data.pop('relativeStaging')
+                    lines.append('화면 좌우는 Video 1 기준.')
             if changes:
-                lines.append(table(changes, ('time', 'object', 'state', 'kind')))
+                fields = ('time', 'object', 'state', 'kind')
+                if use_events:
+                    presence = {}
+                    state_changes = []
+                    for event in changes:
+                        if (set(event) == {'time', 'object', 'state'}
+                                and set(event['state']) == {'presence'}
+                                and event['state']['presence'] in ('in_frame', 'offscreen')):
+                            presence.setdefault(event['state']['presence'], []).append([event['time'], event['object']])
+                        else:
+                            state_changes.append(event)
+                    for value, rows in presence.items():
+                        label = '화면 안' if value == 'in_frame' else '화면 밖'
+                        lines.append(label + '(초/객체): ' + encode(rows))
+                    changes = state_changes
+                if changes:
+                    lines.append(table(changes, fields))
             if roots:
                 shared = {key: value for key, value in roots[0].items() if key != 'object'
                           and all(item.get(key) == value for item in roots)}
                 if len(roots) > 1 and all(set(item) == {*shared, 'object'} for item in roots):
-                    lines.append('Roots ' + encode([item['object'] for item in roots]) + ': ' + encode(shared))
+                    if (use_events and set(shared) == {'anchor', 'state', 'time'}
+                            and shared['anchor'] == 'world (camera-independent)' and shared['state'] == 'stationary'):
+                        lines.append('월드 위치 고정: ' + encode([item['object'] for item in roots]) + ' ' + encode(shared['time']))
+                    else:
+                        lines.append('Roots ' + encode([item['object'] for item in roots]) + ': ' + encode(shared))
                 else:
                     lines.append(table(roots, ('object', 'time', 'state', 'anchor')))
             tasks = data.get('unresolvedCore')
+            if use_events and tasks:
+                tasks = records(tasks)
+                lines.append('미해결 항목 보완(확정 연출 유지).')
+                for task in tasks:
+                    if (task.get('kind') == 'vocal_duration_mismatch'
+                            and task.get('timingPolicy') == 'existing_proportional_scaling'
+                            and task.get('action') == 'retain_selected_duration_and_exact_words'):
+                        continue  # VOICE DIALOGUE carries the scaled timing and exact words.
+                    detail = task.get('detail')
+                    if (task.get('kind') == 'unresolved_execution_input' and isinstance(detail, dict)
+                            and detail.get('reason') == 'initial_facing_reference_unresolved'
+                            and detail.get('after') is None and not detail.get('candidates')
+                            and set(detail) <= {'path', 'before', 'after', 'reason', 'status', 'allowedObjectIds', 'candidates'}):
+                        detail = {'미확정 초기 방향': detail.get('before'), '대상 경로': detail.get('path')}
+                    excluded = {'kind', 'subjects', 'detail', 'value', 'implementation', 'completionTarget'}
+                    extras = {k: v for k, v in task.items() if k not in excluded}
+                    if task.get('completionTarget') not in (None, 'final_video_model'):
+                        extras['completionTarget'] = task['completionTarget']
+                    if task.get('implementation') not in (None, 'unknown', 'unverified'):
+                        extras['implementation'] = task['implementation']
+                    if task.get('value') is not None and detail is not None:
+                        extras['value'] = task['value']
+                    values = [task.get('kind'), task.get('subjects'), detail if detail is not None else task.get('value')]
+                    while values and values[-1] is None:
+                        values.pop()
+                    if extras:
+                        values.append(extras)
+                    lines.append(encode(values))
+                data.pop('unresolvedCore')
+                if data.get('completionRule', '').startswith('Complete unresolvedCore and pending action/flow tasks.'):
+                    if any(task.get('sourceCards') or task.get('reason') == 'source_scenes_unrepresented'
+                           for task in tasks):
+                        data['completionRule'] = '누락 씬만 원본 순서대로 재배분(명시 시간 유지). sourceCards는 0부터.'
+                    else:
+                        data['completionRule'] = '확정 시간·컷·배역·음성 유지.'
+                tasks = None
             if isinstance(tasks, list) and tasks and all(isinstance(item, dict) for item in tasks):
                 lines.append('확정 연출을 유지하며 미해결 항목만 보완.')
                 lines.append(table(data.pop('unresolvedCore'), ('kind', 'subjects', 'target', 'time', 'value', 'detail')))
@@ -400,13 +847,15 @@ def seedance_sections(sections):
             result.append({**row, 'text': header + '\n' + body})
     return result
 
-def seedance_final_sections(sections):
+def seedance_final_sections(sections, *, revision=2, full_mp4=False):
     """Render verified cues and persistent appearance once for Seedance."""
     import json
     import re
 
     by_name = {row['name']: row['text'].split('\n', 1)[1] for row in sections}
     reference = by_name.get('references', '')
+    media_roles = full_mp4 and revision >= 4
+    duration_match = re.search(r'^Output ([\d.]+)s\b', reference, re.M)
     alias_line = next((line.removeprefix('Visual IDs: ') for line in reference.splitlines()
                        if line.startswith('Visual IDs: ')), '{}')
     aliases = {value: key for key, value in json.loads(alias_line).items()}
@@ -426,8 +875,11 @@ def seedance_final_sections(sections):
         cue_tail = cue_payload[end:].strip()
         utterance_numbers = {cue.get('utteranceId'): number for number, cue in enumerate(cues, 1)
                              if cue.get('utteranceId')}
+    image_owned_appearance = set()
     result = []
-    for row in sections:
+    # Evaluate whole-run appearance ownership before formatting the cast rows.
+    work = sorted(sections, key=lambda row: row['name'] != 'appearance_timeline') if media_roles else sections
+    for row in work:
         name = row['name']
         header, body = row['text'].split('\n', 1)
         if name == 'references':
@@ -453,6 +905,8 @@ def seedance_final_sections(sections):
                 '행 값은 열 순서대로.': '',
             }
             body = '\n'.join(value for line in lines if (value := metadata_rules.get(line, line)))
+            if full_mp4:
+                body = body.replace('Events apply to every listed object.', '그룹은 전원 적용.')
         elif name == 'common_policies':
             lines = []
             fixed_prefixes = (
@@ -473,6 +927,9 @@ def seedance_final_sections(sections):
                 else:
                     line = next((rule for prefix, rule in zip(fixed_prefixes, fixed_short)
                                  if line.startswith(prefix)), line)
+                if media_roles and line == fixed_short[3]:
+                    line = ('대역 대신 연결 이미지의 얼굴·외형 사용. 명시된 헤어·의상 변경 우선. '
+                            '시트는 같은 인물. 배경의 빛·원근에 맞춰 배치.')
                 lines.append(line)
             body = '\n'.join(lines)
         elif name == 'user_context':
@@ -481,6 +938,24 @@ def seedance_final_sections(sections):
                 body = '미해결 보완 참고(발화 금지). 확정 연출 유지.\n' + body.removeprefix(prefix)
             body = body.replace('LATEST USER REQUEST\n아래 장면 순서대로 숏폼 프리비즈를 만들어 주세요.\n\n',
                                 'LATEST USER REQUEST\n', 1)
+        elif name == 'voice_dialogue' and full_mp4 and not cue_separator and 'NO SPEECH INTERVALS\n' in body:
+            intro, tail = body.split('\n', 1)
+            if intro == ('지정 대사·가사만 원문대로 발화. 화자·횟수·순서·타이밍·음색·립싱크 유지. 지시문은 발화 금지. '
+                         '지정 언어 우선, 기본 한국어(명시적 외국인은 영어). 제공 음원·무음·연기·겹침 유지. 미요청 음향 금지.') \
+                    and tail.startswith('NO SPEECH INTERVALS\n') and len(tail.splitlines()) == 2:
+                body = '아래 구간 발화 없음. 지시문·내레이션 발화 금지. 요청 음향·무음 유지.\n' + tail
+                if media_roles and duration_match:
+                    marker = 'NO SPEECH INTERVALS\n'
+                    intervals = json.loads(tail.removeprefix(marker))
+                    duration = float(duration_match[1])
+                    end = 0
+                    for start, stop in sorted(intervals):
+                        if not 0 <= start <= end or stop < start:
+                            break
+                        end = max(end, stop)
+                    else:
+                        if end == duration:
+                            body = body.split(marker, 1)[0] + marker + encode([[0, int(duration) if duration.is_integer() else duration]])
         elif name == 'voice_dialogue' and cues:
             lines = []
             for line in voice_header.splitlines():
@@ -514,30 +989,59 @@ def seedance_final_sections(sections):
                     'Keep all characters silent during these intervals; preserve requested ambience and effects.\n', ''))
             body = '\n'.join(lines)
         elif name == 'performance_notes' and utterance_numbers:
-            prefix, separator, payload = body.partition('\n[')
+            _, separator, payload = body.partition('\n[')
             if separator:
                 notes = json.loads('[' + payload)
                 if all(note.get('utteranceId') in utterance_numbers and
                        set(note) <= {'cue', 'speakers', 'utteranceId', 'deliveryContext'} for note in notes):
+                    grouped = {}
                     lines = ['연기 지시(읽지 않음). 번호는 대사 순번.']
                     for note in notes:
                         number = utterance_numbers[note['utteranceId']]
-                        if note.get('speakers') != cues[number - 1].get('speakers'):
+                        if revision < 2:
+                            if note.get('speakers') != cues[number - 1].get('speakers'):
+                                break
+                            lines.append(f"{number}: {note['deliveryContext']}")
+                            continue
+                        if (not note.get('speakers') or not set(note['speakers']) <= set(cues[number - 1]['speakers'])
+                                or note.get('cue', number) != number):
                             break
-                        lines.append(f"{number}: {note['deliveryContext']}")
+                        key = (number, note['deliveryContext'])
+                        grouped.setdefault(key, set()).update(note['speakers'])
                     else:
+                        for (number, text), speakers in grouped.items():
+                            members = cues[number - 1]['speakers']
+                            scoped_members = alias_ids([actor for actor in members if actor in speakers])
+                            scope = ' ' + ','.join(scoped_members) if speakers != set(members) else ''
+                            lines.append(f'{number}{scope}: {text}')
                         body = '\n'.join(lines)
         elif name == 'cast_assets':
             cast = json.loads(body)
             projected = []
             for actor in cast:
                 if 'id' not in actor:
-                    projected.append(actor)
+                    if media_roles and actor.get('image') and actor.get('referenceUse') == 'atmosphere':
+                        actor.pop('appearance', None)
+                    if revision < 2 or actor.get('image') or actor.get('label') or set(actor) - {'referenceRole', 'label'}:
+                        projected.append(actor)
                     continue
                 actor = dict(actor)
                 actor['id'] = aliases.get(actor['id'], actor['id'])
                 voice = actor.get('voice')
                 appearance = actor.get('appearance')
+                if media_roles and actor.get('images'):
+                    if re.fullmatch(r'[\w.()-]+\.(?:png|jpe?g|webp|avif|gif)', actor.get('label', ''), re.I):
+                        actor.pop('label')
+                    if isinstance(appearance, dict):
+                        appearance = dict(appearance)
+                        ref = appearance.get('identityReference', '')
+                        if ref == ('supplied Image ' + ', '.join(map(str, actor['images'])) +
+                                   '; preserve facial identity and unmodified features'):
+                            appearance.pop('identityReference')
+                        if actor['id'] in image_owned_appearance:
+                            for field in ('description', 'hair', 'clothing'):
+                                appearance.pop(field, None)
+                        actor['appearance'] = appearance
                 if isinstance(voice, dict):
                     voice = dict(voice)
                     if voice.get('delivery') == {'prosody': 'context-sensitive'}:
@@ -596,7 +1100,9 @@ def seedance_final_sections(sections):
                 states = [dict(zip(states['columns'], item)) for item in states['rows']]
             cast = {aliases.get(actor['id'], actor['id']): actor.get('appearance', {})
                     for actor in json.loads(by_name.get('cast_assets', '[]')) if 'id' in actor}
-            if (not data.get('changes') and isinstance(states, list) and states
+            whole_run = (duration_match is not None and len(data.get('scenes', [])) == 1
+                         and data['scenes'][0].get('time') == [0, float(duration_match[1])])
+            legacy_redundant = (not data.get('changes') and isinstance(states, list) and states
                     and len({state.get('object') for state in states}) == len(states)
                     and all(state.get('appearanceAuthority') == 'registered_asset'
                             and state.get('descriptionFromCast') == state.get('object')
@@ -604,7 +1110,25 @@ def seedance_final_sections(sections):
                             and all(cast[state['object']].get(k) == v
                                     for k, v in (state.get('appearance') or {}).items())
                             and set(state) <= {'id', 'object', 'appearance', 'appearanceAuthority', 'descriptionFromCast'}
+                            for state in states))
+            if (revision < 2 and legacy_redundant) or (revision >= 2
+                    and not data.get('changes') and isinstance(states, list) and states and whole_run
+                    and len(data['scenes'][0].get('objects', [])) == len(states)
+                    and len({state.get('object') for state in states}) == len(states)
+                    and all(state.get('descriptionFromCast', state['object']) == state['object']
+                            and state.get('appearanceAuthority') in (
+                                (None, 'registered_asset', 'asset_identity_prompt_style') if media_roles
+                                else (None, 'registered_asset'))
+                            and isinstance(cast.get(state['object']), dict)
+                            and all(cast[state['object']].get(k) == v
+                                    for k, v in (state.get('appearance') or {}).items())
+                            and any(row == {'object': state['object'], 'state': state['id']}
+                                    for row in data['scenes'][0].get('objects', []))
+                            and set(state) <= {'id', 'object', 'appearance', 'appearanceAuthority', 'descriptionFromCast'}
                             for state in states)):
+                if media_roles:
+                    image_owned_appearance.update(state['object'] for state in states
+                                                  if state.get('appearanceAuthority') == 'registered_asset')
                 body = ''
         elif name in ('key_actions', 'state_continuity') and cues:
             # Structured cue text owns speech. Keep any unmatched speech intent in place.
@@ -662,6 +1186,33 @@ def seedance_final_sections(sections):
                                 state['completionRule'] = '확정 카메라·시간·배역·대사를 유지하고 명시된 미구현 항목만 보완.'
                         lines[-1] = encode(state) if state else ''
                         body = '\n'.join(line for line in lines if line).replace('\ntime/object/state/kind/extras\n', '\n시간/객체/상태/유형/추가\n', 1)
+        if full_mp4 and name == 'state_continuity':
+            body = body.replace('초기 상태 유지, 표본 가시성은 관측값.\n', '', 1)
+            body = body.replace('동시 동작·순서·접촉·소지 유지. 동선·가시성은 Video 1 기준.',
+                                '초기 상태·동시 동작·접촉·소지 유지. 동선·가시성은 Video 1 기준.', 1)
+            if media_roles:
+                lines = body.splitlines()
+                if lines[-1].startswith('{'):
+                    state = json.loads(lines[-1])
+                    if (set(state) == {'completionRule'}
+                            and state['completionRule'].startswith('Complete unresolvedCore and pending action/flow tasks.')
+                            and '미해결 항목 보완' not in body):
+                        # Action/flow annotations already ask for their pending
+                        # items; keep the rule for missing scenes if marked.
+                        pending_text = by_name.get('key_actions', '') + by_name.get('scene_flow', '')
+                        if not any(key in pending_text for key in ('sourceCards', 'source_scenes_unrepresented')):
+                            body = '\n'.join([*lines[:-1], '표시된 미구현 항목만 보완. 확정 시간·컷·카메라·배역·음성 유지.'])
+        if full_mp4 and name == 'appearance_timeline' and body:
+            appearance = json.loads(body)
+            if appearance.get('rule') == (
+                'States persist across cuts. Keep asset identity; apply only explicit styling changes. '
+                'Unbound roles follow prompt appearance. descriptionFromCast refers to CAST ASSETS.'
+            ):
+                appearance['rule'] = '컷 간 외형 유지. 지정 변경만 반영. 미연결 배역은 텍스트 외형, descriptionFromCast는 CAST ASSETS 기준.'
+                body = encode(appearance)
         if body:
             result.append({**row, 'text': header + '\n' + body})
+    if media_roles:
+        order = {row['name']: index for index, row in enumerate(sections)}
+        result.sort(key=lambda row: order[row['name']])
     return result

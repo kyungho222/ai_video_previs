@@ -834,9 +834,15 @@ def verify_vocal_submission(metadata, prompt, *, duration):
         # Verify the outbound representation before reading its structured source.
         try:
             original_sections = projection['sourceSections']
-            projected = compact_delivery_sections(original_sections, profile=profile)
-            if projected != sections or prompt != '\n\n'.join(section['text'] for section in projected):
-                raise ValueError('Seedance delivery projection differs')
+            if projection.get('mp4Observations'):
+                # Replay the same source-bound MP4 projection used at submission,
+                # including its measured samples and saved formatting revision.
+                from .video.prompts import verify_delivery_prompt
+                verify_delivery_prompt(metadata['executionContract'], delivery, prompt)
+            else:
+                projected = compact_delivery_sections(original_sections, profile=profile, revision=projection.get('revision', 1))
+                if projected != sections or prompt != '\n\n'.join(section['text'] for section in projected):
+                    raise ValueError('Seedance delivery projection differs')
         except (ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
             raise VoiceContractError([{'kind': 'final_seedance_voice_projection_changed'}]) from error
         sections = original_sections

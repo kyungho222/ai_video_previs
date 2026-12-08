@@ -9,7 +9,7 @@ from ..previs_timeline import bind_source_identity
 from .results import LostLease
 from dataclasses import dataclass
 from pathlib import Path
-from .models import VideoCapabilities
+from .models import VideoCapabilities, provider_checks_prompt_length
 from ..previs_reference import verify_execution_contract, verify_execution_source, execution_contract_prompt
 from ..camera_reference import source_scene_reference
 from .errors import VideoError
@@ -61,7 +61,13 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
             # Accept the exact previous serialization for already-prepared jobs;
             # both variants decode to the same hash-pinned execution facts.
             if metadata.get('deliveryDirection'):
-                verify_delivery_prompt(contract,metadata['deliveryDirection'],prepared['prompt'])
+                direction = metadata['deliveryDirection']
+                if (direction.get('budgetProjection') or {}).get('mp4Observations') and (
+                    not sends_video or mode != 'video' or model_reference != reference
+                    or options['duration'] != contract['duration']
+                ):
+                    raise ValueError('MP4에 맡긴 연출 정보를 검증할 원본 영상이 제출 입력과 일치하지 않습니다.')
+                verify_delivery_prompt(contract,direction,prepared['prompt'])
             else:
                 variants = {fixed, execution_contract_prompt(contract, options['duration'], compact=False),
                             execution_contract_prompt(contract, options['duration'], record_tables=False)}
@@ -97,7 +103,9 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         'providerVoiceIdSupported':getattr(capabilities,'voice_id_support',False),
         'referenceAudioSupport':getattr(capabilities,'audio_reference_control','none'),
         'outputVoiceIdentity':'not_guaranteed_not_assessed'}
-    if not 1 <= len(prepared["prompt"]) <= capabilities.prompt_limit:
+    if not prepared["prompt"].strip() or (
+        len(prepared["prompt"]) > capabilities.prompt_limit and not provider_checks_prompt_length(capabilities, mode)
+    ):
         raise PromptLengthError(
             f"통합 프롬프트는 선택 모델 기준 {capabilities.prompt_limit}자 이하여야 합니다."
         )

@@ -92,6 +92,19 @@ continuous follows the target only during that action interval, then holds the e
 During speak/idle/walk, explicit tracking=once/continuous with target consumes independent gaze:
 bodyPart=head (or null) preserves the body; bodyPart=body explicitly tracks with the body.
 Never infer gaze from an action target alone. Other actions use tracking=null when gaze is unspecified.
+For paired contact use handshake, hold_hands, hug, pat_shoulder or assist with the other human as target.
+Specify the initiating hand if requested. For hand holding or support while walking, retain both locomotion
+tracks. Use target-relative alongside with an initial lateral gap for walking together, and follow for
+trailing someone. Use bow for a bowed greeting, listen with a human target for a silent gaze and nod,
+and gesture with the recipient as target. Set facing/seat relations for face-to-face or side-by-side seating.
+Use the same beat or matching intervals for synchronized group actions.
+For head-only motion use look_forward, head_down, head_up, nod, shake_head, head_tilt, avert_gaze
+or look_around. Use turn with bodyPart=head for a left/right turn, an identified person or object,
+or the camera (target=camera). Use continuous for tracking the moving target and once for holding
+the direction acquired at the start. Head-only turns never rotate the torso or camera.
+Use headAngle only when specifying a neck angle/amplitude (signed for tilt and gaze aversion).
+A target on avert_gaze identifies where to look away from. Nod, shake and scan return to the prior gaze.
+Place successive head motions into separate intervals; head motion may overlap speech or movement.
 Head turns can accompany movement, gestures and speak;
 they never change body/root position, seat contact or camera.focus. Keep neck turns within a natural range.
 idle means retain the previous root position, height and heading; never use it as movement.
@@ -105,7 +118,14 @@ emit attached_to/moves_with for the same owner/prop pair. Parent links are for a
 Keep possession during speech/movement/cuts. Use existing hold with ownership=release/transfer for an explicit
 release/handover, otherwise ownership=null/keep. Action hand selects left/right, null preserves the default.
 Actions have motion=null unless movement needs a reference: {{reference:absolute/target,distance,evidence,mode}}.
-mode=approach stops near the target; mode=follow follows its moving endpoint while preserving spacing.
+Use walk for travel on foot and run for running/sprinting with natural acceleration and a stop.
+Use jump only for a leap with takeoff and landing. Use motion.mode=slow for steady low-speed walking,
+backward or sideways to retain body heading, and a later movement beat with endpoint yaw for a route turn.
+Use approach/retreat for moving nearer to/away from the target, and follow for maintaining distance
+throughout. For follow, motion.distance is the requested gap; for approach/retreat it is travel distance.
+Use detour with the obstacle as target (an absolute destination); use stairs_up/stairs_down/ramp with
+the registered terrain prop as target and an endpoint on or beyond it. Use a separate idle beat for a
+specified hold after arrival. Preserve explicit destinations and timing.
 Use null when neither is specified. Never turn following a moving leader into approach to its old location.
 absolute preserves an explicitly authored destination. target approaches the actual target after placement;
 distance is requested travel in metres (one ordinary step .6m), or null for safe clearance. Do not cross the target.
@@ -120,9 +140,24 @@ Stationary reach/hold/point gestures keep the actor root on its established supp
 Gesture and vocal channels never translate or rotate the actor root. Use an explicit movement/posture action for root changes.
 Keep furniture footprints separate from standing actor roots and place cups on visible supporting surfaces.
 Python interpolates root transforms from the prior state.
-Every action lasts for its enclosing beat. Simultaneous posture or movement, arm gesture, and speech may share a beat. Use only one action per channel and do not combine posture change with movement in the same beat. Omitted actors hold their prior pose.
+Use smile, laugh, sad, cry, angry, surprised, embarrassed, thoughtful, tense or neutral on the
+expression channel. Expression overlays can coexist with speech, gaze and body actions. Put ordered
+emotions in separate beats, or list them in order within one beat for a continuous transition.
+Laugh, cry and surprised are timed reactions; other expressions hold until changed.
+Record expressions as direction; the normal previs leaves visible facial and body acting unchanged.
+Use speak only for the assigned performer and their requested interval, including when offscreen.
+Keep speaking, listening, arm actions and locomotion independent. Distinguish simultaneous starts from
+an interruption after a speaker begins. A listener uses listen, without speak. Previs mouth motion is silent.
+Facial reactions do not create speech or audio. Specify separately only when the source requests it.
+Every other action lasts for its enclosing beat. Simultaneous posture or movement, arm gesture, and speech may share a beat. Use only one action per channel and do not combine posture change with movement in the same beat. Omitted actors hold their prior pose.
 Use bow for a brief upper-body bow and natural return; crouch is a sustained lowered-knee posture,
-not a polite bow. Include every explicitly named follower's locomotion, not just the leader's action.
+not a polite bow. Use kneel for knees on a support, lie_down face up and lie_prone face down;
+name a bed or sofa as the action target, or use null for the floor. Use sit with a seat target for
+furniture and null for floor sitting (initialState.posture=floor_sitting if initially on the floor).
+Use lean with a registered wall, column or furniture behind the actor and feet within reach. Use
+bend for sustained forward bending (may share a beat with reach), bow for a greeting and return.
+Use stand_up to return upright. For rising and then walking, use separate beats; a seat used only before
+rising is an initial support. Include each explicitly named follower's locomotion.
 Each action has role=speaker for dialogue, role=performer for physical action, role=observer for listening or
 background reactions. Prefer OMITTING idle observers entirely. Observers do not become camera
 targets in scope=performers. Dialogue MUST use role=speaker and action=speak (small speaking gestures), not idle;
@@ -130,7 +165,47 @@ keep the actual words in intent. This silent proxy does not animate phoneme lip-
 purpose=performance is a requested action; purpose=introduction is an establishing beat;
 purpose=wait is an explicitly requested pause. Untimed idle introductions are removed by Python.
 Use only supported actions. Split successive actions into separate beats. target is an entity ID for directed gestures; point may target the reserved camera reference, otherwise null.
-For both-hand waving use wave_both; for a hand-heart use hand_heart; for clapping use clap;
+Use raise_hand (one hand) or arms_up (both), then lower_arms to lower from that pose. Use reach to
+extend to a registered target or explicit world handPosition. handPosition is only for explicit reach/point
+coordinates and never replaces root position. Use hand=left/right when specified, wave/wave_both for
+waving, gesture for conversation gestures, clap for repeated palm contact, cross_arms or clasp_hands
+for sustained arm poses. Use hands_in_pockets, touch_head, rest_chin, cover_face or hands_on_hips
+for self-contact. Keep held props and explicit hand roles. Use hand_heart for a hand-heart;
+For picking up use reach then hold with the same prop and hand. Hold persists through later walking
+or gestures. To place it, use hold with ownership=release and releaseTarget=the destination surface.
+For handing/receiving use a receiver hold with ownership=transfer, the registered prop and receiving
+hand; establish the donor's ownership first. For moving a prop by push/pull, target the prop and use
+motion.distance for a requested distance. Establish contact before it moves.
+Use open_door/close_door, open_drawer/close_drawer and press_button with the registered mechanism.
+Use use_phone, answer_phone, read_book, turn_page, write, type_keyboard, use_mouse, drink, eat, pour
+or wear_bag with the registered prop as target. The writing surface or pour recipient goes in
+interactionTarget. Establish the required held tool, cup, phone or bag first. Allow clearance and physical reach.
+Set unused interactionTarget fields to null.
+For environment actions, use these blocking sequences with registered objects and authored intervals:
+- Bed: start lying on the bed and use sit_up targeting that bed; stand_up is a later action. Use
+  remove_blanket on the blanket and stretch for a two-arm stretch. Use wash_face for hand/face motion,
+  wash_hands targeting a sink, and brush_teeth or wipe_face after holding the toothbrush or towel.
+- Kitchen and seats: use chop with a held knife and ingredient; use use_cooking_tool with a held
+  utensil and interactionTarget=work vessel or surface. Pull a chair before seating. For a swivel chair,
+  use matching chair/actor yaw changes while seated, or a chair turn and an explicit moves_with link.
+- Car: keep seat and controls on the same registered vehicle. Use fasten_belt, unfasten_belt,
+  steer (both hands; gesture yaw is signed wheel rotation), press_pedal (hand selects the foot)
+  and shift_gear on the car.
+  Board in approach, enter, sit order with sit.target=car. Exit after stopping with stand_up.target=car
+  and a separate walk outside. Use rides_with for the occupied interval. Do not infer motion of the car from a steering gesture.
+- Transit and hiking: use balance and grab_overhead on the strap. Use open_slide before walking
+  through a screen/elevator door and close_slide after clearing it. Attach a backpack with wear_bag
+  and use remove_bag to return it to a hand. Hold the trekking pole for pole_plant. For a rock, author
+  a supported step-up path and a final pose on the actual upper surface.
+- Ball: use kick/kick_left or throw_arm plus an explicit ball route beginning at contact/release.
+  Catch with reach and hold at the arrival point. For dribbling, pair locomotion and short
+  timed contacts with the ball's route; never attach it permanently to the foot.
+- Gym: use curl_weight or bench_press with registered, held weights; bench press starts lying
+  on the bench. Separate crouch and stand_up for a squat. Walk or run in place on a treadmill,
+  with the treadmill as both action target and supported_by surface. Pick up and rack weights with normal hold/release and a registered rack.
+- Events: hold the microphone while speaking, transfer an award via the receiver's hold, and give
+  every intended participant their own clap track for group applause. Use wave_both with explicit
+  crowd cheering, keeping any requested sound separate from the silent proxy.
 for a kick use kick, for a foot stomp use stomp, and for broad dance blocking use dance.
 Use kick_left or stomp_left when the left leg is specified. Use salute, handshake, push,
 pull and arms_up for those gestures; step_side, step_back and foot_tap use the left foot.
@@ -139,7 +214,7 @@ the closest supported limb motion while retaining the original description.
 These are approximate limb movements; preserve detailed hand/foot intent in descriptions.
 Do not invent a replacement for an unsupported defining
 action: use the nearest blocking motion while preserving the full original action in description,
-which is forwarded to the final video model. Do not promise detailed fingers, expressions or sound
+which is forwarded to the final video model. Do not promise detailed fingers, photoreal expressions or sound
 in the 3D proxy. Preserve that intent in descriptions. The previs MP4 itself is silent.
 Beats cover the complete requested performance in order. card is a zero-based scenario-card index;
 cover all supplied cards in order, with MULTIPLE beats per card when needed. Without cards use card=0.

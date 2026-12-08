@@ -4,9 +4,12 @@ import math
 import re
 from .contract_validation import contract_issues, preserve_optional_fields
 
+from .resources.scene_motion import ARM_ACTIONS, EXPRESSION_ACTIONS, HEAD_ACTIONS, PAIR_ACTIONS, PROP_ACTIONS
+
+HUMAN_POSTURES = ('sit', 'crouch', 'stand_up', 'kneel', 'lie_prone', 'lean', 'bend', 'sit_up', 'press_pedal')
 HUMAN_GESTURES = ('bow', 'salute', 'handshake', 'push', 'pull', 'arms_up', 'kick_left', 'stomp_left', 'step_side', 'step_back', 'foot_tap')
-ACTIONS = HUMAN_GESTURES + ('idle', 'speak', 'walk', 'run', 'wave', 'wave_both', 'hand_heart', 'clap', 'kick', 'stomp', 'dance', 'raise_hand', 'point', 'reach', 'hold',
-           'slap', 'turn', 'crouch', 'sit', 'jump', 'fall', 'lie_down', 'fly', 'move')
+ACTIONS = HUMAN_GESTURES + HUMAN_POSTURES + HEAD_ACTIONS + ARM_ACTIONS + PROP_ACTIONS + EXPRESSION_ACTIONS + ('idle', 'speak', 'walk', 'run', 'wave', 'wave_both', 'hand_heart', 'clap', 'kick', 'stomp', 'dance', 'raise_hand', 'point', 'reach', 'hold',
+           'slap', 'turn', 'jump', 'fall', 'lie_down', 'fly', 'move')
 KINDS = ('human', 'quadruped', 'bird', 'prop')
 FRAMINGS = ('wide', 'full', 'medium', 'close')
 MOVEMENTS = ('locked', 'track', 'orbit', 'push', 'pull', 'pan')
@@ -50,6 +53,10 @@ SCENE_SCHEMA = obj({
     'background': VECTOR,
 })
 SCENE_SCHEMA['properties']['subjects'].update(minItems=1, maxItems=24)
+for timing_field in ('signalSwitchAt','doorOpenAt','doorOpenDuration','doorCloseAt','doorCloseDuration'):
+    SCENE_SCHEMA['properties']['subjects']['items']['properties'][timing_field]={
+        'type':'number','minimum':0,'maximum':120}
+SCENE_SCHEMA['properties']['subjects']['items']['properties']['doorInitialOpen']={'type':'boolean'}
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['geometryLocked']={'type':'boolean'}
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['sizeMode']={'type':'string','enum':['scale','dimensions']}
 # Server-owned spatial references, carried into runtime protection/validation, never AI direction fields.
@@ -58,7 +65,7 @@ SCENE_SCHEMA['properties']['spatialContext'] = obj({'relations':array(obj({
 }))})
 # Optional for archived executions; required by the new authored wire schema.
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['initialState'] = obj({
-    'posture': {'type':['string','null'], 'enum':[None,'standing','sitting','crouching','lying_down']},
+    'posture': {'type':['string','null'], 'enum':[None,'standing','sitting','floor_sitting','crouching','lying_down','prone','kneeling']},
     'facingTarget': {'type':['string','null']},
 })
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['initialState']['properties']['facingPart']={
@@ -67,16 +74,21 @@ SCENE_SCHEMA['properties']['tracks'].update(maxItems=160)
 SCENE_SCHEMA['properties']['scenes'].update(minItems=1, maxItems=40)
 CAMERA['properties']['focus'].update(minItems=1, maxItems=24)
 # Optional for legacy tracks; new authored directions receive deterministic channels.
-SCENE_SCHEMA['properties']['tracks']['items']['properties']['channel'] = {'type': 'string', 'enum': ['movement', 'posture', 'gesture', 'vocal', 'gaze']}
+SCENE_SCHEMA['properties']['tracks']['items']['properties']['channel'] = {'type': 'string', 'enum': ['movement', 'posture', 'gesture', 'vocal', 'gaze', 'expression']}
 SCENE_SCHEMA['properties']['tracks']['items']['properties'].update({
     'bodyPart':{'type':['string','null'],'enum':[None,'body','head']},
     'tracking':{'type':['string','null'],'enum':[None,'once','continuous']},
+    'headAngle':{'type':['number','null'],'minimum':-70,'maximum':70},
+    'handPosition':{**VECTOR,'type':['array','null']},
+
     'motion':{**obj({'reference':{'type':'string','enum':['absolute','target']},
         'distance':{'type':['number','null'],'minimum':0},
         'evidence':{'type':['string','null']}}),'type':['object','null']},
     'hand':{'type':['string','null'],'enum':[None,'left','right']},
     'ownership':{'type':['string','null'],'enum':[None,'keep','release','transfer']},
     'releaseTarget':{'type':['string','null']},
+    'interactionTarget':{'type':['string','null']},
+
 })
 SCENE_SCHEMA['properties']['initialOwnership']=array(obj({'prop':TEXT,'owner':TEXT,
     'hand':{'type':'string','enum':['left','right']},'evidence':TEXT}))
@@ -84,7 +96,11 @@ SCENE_SCHEMA['properties']['executionConstraints']=obj({'distances':array(obj({
     'subject':TEXT,'target':TEXT,'distance':NUMBER}))})
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['initialPosture'] = {'type': 'boolean'}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['motion']['properties']['mode']={
-    'type':['string','null'],'enum':[None,'approach','follow']}
+    'type':['string','null'],'enum':[None,'approach','follow','alongside','retreat','slow','backward','sideways','detour','stairs_up','stairs_down','ramp']}
+SCENE_SCHEMA['properties']['tracks']['items']['properties']['motionPath'] = {
+    **array({'type':'array','items':{'type':'number','minimum':-50,'maximum':50},'minItems':3,'maxItems':3}),
+    'minItems':1,'maxItems':32,
+}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['faceCamera'] = {'type': 'boolean'}
 
 # Presentation intent is kept separate from measured transforms and voice identity.
@@ -121,13 +137,15 @@ SCENE_SCHEMA['properties']['executionLinks']['properties']['attachments']['items
 
 
 def action_channel(action, body_part=None):
-    if action=='turn' and body_part=='head':
+    if action in EXPRESSION_ACTIONS:
+        return 'expression'
+    if action in HEAD_ACTIONS or action=='turn' and body_part=='head':
         return 'gaze'
     if action == 'speak':
         return 'vocal'
-    if action in ('sit', 'crouch', 'lie_down'):
+    if action in HUMAN_POSTURES + ('lie_down',):
         return 'posture'
-    if action in ('bow', 'wave', 'wave_both', 'hand_heart', 'clap', 'raise_hand', 'point', 'reach', 'hold', 'slap', 'salute', 'handshake', 'push', 'pull', 'arms_up'):
+    if action in ARM_ACTIONS + PROP_ACTIONS + ('bow', 'wave', 'wave_both', 'hand_heart', 'clap', 'raise_hand', 'point', 'reach', 'hold', 'slap', 'salute', 'handshake', 'push', 'pull', 'arms_up'):
         return 'gesture'
     return 'movement'
 
@@ -245,7 +263,7 @@ def validate_scene(value, duration, scene_count=None):
         if row.get('subject') not in ids or row.get('target') not in ids:fail('executionLinks.contacts','invalid contact reference')
         if finite(row.get('start')) and finite(row.get('end')) and not 0<=row['start']<row['end']<=duration:fail('executionLinks.contacts','invalid interval')
     previous = {}
-    human_actions = HUMAN_GESTURES + ('slap', 'point', 'raise_hand', 'wave', 'wave_both', 'hand_heart', 'clap', 'kick', 'stomp', 'dance', 'sit', 'speak', 'hold', 'reach')
+    human_actions = HUMAN_GESTURES + HUMAN_POSTURES + HEAD_ACTIONS + ARM_ACTIONS + PROP_ACTIONS + EXPRESSION_ACTIONS + ('slap', 'point', 'raise_hand', 'wave', 'wave_both', 'hand_heart', 'clap', 'kick', 'stomp', 'dance', 'speak', 'hold', 'reach')
     for i, t in rows('tracks'):
         if not isinstance(t, dict):
             continue
@@ -256,6 +274,22 @@ def validate_scene(value, duration, scene_count=None):
             fail(path + '.subject', 'unknown subject: ' + actor)
         if isinstance(target, str) and target not in ids and target != 'camera':
             fail(path + '.target', 'unknown target: ' + target)
+        interaction_target=t.get('interactionTarget')
+        if interaction_target is not None and (not isinstance(interaction_target,str)
+                or kinds.get(interaction_target)!='prop' or interaction_target==target
+                or t.get('action') not in ('write','pour','chop','use_cooking_tool')):
+            fail(path+'.interactionTarget','tool interaction requires a distinct registered destination prop')
+        if t.get('action') in PROP_ACTIONS and (not isinstance(target,str) or kinds.get(target)!='prop'):
+            fail(path+'.target','prop interaction requires a registered prop')
+        if t.get('action') in ('sit_up','press_pedal') and kinds.get(target) != 'prop':
+            fail(path+'.target','supported posture requires a registered prop')
+        if t.get('action') in PAIR_ACTIONS + ('listen',) and (not isinstance(target,str) or kinds.get(target)!='human'):
+            fail(path+'.target','character interaction requires a registered human partner')
+        mode=(t.get('motion') or {}).get('mode') if isinstance(t.get('motion'),dict) else None
+        if mode=='alongside' and (t.get('action') not in ('walk','run','move')
+                or not isinstance(target,str) or kinds.get(target)!='human'
+                or t['motion'].get('reference')!='target'):
+            fail(path+'.motion','alongside requires locomotion relative to a registered human partner')
         release_target=t.get('releaseTarget')
         if release_target is not None and (not isinstance(release_target,str) or release_target not in ids or kinds.get(release_target)!='prop'
                 or t.get('ownership')!='release' or not isinstance(target,str) or kinds.get(target)!='prop' or target==release_target):
@@ -279,6 +313,10 @@ def validate_scene(value, duration, scene_count=None):
         pos = t.get('position')
         if isinstance(pos, list) and len(pos) > 2 and finite(pos[2]) and pos[2] < 0:
             fail(path + '.position[2]', 'track.position.z must be at or above ground')
+        if t.get('handPosition') is not None:
+            vector(t['handPosition'],-50,50,path+'.handPosition')
+            if t.get('action') not in ('reach','point'):
+                fail(path+'.handPosition','world hand positions require reach or point')
         number(t.get('yaw'), -720, 720, path + '.yaw')
     # Intent reservations, not proof of physical grip: a receiving hand cannot
     # simultaneously own a different prop. Release frees its hand at completion.
@@ -472,9 +510,9 @@ def execution_scene(value, duration, *, titles=(), request=''):
             repairs.append('알 수 없는 대상의 동작 제외')
             continue
         action = track.get('action') if track.get('action') in ACTIONS else 'move'
-        if kinds[subject] != 'human' and action in HUMAN_GESTURES + ('slap', 'point', 'raise_hand', 'wave', 'wave_both', 'hand_heart', 'clap', 'kick', 'stomp', 'dance', 'sit', 'speak'):
+        if kinds[subject] != 'human' and action in HUMAN_GESTURES + HUMAN_POSTURES + HEAD_ACTIONS + ARM_ACTIONS + PROP_ACTIONS + EXPRESSION_ACTIONS + ('slap', 'point', 'raise_hand', 'wave', 'wave_both', 'hand_heart', 'clap', 'kick', 'stomp', 'dance', 'speak'):
             action = 'move'
-        channel = action_channel(action,track.get('bodyPart')) if 'channel' in track or track.get('bodyPart')=='head' else 'legacy'
+        channel = action_channel(action,track.get('bodyPart')) if 'channel' in track or track.get('bodyPart')=='head' or action in HEAD_ACTIONS + ARM_ACTIONS + PROP_ACTIONS + EXPRESSION_ACTIONS else 'legacy'
         key = (subject, channel)
         start = max(previous.get(key, 0), number(track.get('start'), 0, duration))
         minimum_span = 1 / 24 + 1e-6

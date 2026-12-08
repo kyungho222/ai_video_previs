@@ -3,6 +3,8 @@ import asyncio
 import logging
 import sqlite3
 import time
+from pathlib import Path
+from traceback import extract_tb
 from ..previs_diagnostics import build_previs_diagnostics
 from ..usage_registration import record_previs_usage
 from ..pipeline_log import log_message
@@ -131,6 +133,10 @@ async def execute_job(self, job, history):
         message = str(exc).strip() or type(exc).__name__
         logger.error("[작업 %s] 프리비즈 생성 실패 · %s · %s",
                      job["id"], type(exc).__name__, log_message(message))
+        if isinstance(exc, UnboundLocalError):
+            frame = extract_tb(exc.__traceback__, limit=-1)[0]
+            logger.error("[작업 %s] Python 실패 위치 · %s:%d · %s",
+                         job["id"], Path(frame.filename).name, frame.lineno, frame.name)
         self.store.finish(job, error=message)
     finally:
         try:

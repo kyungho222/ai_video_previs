@@ -1,6 +1,34 @@
 """Render a camera/staging reference while removing articulated character poses."""
 
 
+def _camera_reference_animated(obj):
+    """Baked transform keys with constant values describe static geometry."""
+    if any(not constraint.mute for constraint in obj.constraints):
+        return True
+    animation = obj.animation_data
+    if animation is None:
+        return False
+    if animation.drivers or any(not track.mute for track in animation.nla_tracks):
+        return True
+    for curve in _jutsu_action_curves(animation.action):
+        if curve.mute:
+            continue
+        if curve.modifiers or curve.sampled_points:
+            return True
+        keys = curve.keyframe_points
+        if not keys:
+            continue
+        value = keys[0].co[1]
+        for index, key in enumerate(keys):
+            if abs(key.co[1] - value) > 1e-5:
+                return True
+            if index + 1 < len(keys) and key.interpolation == "BEZIER":
+                if (abs(key.handle_right[1] - value) > 1e-5
+                        or abs(keys[index + 1].handle_left[1] - value) > 1e-5):
+                    return True
+    return False
+
+
 def render_camera_staging_reference():
     import bpy
     import hashlib
@@ -75,16 +103,20 @@ def render_camera_staging_reference():
             characters.append({"root": root, "anchor": anchor, "members": members,
                                "initial": initial, "floor": minimum.z, "height": height,
                                "body": body, "head": head})
+        moving = {obj for obj in original_objects
+                  if obj not in character_members and obj is not scene.camera and _camera_reference_animated(obj)}
         for obj in original_objects:
-            dynamic = False
+            if obj in character_members:
+                obj.hide_render = True
+                continue
+            if obj.type not in {"MESH", "CURVE", "FONT", "META", "SURFACE"}:
+                continue
             parent = obj
             while parent is not None and parent is not scene.camera:
-                if parent.animation_data and parent.animation_data.action:
-                    dynamic = True
+                if parent in moving or parent in character_members:
+                    obj.hide_render = True
                     break
                 parent = parent.parent
-            if obj in character_members or (obj.type in {"MESH", "CURVE", "FONT", "META", "SURFACE"} and dynamic):
-                obj.hide_render = True
         camera_hash = hashlib.sha256()
         for frame in range(scene.frame_start, scene.frame_end + 1):
             scene.frame_set(frame)

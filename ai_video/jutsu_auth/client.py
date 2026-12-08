@@ -4,9 +4,13 @@ import contextlib
 import logging
 import re
 import time
+
+from anyio import CancelScope
+
 from .storage import OAuthStorage
 from .oauth_flow import OAuthFlow
 from .call_wait import wait_connected, wait_call_result
+from .connection_state import classify_failure, ConnectionFailure
 
 ENDPOINT = "https://mcp.higgsfield.ai/mcp"
 TOOL_DISCOVERY_TIMEOUT_SECONDS = 180
@@ -16,6 +20,7 @@ TOOL_PATTERN = re.compile(
     r"run_python|get_operation|get_artifact|get_blend|get_glb|search_assets|import_asset|show_scene)$"
 )
 WORKFLOW_TOOL_PATTERN = re.compile(r"(?:^|_)get_preset_instructions$")
+PROJECT_CALL_PATTERN = re.compile(r"(?:^|_)scene_builder_3d_(create_project|list_projects)$")
 
 
 class JutsuPythonClient:
@@ -35,6 +40,8 @@ class JutsuPythonClient:
         self._oauth_flow = OAuthFlow(self.storage, self.status.update, self._ready.set)
         self._authorization_url = None
         self._active_call = None
+        self._active_future = None
+        self._transport_scope = None
         self._health_lock = asyncio.Lock()
         self._recovery_lock = asyncio.Lock()
 
@@ -52,17 +59,31 @@ class JutsuPythonClient:
     async def _callback(self):
         return await self._oauth_flow.callback()
 
+    @contextlib.asynccontextmanager
+    async def _open_transport(self, provider):
+        from mcp.client.streamable_http import streamablehttp_client
+
+        # SDK cleanup may itself wait on the dead transport. Keep cancellation
+        # active through that cleanup when a project call loses its deadline.
+        with CancelScope() as scope:
+            self._transport_scope = scope
+            try:
+                async with streamablehttp_client(ENDPOINT, auth=provider) as streams:
+                    yield streams
+            finally:
+                self._transport_scope = None
+
     async def _run(self):
         # A transport task group can cancel call_tool before raising its grouped
         # network error. Keep the dequeued receipt until the owner has unwound.
         pending_future = None
         pending_name = None
+        pending_started = None
         connection_failure = None
         started = time.time()
         try:
             from mcp import ClientSession
             from .oauth_provider import create_provider
-            from mcp.client.streamable_http import streamablehttp_client
             from mcp.shared.auth import OAuthClientMetadata
             from pydantic import AnyUrl
 
@@ -80,7 +101,7 @@ class JutsuPythonClient:
                 callback_handler=self._callback,
             )
             # All transport contexts are entered/exited in this owner task.
-            async with streamablehttp_client(ENDPOINT, auth=provider) as (read, write, _):
+            async with self._open_transport(provider) as (read, write, _):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     self._authorization_url = None
@@ -142,7 +163,9 @@ class JutsuPythonClient:
                         if future.cancelled():
                             continue
                         pending_future, pending_name = future, name
+                        pending_started = time.time()
                         self._active_call = name
+                        self._active_future = future
                         try:
                             if name == "__auth_ping__":
                                 await session.send_ping()
@@ -162,7 +185,6 @@ class JutsuPythonClient:
                             if not future.done():
                                 future.set_result(result)
                         except Exception as error:
-                            from .connection_state import classify_failure, ConnectionFailure
                             details = classify_failure(error)
                             if details['retryable']:
                                 self.status.update(state='disconnected', message='Higgsfield 연결 복구 필요 · 실행된 명령은 재전송하지 않습니다.')
@@ -172,24 +194,26 @@ class JutsuPythonClient:
                                 raise
                         finally:
                             self._active_call = None
-                        pending_future, pending_name = None, None
+                            self._active_future = None
+                        pending_future, pending_name, pending_started = None, None, None
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            from .connection_state import classify_failure
             details = classify_failure(exc)
-            from .connection_state import ConnectionFailure
             connection_failure = ConnectionFailure(details)
             try:
-                self.storage.record_event('connection', success=False, reason=details['category'], started=started)
+                self.storage.record_event(
+                    'connection', success=False, reason=details['category'], started=pending_started or started,
+                )
             except Exception as audit_error:
                 # Audit failure must not strand start()/authorize() in connecting.
                 logging.getLogger(__name__).warning('[previs-auth] 연결 오류 기록 실패 (%s)',type(audit_error).__name__)
             # Never expose exception bodies that may contain OAuth credentials.
             logging.getLogger(__name__).error(
-                "Higgsfield Python connection failed (%s) category=%s activeTool=%s",
+                "Higgsfield Python connection failed (%s) category=%s activeTool=%s "
+                "errorType=%s errno=%s httpStatus=%s",
                 type(exc).__name__, details['category'],
-                pending_name,
+                pending_name, details.get('errorType'), details.get('errno'), details.get('httpStatus'),
             )
             self.status.update(
                 state="disconnected",
@@ -199,7 +223,6 @@ class JutsuPythonClient:
             self._authorization_url = None
             self._ready.set()
         finally:
-            from .connection_state import ConnectionFailure
             failure = connection_failure or ConnectionFailure({
                 'category': 'session_lost', 'retryable': True, 'httpStatus': None,
                 'authenticationRequired': False, 'action': 'reconnect',
@@ -283,7 +306,24 @@ class JutsuPythonClient:
             raise ValueError("허용되지 않은 Higgsfield 도구입니다.")
         future = asyncio.get_running_loop().create_future()
         await self._calls.put((name, arguments, future))
-        return await self._wait_call_result(future)
+        try:
+            return await self._wait_call_result(future)
+        except (TimeoutError, asyncio.CancelledError) as error:
+            authorizing = self.status['state'] == 'authorizing'
+            if PROJECT_CALL_PATTERN.search(name) and self._active_future is future and not authorizing:
+                # Only retire the session owning this abandoned call. A queued
+                # timeout must never interrupt another caller's in-flight edit.
+                self.status.update(
+                    state='disconnected', message='Higgsfield 프로젝트 응답을 확인하기 위해 다시 연결합니다.',
+                )
+                if isinstance(error, TimeoutError):
+                    self.status['lastFailure'] = classify_failure(error)
+                self._transport_scope.cancel()
+                logging.getLogger(__name__).warning(
+                    'Higgsfield Python project call abandoned activeTool=%s errorType=%s',
+                    name, type(error).__name__,
+                )
+            raise
 
     async def close(self):
         if self._task:

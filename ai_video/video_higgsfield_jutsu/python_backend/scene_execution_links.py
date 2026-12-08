@@ -2,7 +2,7 @@
 from copy import deepcopy
 import math,re
 from .resources.scene_props import scene_prop_key,scene_anchor_definitions,scene_prop_parts,scene_geometry_base,CATALOG
-from .resources.scene_motion import sample_track,_scene_rotate_xy
+from .resources.scene_motion import sample_track,_scene_rotate_xy,face_camera_yaw
 from .scene_contract import action_channel
 
 
@@ -99,7 +99,28 @@ def prepare_execution_links(design,*,relations,request,duration):
             report['changes'].append({'subject':a['id'],'field':'position','before':before,'after':a['position'][:],'reason':'parent_seat_anchor'})
         link={'subject':a['id'],'parent':b['id'],'offset':offset,'yawOffset':a['yaw']-b['yaw'],'start':0,'end':duration}
         if seated and anchors.get('seat'):link['anchor']='seat'
-        if link not in links['attachments']:links['attachments'].append(link)
+        if scene_prop_key(b.get('label'))=='car' and a['kind']=='human':
+            actor_tracks=[track for track in result['tracks'] if track['subject']==a['id']]
+            entries=[track for track in actor_tracks if track['action']=='sit'
+                     and track.get('target')==b['id']]
+            exits=[track for track in actor_tracks if track['action']=='stand_up'
+                   and track.get('target')==b['id']]
+            if len(entries)<=1 and len(exits)<=1 and (entries or seated and exits):
+                if entries and not seated:
+                    entry=entries[0]
+                    parent_pose=sample_track(result,b['id'],entry['end'])
+                    offset=[axis*scale for axis,scale in zip(anchors['seat'],b['size'])]
+                    offset[2]=max(0.,offset[2]-.51*a['size'][2])
+                    entry['position']=[x+y for x,y in zip(parent_pose['position'],
+                                   _scene_rotate_xy(offset,parent_pose['yaw']))]
+                    entry['yaw']=parent_pose['yaw']
+                    link.update(start=entry['end'],offset=offset,yawOffset=0.,anchor='seat')
+                if exits and exits[0]['start']>link['start']:
+                    link['end']=exits[0]['start']
+                report['changes'].append({'subject':a['id'],'field':'attachmentInterval',
+                    'after':[link['start'],link['end']],'reason':'authored_vehicle_seat_timeline'})
+        if link['end']>link['start'] and link not in links['attachments']:
+            links['attachments'].append(link)
         windows=_contact_windows(request,a,b,result['scenes'],duration)
         for begin,finish in windows:
             for hand in ('left','right'):
@@ -199,6 +220,8 @@ def refresh_execution_links(design):
             anchor=scene_anchor_definitions(parent).get('seat')
             if anchor:
                 link['offset']=[x*y for x,y in zip(anchor,parent['size'])];link['offset'][2]-=.51*child['size'][2]
+                if link['start']>0 and scene_prop_key(parent.get('label'))=='car':
+                    link['offset'][2]=max(0.,link['offset'][2])
         if link['start']==0:
             expected=sample_track(result,child['id'],0)
             if child['position']!=expected['position']:
@@ -207,8 +230,17 @@ def refresh_execution_links(design):
     return result,{'changes':changes,'aiCalls':0}
 
 
+def _detour_routes(origin,destination,low,high):
+    """Candidate routes around both sides of an inflated obstacle footprint."""
+    from itertools import permutations
+    corners=[[x,y,origin[2]] for x in (low[0],high[0]) for y in (low[1],high[1])]
+    candidates=[[p] for p in corners]+[list(pair) for pair in permutations(corners,2)]
+    return sorted(candidates,key=lambda route:sum(
+        math.dist(a,b) for a,b in zip([origin,*route],[*route,destination])))
+
+
 def enforce_motion_clearance(design,request=''):
-    """Conservative physical correction only for an explicit no-collision pair.
+    """Resolve walking obstacles and validate explicit collision-free pairs.
 
     Validate the complete remaining timeline, reserving room for subsequent motion.
     Root origins, camera, timing, independent gestures and unrelated pairs are unchanged.
@@ -216,7 +248,18 @@ def enforce_motion_clearance(design,request=''):
     import time
     start=time.perf_counter();result=deepcopy(design);changes=[];issues=[]
     pairs=[v for v in result.get('executionLinks',{}).get('requirements',[]) if v['kind']=='collision_free']
-    if not pairs:return result,{'changes':[],'issues':[],'seconds':time.perf_counter()-start,'aiCalls':0}
+    detours=[t for t in result['tracks'] if (t.get('motion') or {}).get('mode')=='detour'
+             and t['action'] in ('walk','run')]
+    from .office_layout import AISLE, OFFICE, OFFICE_OBSTACLES
+    kind_by_id = {row['id']: row['kind'] for row in result['subjects']}
+    office_aisle = bool(OFFICE.search(request) and AISLE.search(request))
+    walking = [t for t in result['tracks']
+               if (t['action'] in ('walk','run') or office_aisle and t['action']=='move')
+               and kind_by_id.get(t['subject']) == 'human'
+               and not t.get('motionPath')
+               and (t.get('motion') or {}).get('mode') in (None,'approach','slow','backward','sideways')]
+    if not pairs and not detours and not walking:
+        return result,{'changes':[],'issues':[],'seconds':time.perf_counter()-start,'aiCalls':0}
     objects={s['id']:s for s in result['subjects']};end=max(s['end'] for s in result['scenes'])
     bounds={}
     for ident,actor in objects.items():
@@ -241,6 +284,132 @@ def enforce_motion_clearance(design,request=''):
         points=[_scene_rotate_xy([x,y,z],pose['yaw']) for x in (low[0],high[0]) for y in (low[1],high[1]) for z in (low[2],high[2])]
         return ([min(p[i] for p in points)+pose['position'][i] for i in range(3)],
                 [max(p[i] for p in points)+pose['position'][i] for i in range(3)])
+    moving_obstacles = {t['subject'] for t in result['tracks'] if t.get('action') not in (None, 'idle')}
+    moving_obstacles.update(link['subject'] for link in result.get('executionLinks',{}).get('attachments',[]))
+    for track in [*detours, *walking]:
+        automatic = track in walking
+        actor=track['subject']
+        target=track.get('target')
+        candidates=[ident for ident,obj in objects.items() if ident!=actor
+                    and (obj['kind']!='prop' or obj['size'][2]>.35)
+                    and scene_prop_key(obj.get('label')) not in ('floor','road','stage','terrain','stairs','ramp')]
+        if automatic:
+            moving_obstacles = {t['subject'] for t in result['tracks'] if t.get('action') not in (None, 'idle')}
+            candidates = [key for key in candidates if objects[key]['kind'] == 'prop'
+                          and key not in moving_obstacles
+                          and (track['action'] != 'move' or scene_prop_key(objects[key]['label']) in OFFICE_OBSTACLES)]
+            if not candidates:
+                continue
+        elif target not in objects or target==actor or target=='camera':
+            issues.append({'kind':'detour_target_unresolved','subject':actor,
+                           'requestedDestination':track['position'][:]})
+            track.pop('motionPath',None)
+            track['position']=sample_track(result,actor,track['start'])['position']
+            continue
+        if not automatic and target not in candidates:
+            candidates.append(target)
+        times=[track['start']+i*(track['end']-track['start'])/max(1,round((track['end']-track['start'])*24))
+               for i in range(max(1,round((track['end']-track['start'])*24))+1)]
+        clearance=.48*objects[actor]['size'][0]
+        start_pose=sample_track(result,actor,track['start'])
+        start_position=start_pose['position']
+        end_position=track['position']
+        if automatic and math.dist(start_position[:2], end_position[:2]) < .05:
+            continue
+        foreign={ident:[world_box(ident,t) for t in times] for ident in candidates}
+        # A parked chair has a narrower obstruction at hip height than a full desk
+        # or partition. The generic explicit-detour envelope remains unchanged.
+        contact_targets = {step['releaseTarget'] for step in result['tracks']
+                              if automatic and step['subject'] == actor and step.get('releaseTarget')
+                              and step.get('ownership') == 'release'
+                              and abs(step['start']-track['end']) <= 1/24}
+        contact_targets.update(link['target'] for link in result.get('spatialContext', {}).get('relations', [])
+                                  if link.get('kind') == 'supported_by' and link['subject'] in contact_targets)
+        contact_targets.update(step['target'] for step in result['tracks']
+                               if automatic and step['subject'] == actor and step.get('target')
+                               and step['action'] in ('open_door', 'open_drawer')
+                               and abs(step['start']-track['end']) <= 1/24)
+        margins = {ident: min(clearance, .28) if automatic and
+                   (ident in contact_targets or scene_prop_key(objects[ident]['label']) == 'chair')
+                   else clearance for ident in candidates}
+        def penetration(position, box, margin):
+            x,y,z=position;low,high=box
+            if low[2] >= z+1.94*objects[actor]['size'][2] or high[2] <= z+.04:
+                return 0
+            return max(0,min(x-low[0]+margin,high[0]+margin-x,
+                             y-low[1]+margin,high[1]+margin-y))
+
+        def blockers():
+            hits = set()
+            previous = {ident:penetration(start_position,foreign[ident][0],margins[ident])
+                        if automatic else 0 for ident in candidates}
+            for index,t in enumerate(times):
+                state=sample_track(result,actor,t)
+                for ident in candidates:
+                    depth=penetration(state['position'],foreign[ident][index],margins[ident])
+                    # A seated actor may already touch the clearance margin.
+                    if depth > previous[ident]+1e-6:
+                        hits.add(ident)
+                    previous[ident]=min(previous[ident],depth)
+            return hits
+
+        track.pop('motionPath',None)
+        direct_hits = blockers()
+        if not direct_hits:
+            continue
+        original_motion = track.get('motion')
+        blocked_end = automatic and any(
+            penetration(end_position,foreign[key][-1],margins[key])>0 for key in direct_hits)
+        explicit_coordinate = blocked_end and re.search(
+            r'(?:좌표|coordinates?)\s*(?:[:=]\s*)?[\[(]\s*-?\d', request, re.I)
+        if blocked_end and not target and not explicit_coordinate and not any(
+                (original_motion or {}).get(k) is not None for k in ('distance','evidence','reference')):
+            dx,dy=[b-a for a,b in zip(start_position,end_position)][:2]
+            for x,y in ((-dy,dx),(dy,-dx),(-dx,-dy)):
+                destination=[start_position[0]+x,start_position[1]+y,end_position[2]]
+                if (any(abs(value)>50 for value in destination) or any(
+                        penetration(destination,foreign[key][-1],margins[key])>0 for key in candidates)):
+                    continue
+                track['position']=destination
+                if not blockers():
+                    track['yaw']=face_camera_yaw(start_position,destination,start_pose['yaw'])
+                    changes.append({'subject':actor,'field':'position','before':end_position,
+                                    'after':destination,'reason':'open_walk_avoids_obstacle',
+                                    'obstacles':sorted(direct_hits)})
+                    break
+            else:
+                track['position']=end_position
+            if track['position'] != end_position:
+                continue
+        if automatic:
+            track['motion'] = {**(original_motion or {'reference':'absolute','distance':None,'evidence':None}),
+                               'mode':'detour'}
+        boxes = [box for key in direct_hits for box in foreign[key]] if automatic else foreign[target]
+        low=[min(box[0][i] for box in boxes)-clearance-.1 for i in (0,1)]
+        high=[max(box[1][i] for box in boxes)+clearance+.1 for i in (0,1)]
+        for route in ([] if blocked_end else _detour_routes(start_position,end_position,low,high)):
+            if any(abs(value)>50 for point in route for value in point):
+                continue
+            track['motionPath']=route
+            if not blockers():
+                changes.append({'subject':actor,'target':target,'field':'motionPath',
+                                'after':deepcopy(route),'reason':'office_aisle_detour' if automatic and office_aisle else
+                                'obstacle_detour_preserves_destination',
+                                **({'obstacles':sorted(direct_hits)} if automatic else {})})
+                break
+        else:
+            track.pop('motionPath',None)
+            issues.append({'kind':'office_aisle_route_unresolved' if automatic and office_aisle else 'detour_route_unresolved',
+                           'subject':actor,'target':target,'requestedDestination':end_position[:],
+                           'start':track['start'],'end':track['end'],
+                           **({'obstacles':sorted(direct_hits)} if automatic else {})})
+            if automatic:
+                if original_motion is None:
+                    track.pop('motion',None)
+                else:
+                    track['motion'] = original_motion
+                track['yaw']=start_pose['yaw']
+            track['position']=start_position[:]
     for track in result['tracks']:
         if track['action'] not in ('move','walk','run','fly'):continue
         relevant=[v for v in pairs if track['subject'] in (v['subject'],v['target'])]
@@ -267,6 +436,8 @@ def enforce_motion_clearance(design,request=''):
                     if any(v['start']<=t<v['end'] and other in (v['subject'],v['target']) for v in relevant) and all(min(high[i],b[i])-max(low[i],a[i])>-.03 for i in range(3)):return False
             return True
         if safe(1):continue
+        if (track.get('motion') or {}).get('mode') in ('detour','follow'):
+            issues.append({'kind':'clearance_path_conflict','subject':track['subject']});continue
         if not safe(0):
             track['position']=destination
             issues.append({'kind':'no_clear_start_for_requested_motion','subject':track['subject']});continue
@@ -283,8 +454,13 @@ def enforce_motion_clearance(design,request=''):
         if explicit and lo<.95:
             expected=math.dist(origin,destination)
             result['executionLinks']['requirements'].append({'kind':'motion_distance_shortfall','subject':track['subject'],'target':None,'start':track['start'],'end':track['end'],'expectedDistance':expected})
-    for issue in issues:
-        result['executionLinks']['requirements'].append({'kind':'unsupported_'+issue['kind'],'subject':issue['subject'],'target':None,'start':0,'end':end})
+    if issues:
+        links=result.setdefault('executionLinks',{'attachments':[],'contacts':[],'requirements':[]})
+        for issue in issues:
+            requirement={'kind':'unsupported_'+issue['kind'],'subject':issue['subject'],
+                         'target':issue.get('target'),'start':issue.get('start',0),'end':issue.get('end',end)}
+            if requirement not in links['requirements']:
+                links['requirements'].append(requirement)
     return result,{'changes':changes,'issues':issues,'seconds':time.perf_counter()-start,'aiCalls':0}
 
 

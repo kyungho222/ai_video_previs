@@ -1,6 +1,15 @@
 """Scenario wire schemas and output text normalization."""
 import re
 
+from .sections import (
+    COMMON_HEADINGS,
+    GUIDE_HEADING,
+    SCENE_HEADING,
+    mask_dialogue,
+    order_scenario_sections,
+    scenario_sections,
+)
+
 MIN_SCENES = 3
 MAX_SCENES = 40
 SCENARIO_DURATIONS = (5, 10, 15, 30, 45, 60)
@@ -8,13 +17,10 @@ COMMON_GUIDE_TITLE = '공통 연출 가이드'
 DIALOGUE_SPEAKER_PREFIX = r'(?:(?:화자|speaker)[ \t]*[:：][ \t]*)?'
 
 
-COMMON_HEADINGS = ('기본 설정', '캐릭터', '캐릭터 및 보이스', '공통 카메라', '음악', '음성 및 연출 조건')
-SCENE_HEADING = re.compile(r'(?:씬|장면|scene|shot)[ \t]*\d+\b', re.I)
 SCENE_TIME_LINE = re.compile(r'(?im)^[ \t]*(?:[-*][ \t]+)?(?:시간|time)[ \t]*[:：][ \t]*([^\r\n]+)')
 _TIME_RANGE_TEXT = (r'\d+(?:\.\d+)?\s*(?:초|s(?:ec(?:onds?)?)?)?\s*(?:[~～–—-]|\bto\b)\s*'
                     r'\d+(?:\.\d+)?\s*(?:초|s(?:ec(?:onds?)?)?)')
 SCENE_TIME_SUFFIX = re.compile(rf'(?:[ \t]*\([ \t]*{_TIME_RANGE_TEXT}[ \t]*\)|[ \t]+{_TIME_RANGE_TEXT})[ \t]*$', re.I)
-GUIDE_HEADING = re.compile(r'(?:씬|장면)[ \t]*\d+[.：:]?[ \t]+' + COMMON_GUIDE_TITLE)
 
 
 def scenario_banner(title, summary):
@@ -28,30 +34,16 @@ def strip_scenario_banner(prompt, title, summary):
     return prompt
 
 
-def mask_dialogue(text):
-    return re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”',
-                  lambda match: re.sub(r'[^\r\n]', ' ', match[0]), text)
-
-
-def scenario_sections(text):
-    """Split on section headings outside quoted dialogue."""
-    headings = list(re.finditer(r'(?m)^##[ \t]+([^\r\n]+?)[ \t]*$', mask_dialogue(text)))
-    sections = [('', text[:headings[0].start()] if headings else text)]
-    for index, heading in enumerate(headings):
-        end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
-        sections.append((heading[1], text[heading.end():end]))
-    return sections
-
-
 def strip_generated_character_voices(prompt):
     """Normalize old writer output without touching scene-local dialogue or delivery."""
-    section = re.compile(r'(?m)^##[ \t]+캐릭터(?: 및 보이스)?[ \t]*\r?\n([\s\S]*?)(?=^##[ \t]+|\Z)')
+    section = re.compile(r'(?m)^##[ \t]+(?P<scope>씬별[ \t]+)?캐릭터(?: 및 보이스)?[ \t]*\r?\n'
+                         r'(?P<body>[\s\S]*?)(?=^##[ \t]+|\Z)')
     voice_label = r'보이스|목소리|화법|말투|음역|음색|공명|보이스 질감'
     voice_only = re.compile(r'목소리|보이스|목청|화법|말투|억양|(?:중저|중고|중|저|고)음|하이톤|로우톤|음색')
     visual = re.compile(r'남성|여성|남자|여자|학생|직장인|머리|피부|얼굴|눈|체형|의상|셔츠|원피스|재킷|치마|바지|차림|안경|신발|성격')
     for match in reversed(list(section.finditer(mask_dialogue(prompt)))):
         kept = []
-        for line in prompt[match.start(1):match.end(1)].splitlines():
+        for line in prompt[match.start('body'):match.end('body')].splitlines():
             line = re.sub(rf'[\[(（][ \t]*(?:{voice_label})[ \t]*[:：][^\]\)）]*[\]\)）]', '', line).rstrip()
             line = re.sub(rf'(?:^|[,.·;][ \t]+)(?:[-*][ \t]+)?(?:{voice_label})[ \t]*[:：].*$', '', line).rstrip()
             row = re.match(r'^([ \t]*(?:[-*][ \t]+)?[^:：]+[:：][ \t]*)(.*)$', line)
@@ -65,7 +57,8 @@ def strip_generated_character_voices(prompt):
                 line = row[1] + ''.join(retained) if retained else ''
             if line.strip():
                 kept.append(line)
-        body = '## 캐릭터\n' + '\n'.join(kept) + '\n\n' if kept else ''
+        heading = '## 씬별 캐릭터\n' if match['scope'] else '## 캐릭터\n'
+        body = heading + '\n'.join(kept) + '\n\n' if kept else ''
         prompt = prompt[:match.start()] + body + prompt[match.end():]
     return prompt.strip()
 
@@ -142,7 +135,7 @@ def use_demographic_cast_labels(scenes):
     names, readings = {}, {}
     for scene in scenes:
         for heading, body in scenario_sections(scene['prompt']):
-            if heading != '캐릭터':
+            if heading not in ('캐릭터', '씬별 캐릭터'):
                 continue
             for name, description in cast_row.findall(mask_dialogue(body)):
                 name, description = name.strip(), description.strip()
@@ -211,7 +204,7 @@ def number_scenario_cast(scenes):
                              r'((?:젊은|중년|노년|나이[ \t]*든)[ \t]+)?(여성|여자|남성|남자)')
     gender = {'여성': '여성', '여자': '여성', '남성': '남성', '남자': '남성'}
     declarations = dict.fromkeys(match[1].strip() for scene in scenes
-        for heading, body in scenario_sections(scene['prompt']) if heading == '캐릭터'
+        for heading, body in scenario_sections(scene['prompt']) if heading in ('캐릭터', '씬별 캐릭터')
         for match in row.finditer(mask_dialogue(body)))
     labels, descriptions, used = {}, {}, {'여성': set(), '남성': set()}
     for label in declarations:
@@ -244,7 +237,7 @@ def number_scenario_cast(scenes):
         if not descriptions:
             return prompt
         for heading, body in scenario_sections(prompt):
-            if heading == '캐릭터':
+            if heading in ('캐릭터', '씬별 캐릭터'):
                 for match in reversed(list(row.finditer(mask_dialogue(body)))):
                     description = descriptions.get(match[1].strip())
                     tail = body[match.end():]
@@ -258,61 +251,6 @@ def number_scenario_cast(scenes):
         return ''.join(sections)
 
     return [{**scene, 'title': rewrite(scene['title']), 'prompt': rewrite_prompt(scene['prompt'])} for scene in scenes]
-
-
-def order_scenario_sections(scenes):
-    """Move shared Markdown to the last card, keeping existing scene records."""
-    ordered = []
-    changed = False
-    shared = {heading: [] for heading in COMMON_HEADINGS}
-    cards = [scenario_sections(scene['prompt'].strip()) for scene in scenes]
-    final_shared = {(name, body.strip()) for name, body in cards[-1] if name in shared} if cards else set()
-    for index, (scene, sections) in enumerate(zip(scenes, cards)):
-        scene_indices = [i for i, (name, _) in enumerate(sections)
-                         if SCENE_HEADING.match(name) and not GUIDE_HEADING.fullmatch(name)]
-        if len(scene_indices) != 1:
-            ordered.append(dict(scene))
-            continue
-        boundary = scene_indices[0]
-        guide = next((i for i, (name, _) in enumerate(sections) if GUIDE_HEADING.fullmatch(name)), None)
-        # The old unnumbered footer used '카메라' immediately before the conditions.
-        # A local camera block may also use that name, so an explicit new footer wins.
-        conditions = next((i for i, (name, _) in enumerate(sections)
-                           if i > boundary and name == '음성 및 연출 조건'), None)
-        legacy_camera = (index == len(scenes) - 1 and conditions is not None
-                         and not any(name in COMMON_HEADINGS[:-1] for name, _ in sections[boundary + 1:]))
-        kept = []
-        for i, (name, body) in enumerate(sections):
-            body = body.strip() if i != boundary else body.rstrip()
-            if i == guide:
-                changed = True
-                if body:
-                    kept.append(body)
-                continue
-            if name == '카메라' and ((guide is not None and i > guide)
-                                   or (legacy_camera and abs(i - conditions) == 1)):
-                name = '공통 카메라'
-            if name in shared and (i < boundary or index == len(scenes) - 1
-                                   or (name, body) in final_shared):
-                changed = True
-                if body:
-                    shared[name].append(body)
-                continue
-            if name:
-                kept.append('## ' + name + '\n' + body.lstrip('\r\n'))
-            elif body:
-                kept.append(body)
-        # A Markdown separator is part of the footer boundary.
-        ordered.append({**scene, 'prompt': re.sub(r'(?m)\n[ \t]*---[ \t]*\Z', '', '\n\n'.join(kept).rstrip()).rstrip()})
-    if not changed:
-        return [dict(scene) for scene in scenes]
-    footer = []
-    for heading, bodies in shared.items():
-        if bodies:
-            footer.append('## ' + heading + '\n' + '\n\n'.join(dict.fromkeys(bodies)))
-    if ordered and footer:
-        ordered[-1]['prompt'] += '\n\n---\n\n' + '\n\n'.join(footer)
-    return ordered
 
 
 def resolve_scenario_duration(body, text):
@@ -374,7 +312,7 @@ def scenario_time_issues(scenes, duration, source):
         if duration not in SCENARIO_DURATIONS:
             issues.append({'kind': 'unsupported_duration', 'duration': duration})
     declarations = [float(match[1]) for scene in scenes
-                    for heading, body in scenario_sections(scene['prompt']) if heading == '기본 설정'
+                    for heading, body in scenario_sections(scene['prompt']) if heading in ('기본 설정', '씬별 기본 설정')
                     for match in re.finditer(r'(?m)^[ \t]*(?:[-*][ \t]+)?영상[ \t]*길이[ \t]*[:：][ \t]*(\d+(?:\.\d+)?)\s*초',
                                              mask_dialogue(body))]
     if declarations and set(declarations) != {duration}:
@@ -408,7 +346,7 @@ def scenario_time_issues(scenes, duration, source):
 
 
 def move_scene_title_time_to_body(scene):
-    """Move legacy scene suffixes on a delivery copy and preserve authored text."""
+    """Place the timing line after the scene's action, preserving authored text."""
     from ..scene_intent import _source_time_range
 
     title, prompt = scene['title'], scene['prompt']
@@ -421,22 +359,45 @@ def move_scene_title_time_to_body(scene):
     title_time = SCENE_TIME_SUFFIX.search(title)
     heading_time = SCENE_TIME_SUFFIX.search(heading_text)
     intervals = [_source_time_range(match[0]) for match in (title_time, heading_time) if match]
-    if not intervals or any(interval is None or interval != intervals[0] for interval in intervals):
+    if intervals and any(interval is None or interval != intervals[0] for interval in intervals):
         return scene
-    next_heading = re.search(r'(?m)^##[ \t]+', mask_dialogue(prompt[heading.end():])) if heading else None
     start = heading.end() if heading else 0
+    next_heading = re.search(r'(?m)^##[ \t]+', mask_dialogue(prompt[start:]))
     end = start + next_heading.start() if next_heading else len(prompt)
-    timing = SCENE_TIME_LINE.findall(mask_dialogue(prompt[start:end]))
-    if timing and (len(timing) != 1 or _source_time_range(timing[0]) != intervals[0]):
+    body = prompt[start:end]
+    timing = list(SCENE_TIME_LINE.finditer(mask_dialogue(body)))
+    if len(timing) > 1 or (timing and intervals and _source_time_range(timing[0][1]) != intervals[0]):
+        return scene
+    if not timing and not intervals:
         return scene
     if heading_time:
-        prompt = prompt[:heading.start(1) + heading_time.start()] + prompt[start:]
-        start -= len(heading_time[0])
-    if not timing:
+        prefix = prompt[:heading.start(1) + heading_time.start()]
+    else:
+        prefix = prompt[:start]
+    newline = '\r\n' if '\r\n' in body else '\n'
+    if timing:
+        time_start, time_end = timing[0].span()
+        line = body[time_start:time_end]
+        without_time = body[:time_start] + body[time_end:].removeprefix(newline)
+    else:
         left, right = intervals[0]
         line = f'- 시간: {left:g}~{right:g}초'
-        prompt = (prompt[:start] + '\n' + line + '\n' + prompt[start:].lstrip('\r\n')
-                  if heading else line + '\n' + prompt)
+        without_time = body
+
+    masked = mask_dialogue(without_time)
+    action = re.search(r'(?im)^([ \t]*)(?:[-*][ \t]+)?(?:행동 및 상황|행동|상황|action(?:/context)?)[ \t]*[:：][^\r\n]*', masked)
+    if action:
+        # Indented bullets and continuation lines belong to the action above them.
+        boundary = re.search(
+            r'(?m)^[ \t]{0,' + str(len(action[1])) + r'}(?:[-*][ \t]+|[^\s:：\r\n][^:：\r\n]*[:：]|---[ \t]*\r?$)',
+            masked[action.end():],
+        )
+        insert_at = action.end() + boundary.start() if boundary else len(without_time)
+        before = without_time[:insert_at].rstrip('\r\n')
+        body = before + newline + line + without_time[len(before):]
+    elif not timing:
+        body = (newline if heading else '') + line + newline + body.lstrip('\r\n')
+    prompt = prefix + body + prompt[end:]
     return {**scene, 'title': title[:title_time.start()] if title_time else title, 'prompt': prompt.rstrip()}
 
 SCENARIO_FORMAT = {

@@ -5,7 +5,7 @@ import re
 from .resources.scene_props import CATALOG, scene_prop_parts
 from .object_union import _mentions, REFERENCE_NOUNS
 from .scene_contract import action_channel
-from .resources.scene_motion import sample_track, human_pose, face_camera_yaw
+from .resources.scene_motion import sample_track, human_pose, face_camera_yaw, scene_is_gaze
 
 
 def _history_rows(history):
@@ -73,6 +73,25 @@ def audit_execution_fields(expected, actual, corrections, source):
     return {'passed':not issues,'issues':issues,'corrections':approved,'evidence':'execution_contract_fields_and_correction_history'}
 
 
+def apply_dialogue_plan_changes(plan, changes):
+    """Replay source-bound track replacements before comparing execution plans."""
+    if not changes:
+        return plan
+    tracks=list(plan.get('tracks',[]))
+
+    def identity(track):
+        return tuple(track.get(field) for field in ('subject','sourceBeat','start','end'))
+
+    for change in changes:
+        keys={identity(track) for track in change['before']}
+        matches=[track for track in tracks if track['action']=='speak' and identity(track) in keys]
+        if len(matches)!=len(keys):
+            continue
+        tracks=[track for track in tracks if track not in matches]
+        tracks.extend(track for track in change['after'] if track not in tracks)
+    return {**plan,'tracks':sorted(tracks,key=lambda track:track['start'])}
+
+
 def audit_action_plan(expected, actual, corrections=()):
     checks=[];issues=[]
     for old in expected.get('tracks',[]):
@@ -83,7 +102,7 @@ def audit_action_plan(expected, actual, corrections=()):
         if not candidates:
             issues.append({'kind':'action_missing','subject':old['subject'],'action':old['action'],'sourceBeat':old.get('sourceBeat')});continue
         new=min(candidates,key=lambda t:abs(t['start']-old['start'])+abs(t['end']-old['end']))
-        fields=['start','end','target','bodyPart','tracking','hand','ownership','motion']
+        fields=['start','end','target','bodyPart','tracking','hand','ownership','motion','headAngle','handPosition']
         if action_channel(old['action'],old.get('bodyPart')) in ('movement','posture'):fields+=['position','yaw']
         for field in fields:
             a,b=old.get(field),new.get(field)
@@ -189,6 +208,35 @@ def audit_execution_measurements(plan, runtime):
     for subject in plan.get('subjects',[]):
         if not any(s.get('id')==subject['id'] and s.get('worldPosition') is not None for row in frames for s in row['subjects']):
             record('required_measurement_missing','unverified',subject=subject['id'],field='worldPosition')
+    if any(t['action']=='speak' for t in plan.get('tracks',[])):
+        last_frame=round(max((shot['end'] for shot in plan.get('scenes',[])),default=0)*24)
+        for subject in plan.get('subjects',[]):
+            if subject['kind']!='human':
+                continue
+            ident=subject['id']
+            tracks=[t for t in plan['tracks'] if t['subject']==ident and t['action']=='speak']
+            observed={row.get('frame',round(row['time']*24)+1):obj for row in frames
+                      for obj in row['subjects'] if obj['id']==ident}
+            missing=0
+            mismatches=0
+            offscreen=0
+            measured=0
+            for frame,obj in observed.items():
+                time=(frame-1)/24
+                expected=any(t['start']<=time<t['end'] for t in tracks)
+                aperture=obj.get('mouthOpening')
+                if type(aperture) not in (float,int) or not math.isfinite(aperture):
+                    missing+=1
+                    continue
+                measured+=1
+                mismatches+=bool(aperture>.002)!=expected
+                offscreen+=expected and obj.get('intersectsFrame') is False
+            if tracks:
+                expected_frames={math.ceil(t[key]*24-1e-9)+1 for t in tracks for key in ('start','end')}
+                missing+=sum(frame not in observed for frame in expected_frames if 1<=frame<=last_frame)
+            record('previs_mouth_motion','mismatch' if mismatches else 'unverified' if missing or not measured else 'matched',
+                   subject=ident,measuredSamples=measured,mismatchSamples=mismatches,missingSamples=missing,
+                   offscreenSpeakingSamples=offscreen, evidence='evaluated_blender_mouth_aperture')
     for shot in plan.get('scenes',[]):
         policy=shot['camera'].get('directionPolicy') or {}
         if policy.get('reference')!='subject' or policy.get('view')!='front':continue
@@ -241,7 +289,21 @@ def audit_execution_measurements(plan, runtime):
                 record('camera_facing','unverified' if not settled or len(angles)!=len(settled)
                     else 'matched' if max(angles)<=25 else 'mismatch',subject=track['subject'],
                     maximumAngle=max(angles,default=None),measuredSamples=len(angles))
-        if track.get('tracking') in ('once','continuous') and track.get('target') not in (None,'camera') and values:
+        if (track.get('target') is not None and scene_is_gaze(track)
+                and track.get('bodyPart')!='body' and track['action']!='avert_gaze'
+                and (track['target']=='camera' or any(obj.get('gazeMeasurement') for _,obj in values))):
+            settle=(min(.35,track['end']-track['start']) if track.get('tracking')=='continuous'
+                    else max(0.,track['end']-track['start']-1/24))
+            observations=[obj for row,obj in values if row['time']>=track['start']+settle-1e-6]
+            measured=[obj.get('gazeMeasurement',{}) for obj in observations]
+            errors=[row['errorDegrees'] for row in measured if row.get('target')==track['target']
+                    and type(row.get('errorDegrees')) in (int,float)]
+            record('tracking_direction' if errors else 'required_measurement_missing',
+                   'unverified' if not observations or len(errors)!=len(observations)
+                   else 'matched' if max(errors)<=12 else 'mismatch',
+                   subject=track['subject'],target=track['target'],tracking=track.get('tracking'),
+                   maximumError=max(errors,default=None))
+        elif track.get('tracking') in ('once','continuous') and track.get('target') not in (None,'camera') and values:
             comparisons=[]
             observations=values if track['tracking']=='continuous' else values[-1:]
             for row,obj in observations:

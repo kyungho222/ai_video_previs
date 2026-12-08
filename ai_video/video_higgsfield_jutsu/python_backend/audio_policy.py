@@ -22,7 +22,7 @@ def resolve_audio_mix_mode(mode=None, prompt=''):
 
 
 def vocal_overlap_contract(cast, request, context, duration, *, source_duration=None, execution_contract=None,
-                           source_prompt=None, dialogue_field_only=False, previs_script=False):
+                           source_prompt=None, dialogue_field_only=False, previs_script=False, preserve_source_overlap=False):
     """Recover explicit vocal cues without assigning guessed speakers or times."""
     # Resolve against registered identities before deriving broad role synonyms.
     # Sets deliberately preserve ambiguity for duplicate names and sheet assets.
@@ -68,7 +68,8 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
         if not isinstance(speakers, list) or not speakers or not isinstance(row.get('text'), str):
             return
         if any(not isinstance(s, str) or len(aliases.get(s, ())) != 1 for s in speakers):
-            unresolved.append({'kind': 'speaker_unresolved', 'speaker_ids': speakers,'text':row['text']})
+            unresolved.append({'kind': 'speaker_unresolved', 'speaker_ids': speakers,'text':row['text'],
+                               **({'sourceScene':row.get('sourceScene')} if previs_script else {})})
             return
         cue = {'speaker_ids': list(dict.fromkeys(next(iter(aliases[s])) for s in speakers)),
                'text': row['text']}
@@ -166,6 +167,9 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                            'dialogueFeasibility':'not_assessed','action':'retain_selected_duration_and_exact_words'})
     preamble=(request or '').split(source_sections[0]['heading'],1)[0] if source_sections else ''
     timed_prose = re.sub(r'‘[^’\n]*’', '', mask_dialogue(preamble))
+    if preserve_source_overlap:
+        timed_prose += '\n' + '\n'.join(re.findall(
+            r'(?im)^[ \t]*(?:개요|overview)[ \t]*[:：][ \t]*(.+)$', mask_dialogue(source)))
     timed_clauses = [(interval, clause) for clause in re.split(r'\n|[.!?;](?=\s|$)',timed_prose)
                      if (interval := _source_time_range(clause))]
     shared_audio = [body for name, body in scenario_sections(source) if name in ('기본 설정', '음악')]
@@ -244,7 +248,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
         source_silence = False
         source_joint_groups = set()
         verify_source_vocals = previs_script or bool(legacy_speakers)
-        if verify_source_vocals and legacy_window:
+        if (verify_source_vocals or preserve_source_overlap) and legacy_window:
             for window, prose in timed_clauses:
                 if (list(legacy_window)==window and simultaneous.search(prose)
                         and not VOCAL_NEGATIVE.search(prose)
@@ -357,8 +361,19 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 active=[heading[1].strip()];in_dialogue=True
                 delivery_context=None;context_speakers=set();continue
             inline_context=None
+            cue_interval=None
             if inline:
                 label,words=inline.groups()
+                if previs_script:
+                    timed=re.fullmatch(r'\s*\(([^()]+)\)\s*(.+)|\s*(.+?)\s*\(([^()]+)\)\s*', label)
+                    if timed:
+                        time_label=timed[1] or timed[4]
+                        if re.match(r'\s*\d',time_label):
+                            cue_interval=_source_time_range(time_label)
+                            if not cue_interval:
+                                unresolved.append({'kind':'vocal_timing_unresolved','sourceScene':section_index})
+                                continue
+                            label=timed[2] or timed[3]
                 if previs_script and label.strip() not in aliases:
                     names = re.split(r'\s*(?:,|및\s+|과\s+|와\s+|\band\b)\s*', label.strip(), flags=re.I)
                     if len(names) >= 2 and all(len(aliases.get(name, ())) == 1 for name in names):
@@ -387,7 +402,8 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                     context_speakers=set(active) if delivery_context else set()
                     if simultaneous.search(line) and not VOCAL_NEGATIVE.search(line) and len(active)>=2:
                         joint_members=set(active);joint_group=f'scene_{section_index}_overlap_{order+1}'
-                    elif interrupt.search(line) and not VOCAL_NEGATIVE.search(line) and active and cues:
+                    elif (interrupt.search(line) and not VOCAL_NEGATIVE.search(line) and active and cues
+                          and (not previs_script or cues[-1].get('sourceScene')==section_index)):
                         previous=cues[-1]
                         joint_members=set(active+previous['speaker_ids']);joint_group=f'scene_{section_index}_overlap_{order}'
                         previous.update(delivery='overlap',overlapGroup=joint_group)
@@ -437,12 +453,14 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             if section['range']:
                 scale=duration/source_span
                 row['sceneInterval']=[round(t*scale,6) for t in section['range']]
+            if cue_interval:
+                row['start'],row['end']=(round(t*duration/source_span,6) for t in cue_interval)
             add(row)
             last_spoken=[c for c in cues if c.get('sourceScene')==section_index and c.get('order')==order
                          and c['text']==words and set(c['speaker_ids'])==identities]
             if len(last_spoken)!=1:last_spoken=[]
             if inline:active=speakers
-        if verify_source_vocals:
+        if verify_source_vocals or preserve_source_overlap:
             placed = cues[cue_start:]
             if previs_script and source_silence:
                 silent_scenes.append(section_index)
@@ -454,7 +472,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 if len(speakers) == len(set(speakers)) and source_joint_groups == {frozenset(speakers)}:
                     for cue in placed:
                         cue.update(delivery='simultaneous', overlapGroup=f'scene_{section_index}_joint')
-                else:
+                elif verify_source_vocals:
                     del cues[cue_start:]
                     unresolved.append({'kind': 'previs_dialogue_overlap_unresolved', 'sourceScene': section_index})
     performances,ensembles,suppressed=[],[],[]

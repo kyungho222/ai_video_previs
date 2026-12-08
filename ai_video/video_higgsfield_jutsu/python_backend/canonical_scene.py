@@ -3,13 +3,20 @@ from copy import deepcopy
 import math
 import re
 from .resources.scene_props import CATALOG, scene_prop_parts
-from .scene_contract import ACTIONS, KINDS, CAMERA, action_channel, validate_physical_sizes
+from .scene_contract import ACTIONS, HEAD_ACTIONS, KINDS, CAMERA, action_channel, validate_physical_sizes
 
 class CanonicalSceneError(ValueError):
     pass
 
-_ACTIONS = {'walking':'walk', 'running':'run', 'speaking':'speak', 'talking':'speak',
-            'sitting':'sit', 'crouching':'crouch', 'pointing':'point', 'waving':'wave', 'bowing':'bow'}
+_ACTIONS = {'walking':'walk', 'running':'run', 'sprint':'run', 'jog':'run', 'leap':'jump', 'speaking':'speak', 'talking':'speak',
+            'sitting':'sit', 'crouching':'crouch', 'standing_up':'stand_up', 'stand up':'stand_up',
+            'open_book':'read_book', 'flip_page':'turn_page', 'typing':'type_keyboard',
+            'answer_call':'answer_phone', 'press':'press_button', 'put_on_bag':'wear_bag', 'lower_arm':'lower_arms', 'lower_hand':'lower_arms', 'gesticulate':'gesture',
+            'fold_arms':'cross_arms', 'hands_together':'clasp_hands', 'hands_in_pocket':'hands_in_pockets',
+            'hand_on_chin':'rest_chin', 'hand_on_hip':'hands_on_hips', 'rise_from_seat':'stand_up', 'stand':'stand_up', 'nod_head':'nod', 'nodding':'nod', 'head_shake':'shake_head',
+            'tilt_head':'head_tilt', 'lower_head':'head_down', 'raise_head':'head_up',
+            'look_away':'avert_gaze', 'scan_room':'look_around', 'kneel_down':'kneel', 'kneeling':'kneel', 'prone':'lie_prone',
+            'lying_face_down':'lie_prone', 'leaning':'lean', 'bend_over':'bend', 'pointing':'point', 'waving':'wave', 'bowing':'bow'}
 _KINDS = {'person':'human', 'object':'prop'}
 _UNITS = {'m': 1, 'meter': 1, 'metre': 1, 'cm': .01, 'mm': .001}
 
@@ -196,8 +203,17 @@ def normalize_scene(value, *, request=''):
             name = action.get('action')
             if isinstance(name, str):
                 normalized = _ACTIONS.get(name.casefold(),name.casefold())
+                motion=action.get('motion')
+                if (normalized=='move' and isinstance(motion,dict)
+                        and motion.get('mode') in ('slow','backward','sideways','detour','stairs_up','stairs_down','ramp')
+                        and any(row.get('id')==action.get('subject') and row.get('kind')=='human' for row in subjects)):
+                    normalized='walk'
                 if normalized not in ACTIONS:
                     raise CanonicalSceneError(f'{path}.action: 지원하지 않는 동작 {name}')
+                if normalized in HEAD_ACTIONS and action.get('bodyPart') not in (None,'head'):
+                    changes.append({'path':path+'.bodyPart','before':action['bodyPart'],'after':'head',
+                                    'reason':'head_only_action'})
+                    action['bodyPart']='head'
                 if normalized != name:
                     action['action'] = normalized
                     changes.append({'path':path+'.action','before':name,'after':normalized,'reason':'action_alias'})
@@ -209,7 +225,7 @@ def normalize_scene(value, *, request=''):
                 roots.setdefault(action.get('subject'), []).append(action)
         for action_index, action in enumerate(actions):
             candidates = roots.get(action.get('subject'), [])
-            if action_channel(action.get('action'),action.get('bodyPart')) not in ('gesture', 'vocal') or len(candidates) != 1:
+            if action_channel(action.get('action'),action.get('bodyPart')) not in ('gesture', 'vocal', 'expression') or len(candidates) != 1:
                 continue
             root = candidates[0]
             if not isinstance(root.get('position'), list) or type(root.get('yaw')) not in (int, float):

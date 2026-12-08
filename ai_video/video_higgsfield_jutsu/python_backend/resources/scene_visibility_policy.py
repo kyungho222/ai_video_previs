@@ -125,15 +125,25 @@ def validate_environment_execution(plan, frames):
                                'relation':relation['kind'],'time':time,'status':status})
                 continue
             if relation.get('kind')!='supported_by':continue
+            if declarations.get(relation['subject'],{}).get('kind')=='prop' and actor:
+                if actor.get('ownership') or actor.get('bodyAttachment'):
+                    continue
+                if actor.get('placedOn') and actor['placedOn']!=relation['target']:
+                    continue
             state=(actor or {}).get('state') or {}
-            if state.get('action') in ('jump','fly','fall','lie_down') or state.get('posture') in ('fall','lie_down'):
+            if state.get('action') in ('jump','fly','fall') or state.get('posture') == 'fall':
                 continue
             surface=(target or {}).get('supportSurface')
             point=(actor or {}).get('worldPosition')
             if declarations.get(relation['subject'],{}).get('kind')=='prop' and point:
                 base=(actor or {}).get('worldBounds',{}).get('min')
                 point=[*point[:2],base[2]] if base else None
-            if state.get('action')=='sit' or state.get('posture')=='sit':point=(actor or {}).get('joints',{}).get('Pelvis')
+            posture_contact = ('sit','kneel','lie_down','lie_prone')
+            if state.get('action') in posture_contact or state.get('posture') in posture_contact:
+                point=(actor or {}).get('postureContact')
+                if not point and (state.get('action')=='sit' or state.get('posture')=='sit'):
+                    # Older recorded samples used the nominal pelvis as their seat point.
+                    point=(actor or {}).get('joints',{}).get('Pelvis')
             status='unverified';distance=None
             if point and surface and surface.get('planar',True) and surface.get('horizontal',True) and surface.get('height') is not None:
                 distance=abs(point[2]-surface['height'])

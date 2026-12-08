@@ -37,7 +37,7 @@ from ..camera_reference import scene_project_id, prepare_camera_reference, sourc
 from ..media_archive import ArchiveError
 from ..scenario_snapshots import scenario_frames, capture_scenario_snapshots
 from ..work_settings import video_analysis_model
-from .models import validate_video_input, video_prompt_target
+from .models import provider_checks_prompt_length, validate_video_input, video_prompt_target
 from .validation import validate_video_request
 from ..previs_timeline import (
     describe_previs,
@@ -60,6 +60,43 @@ from .submission import SubmissionInputs, submit_prepared
 from ..previs_reference import (
     build_execution_contract, verify_execution_source, execution_contract_prompt, execution_asset_bindings,
 )
+
+def selected_delivery_preflight(contract, options, source_scene, presentation, client):
+    capabilities = client.capabilities
+    args = dict(output_duration=options['duration'], user_prompt=options['prompt'],
+        scene_prompt=options.get('scenePrompt', ''), reference_mode=options.get('referenceMode', 'video'),
+        spatial_input=options.get('spatialInput', 'references'), presentation=presentation,
+        supports_reference_edit=supports_video_edit(client, options),
+        camera_staging=bool(options.get('cameraMp4Reference')),
+        max_length=video_prompt_target(capabilities.prompt_limit, capabilities.prompt_target),
+        compact_profile=capabilities.prompt_profile)
+    if capabilities.prompt_profile != 'seedance-v2':
+        return build_delivery_prompt(contract, **args)
+
+    from ..character_voice import VoiceContractError
+    # Budget-only identities. Real asset/voice binding is still checked before submission.
+    cast = [{'character_id': actor['id'], 'label': actor.get('label', actor['id']),
+             'aliases': [''.join(alias.split()) for alias in actor.get('label', '').split(',') if alias.strip()],
+             'source_object_ids': [actor['id']], 'voice_language': 'ko',
+             'voice_description': 'Use the assigned voice.'}
+            for actor in contract['execution']['subjects'] if actor.get('kind') == 'human']
+    vocal = vocal_overlap_contract(cast, options['prompt'], {}, options['duration'],
+        execution_contract=contract, source_prompt=source_scene.get('request') or source_scene.get('scenePrompt'),
+        preserve_source_overlap=True)
+    args.update(
+        audio_rule=generated_audio_rule(options.get('audioMode'), options['prompt']),
+        requirements=(source_scene.get('intentQuality') or {}).get('requirements', []))
+    if vocal.get('cues') or vocal.get('performances'):
+        bindings = [{'characterId': actor['character_id'], 'objectIds': actor['source_object_ids']}
+                    for actor in cast]
+        try:
+            return build_delivery_prompt(contract, **args, cast=cast, asset_bindings=bindings, vocal_cues=vocal)
+        except VoiceContractError:
+            # Guide/cast evidence is not available yet. Keep the original source
+            # context in the estimate and leave strict voice verification to final admission.
+            pass
+    return build_delivery_prompt(contract, **args)
+
 
 async def _prepare_submission(self, job, owner, reference, folder, update):
     job_id = job["id"]
@@ -126,18 +163,14 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
     if confirmed:
         # A later-intent restaging exemption cannot change an approved executed structure.
         scene_flow = None
-        early_delivery=build_delivery_prompt(confirmed,output_duration=options['duration'],
-            user_prompt=options['prompt'],scene_prompt=options.get('scenePrompt',''),
-            reference_mode=mode,spatial_input=spatial_input,presentation=presentation,
-            supports_reference_edit=supports_video_edit(client, options),
-            camera_staging=bool(options.get("cameraMp4Reference")),
-            max_length=video_prompt_target(capabilities.prompt_limit, capabilities.prompt_target),
-            compact_profile=capabilities.prompt_profile)
+        early_delivery=selected_delivery_preflight(confirmed, options, scene_reference, presentation, client)
         early_sections=[s['text'] for s in early_delivery['sections'] if s['protected']]
         early_prompt = '\n\n'.join(dict.fromkeys(early_sections))
         metadata['deliveryPreflight']={'diagnostics':early_delivery['diagnostics'],
             'requiredCharacters':len(early_prompt),'limit':capabilities.prompt_limit,'mediaStatus':'not_submitted'}
-        if len(early_prompt) > capabilities.prompt_limit:
+        if provider_checks_prompt_length(capabilities, mode):
+            metadata['deliveryPreflight']['lengthPolicy'] = 'provider_validation_after_media_binding'
+        elif len(early_prompt) > capabilities.prompt_limit:
             def save_early_budget(record):
                 metadata['promptConsolidation'] = record
                 update(metadata=metadata)
@@ -637,7 +670,8 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
     vocal=vocal_overlap_contract(direction['cast'],options['prompt'],character_context,options['duration'],
         source_duration=metadata.get('previsTranscript',{}).get('sourceDuration'),execution_contract=contract,
         source_prompt=source_scene.get('request') or source_scene.get('scenePrompt'),
-        dialogue_field_only=client.capabilities.provider == 'wan')
+        dialogue_field_only=client.capabilities.provider == 'wan',
+        preserve_source_overlap=client.capabilities.prompt_profile == 'seedance-v2')
     audio_mode=options.get('audioMode')
     audio_rule=generated_audio_rule(audio_mode,options['prompt'])
     from ..character_voice import VoiceContractError
@@ -648,7 +682,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
             asset_files=asset_files,bundle=bundle,reference_mode=mode,spatial_input=spatial_input,
             presentation=presentation,audio_rule=audio_rule,vocal_cues=vocal,
             supports_reference_edit=supports_video_edit(client, options),
-            camera_staging=bool(options.get("cameraMp4Reference")),
+            camera_staging=bool(options.get("cameraMp4Reference") or model_reference != reference),
             requirements=(source_scene.get('intentQuality') or {}).get('requirements',[]),
             object_links=metadata.get('executionObjectLinks'),asset_bindings=metadata.get('executionAssetBindings'),
             opening_conflicts=(metadata.get('previsConflictFallback') or {}).get('fields', ()),
@@ -792,7 +826,8 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
         'sections':diagnostics['sectionCharacters'],'finalCandidate':len(prompt),
         'beforeCompression':diagnostics.get('deliveryBudget',{}).get('beforeCharacters',len(delivery['prompt'])),
         'excessCharacters':max(0,len(prompt)-client.capabilities.prompt_limit)}
-    if len(prompt)>client.capabilities.prompt_limit:
+    provider_length_check = provider_checks_prompt_length(client.capabilities, mode)
+    if len(prompt)>client.capabilities.prompt_limit and not provider_length_check:
         save({'status':'selected_delivery_exceeds_limit','promptCharacters':len(prompt),
             'limit':client.capabilities.prompt_limit,'excessCharacters':len(prompt)-client.capabilities.prompt_limit,
             'attempts':[],'sectionCharacters':diagnostics['sectionCharacters']})
@@ -801,7 +836,8 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
     fitted=await fit_video_prompt(prompt,request=None,model=review_model,
         max_length=client.capabilities.prompt_limit,required_texts=delivery['requiredLiterals'],
         protected_sections=protected,minimal_context=True,cached=metadata.get('promptConsolidation'),
-        save=save,check_owner=check_owner,progress=lambda message:update(message=message))
+        save=save,check_owner=check_owner,progress=lambda message:update(message=message),
+        provider_length_check=provider_length_check)
     verify_delivery_prompt(contract,delivery,fitted['prompt'])
     prepared={'prompt':fitted['prompt'],'optimization':{'status':'python_selected_direction','aiCalls':0}}
     input_report['resolvedPrompt']=prepared['prompt']
@@ -813,6 +849,8 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
     metadata['promptBudget']={'limit':client.capabilities.prompt_limit,'target':video_prompt_target(client.capabilities.prompt_limit, client.capabilities.prompt_target),
         'scope':'selected_delivery',
         'sections':diagnostics['sectionCharacters'],'final':len(prepared['prompt']),
+        'validation': 'provider' if provider_length_check else 'local',
+        'excessCharacters':max(0,len(prepared['prompt'])-client.capabilities.prompt_limit),
         'beforeCompression':metadata['promptBudget']['beforeCompression']}
     try:
         metadata['voiceDiagnostics']=build_voice_diagnostics(job['id'],options,direction,prepared['prompt'])
