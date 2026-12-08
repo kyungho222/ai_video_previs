@@ -23,13 +23,17 @@ from .rendering import (
     finalize_current_previs,
 )
 from ..previs_planning import PrevisPreparation
+from .policy import DEFAULT_INITIAL_DESIGN_MODEL, DEFAULT_REPAIR_MODEL
 
 
 class JutsuAgent:
-    def __init__(self, client, api_key, model="gpt-6.1-terra", transport=None, *, authentication=None):
+    def __init__(self, client, api_key, model="gpt-6.1-terra", transport=None, *, authentication=None,
+                 repair_model=DEFAULT_REPAIR_MODEL, initial_design_model=DEFAULT_INITIAL_DESIGN_MODEL):
         self.client = client
         self.api_key = api_key
         self.model = model
+        self.repair_model = repair_model
+        self.initial_design_model = initial_design_model
         self.transport = transport
         self.authentication = authentication if authentication is not None else AuthenticationManager(client)
 

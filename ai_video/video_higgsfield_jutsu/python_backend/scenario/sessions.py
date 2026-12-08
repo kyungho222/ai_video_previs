@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from .contract import order_scenario_sections, scenario_banner, strip_scenario_banner
+from .contract import move_scene_title_time_to_body, order_scenario_sections, scenario_banner, strip_scenario_banner
 
 
 class ScenarioSessions:
@@ -39,7 +39,8 @@ def scenario_prompt(record):
     if banner:
         sections.append(banner)
     scenes = order_scenario_sections(record['scenes'])
-    for index, scene in enumerate(scenes, 1):
+    for index, original in enumerate(scenes, 1):
+        scene = move_scene_title_time_to_body(original)
         prompt = scene['prompt']
         if index == 1:
             prompt = strip_scenario_banner(prompt, record['title'], record['summary'])
@@ -53,3 +54,21 @@ def scenario_prompt(record):
         heading=f'장면 {index}'+('. '+title if title else '')
         sections.append(heading+'\n'+prompt)
     return "\n\n".join(sections)
+
+
+def scenario_source_cards(record):
+    """Keep the stored scene boundaries and extract directives within each card."""
+    from ..scene_intent import source_scene_sections
+
+    cards = []
+    for index, original in enumerate(order_scenario_sections(record['scenes'])):
+        scene = move_scene_title_time_to_body(original)
+        prompt = scene['prompt']
+        sections = source_scene_sections(prompt)
+        if not sections:
+            sections = source_scene_sections(f"## 씬 {index + 1}. {scene['title']}\n{prompt}")
+        section = sections[0] if len(sections) == 1 else {
+            'heading': scene['title'], 'text': prompt, 'range': None,
+        }
+        cards.append({**section, 'card': index})
+    return cards

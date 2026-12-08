@@ -82,7 +82,7 @@ def create_previs_router(service):
             requirements = re.sub(r"^추가\s*요청사항\s*[:：]\s*", "", requirements).strip()
             body = {
                 **body,
-                **{key: value for key, value in scenario["settings"].items() if key != "model"},
+                **{key: value for key, value in scenario["settings"].items() if key not in ("model", "duration")},
                 "message": scenario_prompt(scenario) + ("\n\n추가 요청사항:\n" + requirements if requirements else ""),
                 "scenarioTitles": [scene["title"] for scene in scenario["scenes"]],
                 "sessionId": scenario_session_id,
@@ -188,6 +188,9 @@ def create_previs_router(service):
             raise HTTPException(error.status_code, detail=str(error)) from None
         except ValueError as exc:
             raise HTTPException(409, detail=str(exc)) from None
+        if scenario is not None and not job.get("baseSnapshot"):
+            from ..scenario.sessions import scenario_source_cards
+            job["scenarioSourceCards"] = scenario_source_cards(scenario)
         job["chatModel"] = model
         job["sessionId"] = session
         await prepare_previs_usage(service, job, body, scenario=scenario,

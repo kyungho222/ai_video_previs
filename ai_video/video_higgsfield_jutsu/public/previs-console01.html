@@ -233,16 +233,6 @@ h1{font-size:21px;margin:3px 0}
     <label class="sf-header-field">시나리오 생성 AI 모델
       <select id="sf-model" name="model" aria-label="시나리오 생성 AI 모델" disabled><option value="">모델 목록 확인 중…</option></select>
     </label>
-    <label class="sf-header-field" for="sf-duration">영상 길이
-      <select id="sf-duration">
-        <option value="5">5초</option>
-        <option value="10" selected>10초</option>
-        <option value="15">15초</option>
-        <option value="30">30초</option>
-        <option value="45">45초</option>
-        <option value="60">60초</option>
-      </select>
-    </label>
     <label class="sf-header-field">dbname
       <input id="sf-db-name" type="text" spellcheck="false" list="sf-db-history" autocomplete="off">
       <datalist id="sf-db-history"></datalist>
@@ -303,8 +293,8 @@ const [{initUsageHistory}, {renderVideoValidation}, {createApiClient}, {initPrev
   import(apiBase + '/usage-history.js?v=20261201-history-split'),
   import(apiBase + '/video-validation.js'),
   import(apiBase + '/api-client.js'),
-  import(apiBase + '/previs-console.js?v=20261208-scenario-duration'),
-  import(apiBase + '/shortform.js?v=20261208-scenario-duration')
+  import(apiBase + '/previs-console.js?v=20261208-camera-mp4'),
+  import(apiBase + '/shortform.js?v=20261208-scene-time')
 ]);
 const {
   apiUrl,

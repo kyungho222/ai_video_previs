@@ -602,11 +602,10 @@ def validate_documents(models, policies):
                 raise ValueError(f"Invalid common settings: {kind}")
             if "enabled" in layer:
                 raise ValueError(f"enabled belongs to the model, not common settings: {kind}")
-    with tempfile.TemporaryDirectory(prefix="chatty-registry-validation-") as directory:
-        for name, value in (("models", models), ("policies", policies)):
-            Path(directory, name + ".json").write_text(json_text(value), encoding="utf-8")
-        chat_config = ChatConfig(directory)
-        ImageConfig(directory)
+    directory = model_config_directory()
+    version = _check_documents({"models": models, "policies": policies})
+    chat_config = ChatConfig(directory, _documents=(directory, version, models, deepcopy(policies)))
+    ImageConfig(directory, _documents=(directory, version, models, deepcopy(policies)))
     validate_policy_sections(policies, chat_config)
     for kind, section in models.items():
         if isinstance(section, dict) and "models" in section and kind not in MODEL_KINDS:
@@ -908,6 +907,25 @@ def get_media_model_config(kind, name=None, *, task=None, default_model=None, pr
             _require(settings["provider"] in allowed, f"unsupported {kind} provider: {settings['provider']}")
         settings["options"] = _merge_settings(settings.get("options", {}), task_settings.get("options", {}))
         return settings
+
+
+def get_video_catalog():
+    """Read the central video catalog without publishing a local runtime file."""
+    documents = _load_model_config_from_db()
+    config = _typed_configs(model_config_directory(), documents).get("video")
+    if config is None:
+        return []
+    catalog = []
+    for key, row in documents["models"]["video"]["models"].items():
+        if row.get("enabled", True):
+            settings = config.model(key)
+            catalog.append({
+                "modelKey": key,
+                "provider": settings["provider"],
+                "model": settings["model"],
+                "label": settings.get("label") or key,
+            })
+    return catalog
 
 
 def get_http_model_config(kind, name=None, *, provider, default_timeout=60, task=None, default_model=None):

@@ -159,6 +159,8 @@ class MediaArchive:
                 "scenePrompt": job.get("scenePrompt", ""),
                 "spatialManifestRef": job.get("spatialManifestRef"),
                 "sceneDiagnosticsRef": job.get("sceneDiagnosticsRef")}
+        if job.get("scenarioSourceCards"):
+            data["scenarioSourceCards"] = job["scenarioSourceCards"]
         if job.get("scenarioTitles"):
             data["scenarioTitles"] = job["scenarioTitles"]
         if job.get('revisionApplication'):
@@ -169,7 +171,7 @@ class MediaArchive:
         if job.get("workSettings"):
             data["workSettings"] = job["workSettings"]
         if job.get('pipelineTiming'):data['pipelineTiming']=job['pipelineTiming']
-        for field in ('runtimeCorrectionBudget','runtimeCorrectionAttempts','runtimeRepairDesignBudget','pythonValidationWarnings','previsFallback'):
+        for field in ('initialDesignModel','repairModel','runtimeCorrectionBudget','runtimeCorrectionAttempts','runtimeRepairDesignBudget','pythonValidationWarnings','previsFallback'):
             if field in job:data[field]=job[field]
         target = self.safe_path(Path("runtime/archive") / ("scene-" + job_id + ".json"))
         target.parent.mkdir(parents=True, exist_ok=True)

@@ -134,3 +134,38 @@ def compact_delivery_policy(section, body):
     replacements = voice if section == 'voice_dialogue' else common
     policy, separator, cues = body.partition('ASSIGNED CUES\n') if section == 'voice_dialogue' else (body, '', '')
     return '\n'.join(replacements.get(line, line) for line in policy.split('\n')) + separator + cues
+
+
+def compact_seedance_policy(section, original, compact):
+    """Short fixed policies; never rewrite job-specific instructions or vocal cues."""
+    from ..creative_policy import KOREAN_ATMOSPHERE_RULE
+
+    if section == 'voice_dialogue':
+        base = (
+            '지정 대사·가사만 원문대로 발화. 화자·횟수·순서·타이밍·음색·립싱크 유지. 지시문은 발화 금지. '
+            '지정 언어 우선, 기본 한국어(명시적 외국인은 영어). 제공 음원·무음·연기·겹침 유지. 미요청 음향 금지.'
+        )
+        long_rules = set(delivery_voice_rules().splitlines()) | {
+            'Named speakers use lip sync; never substitute a narrator.',
+        }
+        policy, separator, cues = original.partition('ASSIGNED CUES\n')
+        lines = [base]
+        for line in policy.splitlines():
+            if line in long_rules:
+                continue
+            if line == 'Keep all characters silent during these intervals; preserve requested ambience and effects.':
+                continue  # The following NO SPEECH INTERVALS already specifies silence.
+            lines.append(line)
+        return '\n'.join(lines) + ('\n' + separator + cues if separator else '')
+    if section == 'common_policies':
+        replacements = {
+            MOTION_RULES: '최신 허용 요청 우선. 사건·수량·시간·방향·스타일 유지. 자연스러운 관절·접지·접촉. 인물·사건·텍스트 임의 추가 금지. 지정 문구와 현장 표지 유지, 자막은 요청 시만.',
+            CONTINUITY_RULES: '공간·소품·동작·카메라 연속성 유지. 명시된 컷·시간 전환 적용.',
+            INDEPENDENT_REACTION_RULES: '인물별 독립 반응. 지정된 동시 동작과 정지 유지, 임의 반복 금지.',
+            ASSET_REBUILD_RULES: '대역은 대응 에셋으로 완전히 교체. 시트는 한 인물의 여러 시점. 얼굴·적용 의상·헤어 유지. 배경은 참조의 장소·빛·분위기에 맞춰 배치와 원근을 재구성.',
+            KOREAN_ATMOSPHERE_RULE: '미지정 배경은 한국적 분위기. 지정한 장소·시대·문화·스타일 우선.',
+        }
+        replacements[ASSET_REBUILD_BASE_RULES + ' ' + ASSET_AUTHORITY_RULES] = replacements[ASSET_REBUILD_RULES]
+        replacements[PREVIS_VIDEO_EDIT_RULES] = '참조 영상의 컷·수량·동선·접촉·타이밍·카메라 유지. 외형 교체 및 세부 연기 개선.'
+        return '\n'.join(replacements.get(line, line) for line in original.split('\n'))
+    return compact

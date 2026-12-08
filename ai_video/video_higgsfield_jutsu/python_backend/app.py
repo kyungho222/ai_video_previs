@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from .previs.routes import create_previs_router
 from .previs.workflow import execute_job
 from .previs.agent import JutsuAgent
+from .previs.policy import DEFAULT_REPAIR_MODEL
 from .usage_database import UsageDatabase
 from .repositories import FEATURE_ROOT, local_repositories, runtime_base
 from .pipeline_log import logger as pipeline_logger
@@ -99,7 +100,8 @@ class Service:
         ]
         self.chat_models = list(dict.fromkeys([self.default_model, *configured_models, *available_models()]))
         self.agent = agent or JutsuAgent(
-            python_client, config.get("OPENAI_API_KEY"), self.default_model, transport, authentication=self.auth
+            python_client, config.get("OPENAI_API_KEY"), self.default_model, transport, authentication=self.auth,
+            repair_model=config.get("PREVIS_REPAIR_MODEL", "").strip() or DEFAULT_REPAIR_MODEL,
         )
         self.repositories = repositories if repositories is not None else local_repositories(self.root, transport=transport)
         self.store = self.repositories.previs_jobs

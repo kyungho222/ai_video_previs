@@ -10,6 +10,10 @@ DIALOGUE_SPEAKER_PREFIX = r'(?:(?:화자|speaker)[ \t]*[:：][ \t]*)?'
 
 COMMON_HEADINGS = ('기본 설정', '캐릭터', '캐릭터 및 보이스', '공통 카메라', '음악', '음성 및 연출 조건')
 SCENE_HEADING = re.compile(r'(?:씬|장면|scene|shot)[ \t]*\d+\b', re.I)
+SCENE_TIME_LINE = re.compile(r'(?im)^[ \t]*(?:[-*][ \t]+)?(?:시간|time)[ \t]*[:：][ \t]*([^\r\n]+)')
+_TIME_RANGE_TEXT = (r'\d+(?:\.\d+)?\s*(?:초|s(?:ec(?:onds?)?)?)?\s*(?:[~～–—-]|\bto\b)\s*'
+                    r'\d+(?:\.\d+)?\s*(?:초|s(?:ec(?:onds?)?)?)')
+SCENE_TIME_SUFFIX = re.compile(rf'(?:[ \t]*\([ \t]*{_TIME_RANGE_TEXT}[ \t]*\)|[ \t]+{_TIME_RANGE_TEXT})[ \t]*$', re.I)
 GUIDE_HEADING = re.compile(r'(?:씬|장면)[ \t]*\d+[.：:]?[ \t]+' + COMMON_GUIDE_TITLE)
 
 
@@ -340,24 +344,44 @@ def resolve_scenario_duration(body, text):
 def scenario_time_issues(scenes, duration, source):
     """Inspect authored windows without rescaling, inventing time or changing words."""
     from ..scene_intent import _source_time_range, source_scene_sections
-    if duration is None:
-        return []
     source = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”', '', source or '')
     authored = {tuple(interval) for line in source.splitlines()
                 if (interval := _source_time_range(line)) is not None}
     issues, windows = [], []
     for index, scene in enumerate(scenes):
         interval = _source_time_range(scene['title'])
-        if interval is None:
-            lines = re.findall(r'(?im)^\s*(?:시간|time)\s*[:：]\s*([^\n]+)', scene['prompt'])
-            interval = _source_time_range(lines[0]) if len(lines) == 1 else None
+        blocks = [(heading, body) for heading, body in scenario_sections(scene['prompt'])
+                  if SCENE_HEADING.match(heading) and not GUIDE_HEADING.fullmatch(heading)]
+        heading_interval = _source_time_range(blocks[0][0]) if len(blocks) == 1 else None
+        timing_body = blocks[0][1] if len(blocks) == 1 else scene['prompt']
+        time_lines = SCENE_TIME_LINE.findall(mask_dialogue(timing_body))
+        body_interval = _source_time_range(time_lines[0]) if len(time_lines) == 1 else None
+        if interval and heading_interval and interval != heading_interval:
+            issues.append({'kind': 'scene_heading_range_mismatch', 'scene': index,
+                           'titleRange': interval, 'headingRange': heading_interval})
+        interval = interval or heading_interval
+        if time_lines and (not body_interval or interval and interval != body_interval):
+            issues.append({'kind': 'scene_body_range_mismatch', 'scene': index})
+        interval = body_interval or interval
         if interval is None:
             issues.append({'kind':'missing_range', 'scene':index})
             continue
-        start, end = interval
+        windows.append((*interval, index))
+    if duration is None:
+        if not windows:
+            return issues
+        duration = max(end for _, end, _ in windows)
+        if duration not in SCENARIO_DURATIONS:
+            issues.append({'kind': 'unsupported_duration', 'duration': duration})
+    declarations = [float(match[1]) for scene in scenes
+                    for heading, body in scenario_sections(scene['prompt']) if heading == '기본 설정'
+                    for match in re.finditer(r'(?m)^[ \t]*(?:[-*][ \t]+)?영상[ \t]*길이[ \t]*[:：][ \t]*(\d+(?:\.\d+)?)\s*초',
+                                             mask_dialogue(body))]
+    if declarations and set(declarations) != {duration}:
+        issues.append({'kind': 'declared_duration_mismatch', 'declared': declarations, 'duration': duration})
+    for start, end, index in windows:
         if not 0 <= start < end <= duration:
-            issues.append({'kind':'out_of_bounds', 'scene':index, 'range':interval, 'duration':duration})
-        windows.append((start,end,index))
+            issues.append({'kind':'out_of_bounds', 'scene':index, 'range':[start,end], 'duration':duration})
     for previous, current in zip(windows, windows[1:]):
         if current[0] < previous[0]:
             issues.append({'kind':'order', 'scenes':[previous[2],current[2]]})
@@ -381,6 +405,39 @@ def scenario_time_issues(scenes, duration, source):
     if covered < duration - 1e-6:
         issues.append({'kind':'gap', 'range':[covered,duration]})
     return issues
+
+
+def move_scene_title_time_to_body(scene):
+    """Move legacy scene suffixes on a delivery copy and preserve authored text."""
+    from ..scene_intent import _source_time_range
+
+    title, prompt = scene['title'], scene['prompt']
+    headings = [match for match in re.finditer(r'(?m)^##[ \t]+([^\r\n]+)', mask_dialogue(prompt))
+                if SCENE_HEADING.match(match[1]) and not GUIDE_HEADING.fullmatch(match[1].strip())]
+    if len(headings) > 1:
+        return scene
+    heading = headings[0] if headings else None
+    heading_text = prompt[heading.start(1):heading.end(1)] if heading else ''
+    title_time = SCENE_TIME_SUFFIX.search(title)
+    heading_time = SCENE_TIME_SUFFIX.search(heading_text)
+    intervals = [_source_time_range(match[0]) for match in (title_time, heading_time) if match]
+    if not intervals or any(interval is None or interval != intervals[0] for interval in intervals):
+        return scene
+    next_heading = re.search(r'(?m)^##[ \t]+', mask_dialogue(prompt[heading.end():])) if heading else None
+    start = heading.end() if heading else 0
+    end = start + next_heading.start() if next_heading else len(prompt)
+    timing = SCENE_TIME_LINE.findall(mask_dialogue(prompt[start:end]))
+    if timing and (len(timing) != 1 or _source_time_range(timing[0]) != intervals[0]):
+        return scene
+    if heading_time:
+        prompt = prompt[:heading.start(1) + heading_time.start()] + prompt[start:]
+        start -= len(heading_time[0])
+    if not timing:
+        left, right = intervals[0]
+        line = f'- 시간: {left:g}~{right:g}초'
+        prompt = (prompt[:start] + '\n' + line + '\n' + prompt[start:].lstrip('\r\n')
+                  if heading else line + '\n' + prompt)
+    return {**scene, 'title': title[:title_time.start()] if title_time else title, 'prompt': prompt.rstrip()}
 
 SCENARIO_FORMAT = {
     "type": "json_schema", "name": "shortform_scenario", "strict": True,

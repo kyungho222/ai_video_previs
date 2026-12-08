@@ -43,7 +43,7 @@ def _source_prop_manipulation(text, prop, *, handheld=False):
 
 
 def repair_manipulation_roles(direction, source, *, diagnostics=None):
-    """Recover a prop-as-actor only from unique source and ownership evidence."""
+    """Recover manipulation references from unique source and ownership evidence."""
     from .scene_intent import source_scene_sections
     from .scenario.contract import scene_directive
     from .asset_object_bindings import character_role_terms
@@ -77,6 +77,43 @@ def repair_manipulation_roles(direction, source, *, diagnostics=None):
                     'sourceCard':card,'status':status,'reason':reason,'actorCandidates':sorted(actors),
                     'sourceSpan':[start,start+len(quote)] if start>=0 else None,**details})
         actions=beat.get('actions',[]);removed=set()
+        transfer_lines=[line for line in lines if re.search(
+            r'건네|건넨|건넬|전달|\b(?:hands?|handed|handling)\b.*\b(?:to|over)\b|\bpasses?\b.*\bto\b',
+            line,re.I) and not re.search(r'않|금지|\b(?:not|never)\b',line,re.I)]
+        for slot,donor in enumerate(actions):
+            owner,recipient=donor.get('subject'),donor.get('target')
+            if (owner==recipient or owner not in actors or recipient not in actors
+                    or donor.get('action') not in ('hold','reach')
+                    or donor.get('ownership') not in ('release','transfer')
+                    or donor.get('releaseTarget') not in (recipient,None)):
+                continue
+            props=set()
+            for link in result.get('initialOwnership',[]) or []:
+                prop=link.get('prop')
+                item=objects.get(prop,{})
+                evidence=link.get('evidence')
+                if (link.get('owner')==owner and item.get('kind')=='prop'
+                        and link.get('hand') in ('left','right') and evidence and evidence in str(source)
+                        and any(_mentions_entity(line,item) for line in transfer_lines)
+                        and not any(a.get('target')==prop and a.get('ownership') in ('release','transfer') for a in prior)):
+                    props.add(prop)
+            if len(props)!=1:
+                continue
+            prop=next(iter(props))
+            receivers=[a for a in actions if a.get('subject')!=owner
+                       and objects.get(a.get('subject'),{}).get('kind')=='human'
+                       and a.get('action') in ('hold','reach')
+                       and (a.get('target')==prop or a.get('action')=='reach' and a.get('target')==owner)
+                       and a.get('ownership') in (None,'keep','transfer')]
+            if (len(receivers)!=1 or receivers[0].get('subject')!=recipient
+                    or receivers[0].get('releaseTarget') not in (None,owner,prop)):
+                continue
+            before=deepcopy(donor)
+            donor.update(target=prop,releaseTarget=None)
+            changes.append({'beat':index,'subject':owner,'recipient':recipient,'prop':prop,
+                            'before':before,'after':deepcopy(donor),'sourceQuote':quote,
+                            'reason':'handover_uses_held_prop_as_target'})
+            decision('handover',slot,'applied','handover_uses_held_prop_as_target',actor=owner,objectId=prop)
         # Some responses describe one manipulation twice: an actor command with
         # no item, followed by the item's own hold command. Pair only matching
         # structured commands and literal source evidence, never array order alone.
@@ -274,12 +311,19 @@ def repair_authored_destinations(direction, source):
     """Replace only a contradictory no-op with a unique source-named target."""
     from .scene_execution_links import _mentions_entity
     from .scene_contract import action_channel
+    from .scene_intent import source_scene_sections
+    from .scenario.contract import scene_directive
     result,changes=repair_manipulation_roles(direction,source)
     objects={s['id']:s for s in result.get('subjects',[])}
     origins={key:s['position'][:] for key,s in objects.items()}
     yaws={key:s.get('yaw',0) for key,s in objects.items()}
     previous_actions=[]
+    sections=source_scene_sections(source)
     for index,beat in enumerate(result.get('beats',[])):
+        card=beat.get('card',index)
+        action_lines=[directive[1] for line in sections[card]['text'].splitlines()
+                      if (directive:=scene_directive(re.sub(r'^\s*[-*]\s+', '', line))) and directive[0]=='action'
+                      ] if type(card) is int and 0<=card<len(sections) else []
         redundant=set()
         for slot,command in enumerate(beat.get('actions',[])):
             prop=command.get('subject');destination=command.get('releaseTarget')
@@ -363,6 +407,28 @@ def repair_authored_destinations(direction, source):
                         'distance':float(amount[1]) if amount else None})
                     changes.append({'beat':index,'subject':actor,'before':before,'after':deepcopy(action),
                         'sourceQuote':evidence,'reason':'unique_source_movement_target'})
+            target=action.get('target')
+            if (action.get('action') in ('walk','run','move') and not motion
+                    and target in objects and target!=actor and actor in objects and position==origins.get(actor)):
+                quotes=[]
+                for line in action_lines:
+                    if (not _mentions_entity(line,objects[actor])
+                            or re.search(r'않|금지|\b(?:not|never)\b',line,re.I)
+                            or not re.search(r'걷|걸어|달려|이동|\b(?:walk|run|move)\w*\b',line,re.I)):
+                        continue
+                    phrases=re.findall(r'([^\s.!?]+?)(?:을|를)\s*향해',line)
+                    phrases+=re.findall(r'\btowards?\s+(?:the\s+)?([^.!?]+)',line,re.I)
+                    if any(_mentions_entity(phrase,objects[target]) for phrase in phrases):
+                        quotes.append(line)
+                if len(quotes)==1 and not source_has_coordinates(quotes[0],position,source):
+                    quote=quotes[0]
+                    amount=re.findall(r'(?<![\d.])(\d+(?:\.\d+)?)\s*(?:m\b|미터)',quote,re.I)
+                    if len(amount)<=1:
+                        before=deepcopy(action)
+                        distance=float(amount[0]) if amount else .6 if re.search(r'한\s*걸음|\bone\s+step\b',quote,re.I) else None
+                        action['motion']={'reference':'target','distance':distance,'evidence':quote,'mode':'approach'}
+                        changes.append({'beat':index,'subject':actor,'before':before,'after':deepcopy(action),
+                                        'sourceQuote':quote,'reason':'source_named_target_replaces_noop_walk'})
             if (action.get('action') not in ('walk','run','move') or motion.get('reference')!='absolute'
                     or position!=origins.get(actor) or not motion.get('distance')
                     or not evidence.strip() or evidence not in str(source)
@@ -453,18 +519,43 @@ def normalize_relation_references(design, relations):
 
 def prioritize_relations(design, relations, request):
     """Only source-supported directional constraints may relocate authored staging."""
+    from .scene_intent import source_scene_sections
+
     directions={'left_of':r'왼|좌측|left','right_of':r'오른|우측|right',
         'behind':r'뒤|후방|behind','in_front_of':r'앞|전방|in front'}
+    opposites={'left_of':'right_of','right_of':'left_of','behind':'in_front_of','in_front_of':'behind'}
+    sections=source_scene_sections(request)
+    opening=''
+    if len(sections)>1:
+        prefix=request.split(sections[0]['heading'],1)[0]
+        opening=re.split(r'(?<![\d.])0\s*(?:초)?\s*[~～–—-]',prefix,maxsplit=1)[0]+sections[0]['text']
     kept=[];rows=[];suppressed=[];distances=[]
+    scope_changes=[]
     for relation in deepcopy(relations):
         evidence=relation.get('evidence') or ''
         quoted=bool(evidence and evidence in request)
         kind=relation.get('kind');pattern=directions.get(kind)
-        opposites={'left_of':'right_of','right_of':'left_of','behind':'in_front_of','in_front_of':'behind'}
         opposite=opposites.get(kind)
         if quoted and pattern and not re.search(pattern,evidence,re.I) and re.search(directions[opposite],evidence,re.I):
             relation['kind']=kind=opposite;pattern=directions[kind]
         explicit=quoted and (pattern is None or bool(re.search(pattern,evidence,re.I)))
+        if (explicit and pattern and relation.get('scope')=='entire' and evidence in opening
+                and not re.search(r'끝까지|계속|전\s*구간|내내|throughout|always|remain',evidence,re.I)):
+            for track in design.get('tracks',[]):
+                motion=track.get('motion') or {}
+                route_quote=motion.get('evidence') or ''
+                if (track.get('subject')!=relation['subject'] or track.get('action') not in ('walk','run','move')
+                        or motion.get('reference')!='target' or not route_quote or route_quote not in request
+                        or route_quote in opening):
+                    continue
+                if any(row.get('subject')==track.get('target') and row.get('target')==relation['target']
+                       and row.get('kind')==opposite and row.get('referenceFrame','world')=='world'
+                       and row.get('evidence') and row['evidence'] in request
+                       and re.search(directions[opposite],row['evidence'],re.I) for row in relations):
+                    relation['scope']='initial'
+                    scope_changes.append({'subject':relation['subject'],'target':relation['target'],
+                        'sourceQuote':evidence,'destinationQuote':route_quote,'reason':'opening_relation_ends_at_source_move'})
+                    break
         entry={'relation':deepcopy(relation),'priority':'explicit' if explicit else 'inferred',
                'sourceMatched':quoted}
         rows.append(entry)
@@ -480,7 +571,8 @@ def prioritize_relations(design, relations, request):
     # New structured distance relations never rely on scene-specific wording.
     distances.extend(r for r in kept if r.get('kind')=='distance' and isinstance(r.get('distance'),(int,float)))
     kept=[r for r in kept if r.get('kind')!='distance']
-    return kept,{'status':'classified','relations':rows,'suppressed':suppressed,'distances':distances}
+    return kept,{'status':'classified','relations':rows,'suppressed':suppressed,'distances':distances,
+                'scopeChanges':scope_changes}
 
 
 def normalize_initial_ownership(design, request=''):
@@ -838,12 +930,20 @@ def prepare_initial_contacts(design, relations, request):
     for relation in kept[:]:
         quote=relation.get('evidence')
         actor=objects.get(relation.get('subject'),{})
-        if (relation.get('kind')=='supported_by' and actor.get('kind')=='human' and initial_posture_action(actor)=='sit'
-                and isinstance(quote,str) and quote and quote in str(request or '')
-                and re.search(r'사이에\s*두고|\b(?:sitting|seated)\b.*\bacross\b.*\bfrom\b',quote,re.I)
-                and not re.search(r'위에|위에서|\bon\s+top\b|\bsupported\s+by\b',quote,re.I)):
+        if (relation.get('kind')!='supported_by' or actor.get('kind')!='human'
+                or initial_posture_action(actor)!='sit'
+                or not isinstance(quote,str) or not quote or quote not in str(request or '')):
+            continue
+        target=objects.get(relation.get('target'),{})
+        between=re.search(r'사이에\s*두고|\b(?:sitting|seated)\b.*\bacross\b.*\bfrom\b',quote,re.I)
+        at_table=(scene_prop_parts(target.get('label'))==CATALOG['table'][1]
+                  and re.search(r'앉|\b(?:sitting|seated|sit)\b',quote,re.I))
+        explicit_support=re.search(r'위에|위에서|걸터앉|\b(?:on|atop)\s+(?:top\s+of\s+)?'
+                                   r'(?:the\s+)?(?:table|desk)\b|\bon\s+top\b|\bsupported\s+by\b',quote,re.I)
+        if (between or at_table) and not explicit_support:
             kept.remove(relation)
-            changes.append({'relation':relation,'reason':'between_is_not_support_contact',
+            changes.append({'relation':relation,'reason':('between_is_not_support_contact' if between
+                            else 'work_surface_is_not_seat_support'),
                 'status':'rejected_relation','sourceQuote':quote})
     added=False
     for actor in people:

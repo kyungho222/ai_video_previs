@@ -15,11 +15,13 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import FileResponse
+from pymysql import MySQLError
 from ai_video.model_gateway import canonical_model
 from ..media_archive import MediaExpired, ArchiveError
 from ..pipeline_log import log_request, logger
 from ..scene_flow import FIRST_SCENE_CONTINUITY
 from ..spatial_guides import spatial_guide_budget
+from .camera_mp4 import CAMERA_MP4_MODE
 from .errors import UUID, MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, AssetError, VideoError
 from .media import LimitedUploadRoute, inspect_video, create_previs_upload_router
 from .prompts import DEFAULT_VIDEO_PROMPT, PROMPT_POLICY_VERSION
@@ -27,17 +29,20 @@ from .prompts import DEFAULT_VIDEO_PROMPT, PROMPT_POLICY_VERSION
 from ..camera_reference import scene_project_id, source_scene_reference
 from ..work_settings import request_work_metadata, effective_chat_model, DEFAULT_VIDEO_ANALYSIS_MODEL
 from ..usage_registration import prepare_video_usage
-from .models import validate_video_input
+from .models import registered_video_models, validate_video_input
 from ..previs_timeline import bind_source_identity
 from ..prompt_filter import check_local_terms, filter_user_prompts, PromptFilterError
 
 
 from .results import TERMINAL
 
+
+
 def create_video_router(service):
     from .manager import VideoManager
     manager = VideoManager(service)
     service.video_manager = manager
+    default_video_provider = "wan" if "wan" in manager.adapters else manager.default_provider
     router = APIRouter(route_class=LimitedUploadRoute)
     router.manager = manager
     router.include_router(create_previs_upload_router(manager.previs))
@@ -83,15 +88,44 @@ def create_video_router(service):
             headers={"cache-control": "no-store", "x-content-type-options": "nosniff"},
         )
 
+    catalog_lock = asyncio.Lock()
+    catalog = []
+    catalog_status = "unavailable"
+    catalog_expires = 0.0
+
+    async def central_video_catalog():
+        nonlocal catalog, catalog_status, catalog_expires
+        async with catalog_lock:
+            if time.monotonic() >= catalog_expires:
+                try:
+                    rows = await asyncio.to_thread(registered_video_models, manager.model_adapters)
+                    wan = manager.adapters.get("wan")
+                    catalog = [
+                        {**row, "fallbackProvider": "wan", "fallbackModel": wan.capabilities.model}
+                        if wan is not None and not row["model"].startswith(("bytedance/seedance-", "seedance-"))
+                        else row
+                        for row in rows
+                    ]
+                    catalog_status = "ready"
+                except (MySQLError, OSError, ValueError, KeyError, TypeError) as error:
+                    catalog_status = "stale" if catalog else "unavailable"
+                    logger.warning("[video-catalog] %s", type(error).__name__)
+                catalog_expires = time.monotonic() + (60 if catalog_status == "ready" else 15)
+            return catalog, catalog_status
+
     @router.get("/api/video/config")
-    async def config(provider: str | None = None):
-        identifier = provider or manager.default_provider
-        if identifier not in manager.adapters:
-            raise HTTPException(400, detail="등록된 영상모델을 선택하세요.")
-        adapter = manager.adapters[identifier]
+    async def config(provider: str | None = None, model: str | None = None):
+        identifier = provider or default_video_provider
+        try:
+            adapter = manager.adapter_for({"provider": identifier, "model": model})
+        except VideoError as error:
+            raise HTTPException(400, detail=str(error)) from None
         capabilities = adapter.capabilities
+        registry_models, registry_status = await central_video_catalog()
         return {
             "configured": adapter.configured,
+            "registryModels": registry_models,
+            "registryStatus": registry_status,
             "provider": identifier,
             "model": capabilities.model,
             "models": [
@@ -101,7 +135,7 @@ def create_video_router(service):
                     "label": item.capabilities.label,
                     "configured": item.configured,
                 }
-                for name, item in manager.adapters.items()
+                for (name, _), item in manager.model_adapters.items()
             ],
             "maxConcurrentJobs": service.max_concurrent_jobs,
             "defaultPrompt": DEFAULT_VIDEO_PROMPT,
@@ -109,6 +143,8 @@ def create_video_router(service):
             "region": default_region(capabilities),
             "regions": list(capabilities.regions),
             "resolutions": list(capabilities.resolutions),
+            "minDuration": capabilities.min_duration,
+            "maxDuration": capabilities.max_duration,
             "referenceModes": list(capabilities.reference_modes),
             "spatialGuidesConfigured": bool(service.config.get("OPENAI_API_KEY")),
             "identityComparisonModes": (
@@ -270,19 +306,26 @@ def create_video_router(service):
             (
                 previous_job["options"].get("provider", "wan")
                 if previous_job
-                else manager.default_provider
+                else default_video_provider
             ),
         )
         if not isinstance(provider, str) or provider not in manager.adapters:
             raise HTTPException(400, detail="등록된 영상모델을 선택하세요.")
         if previous_job and provider != previous_job["options"].get("provider", "wan"):
             raise HTTPException(409, detail="기존 요청 ID의 영상모델은 변경할 수 없습니다.")
-        adapter = manager.adapters[provider]
+        previous_model = previous_job["options"].get("model") if previous_job else None
+        selected_model = body.get("model", previous_model)
+        if "model" in body and not isinstance(selected_model, str):
+            raise HTTPException(400, detail="영상모델 값을 확인하세요.")
+        if previous_model is not None and selected_model != previous_model:
+            raise HTTPException(409, detail="기존 요청 ID의 영상모델은 변경할 수 없습니다.")
+        try:
+            adapter = manager.adapter_for({"provider": provider, "model": selected_model})
+        except VideoError as error:
+            raise HTTPException(400, detail=str(error)) from None
         capabilities = adapter.capabilities
         saved_region = previous_job["options"].get("region") if previous_job else None
         region = body.get("region", saved_region or default_region(capabilities))
-        if body.get("model", capabilities.model) != capabilities.model:
-            raise HTTPException(400, detail="선택한 공급사에 등록된 모델을 확인하세요.")
         if not adapter.configured:
             raise HTTPException(503, detail="선택한 영상모델의 API 인증이 필요합니다.")
         try:
@@ -369,7 +412,9 @@ def create_video_router(service):
                 previous_options = previous_job["options"]
                 previous_comparison = previous_options.get("identityComparison")
                 requested_mode = (
-                    "compare_first_frame"
+                    CAMERA_MP4_MODE
+                    if previous_options.get("cameraMp4Reference")
+                    else "compare_first_frame"
                     if previous_comparison == "B"
                     else (
                         "compare_references"
@@ -388,6 +433,7 @@ def create_video_router(service):
         if type(include_video) is not bool:
             raise HTTPException(400, detail="MP4 전달 설정을 확인하세요.")
         mode_aliases = {
+            CAMERA_MP4_MODE: "spatial_motion",
             "text_continuity": "spatial",
             "text_endpoints": "spatial",
             "compare_references": "video" if include_video else "images",
@@ -395,6 +441,7 @@ def create_video_router(service):
         }
         if not isinstance(requested_mode, str) or requested_mode not in (
             "auto",
+            CAMERA_MP4_MODE,
             "images",
             "video",
             "spatial",
@@ -406,6 +453,9 @@ def create_video_router(service):
         ):
             raise HTTPException(400, detail="참고 입력 방식을 확인하세요.")
         mode = mode_aliases.get(requested_mode, requested_mode)
+        camera_mp4 = requested_mode == CAMERA_MP4_MODE
+        if camera_mp4:
+            options["cameraMp4Reference"] = True
         text_endpoints = requested_mode == "text_endpoints"
         if text_endpoints or requested_mode == "text_continuity":
             options["previsTranscript"] = "camera_timeline_v1"
@@ -436,7 +486,9 @@ def create_video_router(service):
         )
         if character_motion not in ("independent", "reference"):
             raise HTTPException(400, detail="캐릭터 동작 참조 설정을 확인하세요.")
-        if previous_job is None or "characterMotion" in previous_job["options"]:
+        if camera_mp4:
+            character_motion = "independent"
+        if camera_mp4 or previous_job is None or "characterMotion" in previous_job["options"]:
             options["characterMotion"] = character_motion
         explicit_project = body.get("sceneProjectId")
         if explicit_project:
@@ -467,7 +519,7 @@ def create_video_router(service):
                 )
             spatial_input = (
                 "first_frame" if text_endpoints else
-                "references" if requested_mode == "text_continuity" else
+                "references" if camera_mp4 or requested_mode == "text_continuity" else
                 ("references" if include_video else "first_frame")
                 if options.get("identityComparison") == "B"
                 else body.get("spatialInput", "references")
@@ -484,7 +536,7 @@ def create_video_router(service):
             try:
                 count = (
                     1
-                    if options.get("identityComparison") == "B" or spatial_input == "first_frame"
+                    if camera_mp4 or options.get("identityComparison") == "B" or spatial_input == "first_frame"
                     else (
                         2
                         if spatial_input == "first_last"
@@ -558,9 +610,19 @@ def create_video_router(service):
                 initial_metadata["sourceIdentity"] = await asyncio.to_thread(
                     bind_source_identity, source, resolved_source.get("path"),
                 )
-            job, _ = manager.store.create(request_id, source, options, initial_metadata=initial_metadata)
+            job, created = manager.store.create(request_id, source, options, initial_metadata=initial_metadata)
         except (ValueError, VideoError) as error:
             raise HTTPException(409, detail=str(error)) from None
+        selected_key = body.get("requestedVideoModelKey")
+        if created and provider == "wan" and isinstance(selected_key, str) and selected_key:
+            catalog_rows, _ = await central_video_catalog()
+            fallback = next((row for row in catalog_rows
+                             if row["modelKey"] == selected_key
+                             and row.get("fallbackProvider") == provider
+                             and row.get("fallbackModel") == capabilities.model), None)
+            if fallback:
+                logger.info("[video-model] job=%s · 어댑터 연결 대기 · 요청=%s/%s · 실행=%s/%s",
+                            job["id"], fallback["provider"], fallback["model"], provider, capabilities.model)
         manager.ensure(job)
         logger.info("[요청 %s] [작업 %s] 영상 생성 요청 처리 완료 · 상태 %s",
                     request.state.pipeline_id, job["id"], job["state"])

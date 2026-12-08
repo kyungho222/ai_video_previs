@@ -4,6 +4,16 @@ from ..scene_contract import CAMERA_ELEVATION
 
 
 DESIGN_ATTEMPT_LIMIT = 1
+DEFAULT_INITIAL_DESIGN_MODEL = 'gemma4-26b-a4b-it'
+INITIAL_DESIGN_STAGE = '프리비즈 장면 설계'
+DEFAULT_REPAIR_MODEL = 'gpt-6.1-terra'
+PARTIAL_REPAIR_STAGE = '장면 어댑터 필수값 보완'
+DESIGN_REPAIR_STAGE = '프리비즈 장면 설계 보정'
+REPAIR_INSTRUCTIONS = '''Correct only the errors listed in executionFeedback. Use the original request and
+source cards as evidence and the object registry for valid IDs. Return a complete direction object
+in the supplied schema. Keep unaffected objects, relationships, beats, actions, dialogue, camera,
+timing and source evidence intact. Preserve explicit concurrency, including shared vocal windows.
+Do not delete requirements or invent evidence to pass validation. Return JSON only.'''
 
 PLAN_INSTRUCTIONS = f"""You direct a 3D blocking previs. Return only concise direction JSON, no analysis.
 Write one ordered beats sequence, not independent action tracks and camera scenes.
@@ -70,6 +80,8 @@ Python computes the initial heading from actual positions AFTER placement/suppor
 An already-seated/lying subject starts in that pose at time 0; do not add a preparation beat.
 When an initially seated subject uses a seat, include sit targeting that seat in the first beat;
 Python applies its completed initial pose immediately, alongside any gesture or speech.
+Sitting at a table or desk describes placement. Use each actual seat for support and keep the work
+surface separate, unless the source explicitly seats the person on that surface.
 Keep inherited action yaw=0 until an explicit later heading change; use turn for a later turn.
 Initial facing sets the starting state, not continuous target tracking. Preserve explicit camera intent.
 facingPart=head is an initial head-only look; body/null uses the existing whole-body initial direction.

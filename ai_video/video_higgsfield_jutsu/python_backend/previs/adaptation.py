@@ -1,15 +1,138 @@
 """Common semantic adapter entry points and Python execution preparation."""
 import json
+from itertools import groupby
 from ..scene_correction import correct_scene
 from ..scene_relations import RelationError, prioritize_relations, normalize_relation_references
-from ..scene_contract import validate_scene
+from ..scene_contract import SCENE_SCHEMA, validate_scene
 from ..scene_state import resolve_initial_states, resolve_scene_state
 from ..scene_direction import camera_target_diagnostics
 from ..common_scene_adapter import prepare_scene_execution, retain_spatial_context
-from ..scene_adapter_completion import adapt_with_completion
+from ..scene_adapter_completion import adapt_with_completion, reserve_source_scene_windows
+
+
+def prepare_source_dialogue(design, source, duration, registry=()):
+    """Bind literal, named dialogue to the existing silent vocal channel."""
+    from ..audio_policy import vocal_overlap_contract
+    from ..scene_intent import source_scene_sections
+
+    sections = source_scene_sections(source)
+    if not sections:
+        return design, {'cues': [], 'issues': [], 'recoveredTracks': 0}
+    subjects = {row['id']: row for row in design['subjects'] if row['kind'] == 'human'}
+    labels = {row['id']: row.get('label', '') for row in registry}
+    cast = []
+    for ident, subject in subjects.items():
+        aliases = [labels.get(ident, ''), subject.get('label', '')]
+        cast.append({'character_id': ident, 'source_object_ids': [ident], 'label': subject.get('label'),
+                     'aliases': list(dict.fromkeys(name for label in aliases if label
+                                                   for name in (label, label.replace(' ', ''))))})
+    vocal = vocal_overlap_contract(cast, source, {}, duration, previs_script=True)
+    issues = [row for row in vocal['unresolved'] if row['kind'] != 'vocal_duration_mismatch']
+    silent_shots = [shot for shot in design['scenes'] if shot.get('sourceCard') in vocal['silentSourceScenes']]
+    silent_tracks = [track for track in design['tracks'] if track['action'] == 'speak' and any(
+        track['start'] >= shot['start'] - 1e-6 and track['end'] <= shot['end'] + 1e-6 for shot in silent_shots)]
+    if silent_tracks:
+        design = validate_scene({**design, 'tracks': [track for track in design['tracks'] if track not in silent_tracks]}, duration)
+    for shot in silent_shots:
+        if any(
+                track['action'] == 'speak' and track['start'] < shot['end'] and track['end'] > shot['start']
+                for track in design['tracks']):
+            issue = {'kind': 'previs_dialogue_track_in_silence', 'sourceScene': shot['sourceCard']}
+            if issue not in issues:
+                issues.append(issue)
+    scheduled, added, replaced = [], [], []
+    for card, rows in groupby(vocal['cues'], key=lambda row: row.get('sourceScene')):
+        cues = list(rows)
+        shots = [s for s in design['scenes'] if s.get('sourceCard') == card]
+        if not shots and len(sections) == len(design['scenes']) and all(
+                s.get('sourceCard') is None for s in design['scenes']) and type(card) is int:
+            shots = design['scenes'][card:card + 1]
+        if not shots or any(
+                abs(a['end'] - b['start']) > 1e-6 for a, b in zip(shots, shots[1:])):
+            issues.append({'kind': 'previs_dialogue_window_unresolved', 'sourceScene': card})
+            continue
+        start, end = shots[0]['start'], shots[-1]['end']
+        if any(cue.get('sceneInterval') and (
+                abs(cue['sceneInterval'][0] - start) > 1e-6 or abs(cue['sceneInterval'][1] - end) > 1e-6)
+                for cue in cues):
+            issues.append({'kind': 'previs_dialogue_window_mismatch', 'sourceScene': card})
+            continue
+        if any(speaker not in subjects for cue in cues for speaker in cue['speaker_ids']):
+            issues.append({'kind': 'previs_dialogue_proxy_unavailable', 'sourceScene': card})
+            continue
+        # Group only source-marked overlap. Similar text or a shared scene
+        # never makes independent speakers simultaneous.
+        groups = [list(group) for _, group in groupby(
+            cues, key=lambda cue: cue.get('overlapGroup') or cue['order'])]
+        weights = [max(1, max(sum(ch.isalnum() for ch in cue['text']) for cue in group)) for group in groups]
+        if any(len({speaker for cue in group for speaker in cue['speaker_ids']}) !=
+               sum(len(cue['speaker_ids']) for cue in group) for group in groups):
+            issues.append({'kind': 'previs_dialogue_overlap_unresolved', 'sourceScene': card})
+            continue
+        existing = [t for t in design['tracks'] if t['action'] == 'speak' and t['start'] < end and t['end'] > start]
+        assigned = []
+        remaining = sorted(existing, key=lambda track: track['start'])
+        if existing:
+            for group in groups:
+                ids = {speaker for cue in group for speaker in cue['speaker_ids']}
+                matched = [next((t for t in remaining if t['subject'] == ident), None) for ident in ids]
+                if any(t is None or t['start'] < start-1e-6 or t['end'] > end+1e-6 for t in matched):
+                    break
+                if ((len(matched) > 1 and max(t['start'] for t in matched) >= min(t['end'] for t in matched))
+                        or (assigned and max(t['end'] for t in assigned[-1]) > min(t['start'] for t in matched)+1e-6)):
+                    break
+                assigned.append(matched)
+                remaining = [t for t in remaining if t not in matched]
+            if len(assigned) == len(groups) and not remaining:
+                scheduled.extend({**cue, 'start': min(t['start'] for t in group_tracks if t['subject'] in cue['speaker_ids']),
+                                  'end': max(t['end'] for t in group_tracks if t['subject'] in cue['speaker_ids']),
+                                  'implementation': 'existing_previs_track'}
+                                 for group, group_tracks in zip(groups, assigned) for cue in group)
+                continue
+            # A full-card synthetic speak track has no independent word timing.
+            # Preserve all other authored tracks and report ambiguous conflicts.
+            speakers = [speaker for cue in cues for speaker in cue['speaker_ids']]
+            if (sorted(speakers) != sorted(t['subject'] for t in existing) or any(
+                    abs(t['start']-start) > 1e-6 or abs(t['end']-end) > 1e-6 for t in existing)):
+                issues.append({'kind': 'previs_dialogue_track_conflict', 'sourceScene': card})
+                continue
+        capacity = SCENE_SCHEMA['properties']['tracks']['maxItems']
+        count = sum(len(cue['speaker_ids']) for cue in cues)
+        span_per_weight = (end-start) / sum(weights)
+        if (min(weights) * span_per_weight < 1/24
+                or len(design['tracks']) + len(added) - len(replaced) + count - len(existing) > capacity):
+            issues.append({'kind': 'previs_dialogue_track_budget', 'sourceScene': card})
+            continue
+        at = start
+        for index, (group, weight) in enumerate(zip(groups, weights)):
+            until = end if index == len(groups)-1 else at + weight*span_per_weight
+            for cue in group:
+                scheduled.append({**cue, 'start': at, 'end': until, 'implementation': 'approximate_previs_track'})
+                for ident in cue['speaker_ids']:
+                    actor = subjects[ident]
+                    added.append({'subject': ident, 'action': 'speak', 'channel': 'vocal', 'target': None,
+                                  'position': actor['position'][:], 'yaw': actor['yaw'], 'sourceCard': card,
+                                  'start': at, 'end': until})
+            at = until
+        replaced.extend(existing)
+    if added:
+        tracks = [track for track in design['tracks'] if track not in replaced]
+        design = validate_scene({**design, 'tracks': sorted([*tracks, *added], key=lambda t: t['start'])}, duration)
+    return design, {'cues': scheduled, 'issues': issues, 'recoveredTracks': len(added),
+                    'replacedTracks': len(replaced), 'removedSilentTracks': len(silent_tracks), 'additionalAiCalls': 0}
+
 
 def prepare_execution(design, job, emit):
     scene_count = None if job.get('pipeline', {}).get('version') == 'direction-v2' else len(job.get('scenarioTitles') or []) or None
+    source = job.get('scenePrompt') or job.get('request', '')
+    direction = job.get('sceneDirection')
+    source_cards = job.get('scenarioSourceCards') if not job.get('baseSnapshot') else None
+    if direction:
+        reserved = reserve_source_scene_windows({'direction': direction, 'execution': design, 'adjustments': []},
+                                                source, job['duration'], sections=source_cards)
+        design = reserved['execution']
+        if reserved['adjustments']:
+            job.setdefault('directionAdjustments', []).extend(reserved['adjustments'])
     context_reports=[]
     if isinstance(design.get('spatialContext'),dict):
         design=retain_spatial_context(design,design['spatialContext'].get('relations') or [],diagnostics=context_reports)
@@ -110,9 +233,8 @@ def prepare_execution(design, job, emit):
     expected=direction_candidate(job['sceneDirection'],job['duration'],
         source_text=job.get('scenePrompt') or job.get('request','')) if job.get('sceneDirection') else design
     if job.get('sceneDirection'):
-        from ..scene_adapter_completion import reserve_source_scene_windows
         expected=reserve_source_scene_windows({'direction':job['sceneDirection'],'execution':expected,'adjustments':[]},
-            job.get('scenePrompt') or job.get('request',''),job['duration'])['execution']
+            source, job['duration'], sections=source_cards)['execution']
     from ..scene_state import resolve_scene_flow
     expected,_=resolve_scene_flow(expected)
     if job.get('sceneDirection'):
@@ -124,6 +246,14 @@ def prepare_execution(design, job, emit):
             if not design.get('executionConstraints'):
                 design['executionConstraints']={'distances':distances}
                 job['sceneState']['validationConditionRecovery']={'reason':'source_confirmed_distance_conditions','distances':distances,'aiCalls':0}
+    design, dialogue = prepare_source_dialogue(design, source, job['duration'],
+        (job.get('objectRegistry') or {}).get('objects', []))
+    job['sceneAdapter']['dialogue'] = dialogue
+    if dialogue['cues'] or dialogue['issues'] or dialogue.get('removedSilentTracks'):
+        emit('log', f"[previs-dialogue] 연결 {len(dialogue['cues'])}건 · "
+                    f"트랙 보정 {dialogue['recoveredTracks']}개 · 무음 위반 제거 {dialogue.get('removedSilentTracks', 0)}개"
+                    f" · 미확정 {len(dialogue['issues'])}건")
+        job['sceneAdapter']['unresolved'].extend(dialogue['issues'])
     design=validate_scene(design,job['duration'],scene_count)
     job['sceneAdapter']['executionIntegrity']=audit_execution_fields(expected,design,
         [prepared['correction'],prepared['sceneState'],prepared['relationQuality']],job.get('scenePrompt') or job.get('request',''))

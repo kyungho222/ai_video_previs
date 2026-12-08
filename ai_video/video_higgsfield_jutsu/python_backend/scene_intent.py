@@ -38,7 +38,7 @@ def source_scene_sections(request):
     unquoted = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”',
                       lambda m: re.sub(r'[^\r\n]', ' ', m[0]), text)
     headings = list(re.finditer(r'(?im)^[ \t]*(?:#{1,6}[ \t]*)?(?:장면|씬|scene|shot)[ \t]*(\d+)[^\r\n]*', unquoted))
-    from .scenario.contract import COMMON_HEADINGS, GUIDE_HEADING
+    from .scenario.contract import COMMON_HEADINGS, GUIDE_HEADING, SCENE_TIME_LINE
     footer = re.compile(r'(?m)^##[ \t]+(?:' + '|'.join(COMMON_HEADINGS) + r')[ \t]*\r?$')
     headings = [m for m in headings if not GUIDE_HEADING.fullmatch(re.sub(r'^\s*#+\s*', '', m[0]).strip())]
     if not headings:
@@ -51,13 +51,24 @@ def source_scene_sections(request):
         divider = re.search(r'(?m)^---[ \t]*\s*\Z', unquoted[headings[-1].end():end])
         if divider:
             end = headings[-1].end() + divider.start()
-    if not headings or [int(m[1]) for m in headings] != list(range(1, len(headings)+1)):
+    numbers = [int(match[1]) for match in headings]
+    if any(left >= right for left, right in zip(numbers, numbers[1:])):
         return []
-    return [{'heading':text[m.start():m.end()].strip(), 'text':text[m.start():headings[i+1].start() if i+1<len(headings) else end],
-             'range':_source_time_range(m[0])} for i,m in enumerate(headings)]
+    sections = []
+    for index, heading in enumerate(headings):
+        stop = headings[index + 1].start() if index + 1 < len(headings) else end
+        body_start = heading.end()
+        times = list(SCENE_TIME_LINE.finditer(unquoted[body_start:stop]))
+        interval = _source_time_range(times[0][1]) if len(times) == 1 else None
+        evidence = text[body_start + times[0].start():body_start + times[0].end()] if interval else heading[0]
+        sections.append({'heading': text[heading.start():heading.end()].strip(),
+                         'text': text[heading.start():stop],
+                         'range': interval or _source_time_range(heading[0]),
+                         'timingEvidence': evidence.strip()})
+    return sections
 
 def _source_time_range(text):
-    matches = list(re.finditer(r'(\d+(?:\.\d+)?)\s*(?:초|seconds?\b|secs?\b|s\b)?\s*[~–—-]\s*'
+    matches = list(re.finditer(r'(\d+(?:\.\d+)?)\s*(?:초|seconds?\b|secs?\b|s\b)?\s*(?:[~～–—-]|\bto\b)\s*'
                               r'(\d+(?:\.\d+)?)\s*(?:초|seconds?\b|secs?\b|s\b)', str(text or ''), re.I))
     if len(matches) != 1:return None
     a,b = map(float, matches[0].groups())
@@ -139,7 +150,7 @@ def _source_transition(text):
     return None
 
 
-def source_camera_transition(request,card):
+def source_camera_transition(request,card, *, subjects=()):
     """A source scene heading is not permission to invent an editorial cut."""
     from .scenario.contract import scene_directive
     sections=source_scene_sections(request)
@@ -163,7 +174,20 @@ def source_camera_transition(request,card):
         local_transition = _source_transition(camera_lines(local))
     from .scenario.contract import scenario_sections
     shared_camera = '\n'.join(body for heading, body in scenario_sections(str(request)) if heading == '공통 카메라')
-    return local_transition or _source_transition(shared_camera) or _source_transition(camera_lines(prefix)) or 'continuous'
+    explicit = local_transition or _source_transition(shared_camera) or _source_transition(camera_lines(prefix))
+    if explicit:
+        return explicit
+    if subjects and sections and card > 0 and len(local_camera) == 1:
+        previous = sections[card-1]['text']
+        previous_camera = _camera_source_lines(previous)
+        if len(previous_camera) == 1 and all(
+                _source_camera_framing(line) and _source_camera_movement(line) in (None, 'locked')
+                for line in (previous_camera[0], local_camera[0])):
+            old = _source_camera_focus(previous_camera[0], previous, subjects)
+            new = _source_camera_focus(local_camera[0], local, subjects)
+            if len(old) == len(new) == 1 and old != new:
+                return 'cut'
+    return 'continuous'
 
 
 
@@ -492,7 +516,7 @@ def prepare_authored_direction(value, request, *, duration=None):
             matching=[n for n,s in enumerate(sections) if source_quote_match(camera.get('directionEvidence'),s['text'])]
             camera_card=matching[0] if len(matching)==1 else card
             if len(matching)==1:section=sections[camera_card]['text']
-            requested_transition=source_camera_transition(request,camera_card)
+            requested_transition=source_camera_transition(request,camera_card,subjects=subjects)
             if requested_transition and camera.get('transition')!=requested_transition:
                 before=camera.get('transition');camera['transition']=requested_transition
                 changes.append({'beat':i,'reason':'source_camera_transition_policy','before':before,
@@ -567,7 +591,7 @@ def prepare_authored_direction(value, request, *, duration=None):
             if not all(type(w) in (int,float) and math.isfinite(w) and w>0 for w in weights):continue
             for beat,weight in zip(group,weights):
                 beat['seconds']=(interval[1]-interval[0])*weight/sum(weights)
-                beat['timingEvidence']=sections[card]['heading']
+                beat['timingEvidence']=sections[card]['timingEvidence']
             changes.append({'reason':'source_timing_constraint','card':card,**window,'beats':len(group)})
     # Source-linked constraints take precedence over generated defaults. Conflicting
     # explicit constraints remain visible in the later report rather than disappearing.

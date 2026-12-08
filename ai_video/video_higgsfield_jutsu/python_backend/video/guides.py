@@ -50,7 +50,7 @@ def use_opening_conflict_fallback(metadata, fallback, bundle, job_id, update):
     metadata.setdefault('guideGate', {})['status'] = fallback['status']
     metadata.setdefault('guidePolicy', {})['usedInput'] = fallback['usedInput']
     metadata.pop('characterReferenceDelivery', None)
-    logging.getLogger('uvicorn.error').warning(
+    logging.getLogger('uvicorn.error').info(
         '[guide-gate] job=%s 시작 프리비즈 충돌 · 영상 연출 위임 · %s',
         job_id, ', '.join(fallback['fields']))
     update(metadata=metadata, message='시작 참조의 불일치를 기록하고 해당 항목을 영상 모델에 위임합니다.')
@@ -179,8 +179,9 @@ async def _prepare_spatial_guides(
     ]
     if options.get("sceneFlowPolicy") == FIRST_SCENE_CONTINUITY and scenario_guides:
         scenario_guides[0] = {**scenario_guides[0], "fraction": 0.0}
-    if confirmed:
-        scenario_guides = [{'index':0, 'title':'Confirmed opening', 'fraction':0.0}] if spatial_input == 'references' else []
+    camera_mp4 = options.get('cameraMp4Reference')
+    if confirmed or camera_mp4:
+        scenario_guides = [{'index':0, 'title':'Opening', 'fraction':0.0}] if spatial_input == 'references' else []
         metadata['guidePolicy'] = {'count':1, 'sourceTime':0.0, 'requestedInput':requested_spatial_input, 'usedInput':spatial_input}
     casting_reference = source_scene_reference(self.service, job["source"]) or {}
     casting_scope = casting_reference.get("sessionId") or casting_reference.get("sceneId") or json.dumps(job["source"], sort_keys=True)
@@ -220,7 +221,7 @@ async def _prepare_spatial_guides(
         binding_source=json.dumps(job['source'],sort_keys=True),
         progress=progress,
         check_owner=owner_check,
-        selection='uniform' if confirmed else options.get("spatialGuideSelection", "uniform"),
+        selection='uniform' if confirmed or camera_mp4 else options.get("spatialGuideSelection", "uniform"),
         **({"scenario_frames": scenario_guides} if scenario_guides else {}),
         user_request=generation_prompt or scene_prompt,
         mapping_request="\n".join(dict.fromkeys((scene_prompt,generation_prompt))),
@@ -323,7 +324,7 @@ async def _prepare_spatial_guides(
     if confirmed:
         spatial_input, reference_selection = select_character_reference_input(
             confirmed, bundle, asset_files, input_format=spatial_input, mode=mode,
-            capabilities=capabilities, object_links=metadata.get('executionObjectLinks'))
+            object_links=metadata.get('executionObjectLinks'))
         metadata['characterReferenceDelivery'] = reference_selection
         metadata['guidePolicy']['usedInput'] = spatial_input
         if reference_selection['action'] != 'unchanged':
@@ -465,9 +466,9 @@ async def resolve_guide_appearance_review(*, report, images, bundle, timeline, i
         raise
 
 
-def select_character_reference_input(contract, bundle, assets, *, input_format, mode, capabilities, object_links=None):
-    """Use existing multi-image delivery only for measured, linked late human cast."""
-    report = {'policyVersion': 'late-cast-references-v1', 'requestedInput': input_format,
+def select_character_reference_input(contract, bundle, assets, *, input_format, mode, object_links=None):
+    """Record later cast without replacing the explicitly selected starting frame."""
+    report = {'policyVersion': 'preserve-opening-frame-v2', 'requestedInput': input_format,
               'usedInput': input_format, 'action': 'unchanged', 'reason': 'not_required',
               'laterObjects': [], 'referenceImages': [], 'firstFrameGuaranteed': input_format == 'first_frame'}
     if not contract or mode != 'spatial' or input_format != 'first_frame':
@@ -517,17 +518,7 @@ def select_character_reference_input(contract, bundle, assets, *, input_format, 
             if len(visible) == 1:
                 report['laterObjects'].append(ident)
                 break
-    if not report['laterObjects']:
-        return input_format, report
-    if 'references' not in capabilities.spatial_inputs:
-        report.update(action='unavailable', reason='references_not_supported')
-        return input_format, report
-    count = len(assets) + len(bundle['guides'])
-    report['imageCount'] = count
-    if count > capabilities.reference_image_limit:
-        report.update(action='unavailable', reason='reference_image_limit_exceeded', limit=capabilities.reference_image_limit)
-        return input_format, report
-    report.update(action='use_references', reason='linked_cast_enters_after_opening', usedInput='references',
-                  openingGuideImageIndex=len(assets)+1, firstFrameGuaranteed=False,
-                  openingUse='composition_reference_only', identityStatus='references_provided_not_output_verified')
-    return 'references', report
+    if report['laterObjects']:
+        report.update(action='preserve_first_frame', reason='first_frame_takes_priority',
+                      imageCount=1, lateAssetImageDelivery='unavailable_in_first_frame')
+    return input_format, report

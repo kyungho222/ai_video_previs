@@ -64,7 +64,7 @@ from .prompts import (
 )
 
 from ..camera_reference import source_scene_reference, scene_project_id, prepare_camera_reference
-from .models import video_adapters, validate_video_input
+from .models import video_adapters, video_model_adapters, validate_video_input
 from .validation import validate_video_request, validate_video_result
 from ..previs_timeline import (
     describe_previs,
@@ -120,6 +120,7 @@ class VideoManager:
         self.assets = repositories.assets
         self.previs = repositories.uploaded_previs
         self.adapters = video_adapters(service.config, service.transport)
+        self.model_adapters = video_model_adapters(self.adapters)
         self.default_provider = service.config.get("VIDEO_DEFAULT_PROVIDER", "wan")
         if self.default_provider not in self.adapters:
             raise ValueError("VIDEO_DEFAULT_PROVIDER must name a registered video adapter")
@@ -131,9 +132,11 @@ class VideoManager:
 
     def adapter_for(self, options):
         provider = options.get("provider", "wan")
-        if provider not in self.adapters:
+        model = options.get("model")
+        adapter = self.adapters.get(provider) if model is None else self.model_adapters.get((provider, model))
+        if adapter is None:
             raise VideoError("선택한 영상모델 어댑터가 등록되지 않았습니다.")
-        return self.adapters[provider]
+        return adapter
 
     async def native_scene_manifest(self, descriptor):
         """Prefer exported Blender data; uploaded MP4 explicitly falls back to 2D."""

@@ -10,6 +10,7 @@ from .call_wait import wait_connected, wait_call_result
 
 ENDPOINT = "https://mcp.higgsfield.ai/mcp"
 TOOL_DISCOVERY_TIMEOUT_SECONDS = 180
+PRESET_TOOL_TIMEOUT_SECONDS = 25
 TOOL_PATTERN = re.compile(
     r"(?:^|_)scene_builder_3d_(create_project|list_projects|get_project|query_python|"
     r"run_python|get_operation|get_artifact|get_blend|get_glb|search_assets|import_asset|show_scene)$"
@@ -146,6 +147,13 @@ class JutsuPythonClient:
                             if name == "__auth_ping__":
                                 await session.send_ping()
                                 result = {"ok": True}
+                            elif WORKFLOW_TOOL_PATTERN.search(name):
+                                # Expire the read inside the MCP owner, so the next
+                                # attempt can open a fresh transport instead of queuing
+                                # behind a hung read on the old session.
+                                async with asyncio.timeout(PRESET_TOOL_TIMEOUT_SECONDS):
+                                    response = await session.call_tool(name, arguments=args)
+                                result = response.model_dump(mode="json", by_alias=True)
                             else:
                                 result = (await session.call_tool(name, arguments=args)).model_dump(
                                     mode="json", by_alias=True
@@ -164,6 +172,7 @@ class JutsuPythonClient:
                                 raise
                         finally:
                             self._active_call = None
+                        pending_future, pending_name = None, None
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -180,7 +189,7 @@ class JutsuPythonClient:
             logging.getLogger(__name__).error(
                 "Higgsfield Python connection failed (%s) category=%s activeTool=%s",
                 type(exc).__name__, details['category'],
-                pending_name if pending_future is not None and not pending_future.done() else None,
+                pending_name,
             )
             self.status.update(
                 state="disconnected",

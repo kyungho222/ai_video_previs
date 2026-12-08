@@ -324,7 +324,7 @@ function renderJob(job) {
     const container = document.createElement('article');
     container.className = 'job';
     const title = document.createElement('h3');
-    title.textContent = 'Wan · ' + job.options.duration + '초 · ' + job.options.resolution + ' · ' + job.id.slice(0, 8) + (job.options.referenceRange ? ' · 원본 ' + job.options.referenceRange.start + '~' + job.options.referenceRange.end + '초 구간' : '');
+    title.textContent = (job.options.model ?? 'Wan') + ' · ' + job.options.duration + '초 · ' + job.options.resolution + ' · ' + job.id.slice(0, 8) + (job.options.referenceRange ? ' · 원본 ' + job.options.referenceRange.start + '~' + job.options.referenceRange.end + '초 구간' : '');
     const state = document.createElement('p');
     state.setAttribute('role', 'status');
     const expiry = document.createElement('p');
@@ -427,8 +427,11 @@ $('generation-form').onsubmit = async event => {
       return;
     }
     const duration = Number($('duration').value);
-    if (!Number.isInteger(duration) || duration <= 0) {
-      feedback('생성 길이는 양의 정수로 입력하세요.', true);
+    const min = config.minDuration ?? 1;
+    const max = config.maxDuration;
+    if (!Number.isInteger(duration) || duration < min || (max != null && duration > max)) {
+      feedback(max == null ? '생성 길이는 ' + min + '초 이상이어야 합니다.' :
+        '선택한 모델의 생성 길이는 ' + min + '~' + max + '초입니다.', true);
       return;
     }
     if ((['text_endpoints', 'text_continuity'].includes($('reference-mode').value) || $('reference-mode').value.startsWith('spatial')) && !imageAssets().length) {

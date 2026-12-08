@@ -3,6 +3,7 @@
 Only model identifiers come from callers. Endpoints and keys come from the
 packaged mapping or server environment. Providers never borrow OpenAI keys.
 """
+import asyncio
 from dataclasses import dataclass, field
 from functools import lru_cache
 import json
@@ -281,7 +282,25 @@ def _log_failure(body, route, status, code, *, fallback, response=None):
 async def routed_post(http, openai_key, path, body, *, config=None, allow_fallback=True):
     """Retry the selected chat model once before falling back to GPT."""
     if path != 'responses':
-        response = await _post_once(http, openai_key, path, body, config=config)
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = await _post_once(http, openai_key, path, body, config=config)
+            except httpx.TransportError as error:
+                if path != 'moderations' or attempt == max_attempts:
+                    raise
+                retry_reason = type(error).__name__
+            else:
+                if (path != 'moderations' or attempt == max_attempts
+                        or response.status_code not in (408, 502, 503, 504)
+                        or 'retry-after' in response.headers):
+                    break
+                retry_reason = str(response.status_code)
+            logging.getLogger('uvicorn.error').warning(
+                '[model-routing] 재시도 · stage=moderations · provider=openai · reason=%s · attempt=%d/%d',
+                retry_reason, attempt + 1, max_attempts,
+            )
+            await asyncio.sleep(0.5)
         if not response.is_success:
             code, _ = _response_failure(response, body)
             logging.getLogger('uvicorn.error').warning(

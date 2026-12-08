@@ -1,5 +1,6 @@
 """Alibaba Wan video adapter: credentials, uploads, provider payloads and polling."""
 
+import asyncio
 import re
 from urllib.parse import quote, urlparse
 import logging
@@ -104,6 +105,9 @@ class WanClient:
         reference_audio_limit=MAX_AUDIO_CLIPS,
         voice_id_support=False,
         audio_reference_control="general_reference_not_speaker_bound",
+        # The central catalog lists the same user-facing model via Replicate.
+        # Use the existing DashScope route as the console's execution identity.
+        catalog_aliases=(("replicate_video", "alibaba/wan-3"),),
     )
     build_media = staticmethod(wan_guide_media)
 
@@ -294,22 +298,39 @@ class WanClient:
                 'promptUtf8Bytes': len(prompt_bytes), 'mediaTypes': media_types,
                 'parameters': body['parameters'], 'outputAudioAssessment': 'not_assessed'}
             logger.debug('[voice-provider-trace] %s', json.dumps(payload_trace, ensure_ascii=False))
-        try:
-            async with self.http() as http:
-                response = await http.post(
-                    base + "/api/v1/services/aigc/video-generation/video-synthesis",
-                    headers={
-                        "Authorization": "Bearer " + self.api_key,
-                        "X-DashScope-Async": "enable",
-                        "X-DashScope-OssResourceResolve": "enable",
-                    },
-                    json=body,
-                )
-                data = self.check(response, "생성 요청")
-        except httpx.RequestError:
-            raise WanError(
-                "Wan 생성 요청의 접수 여부를 확인할 수 없습니다. 자동 재요청하지 않았습니다. 공급사 작업 내역을 먼저 확인하세요."
-            ) from None
+        async with self.http() as http:
+            for attempt in (1, 2):
+                try:
+                    response = await http.post(
+                        base + "/api/v1/services/aigc/video-generation/video-synthesis",
+                        headers={
+                            "Authorization": "Bearer " + self.api_key,
+                            "X-DashScope-Async": "enable",
+                            "X-DashScope-OssResourceResolve": "enable",
+                        },
+                        json=body,
+                    )
+                except (httpx.ConnectError, httpx.ConnectTimeout) as error:
+                    logger.warning(
+                        "[wan-submission] stage=connect region=%s error=%s attempt=%d/2 action=%s",
+                        region, type(error).__name__, attempt, "retry" if attempt == 1 else "stop",
+                    )
+                    if attempt == 1:
+                        await asyncio.sleep(1)
+                        continue
+                    raise WanError(
+                        "Wan 서버에 연결하지 못해 생성 요청을 전송하지 못했습니다. 네트워크를 확인한 뒤 다시 시도하세요."
+                    ) from None
+                except httpx.RequestError as error:
+                    logger.warning(
+                        "[wan-submission] stage=acceptance_unknown region=%s error=%s attempt=%d/2 action=stop",
+                        region, type(error).__name__, attempt,
+                    )
+                    raise WanError(
+                        "Wan 생성 요청의 접수 여부를 확인할 수 없습니다. 추가 자동 재전송을 중단했습니다. 공급사 작업 내역을 먼저 확인하세요."
+                    ) from None
+                break
+        data = self.check(response, "생성 요청")
         task_id = data.get("output", {}).get("task_id")
         if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", task_id):
             raise WanError(

@@ -82,7 +82,7 @@ DIRECTION_SCHEMA['properties']['beats']['items']['properties']['cameraShots'] = 
     'minItems':2,'maxItems':4}
 
 
-def direction_wire_schema(*,source=None,object_registry=None):
+def direction_wire_schema(*,source=None,object_registry=None,sections=None):
     # Shared Python schema fragments are separate JSON fields on the wire.
     # deepcopy preserves aliases, so field-specific enums could restrict labels.
     def detach(value):
@@ -105,7 +105,8 @@ def direction_wire_schema(*,source=None,object_registry=None):
         if isinstance(schema.get('items'),dict):execution_ranges(schema['items'])
     execution_ranges(result)
     from .scene_intent import source_scene_sections
-    sections=source_scene_sections(source)
+    if sections is None:
+        sections = source_scene_sections(source)
     if sections and len(sections)<=result['properties']['beats'].get('maxItems',40):
         result['properties']['beats']['minItems']=len(sections)
         result['properties']['beats']['items']['properties']['card']['enum']=list(range(len(sections)))

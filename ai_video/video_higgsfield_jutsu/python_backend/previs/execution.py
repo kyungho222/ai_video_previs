@@ -8,6 +8,7 @@ from uuid import uuid4
 from ..cloud_python import prepare_cloud_python
 from .rendering import finalize_current_previs
 from .compiler import compile_scene
+from ..remote_tools import OperationLookupUnconfirmed
 from ..scene_contract import legacy_plan
 from ..scene_intent import assess_intent, request_sources
 from .adaptation import prepare_execution
@@ -78,11 +79,16 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     emit('checkpoint', None)
     emit('log', '[previs-scene] Python 장면·동작·카메라 구성 시작')
     remote_started=time.monotonic()
-    content = await invoke(client, 'run_python', {
-        'projectId': project_id, 'operationId': operation_id, 'revision': revision,
-        'expectedSceneSequence': sequence, 'waitSeconds': 8,
-        'code': prepared_code,
-    }, emit)
+    try:
+        content = await invoke(client, 'run_python', {
+            'projectId': project_id, 'operationId': operation_id, 'revision': revision,
+            'expectedSceneSequence': sequence, 'waitSeconds': 8,
+            'code': prepared_code,
+        }, emit)
+    except OperationLookupUnconfirmed:
+        record['status'] = 'unknown'
+        emit('checkpoint', None)
+        raise
     job.setdefault('pipelineTiming',{})['remote_build_wall']=time.monotonic()-remote_started
     operation = content.get('operation') or {}
     if operation.get('projectId') != project_id or operation.get('id') != operation_id:
@@ -163,6 +169,10 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     recovery_issues = [issue for row in job.get('designValidation', []) for issue in row.get('issues', [])]
     relation_issues = [{'path':'relations', 'message':job['relationQuality']['error']}] if job.get('relationQuality',{}).get('error') else []
     quality['recoveryHistory']=recovery_issues
+    dialogue_issues = (job.get('sceneAdapter', {}).get('dialogue') or {}).get('issues', [])
+    if dialogue_issues:
+        quality['status'] = 'mismatch'
+        quality['issues'].extend(dialogue_issues)
     # Rendering already reports these source gaps. Include the same evidence
     # before the bounded repair decision, so a physically valid partial scene
     # cannot bypass correction merely because its existing tracks executed.

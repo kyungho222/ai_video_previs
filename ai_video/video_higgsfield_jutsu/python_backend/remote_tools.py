@@ -91,9 +91,78 @@ def repairable_operation_failure(data):
     )
 
 
-async def call_tool(client, name, arguments, emit=None, *, sleep=asyncio.sleep):
+class OperationLookupUnconfirmed(RuntimeError):
+    def __init__(self, arguments, response):
+        self.project_id = arguments["projectId"]
+        self.operation_id = arguments["operationId"]
+        self.tool_response = response
+        super().__init__(
+            f"원격 작업 접수 여부를 확인하지 못했습니다. "
+            f"projectId={self.project_id} · operationId={self.operation_id}"
+        )
+
+
+def _operation_matches(data, arguments):
+    operation = data.get("operation") if isinstance(data, dict) else None
+    return (
+        isinstance(operation, dict)
+        and operation.get("id") == arguments["operationId"]
+        and operation.get("projectId") in (None, arguments["projectId"])
+    )
+
+
+def _operation_missing(data):
+    if not isinstance(data, dict) or data.get("ok") is not False or data.get("operation"):
+        return False
+    detail = data.get("error")
+    if not isinstance(detail, dict):
+        return False
+    return detail.get("code") == "OPERATION_NOT_FOUND" or (
+        tool_kind(str(data.get("nextTool") or "")) == "get_project"
+        and "does not exist in this project" in str(detail.get("retryAdvice", "")).lower()
+    )
+
+
+async def _reconcile_missing_operation(client, arguments, response, emit, sleep):
+    tools_by_kind = {tool_kind(tool["name"]): tool["name"] for tool in client.definitions}
+    project_tool = tools_by_kind.get("get_project")
+    operation_tool = tools_by_kind.get("get_operation")
+    if not project_tool or not operation_tool:
+        raise OperationLookupUnconfirmed(arguments, response)
+    if emit:
+        emit("log", "[previs-recovery] 작업 ID 조회 불가 · 기존 프로젝트에서 접수 상태 확인")
+        emit("response", response)
+    project_id = arguments["projectId"]
+    try:
+        project_response = await call_tool(
+            client, project_tool, {"projectId": project_id}, emit, sleep=sleep,
+        )
+    except (TimeoutError, ConnectionError, httpx.RequestError, RuntimeError) as error:
+        raise OperationLookupUnconfirmed(arguments, response) from error
+
+    data = result_data(project_response)
+    project = data.get("project") if isinstance(data, dict) and data.get("ok") is not False else None
+    if (
+        not isinstance(project, dict)
+        or (project.get("id") or project.get("projectId") or data.get("projectId")) != project_id
+        or project.get("activeOperationId") != arguments["operationId"]
+    ):
+        raise OperationLookupUnconfirmed(arguments, response)
+
+    lookup = await call_tool(
+        client, operation_tool, arguments, emit, sleep=sleep, reconcile_missing=False,
+    )
+    if not _operation_matches(result_data(lookup), arguments):
+        raise OperationLookupUnconfirmed(arguments, lookup)
+    return lookup
+
+
+async def call_tool(
+    client, name, arguments, emit=None, *, sleep=asyncio.sleep, reconcile_missing=True,
+):
     original_arguments = copy.deepcopy(arguments)
-    read_only = tool_kind(name) in (
+    kind = tool_kind(name)
+    read_only = kind in (
         "get_operation",
         "get_project",
         "list_projects",
@@ -104,11 +173,13 @@ async def call_tool(client, name, arguments, emit=None, *, sleep=asyncio.sleep):
         "show_scene",
         "preset_instructions",
     )
-    for attempt in range(3):
+    max_attempts = 3
+    for attempt in range(max_attempts):
+        last_attempt = attempt == max_attempts - 1
         try:
             result = await client.call(name, copy.deepcopy(original_arguments))
         except ConnectionFailure as error:
-            if not error.details.get('retryable'):
+            if not error.details.get('retryable') or read_only and last_attempt:
                 raise
             recover = getattr(client, 'recover_connection', None)
             if recover is None:
@@ -130,16 +201,12 @@ async def call_tool(client, name, arguments, emit=None, *, sleep=asyncio.sleep):
                 result = await call_tool(client, lookup,
                     {'projectId':project_id, 'operationId':operation_id}, emit, sleep=sleep)
                 # A mismatched or absent receipt cannot certify the original edit.
-                data = result_data(result) or {}
-                operation = data.get('operation') or {}
-                if operation.get('id') != operation_id or operation.get('projectId') not in (None, project_id):
+                if not _operation_matches(result_data(result), original_arguments):
                     raise error
                 return result
-            if attempt == 2:
-                raise
             continue
         except (TimeoutError, ConnectionError, httpx.RequestError, RuntimeError):
-            if not read_only or attempt == 2:
+            if not read_only or last_attempt:
                 raise
             if emit:
                 emit(
@@ -161,17 +228,26 @@ async def call_tool(client, name, arguments, emit=None, *, sleep=asyncio.sleep):
             and not data.get("artifacts")
             and not data.get("generatedArtifacts")
         )
-        if not temporary_authorization_error or attempt == 2:
+        if not temporary_authorization_error or last_attempt:
             break
         if emit:
-            emit("log", f"프로젝트 권한 확인 일시 오류 · {attempt+2}/3차 재시도 준비")
+            emit("log", f"프로젝트 권한 확인 일시 오류 · {attempt+2}/{max_attempts}차 재시도 준비")
         await sleep(attempt + 1)
     if temporary_authorization_error:
         error = RuntimeError(
-            "PROJECT_AUTHORIZATION_UNAVAILABLE: 프로젝트 권한 확인이 3회 실패했습니다. 잠시 후 다시 시도하세요."
+            f"PROJECT_AUTHORIZATION_UNAVAILABLE: 프로젝트 권한 확인이 {max_attempts}회 실패했습니다. 잠시 후 다시 시도하세요."
         )
         error.tool_response = result
         raise error
+    if (
+        kind in ("get_operation", "run_python")
+        and original_arguments.get("projectId")
+        and original_arguments.get("operationId")
+        and _operation_missing(data)
+    ):
+        if not reconcile_missing:
+            raise OperationLookupUnconfirmed(original_arguments, result)
+        return await _reconcile_missing_operation(client, original_arguments, result, emit, sleep)
     if result.get("isError"):
         if repairable_operation_failure(data):
             return result
@@ -224,10 +300,12 @@ async def settle_operation(client, response, emit, *, sleep=asyncio.sleep, now=t
         )
         try:
             response = await call_tool(client, tool["name"], arguments, emit, sleep=sleep)
+        except OperationLookupUnconfirmed:
+            raise
         except (TimeoutError, ConnectionError, httpx.RequestError, RuntimeError) as error:
             failed_response = getattr(error, "tool_response", None)
             failed_data = result_data(failed_response) if isinstance(failed_response, dict) else None
-            if isinstance(failed_data, dict) and failed_data.get("operation") and terminal(failed_data):
+            if _operation_matches(failed_data, arguments) and terminal(failed_data):
                 response, data = failed_response, failed_data
                 break
             emit(
@@ -238,7 +316,7 @@ async def settle_operation(client, response, emit, *, sleep=asyncio.sleep, now=t
         polls += 1
         emit("response", response)
         candidate = result_data(response)
-        if not isinstance(candidate, dict) or not candidate.get("operation"):
+        if not _operation_matches(candidate, arguments):
             emit("log", "[previs-recovery] 불완전한 상태 응답 · 이전 작업 ID로 다시 조회합니다.")
             continue
         data = candidate

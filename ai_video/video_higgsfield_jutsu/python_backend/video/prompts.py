@@ -13,7 +13,7 @@ from ..scene_flow import SCENE_FLOW_RULES
 from ..character_voice import (bind_voice_cues, verify_voice_bindings, project_voice_profile,
                                timed_voice_overlaps, spoken_cue_rows, performance_expression_notes, authored_performance_notes,
                                validate_vocal_contract, render_wan_timed_dialogue, verified_spoken_cue_rows,
-                               render_wan_natural_dialogue, WAN_NATURAL_DIALOGUE, WAN_SYNCHRONIZED_DIALOGUE)
+                               mark_offscreen_dialogue, render_wan_natural_dialogue, WAN_NATURAL_DIALOGUE, WAN_SYNCHRONIZED_DIALOGUE)
 from .prompt_sections import normalize_sections, cast_reference_summary, project_direction_owners, compact_delivery_sections
 from .policy import delivery_common_policies, delivery_voice_rules
 
@@ -29,7 +29,7 @@ from .policy import (
     SPEECH_LANGUAGE_RULES,
 )
 
-PROMPT_POLICY_VERSION = "previs-compact-python-v40-source-backed-appearance"
+PROMPT_POLICY_VERSION = "previs-compact-python-v41-offscreen-dialogue"
 
 
 def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_duration, performances=(),
@@ -561,8 +561,8 @@ async def optimize_video_prompt(
 def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_prompt='', cast=(),
                           voice_plan=None, asset_files=(), bundle=None, reference_mode='video',
                           spatial_input='references', presentation='', audio_rule='', vocal_cues=None,
-                          supports_reference_edit=False, requirements=(), object_links=None, asset_bindings=None,
-                          max_length=None, opening_conflicts=(), wan_dialogue=False):
+                          supports_reference_edit=False, camera_staging=False, requirements=(), object_links=None, asset_bindings=None,
+                          max_length=None, opening_conflicts=(), wan_dialogue=False, compact_profile=""):
     """Assemble selected direction once; all integrity/provenance stays internal."""
     from ..previs_reference import select_video_direction, _contract_json, continuous_shot_groups
     from ..character_direction import resolve_scene_appearance
@@ -625,7 +625,10 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         if text:
             sections.append({'name':name,'text':name.upper().replace('_',' ')+'\n'+text,'protected':protected})
     references=[]
-    if sends_video:references.append('Video 1 is the confirmed executed staging, paths, action order and camera reference. Preserve its actual structure; improve appearance and fine performance. It is not a new storyboard prompt.')
+    if sends_video and camera_staging:
+        from .camera_mp4 import CAMERA_MP4_RULE
+        references.append(CAMERA_MP4_RULE)
+    elif sends_video:references.append('Video 1 is the confirmed executed staging, paths, action order and camera reference. Preserve its actual structure; improve appearance and fine performance. It is not a new storyboard prompt.')
     else:references.append('Structure is defined below; no motion-reference video is supplied.')
     asset_images=not reference_mode.startswith('spatial') or spatial_input=='references'
     if opening_window:
@@ -934,6 +937,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                 if not quote.search(block) and re.search(r'(?im)^\s*(?:가사|lyrics|대사|dialogue|script)\s*[:：]',block):literals.append(block)
             else:retained.append((source_name,block))
     scene_dialogue_timing = schedule_scene_dialogue(voice_links['cues'], vocal_cues or {}, no_speech)
+    from ..scene_intent import source_scene_sections
+    speech_source = user_prompt if source_scene_sections(user_prompt) else scene_prompt or user_prompt
+    mark_offscreen_dialogue(voice_links['cues'], speech_source, contract['execution']['scenes'])
     voice_validation=validate_vocal_contract(cast_rows,voice_links,duration=output_duration)
     cues=voice_links['cues'];cue_voices=voice_links['bindings']
     speech_modes = {cue.get('mode', 'speech') for cue in cues}
@@ -989,7 +995,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     natural_single_speech = (
         wan_timed_dialogue and dialogue_field_only and spatial_input == 'first_frame' and len(cues) == 1
         and cues[0].get('language') == 'ko' and cues[0].get('delivery') == 'sequential'
-        and not cues[0].get('overlapGroup')
+        and not cues[0].get('overlapGroup') and not cues[0].get('offscreen')
         and [item['id'] for item in contract['execution']['subjects'] if item.get('kind') == 'human']
         == cues[0]['speakers']
     )
@@ -997,6 +1003,11 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         delivery_voice_rules(has_speech='speech' in speech_modes, speech_only=speech_only,
                              assigned_only=bool(dialogue_field_only and cues)) + '\n'
     )
+    if any(cue.get('offscreen') for cue in cues):
+        voice = voice.replace('Use each assigned CAST voice with matching lip sync.',
+                              'Use each assigned CAST voice; match lip sync only when the speaker is visible.')
+        voice += ('Off-screen cues are audible only. Keep the assigned speaker outside the shot, '
+                  'hold the requested listener framing, and lip sync only visible speakers.\n')
     if dialogue_field_only and not cues:
         voice += (f'0–{output_duration:g}s: No dialogue. Do not voice any prompt text. '
                   'Keep requested non-speech audio.\n')
@@ -1491,25 +1502,28 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     record['sha256']=digest({k:v for k,v in record.items() if k!='sha256'})
     verify_delivery_prompt(contract,record,record['prompt'])
     if max_length is not None and len(record['prompt']) > max_length:
-        record = compact_delivery_for_budget(record, max_length)
+        record = compact_delivery_for_budget(record, max_length, profile=compact_profile)
         verify_delivery_prompt(contract, record, record['prompt'])
     return record
 
 
-def compact_delivery_for_budget(delivery, target):
+def compact_delivery_for_budget(delivery, target, *, profile=""):
     from ..previs_reference import _contract_json
 
-    sections = compact_delivery_sections(delivery['sections'])
+    sections = compact_delivery_sections(delivery['sections'], profile=profile)
     prompt = '\n\n'.join(row['text'] for row in sections)
     if len(prompt) >= len(delivery['prompt']):
         return delivery
     result = {**delivery, 'sections': sections, 'prompt': prompt}
     result['budgetProjection'] = {'sourceSections': delivery['sections'], 'sourceHash': delivery['sha256'],
                                   'sourceDiagnostics': delivery['diagnostics']}
+    if profile:
+        result['budgetProjection']['profile'] = profile
     result['diagnostics'] = {**delivery['diagnostics'], 'finalCharacters': len(prompt),
         'sectionCharacters': {row['name']: len(row['text']) for row in sections},
         'deliveryBudget': {'target': target, 'beforeCharacters': len(delivery['prompt']),
-                           'afterCharacters': len(prompt), 'additionalAiCalls': 0}}
+                           'afterCharacters': len(prompt), 'targetMet': len(prompt) <= target,
+                           'additionalAiCalls': 0}}
     result['sha256'] = hashlib.sha256(_contract_json({k:v for k,v in result.items() if k!='sha256'}).encode()).hexdigest()
     return result
 
@@ -1534,7 +1548,7 @@ def verify_delivery_prompt(contract, delivery, prompt):
         original.update(sections=projection['sourceSections'], sha256=projection['sourceHash'],
                         diagnostics=projection['sourceDiagnostics'])
         original['prompt'] = '\n\n'.join(row['text'] for row in original['sections'])
-        if compact_delivery_sections(original['sections']) != delivery['sections'] or prompt != delivery['prompt']:
+        if compact_delivery_sections(original['sections'], profile=projection.get('profile', '')) != delivery['sections'] or prompt != delivery['prompt']:
             raise ValueError('최종 압축 프롬프트의 내용이 변경됐습니다.')
         return verify_delivery_prompt(contract, original, original['prompt'])
     # Multiline cue text is encoded once as a JSON string. Verify its decoded

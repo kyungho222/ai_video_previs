@@ -8,8 +8,8 @@ from .errors import VideoError
 VIDEO_PROMPT_TARGET = 15000
 
 
-def video_prompt_target(prompt_limit):
-    return min(VIDEO_PROMPT_TARGET, prompt_limit)
+def video_prompt_target(prompt_limit, target=None):
+    return min(VIDEO_PROMPT_TARGET if target is None else target, prompt_limit)
 
 
 @dataclass(frozen=True)
@@ -30,6 +30,11 @@ class VideoCapabilities:
     reference_audio_limit: int = 0
     voice_id_support: bool = False
     audio_reference_control: str = "none"
+    catalog_aliases: tuple[tuple[str, str], ...] = ()
+    min_duration: int = 1
+    max_duration: int | None = None
+    prompt_target: int | None = None
+    prompt_profile: str = ""
 
     @property
     def image_constraints(self):
@@ -80,9 +85,47 @@ def register_builtin_adapters():
         )
 
 
+    if "replicate_video" not in _FACTORIES:
+        from .replicate import SeedanceAdapter
+
+        register_video_adapter(
+            "replicate_video",
+            lambda config, transport: SeedanceAdapter(
+                config.get("REPLICATE_API_TOKEN"), transport=transport,
+            ),
+        )
+
+
 def video_adapters(config, transport=None):
     register_builtin_adapters()
     return {name: factory(config, transport) for name, factory in _FACTORIES.items()}
+
+
+def video_model_adapters(adapters):
+    from .replicate import SEEDANCE_VARIANTS, SeedanceAdapter
+
+    models = {(provider, adapter.capabilities.model): adapter for provider, adapter in adapters.items()}
+    seedance = adapters.get("replicate_video")
+    if isinstance(seedance, SeedanceAdapter):
+        for model in SEEDANCE_VARIANTS:
+            if model != seedance.capabilities.model:
+                models["replicate_video", model] = SeedanceAdapter(
+                    seedance.token, transport=seedance.transport, model=model
+                )
+    return models
+
+
+def registered_video_models(model_adapters):
+    from ai_video.refactor_whoami_final.utils.whoami import get_video_catalog
+
+    connected = set(model_adapters)
+    for adapter in model_adapters.values():
+        connected.update(adapter.capabilities.catalog_aliases)
+    return [
+        {**row, "status": "adapter_pending"}
+        for row in get_video_catalog()
+        if (row["provider"], row["model"]) not in connected
+    ]
 
 
 def validate_video_input(adapter, mode, spatial_input, duration, resolution, region, image_count):
@@ -93,8 +136,10 @@ def validate_video_input(adapter, mode, spatial_input, duration, resolution, reg
         raise VideoError("선택한 영상모델이 해당 공간 이미지 입력을 지원하지 않습니다.")
     if resolution not in capabilities.resolutions or region not in capabilities.regions:
         raise VideoError("선택한 영상모델의 해상도·리전 설정을 확인하세요.")
-    if type(duration) is not int or duration <= 0:
-        raise VideoError("영상 길이는 양의 정수여야 합니다.")
+    if type(duration) is not int or duration < capabilities.min_duration:
+        raise VideoError(f"선택한 영상모델의 영상 길이는 {capabilities.min_duration}초 이상이어야 합니다.")
+    if capabilities.max_duration is not None and duration > capabilities.max_duration:
+        raise VideoError(f"선택한 영상모델의 영상 길이는 최대 {capabilities.max_duration}초입니다.")
     if image_count > capabilities.reference_image_limit:
         raise VideoError(
             f"선택한 영상모델의 참조 이미지 한도는 {capabilities.reference_image_limit}장입니다."

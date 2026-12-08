@@ -588,6 +588,54 @@ def render_wan_natural_dialogue(row, silence):
     ])
 
 
+
+def mark_offscreen_dialogue(cues, authored_text, execution_scenes):
+    """Attach authored off-screen direction to the matching character's speech."""
+    from .scene_intent import source_scene_sections
+    from .scenario.contract import scene_directive
+
+    sections = source_scene_sections(authored_text)
+    if not sections and len(execution_scenes) == 1 and authored_text:
+        sections = [{'text': authored_text}]
+    for index, section in enumerate(sections):
+        scene_cues = [cue for cue in cues if cue.get('sourceScene', 0 if len(sections) == 1 else None) == index
+                      and cue.get('mode') == 'speech']
+        speakers = {who for cue in scene_cues for who in cue.get('speakers', [])}
+        if len(speakers) != 1:
+            continue
+        text = section['text']
+        if not all(cue['text'] in text for cue in scene_cues):
+            continue
+        directions = [scene_directive(re.sub(r'^\s*[-*]\s+', '', line)) for line in text.splitlines()]
+        context = '\n'.join(body for kind, body in filter(None, directions)
+                            if kind in ('action', 'camera', 'sound'))
+        context = re.sub(r'“[^”]*”|"[^"\n]*"', '', context)
+        explicit = re.search(
+            r'(?:화면\s*(?:밖|외)|오프[ -]?스크린|off[ -]?screen)'
+            r'\s*(?:(?:에서|의)\s*)?(?:\S+\s+){0,2}(?:목소리|대사|말한|발화|speaks|voice|dialogue)'
+            r'(?![^.\n]{0,12}(?:금지|하지\s*않|없|not\b|prohibit))',
+            context, re.I,
+        )
+        if not explicit:
+            # A speaker heard while the authored camera holds someone else's
+            # single-subject view is off-screen, not a lip-sync target.
+            cameras = [body for kind, body in filter(None, directions) if kind == 'camera']
+            if not cameras or not re.search(r'목소리가?\s*들리|\bvoice\s+is\s+heard\b', context, re.I):
+                continue
+            matches = [scene for scene in execution_scenes if scene.get('sourceBeat') == index]
+            if not matches and len(execution_scenes) == len(sections):
+                candidate = execution_scenes[index]
+                if candidate.get('sourceBeat') is None:
+                    matches = [candidate]
+            if len(matches) != 1:
+                continue
+            focus = matches[0].get('camera', {}).get('focus') or []
+            if len(focus) != 1 or speakers.intersection(focus):
+                continue
+        for cue in scene_cues:
+            cue['offscreen'] = True
+
+
 def render_wan_timed_dialogue(rows, silence, *, synchronized=False):
     def time_label(start, end):
         return f'{str(start).removesuffix(".0")}–{str(end).removesuffix(".0")}s'
@@ -602,7 +650,11 @@ def render_wan_timed_dialogue(rows, silence, *, synchronized=False):
         language = row.get('language')
         language = {'ko': 'Korean', 'en': 'English'}.get(language, language)
         spoken = json.dumps(row['text'], ensure_ascii=False)
-        label = f'Cue {index}, synchronized on-screen speech' if synchronized else f'Cue {index}'
+        label = f'Cue {index}'
+        if row.get('offscreen'):
+            label += ', off-screen speech'
+        elif synchronized:
+            label += ', synchronized on-screen speech'
         events.append((start, f'[{label}] {window}: {speakers} {verb} in {language}: {spoken}'))
     events.extend((start, f'{time_label(start, end)}: No dialogue.') for start, end in silence)
     rules = (
@@ -614,6 +666,10 @@ def render_wan_timed_dialogue(rows, silence, *, synchronized=False):
         'Lip sync each speaker to their own assigned words as they are heard. '
         'Silent characters do not mouth another speaker’s words.'
     )
+    if any(row.get('offscreen') for row in rows):
+        rules = ('Lip sync only visible speakers. In off-screen cues the assigned voice is heard while its speaker '
+                 'stays outside the shot. Keep the specified listener framing throughout that cue. '
+                 'Listeners react silently, without mouthing the words. Preserve exact speakers and timing.')
     return '\n'.join([*(line for _, line in sorted(events, key=lambda event: event[0])), rules])
 
 
@@ -769,15 +825,34 @@ def verify_vocal_submission(metadata, prompt, *, duration):
         if source.get('cues') or source.get('performances') or source.get('unresolved'):
             raise VoiceContractError([{'kind':'missing_final_vocal_contract','scenePreserved':True}])
         return {'status':'not_requested','outputAudio':'not_assessed'}
-    cast_section = next((s['text'] for s in delivery['sections'] if s['name']=='cast_assets'), None)
+    sections = delivery['sections']
+    projection = delivery.get('budgetProjection') or {}
+    profile = projection.get('profile')
+    if profile == 'seedance-v2':
+        from .video.prompt_sections import compact_delivery_sections
+
+        # Verify the outbound representation before reading its structured source.
+        try:
+            original_sections = projection['sourceSections']
+            projected = compact_delivery_sections(original_sections, profile=profile)
+            if projected != sections or prompt != '\n\n'.join(section['text'] for section in projected):
+                raise ValueError('Seedance delivery projection differs')
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+            raise VoiceContractError([{'kind': 'final_seedance_voice_projection_changed'}]) from error
+        sections = original_sections
+
+    cast_section = next((s['text'] for s in sections if s['name']=='cast_assets'), None)
     if cast_section is None:
         raise VoiceContractError([{'kind':'missing_cast_voice_section'}])
     rows = json.loads(cast_section.split('\n',1)[1])
     contract = {'bindings':delivery.get('vocalVoiceBindings',{}), 'cues':delivery.get('vocalCueContract',[]),
                 'performances':delivery.get('vocalPerformances',[]), 'conflicts':source.get('unresolved',[])}
     result = validate_vocal_contract(rows,contract,duration=duration)
-    voice = next((s['text'] for s in delivery['sections'] if s['name']=='voice_dialogue'), '')
-    if (contract['cues'] or contract['performances']) and (not voice or prompt.count(voice)!=1):
+    voice = next((s['text'] for s in sections if s['name']=='voice_dialogue'), '')
+    submitted_voice = next((s['text'] for s in delivery['sections'] if s['name']=='voice_dialogue'), '')
+    if (contract['cues'] or contract['performances']) and (
+        not voice or not submitted_voice or prompt.count(submitted_voice) != 1
+    ):
         raise VoiceContractError([{'kind':'missing_or_duplicated_final_voice_section'}])
     if contract['cues']:
         try:

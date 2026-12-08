@@ -10,7 +10,7 @@ from ..pipeline_log import logger
 from ..prompt_filter import apply_presentation_rules, check_local_terms, filter_user_prompts, model_object
 from .policy import SCENARIO_INSTRUCTIONS
 from .contract import SCENARIO_FORMAT, OUTPUT_SETTING, clean_scene_output, format_scene_prompt, MIN_SCENES, MAX_SCENES
-from .contract import (GUIDE_HEADING, SCENE_HEADING, number_scenario_cast, order_scenario_sections,
+from .contract import (GUIDE_HEADING, SCENE_HEADING, move_scene_title_time_to_body, number_scenario_cast, order_scenario_sections,
                        resolve_scenario_duration, scenario_banner, scenario_sections, scenario_time_issues,
                        strip_generated_character_voices, use_demographic_cast_labels)
 
@@ -140,6 +140,12 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
                                      length=len(raw_prompt))
         normalized.append({'title': scene_title, 'prompt': prompt})
     normalized = number_scenario_cast(use_demographic_cast_labels(order_scenario_sections(normalized)))
+    timing_issues = scenario_time_issues(normalized, duration, source_text)
+    if timing_issues:
+        logger.warning('[요청 %s] 시나리오 시간 구성 오류 · duration=%s · %s',
+                       request_id, duration, json.dumps(timing_issues, ensure_ascii=False))
+        raise RuntimeError('시나리오 전체 길이 또는 씬 시간 범위가 올바르지 않습니다. 대사와 행동을 임의로 변경하지 않았습니다.')
+    normalized = [move_scene_title_time_to_body(scene) for scene in normalized]
     for index, scene in enumerate(normalized, 1):
         if len(scene['prompt']) > 4000:
             raise scene_output_error(request_id, index, 'prompt', 'too_long_after_format',
@@ -147,11 +153,6 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
     banner = scenario_banner(title, summary)
     if len(banner) + 2 + len(normalized[0]['prompt']) <= 4000:
         normalized[0]['prompt'] = banner + '\n\n' + normalized[0]['prompt']
-    timing_issues = scenario_time_issues(normalized, duration, source_text)
-    if timing_issues:
-        logger.warning('[요청 %s] 시나리오 시간 구성 오류 · duration=%s · %s',
-                       request_id, duration, json.dumps(timing_issues, ensure_ascii=False))
-        raise RuntimeError('시나리오 시간 구성에 누락, 중첩 또는 범위 오류가 있습니다. 대사와 행동을 임의로 변경하지 않았습니다.')
     check_local_terms("\n".join(scene["title"] + "\n" + scene["prompt"] for scene in normalized))
     from ..voice_diagnostics import log_scenario_voice_trace
     log_scenario_voice_trace(request_id,scenes,normalized)

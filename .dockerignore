@@ -30,7 +30,10 @@
 /local_support/
 /start-local.ps1
 **/local-state/
-/ai_video/refactor_whoami_final/
+/ai_video/refactor_whoami_final/*
+!/ai_video/refactor_whoami_final/utils/
+/ai_video/refactor_whoami_final/utils/*
+!/ai_video/refactor_whoami_final/utils/whoami.py
 /ai_video/temp_assets/
 /job-transfer-*/
 /job-transfer-*.zip

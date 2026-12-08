@@ -1,9 +1,10 @@
 """Previs generation ordering and stable legacy pipeline entry points."""
 import time
 import httpx
+from ai_video.model_gateway import available_models
 from ..model_client import request_openai
-from ..prompt_filter import apply_presentation_rules, filter_user_prompts
-from .policy import DESIGN_ATTEMPT_LIMIT, PLAN_INSTRUCTIONS
+from ..prompt_filter import apply_presentation_rules, filter_user_prompts, guard_model_request
+from .policy import DEFAULT_REPAIR_MODEL, DESIGN_ATTEMPT_LIMIT, DESIGN_REPAIR_STAGE, PARTIAL_REPAIR_STAGE, PLAN_INSTRUCTIONS, DEFAULT_INITIAL_DESIGN_MODEL, INITIAL_DESIGN_STAGE
 from .planning import plan_scene, _record_validation_warning
 from .rendering import finalize_current_previs
 from ..scene_recovery import fallback_previs_scene
@@ -60,18 +61,36 @@ async def run(agent, job, history, emit):
     await agent._connect(job, emit)
     model = job.get('chatModel', agent.model)
     job['chatModel'] = model
+    job['initialDesignRequestedModel'] = getattr(agent, 'initial_design_model', DEFAULT_INITIAL_DESIGN_MODEL)
+    job['repairModel'] = getattr(agent, 'repair_model', DEFAULT_REPAIR_MODEL)
     job['designBudget'] = {'used': 0, 'limit': DESIGN_ATTEMPT_LIMIT}
     async with httpx.AsyncClient(timeout=httpx.Timeout(180, connect=15), transport=agent.transport,
                                  follow_redirects=False) as http:
         async def request(path, body, *, stage_label=None):
+            repair_record = {
+                PARTIAL_REPAIR_STAGE: 'sceneAdapterCompletion',
+                DESIGN_REPAIR_STAGE: 'runtimeRepairDesignBudget',
+            }.get(stage_label)
             if path == 'responses':
-                body = {**body, 'model': model}
+                if not repair_record and stage_label != INITIAL_DESIGN_STAGE:
+                    body = {**body, 'model': model}
+                elif body.get('model') not in available_models():
+                    raise ValueError('프리비즈 설계·보정 모델이 지원 모델 목록에 없습니다.')
                 if body.get('text', {}).get('format', {}).get('name') == 'previs_output_review':
                     stage_label = '프리비즈 요청·영상 일치 검증'
             body = apply_presentation_rules(path, body, job.get('promptFilter', {}).get('generationRules', ''))
+            record = job.get(repair_record) if repair_record else None
+            if record is not None:
+                record['request'] = guard_model_request(path, body)
+
+            def record_usage(row):
+                if record is not None:
+                    record.setdefault('usageAttempts', []).append(row)
+                emit('ai_usage', row)
+
             return await request_openai(http, agent.api_key, path, body, emit,
-                                        stage_label=stage_label, allow_fallback=body.get('text',{}).get('format',{}).get('name') != 'scene_adapter_completion',
-                                        usage_sink=lambda row: emit('ai_usage', row),
+                                        stage_label=stage_label, allow_fallback=not repair_record,
+                                        usage_sink=record_usage,
                                         job_id=job['id'], session_id=job.get('sessionId'))
         job['promptFilter'] = await filter_user_prompts(
             *(i['content'] for i in history if i.get('role') == 'user'), request=request,

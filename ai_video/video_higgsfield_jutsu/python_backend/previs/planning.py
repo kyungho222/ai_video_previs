@@ -9,7 +9,7 @@ from ..scene_contract import legacy_plan
 from ..scene_response_adapter import extract_scene_object
 from ..scene_direction import direction_wire_schema
 from ..scene_intent import request_sources
-from .policy import DESIGN_ATTEMPT_LIMIT, PLAN_INSTRUCTIONS
+from .policy import DEFAULT_REPAIR_MODEL, DESIGN_ATTEMPT_LIMIT, DESIGN_REPAIR_STAGE, PLAN_INSTRUCTIONS, REPAIR_INSTRUCTIONS, INITIAL_DESIGN_STAGE
 from .adaptation import adapt_with_completion
 from copy import deepcopy
 from ..previs_diagnostics import validation_issue_details
@@ -91,7 +91,9 @@ def _registered_direction(value, job, source, *, stage='registry',emit=None, war
     return result
 
 async def plan_scene(request, job, history, emit, *, feedback=None):
-    model = job['chatModel']
+    repairing=bool(feedback)
+    model = (job.get('repairModel') or DEFAULT_REPAIR_MODEL) if repairing else (
+        job.get('initialDesignRequestedModel') or job['chatModel'])
     current_request = job.get('request', '')
     context = [item for item in history[-6:] if not (
         item.get('role') == 'user' and item.get('content', '').strip() == current_request.strip())]
@@ -121,11 +123,21 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
     payload['objectRegistry'] = job['objectRegistry']
     emit('checkpoint', None)
     from ..scene_intent import source_scene_sections
-    cards=source_scene_sections(job.get('scenePrompt') or current_request) if not revising else []
-    if cards:payload['sourceCards']=[{'card':i,'heading':s['heading']} for i,s in enumerate(cards)]
-    if feedback:
-        payload['executionFeedback'] = {'validationIssues': feedback,
-            'instruction': 'Correct ALL listed issues together in one complete scene JSON. Preserve user intent, registered object IDs, source-card order, duration and unaffected actions. Use measured failures as evidence; do not delete requirements to pass validation.'}
+    stored_cards = job.get('scenarioSourceCards') if not revising else None
+    cards = (stored_cards or source_scene_sections(registry_source)) if not revising else []
+    if cards:
+        payload['sourceCards'] = [
+            {'card': i, 'heading': section['heading'], 'range': section.get('range'),
+             **({'text': section['text']} if stored_cards and section['text'] not in current_request else {})}
+            for i, section in enumerate(cards)
+        ]
+    if repairing:
+        payload.pop('pythonExtractedHints')
+        payload.pop('history')
+        if not revising:
+            payload['request'] = registry_source
+        payload['baseline'] = job.get('rawSceneDirection') or payload['baseline']
+        payload['executionFeedback'] = feedback
     messages = [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}]
     budget_key='runtimeRepairDesignBudget' if feedback else 'designBudget'
     budget = job.setdefault(budget_key, {'used': 0, 'limit': DESIGN_ATTEMPT_LIMIT})
@@ -133,15 +145,34 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
     while budget['used'] < DESIGN_ATTEMPT_LIMIT:
         budget['used'] += 1
         attempt = budget['used']
-        emit('log', f'[previs-design] AI 장면 설계 {attempt}/{DESIGN_ATTEMPT_LIMIT} · 모델 {model}')
+        stage_label=DESIGN_REPAIR_STAGE if repairing else INITIAL_DESIGN_STAGE
+        emit('log', f'[previs-design] AI {stage_label} {attempt}/{DESIGN_ATTEMPT_LIMIT} · 모델 {model}')
         design_started=time.monotonic()
-        response = await request('responses', {
-            'model': model, 'instructions': PLAN_INSTRUCTIONS + '\n' + KOREAN_ATMOSPHERE_RULE + '\n' + FRONT_CAMERA_RULE,
+        body={
+            'model': model, 'instructions': REPAIR_INSTRUCTIONS if repairing else PLAN_INSTRUCTIONS + '\n' + KOREAN_ATMOSPHERE_RULE + '\n' + FRONT_CAMERA_RULE,
             'input': messages,
             'text': {'format': {'type': 'json_schema', 'name': 'previs_scene_design',
-                                'strict': True, 'schema': direction_wire_schema(source=registry_source, object_registry=job['objectRegistry'])}},
-        }, stage_label='프리비즈 장면 설계')
-        job.setdefault('pipelineTiming',{})['ai_design']=time.monotonic()-design_started
+                                'strict': True, 'schema': direction_wire_schema(source=registry_source, object_registry=job['objectRegistry'], sections=cards or None)}},
+        }
+        if repairing:
+            budget.update(model=model,status='requested',request=body,
+                initialDesignModel=job.get('initialDesignModel') or job['chatModel'])
+        try:
+            response = await request('responses',body,stage_label=stage_label)
+        except (ValueError, RuntimeError, OSError) as error:
+            if repairing:
+                budget.update(status='failed',errorType=type(error).__name__)
+            raise
+        finally:
+            elapsed=time.monotonic()-design_started
+            job.setdefault('pipelineTiming',{})['ai_design_repair' if repairing else 'ai_design']=elapsed
+            if repairing:
+                budget['elapsedMs']=round(elapsed*1000)
+        actual_model=response.get('model') or model
+        if repairing:
+            budget.update(status='received',actualModel=response.get('model'),usage=response.get('usage'),response=response)
+        else:
+            job['initialDesignModel']=actual_model
         adapter_started=time.monotonic()
         job['rawSceneModelResponse'] = response
         if any(p.get('type') == 'refusal' for o in response.get('output', []) for p in o.get('content', [])):
@@ -153,9 +184,14 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             registered = _registered_direction(value, job, registry_source,stage='raw_registry',emit=emit,warning_only=True)
             adapted = await adapt_with_completion(request, {**response, 'structuredContent':registered}, job, source=current_request if revising else request_sources(current_request, history),
                                            duration=job['duration'], titles=job.get('scenarioTitles') or ())
+            semantic = job.get('semanticFinalization') or {}
+            emit('log', f"[previs-adapter] Python 설계 보정 · {semantic.get('status', 'checked')} · "
+                 f"미해결 {len(semantic.get('remainingIssues', []))}건")
             if job.get('sceneAdapterCompletion', {}).get('used'):
                 completion = job['sceneAdapterCompletion']
-                emit('log', f"[previs-adapter] 필수값 부분 보완 · {completion['status']} · 적용 {len(completion.get('applied', []))}개")
+                repair_status=(completion.get('revalidation') or {}).get('status', completion['status'])
+                emit('log', f"[previs-adapter] 필수값 부분 보완 · 모델 {completion.get('actualModel') or completion['model']}"
+                     f" · {repair_status} · 적용 {len(completion.get('applied', []))}개")
             value = adapted['direction']
             value = _registered_direction(value, job, registry_source,stage='adapted_registry',emit=emit,warning_only=True)
             _verify_execution(adapted['execution'],job,emit)
@@ -240,11 +276,14 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             job.setdefault('pipelineTiming',{})['normalization_and_recovery']=time.monotonic()-adapter_started
         job['sceneDesign'] = design
         job['plan'] = legacy_plan(design)
-        job['pipeline'] = {'version': 'direction-v2', 'model': model}
+        job['pipeline'] = {'version': 'direction-v2', 'model': actual_model,
+                           'initialDesignModel':job.get('initialDesignModel') or job['chatModel'],
+                           'repairModel':job.get('repairModel') or DEFAULT_REPAIR_MODEL}
+        if repairing:
+            budget.update(status='accepted_for_execution',revalidation={'status':job['canonicalSceneStatus'],
+                'changes':deepcopy(job.get('normalizationChanges',[]))})
         if job.get('normalizationChanges'):
             emit('log', '[previs-normalization] ' + json.dumps(job['normalizationChanges'], ensure_ascii=False))
-        if job.get('sceneAdapterCompletion'):
-            emit('log', '[previs-adapter-diagnostics] ' + json.dumps(job['sceneAdapterCompletion'], ensure_ascii=False))
         if job.get('designValidation'):
             emit('log', '[previs-validation-history] ' + json.dumps(job['designValidation'], ensure_ascii=False))
         emit('checkpoint', None)
@@ -252,5 +291,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         return design
     failures = job.get('designValidation') or []
     detail = failures[-1].get('error', '알 수 없는 형식 오류') if failures else '알 수 없는 형식 오류'
+    if repairing:
+        budget.update(status='rejected',revalidation={'status':'failed','issues':deepcopy(failures)})
     emit('checkpoint', None)
     raise RuntimeError('장면 정규화·실행 검증 실패: ' + str(detail))

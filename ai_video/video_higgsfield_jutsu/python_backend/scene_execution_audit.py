@@ -200,6 +200,15 @@ def audit_execution_measurements(plan, runtime):
                    subject=ident,start=shot['start'],end=shot['end'],maximumAngle=max(angles,default=None))
     for track in plan.get('tracks',[]):
         values=[(row,s) for row in frames if track['start']<=row['time']<track['end'] for s in row['subjects'] if s['id']==track['subject']]
+        if track['action'] == 'speak':
+            observed = [obj['state'] for _, obj in values if isinstance(obj.get('state'), dict)]
+            state_field = 'vocal_action' if track.get('channel') == 'vocal' else 'action'
+            matches = sum(state.get(state_field) == 'speak' for state in observed)
+            status = ('mismatch' if matches < len(observed)
+                      else 'unverified' if not values or len(observed) < len(values)
+                      else 'matched')
+            record('vocal_execution', status, subject=track['subject'], sourceCard=track.get('sourceCard'),
+                   start=track['start'], end=track['end'], matchingSamples=matches, samples=len(values))
         if not values and track['action']!='idle':
             record('required_measurement_missing','unverified',subject=track['subject'],action=track['action'],sourceBeat=track.get('sourceBeat'))
         if values and track['action']!='idle':

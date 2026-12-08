@@ -78,22 +78,32 @@ export function assembleScenarioCards(cards, common = {}) {
 
 const SCENE_TIME_SUFFIX = /[ \t]*(?:\([ \t]*\d+(?:\.\d+)?[ \t]*(?:초|s(?:ec(?:onds?)?)?)?[ \t]*(?:[~～–—-]|to)[ \t]*\d+(?:\.\d+)?[ \t]*(?:초|s(?:ec(?:onds?)?)?)?[ \t]*\)|[ \t]+\d+(?:\.\d+)?[ \t]*(?:초|s(?:ec(?:onds?)?)?)?[ \t]*(?:[~～–—-]|to)[ \t]*\d+(?:\.\d+)?[ \t]*(?:초|s(?:ec(?:onds?)?)?))[ \t]*$/i;
 
+function sceneBodyTime(card, suffix) {
+  const titleTime = card.title.match(SCENE_TIME_SUFFIX);
+  const time = titleTime?.[0] || suffix;
+  if (!time) return card;
+  const [start, end] = time.match(/\d+(?:\.\d+)?/g).map(Number);
+  if (!(start < end)) return card;
+  const prose = card.prompt.replace(/"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”/g, '');
+  const bodyHasTime = /^[ \t]*(?:[-*][ \t]+)?(?:시간|time)[ \t]*[:：]/im.test(prose);
+  return {...card, title:titleTime ? card.title.slice(0,titleTime.index).trimEnd() : card.title,
+    prompt:bodyHasTime ? card.prompt : `- 시간: ${start}~${end}초\n${card.prompt}`};
+}
+
 export function scenarioEditorCards(source, {title='',summary=''} = {}) {
   const {cards,common} = splitScenarioCards(source.map((card,index) =>
     index === 0 ? {...card,prompt:stripScenarioBanner(card.prompt,title,summary)} : card));
   const prompt = commonBlocks(common, commonKeys);
-  return [...cards.map(card => {
-    const time = card.title.match(SCENE_TIME_SUFFIX);
-    return {...card,kind:'scene', ...(time ? {
-      title:card.title.slice(0,time.index).trimEnd(), timeSuffix:time[0].trim()
-    } : {})};
+  return [...cards.map((card,index) => {
+    const headings = promptBlocks(source[index].prompt)
+      .filter(block => SCENE_HEADING.test(block.heading) && !GUIDE_HEADING.test(block.heading));
+    const suffix = headings.length === 1 ? headings[0].heading.match(SCENE_TIME_SUFFIX)?.[0] : undefined;
+    return {...(headings.length <= 1 ? sceneBodyTime(card,suffix) : card),kind:'scene'};
   }), ...(prompt ? [{title:GUIDE_TITLE,prompt,kind:'context'}] : [])];
 }
 
 export function assembleEditorCards(rows) {
-  const sceneRows = rows.filter(row => row.kind !== 'context').map(row =>
-    row.timeSuffix && !SCENE_TIME_SUFFIX.test(row.title)
-      ? {...row,title:[row.title,row.timeSuffix].filter(Boolean).join(' ')} : row);
+  const sceneRows = rows.filter(row => row.kind !== 'context');
   const {cards,common}=splitScenarioCards(sceneRows);
   const remaining=[];
   for(const row of rows.filter(row=>row.kind==='context')) {
@@ -106,7 +116,7 @@ export function assembleEditorCards(rows) {
     const text=unknown.filter(Boolean).join('\n\n');
     if(text)remaining.push('## '+(row.title || '추가 설정')+'\n'+text);
   }
-  const saved=assembleScenarioCards(cards,common);
+  const saved=assembleScenarioCards(cards.map(card => sceneBodyTime(card)),common);
   if(saved.length && remaining.length)saved.at(-1).prompt+='\n\n'+remaining.join('\n\n');
   return saved;
 }
@@ -130,18 +140,16 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
   const find = id => document.getElementById('sf-' + id);
   const fields = find('fields');
   const scenes = find('scenes');
-  const durationSelect = find('duration');
   const exchange = [{}];
   const step = 0;
   let busy = false;
   let scenarioSessionId = null;
-  let generatedDuration = null;
 
   function scenario() {
     return [...scenes.children].map(row => {
       const title = row.querySelector('input').value.trim();
       const prompt = row.querySelector('textarea').value.trim();
-      return {title, prompt,kind:row.dataset.kind || 'scene', timeSuffix:row.dataset.timeSuffix};
+      return {title, prompt,kind:row.dataset.kind || 'scene'};
     }).filter(scene => scene.title || scene.prompt);
   }
 
@@ -164,7 +172,6 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
     find('draft').disabled = busy || !find('title').value.trim() || !find('summary').value.trim();
     find('generate').disabled = busy || !content.some(card=>card.kind!=='context');
     fields.disabled = busy;
-    if (durationSelect) durationSelect.disabled = busy;
     find('reset').disabled = busy;
     renderExchange();
     [...scenes.children].forEach((row, index, rows) => {
@@ -189,10 +196,9 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
     render();
   }
 
-  function addScene({title = '', prompt = '',kind = 'scene', timeSuffix = ''} = {}) {
+  function addScene({title = '', prompt = '',kind = 'scene'} = {}) {
     const row = find('scene').content.firstElementChild.cloneNode(true);
     row.dataset.kind=kind;
-    if (timeSuffix) row.dataset.timeSuffix = timeSuffix;
     row.querySelector('input').value = title;
     const promptField = row.querySelector('textarea');
     if(kind==='context')promptField.maxLength=8000;
@@ -222,7 +228,6 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
 
   function reset() {
     scenarioSessionId = null;
-    generatedDuration = null;
     exchange[0] = {};
     find('status').textContent = '';
     renderExchange();
@@ -256,8 +261,7 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
     find('status').textContent = 'AI가 시나리오를 작성하고 있습니다…';
     render();
     let firstGeneratedRow;
-    const duration = durationSelect ? Number(durationSelect.value) : undefined;
-    const payload = {title, summary, ...settings, duration};
+    const payload = {title, summary, ...settings};
     trace(0, 'payload', payload);
     try {
       const result = await request('/api/shortform/scenario', {
@@ -272,7 +276,6 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
       }
       scenes.replaceChildren();
       scenarioSessionId = result.sessionId;
-      generatedDuration = duration;
       [firstGeneratedRow] = scenarioEditorCards(generated,{title,summary}).map(scene => addScene(scene));
       find('status').textContent = '시나리오 카드 ' + generated.length + '개를 생성했습니다.';
     } catch (error) {
@@ -290,11 +293,6 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
     if (busy) return;
     const title = find('title').value.trim();
     const summary = find('summary').value.trim();
-    const duration = durationSelect ? Number(durationSelect.value) : undefined;
-    if (generatedDuration != null && duration !== generatedDuration) {
-      find('status').textContent = '선택한 길이가 바뀌었습니다. 시나리오를 다시 생성하세요.';
-      return;
-    }
     const cards = scenario();
     const savedCards = assembleEditorCards(cards.map((scene,index) => ({...scene,title:scene.title || '장면 '+(index+1)})));
     const sceneTitles = savedCards.map(scene=>scene.title);
@@ -317,7 +315,7 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
           body: JSON.stringify({scenes: savedCards})
         });
       }
-      const transition = prepareScenario({prompt, sceneTitles, sessionId: scenarioSessionId, duration});
+      const transition = prepareScenario({prompt, sceneTitles, sessionId: scenarioSessionId});
       find('status').textContent = transition?.queued
         ? '진행 중인 작업이 끝나면 새 시나리오로 전환합니다. 추가 요청 없이 보내기를 눌러도 생성됩니다.'
         : '시나리오를 임시 저장했습니다. 프리비즈 탭에서 확인한 뒤 보내기를 누르세요. 추가 요청사항은 선택입니다.';

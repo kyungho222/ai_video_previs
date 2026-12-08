@@ -13,6 +13,10 @@ def _mentions_entity(text,subject):
     if subject['kind']=='quadruped':terms+=['반려견','강아지','동물','dog','pet']
     if subject['kind']=='human':
         from .asset_object_bindings import bilingual_person_names
+        numbered = re.fullmatch(r'([가-힣]{2,})\s*(\d+)', subject['label'])
+        if numbered and re.search(r'(?<![\w])' + re.escape(numbered[1]) + r'\s*'
+                + re.escape(numbered[2]) + r'(?:의|은|는|이|가|을|를|과|와|에게)?(?![\w])', text):
+            return True
         for name in bilingual_person_names(subject['label']):
             if re.search(r'(?<![A-Za-z0-9_가-힣])'+re.escape(name)
                          +r'(?:의|은|는|이|가|을|를|과|와|에게)?(?![A-Za-z0-9_가-힣])',text,re.I):
