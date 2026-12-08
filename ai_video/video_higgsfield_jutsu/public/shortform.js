@@ -130,10 +130,12 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
   const find = id => document.getElementById('sf-' + id);
   const fields = find('fields');
   const scenes = find('scenes');
+  const durationSelect = find('duration');
   const exchange = [{}];
   const step = 0;
   let busy = false;
   let scenarioSessionId = null;
+  let generatedDuration = null;
 
   function scenario() {
     return [...scenes.children].map(row => {
@@ -162,6 +164,7 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
     find('draft').disabled = busy || !find('title').value.trim() || !find('summary').value.trim();
     find('generate').disabled = busy || !content.some(card=>card.kind!=='context');
     fields.disabled = busy;
+    if (durationSelect) durationSelect.disabled = busy;
     find('reset').disabled = busy;
     renderExchange();
     [...scenes.children].forEach((row, index, rows) => {
@@ -219,6 +222,7 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
 
   function reset() {
     scenarioSessionId = null;
+    generatedDuration = null;
     exchange[0] = {};
     find('status').textContent = '';
     renderExchange();
@@ -252,7 +256,8 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
     find('status').textContent = 'AI가 시나리오를 작성하고 있습니다…';
     render();
     let firstGeneratedRow;
-    const payload = {title, summary, ...settings};
+    const duration = durationSelect ? Number(durationSelect.value) : undefined;
+    const payload = {title, summary, ...settings, duration};
     trace(0, 'payload', payload);
     try {
       const result = await request('/api/shortform/scenario', {
@@ -267,6 +272,7 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
       }
       scenes.replaceChildren();
       scenarioSessionId = result.sessionId;
+      generatedDuration = duration;
       [firstGeneratedRow] = scenarioEditorCards(generated,{title,summary}).map(scene => addScene(scene));
       find('status').textContent = '시나리오 카드 ' + generated.length + '개를 생성했습니다.';
     } catch (error) {
@@ -284,6 +290,11 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
     if (busy) return;
     const title = find('title').value.trim();
     const summary = find('summary').value.trim();
+    const duration = durationSelect ? Number(durationSelect.value) : undefined;
+    if (generatedDuration != null && duration !== generatedDuration) {
+      find('status').textContent = '선택한 길이가 바뀌었습니다. 시나리오를 다시 생성하세요.';
+      return;
+    }
     const cards = scenario();
     const savedCards = assembleEditorCards(cards.map((scene,index) => ({...scene,title:scene.title || '장면 '+(index+1)})));
     const sceneTitles = savedCards.map(scene=>scene.title);
@@ -306,7 +317,7 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
           body: JSON.stringify({scenes: savedCards})
         });
       }
-      const transition = prepareScenario({prompt, sceneTitles, sessionId: scenarioSessionId});
+      const transition = prepareScenario({prompt, sceneTitles, sessionId: scenarioSessionId, duration});
       find('status').textContent = transition?.queued
         ? '진행 중인 작업이 끝나면 새 시나리오로 전환합니다. 추가 요청 없이 보내기를 눌러도 생성됩니다.'
         : '시나리오를 임시 저장했습니다. 프리비즈 탭에서 확인한 뒤 보내기를 누르세요. 추가 요청사항은 선택입니다.';

@@ -166,8 +166,9 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     $('input').focus();
   }
 
-  function applyScenario({prompt, sceneTitles, sessionId: savedSessionId}) {
+  function applyScenario({prompt, sceneTitles, sessionId: savedSessionId, duration}) {
     resetConsole();
+    applyPrevisDuration(duration);
     pendingScenarioTitles = sceneTitles;
     scenarioPrompt = prompt.trim();
     scenarioSessionId = savedSessionId || null;
@@ -1470,9 +1471,9 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     mediaSource,
     attachWan,
     getModel: () => $('chat-model').value,
-    prepareScenario({prompt, sceneTitles, sessionId: savedSessionId}) {
+    prepareScenario({prompt, sceneTitles, sessionId: savedSessionId, duration}) {
       if (!prompt.trim()) throw new Error('시나리오 내용을 입력하세요.');
-      const scenario = {prompt: prompt.trim(), sceneTitles: [...sceneTitles], sessionId: savedSessionId};
+      const scenario = {prompt: prompt.trim(), sceneTitles: [...sceneTitles], sessionId: savedSessionId, duration};
       if (chatSubmitting || shortformBusy || wanSubmitting.size) throw new Error('요청을 접수하고 있습니다. 잠시 후 다시 시도하세요.');
       applyScenario(scenario);
       return {queued: false};

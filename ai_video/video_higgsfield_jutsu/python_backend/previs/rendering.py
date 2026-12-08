@@ -150,7 +150,7 @@ async def finalize_current_previs(client, job, history, emit, *, settled_operati
     if job.get("unresolvedValidation"):
         from .planning import _record_validation_warning
         _record_validation_warning(job,{'issues':[{'path':'unresolvedValidation',
-            'message':'실행·필수 검증 미충족','details':job['unresolvedValidation']}]},'finalization',emit)
+            'message':'실행·필수 검증 미충족','details':job['unresolvedValidation']}]},'finalization')
         emit("checkpoint", None)
     if any(media.get("mediaType") == "video/mp4" for media in job.get("media", [])):
         return completion_result(job)

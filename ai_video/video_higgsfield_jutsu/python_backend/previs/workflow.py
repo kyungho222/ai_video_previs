@@ -17,7 +17,7 @@ async def build_scene(request, client, job, history, emit):
     recoverable=(ValueError,TypeError,KeyError,AttributeError,RuntimeError,TimeoutError,ConnectionError,httpx.HTTPError)
     def record(error,stage):
         _record_validation_warning(job,{'issues':[{'path':stage,'message':str(error),
-            'errorType':type(error).__name__,'status':'unverified'}]},stage,emit)
+            'errorType':type(error).__name__,'status':'unverified'}]},stage)
         emit('checkpoint',None)
     try:
         design = await plan_scene(request, job, history, emit)

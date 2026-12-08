@@ -3,6 +3,7 @@ import re
 
 MIN_SCENES = 3
 MAX_SCENES = 40
+SCENARIO_DURATIONS = (5, 10, 15, 30, 45, 60)
 COMMON_GUIDE_TITLE = '공통 연출 가이드'
 DIALOGUE_SPEAKER_PREFIX = r'(?:(?:화자|speaker)[ \t]*[:：][ \t]*)?'
 
@@ -330,7 +331,10 @@ def resolve_scenario_duration(body, text):
     selected = resolve_previs_duration({'duration':body['duration']}, '') if body.get('duration') is not None else None
     if len(declared) > 1 or (selected is not None and declared and selected not in declared):
         raise ValueError('duration과 요청문의 전체 영상 길이가 다릅니다. 동일한 시간으로 지정하세요.')
-    return selected if selected is not None else next(iter(declared), None)
+    duration = selected if selected is not None else next(iter(declared), None)
+    if duration is not None and duration not in SCENARIO_DURATIONS:
+        raise ValueError('시나리오 영상 길이는 5, 10, 15, 30, 45, 60초 중에서 선택하세요.')
+    return duration
 
 
 def scenario_time_issues(scenes, duration, source):
@@ -513,8 +517,8 @@ SCENARIO_REQUEST = {
                     "title": {"type": "string", "minLength": 1, "maxLength": 120},
                     "summary": {"type": "string", "minLength": 1, "maxLength": 4000},
                     "model": {"type": "string", "description": "Defaults to the configured chat model."},
-                    "duration": {"type": "integer", "minimum": 2, "maximum": 60,
-                                 "description": "Optional total seconds; omitted requests keep the default 3–4 scene policy."},
+                    "duration": {"type": "integer", "enum": list(SCENARIO_DURATIONS),
+                                 "description": "Optional total video duration in seconds."},
                     "db_name": {"type": "string"},
                     "chatbotid": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
                 },
