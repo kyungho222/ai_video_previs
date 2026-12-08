@@ -13,11 +13,15 @@ from ai_video.jutsu_auth import AuthenticationManager, create_auth_router
 from ai_video.model_gateway import available_models
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Query
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel
 
 from .previs.routes import create_previs_router
 from .previs.workflow import execute_job
 from .previs.agent import JutsuAgent
 from .previs.policy import DEFAULT_REPAIR_MODEL
+from .job_repository import VIDEO_QUEUE_LIMIT
+from .history_deletion import HistoryDeletionQueue
+from .runtime_cleanup import IDENTIFIER, RuntimeCleanup
 from .usage_database import UsageDatabase
 from .repositories import FEATURE_ROOT, local_repositories, runtime_base
 from .pipeline_log import logger as pipeline_logger
@@ -47,6 +51,27 @@ DEFAULT_CORS_ORIGINS = (
     "http://localhost:4180",
 )
 DEFAULT_CORS_ORIGIN_REGEX = r"https://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*han\.kr"
+
+
+class JobSlots(asyncio.Semaphore):
+    """Count jobs holding a shared execution slot, excluding waiters."""
+
+    def __init__(self, capacity):
+        super().__init__(capacity)
+        self.running = 0
+
+    async def acquire(self):
+        acquired = await super().acquire()
+        self.running += 1
+        return acquired
+
+    def release(self):
+        super().release()
+        self.running -= 1
+
+
+class HistoryDeleteRequest(BaseModel):
+    jobIds: list[str]
 
 
 class Service:
@@ -106,7 +131,7 @@ class Service:
         self.repositories = repositories if repositories is not None else local_repositories(self.root, transport=transport)
         self.store = self.repositories.previs_jobs
         self.tasks = set()
-        self.slots = asyncio.Semaphore(self.max_concurrent_jobs)
+        self.slots = JobSlots(self.max_concurrent_jobs)
         self.transport = transport
         self.archive = self.repositories.archive
         if isinstance(self.agent, JutsuAgent):
@@ -147,6 +172,7 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
     async def lifespan(app):
         maintenance = asyncio.create_task(service.maintain_media())
         service.tasks.add(maintenance)
+        deletion_worker = asyncio.create_task(history_deletion.run())
         service.auth.start()
         usage_delivery = asyncio.create_task(service.usage_database.run())
         service.tasks.add(usage_delivery)
@@ -155,7 +181,11 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
         try:
             yield
         finally:
-            await service.close()
+            history_deletion.stop()
+            try:
+                await deletion_worker
+            finally:
+                await service.close()
 
     async def validate_origin(request: Request):
         origin = request.headers.get("origin")
@@ -176,14 +206,40 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
     router.include_router(video_router)
     router.video = video_router.manager
     router.wan = router.video
+    history_deletion = HistoryDeletionQueue(runtime_base(service.root) / 'runtime/data/history-deletion.sqlite3',
+                                           RuntimeCleanup(service, router.video))
 
     router.include_router(create_auth_router(service.auth))
 
+    @router.get('/api/console/workload')
+    async def console_workload():
+        return JSONResponse({
+            'runningJobs': service.slots.running,
+            'maxConcurrentJobs': service.max_concurrent_jobs,
+            'maxQueuedVideoJobs': VIDEO_QUEUE_LIMIT,
+        }, headers={'Cache-Control': 'no-store'})
 
     @router.get("/api/usage-history")
     async def usage_history(offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100), hidden: bool = False):
         return await asyncio.to_thread(service.usage_history.list_records, service, video_router.manager,
                                        offset=offset, limit=limit, hidden=hidden)
+
+    @router.post('/api/usage-history/deletion-batches', status_code=202)
+    async def enqueue_history_deletion(body: HistoryDeleteRequest):
+        if not body.jobIds or any(not IDENTIFIER.fullmatch(job_id) for job_id in body.jobIds):
+            raise HTTPException(400, detail='삭제할 작업 ID를 올바르게 입력하세요.')
+        batch = await asyncio.to_thread(history_deletion.enqueue, body.jobIds)
+        history_deletion.wake.set()
+        return batch
+
+    @router.get('/api/usage-history/deletion-batches/{batch_id}')
+    async def history_deletion_status(batch_id: str):
+        if not IDENTIFIER.fullmatch(batch_id):
+            raise HTTPException(404, detail='삭제 요청을 찾을 수 없습니다.')
+        batch = await asyncio.to_thread(history_deletion.status, batch_id)
+        if batch is None:
+            raise HTTPException(404, detail='삭제 요청을 찾을 수 없습니다.')
+        return JSONResponse(batch, headers={'Cache-Control': 'no-store'})
 
     @router.post("/api/usage-history/retention/permanent")
     async def permanent_usage_history_media():
@@ -220,7 +276,6 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
 
     @router.post('/api/usage-history/cleanup')
     async def cleanup_runtime(apply: bool = False):
-        from .runtime_cleanup import RuntimeCleanup
         def clean():
             worker = RuntimeCleanup(service, video_router.manager)
             plan = worker.plan(grace_seconds=0)
@@ -230,7 +285,6 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
 
     @router.delete("/api/usage-history/{job_id}")
     async def delete_usage_history(job_id: str):
-        from .runtime_cleanup import RuntimeCleanup
         if not re.fullmatch(UUID, job_id):
             raise HTTPException(404, detail="사용기록을 찾을 수 없습니다.")
         result = await run_file_cleanup(lambda: RuntimeCleanup(service, video_router.manager).delete_history(job_id))

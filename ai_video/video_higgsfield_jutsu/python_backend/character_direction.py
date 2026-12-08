@@ -479,6 +479,41 @@ def project_cast_appearance(design, objects, output_duration, *, identity_refere
     return rows, timeline, notes
 
 
+def previs_character_cast(assets, subjects, request):
+    """Assign registered images to scene roles using the existing casting rules."""
+    from .asset_object_bindings import resolve_character_links, character_role_terms
+    actors = []
+    for asset in assets:
+        label = asset.get('label') or ''
+        description = asset.get('appearance') or ''
+        actors.append({
+            'character_id': asset['id'], 'label': label, 'identity_description': description,
+            'source_object_ids': [asset['sourceObjectId']] if asset.get('sourceObjectId') else [],
+            'appearance_authority': 'registered_asset', 'casting_kind': 'human',
+            'casting_roles': sorted(character_role_terms(label + ' ' + str(description))),
+        })
+    linked, report = resolve_character_links(actors, subjects, request=request, auto_assign=True)
+    return [{'assetId': actor['character_id'], 'objectId': actor['source_object_ids'][0]}
+            for actor in linked if len(actor['source_object_ids']) == 1], report
+
+
+def previs_asset_appearance(design, request, bindings):
+    subjects = {binding['objectId'] for binding in bindings}
+    if not subjects:
+        return design
+    result, _ = recover_authored_appearance(design, request, asset_objects=subjects)
+    for owner in (result, *result.get('scenes', [])):
+        for key in ('appearanceDefaults', 'appearanceChanges'):
+            if key not in owner:
+                continue
+            for row in owner[key]:
+                if row['subject'] in subjects:
+                    row['attributes'] = [attribute for attribute in row['attributes']
+                                         if style_attribute(attribute['name'])]
+            owner[key] = [row for row in owner[key] if row['attributes']]
+    return result
+
+
 def character_records(assets, bundle=None, *, parts=None):
     """Derive stable IDs from registered assets and named sheet panels."""
     parts = (bundle or {}).get("assetParts") or parts or [
@@ -488,7 +523,8 @@ def character_records(assets, bundle=None, *, parts=None):
     if entities is None:
         entities = [{"id": "asset-" + str(index), "assetIndices": [index],
                      "label": part.get("label") or assets[part["sourceIndex"] - 1].get("name", "Character"),
-                     "appearance": "Use the referenced character asset.", "frames": [], "sourceObjectIds": []}
+                     "appearance": "Use the referenced character asset.", "frames": [],
+                     "sourceObjectIds": [object_id] if (object_id := assets[part["sourceIndex"] - 1].get('sourceObjectId')) else []}
                     for index, part in enumerate(parts, 1)]
     records = {}
     for entity in entities:

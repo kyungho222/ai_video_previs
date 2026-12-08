@@ -10,7 +10,7 @@ from uuid import uuid4
 from ..cloud_python import prepare_cloud_python
 from .rendering import finalize_current_previs
 from .compiler import compile_scene
-from ..remote_tools import OperationLookupUnconfirmed
+from ..remote_tools import operation_recovery_needed
 from ..scene_contract import legacy_plan
 from ..scene_intent import assess_intent, request_sources
 from .adaptation import prepare_execution
@@ -43,9 +43,9 @@ def execution_validation_issues(validation):
             issues.append({'path': check, 'message': 'Runtime validation failed', 'status': status, 'details': details})
     return issues or [{'path': 'execution', 'message': 'Runtime validation failed', 'details': validation}]
 
-async def run_scene(client, job, design, history, emit,*,correction_request=None):
+async def run_scene(client, job, design, history, emit,*,correction_request=None, prepared=False):
     prepared_started=time.monotonic()
-    if job.get('previsFallback',{}).get('used') and job['previsFallback'].get('mode')!='recovered':
+    if not prepared and job.get('previsFallback',{}).get('used') and job['previsFallback'].get('mode')!='recovered':
         from ..scene_contract import validate_scene
         design=validate_scene(design,job['duration'])
         warning={'kind':'previs_fallback','status':'unverified','reason':'minimum_or_existing_scene',
@@ -55,18 +55,30 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         job['serverSceneCorrection']={'runtime':{},'changes':[]}
         job['sceneState']={'warnings':[warning]}
         job['relationQuality']={'status':'warning','passed':False}
-    else:
+    elif not prepared:
         design = prepare_execution(design, job, emit)
+    if job.get('previsCharacterAssets'):
+        from ..character_direction import previs_asset_appearance, previs_character_cast
+        from ..scene_contract import validate_scene
+        story = job.get('scenePrompt') or job.get('request', '')
+        planned = {row['assetId']: row['objectId'] for row in job.get('previsAssetBindings', [])}
+        assets = [{**asset, 'sourceObjectId': planned[asset['id']]} if asset['id'] in planned else asset
+                  for asset in job['previsCharacterAssets']]
+        bindings, report = previs_character_cast(assets, design['subjects'], story)
+        design = validate_scene(previs_asset_appearance(design, story, bindings), job['duration'])
+        job['previsAssetBindings'] = bindings
+        job['previsCastingReport'] = report
+        emit('log', '[previs-casting] 에셋 변경 · 연결 ' + str(len(bindings)) + '개')
     emit('log', '[previs-adapter] 공통 장면 변환 완료 · 미확정 ' + str(len(job['sceneAdapter']['unresolved'])) + '건')
     emit('checkpoint', None)
     code = compile_scene(design, job['duration'], job['aspect'], job_id=job['id'])
     # Parse/compile locally before any project mutation; model strings are literals only.
     compile(code, '<server-owned-scene>', 'exec')
     prepared_code=prepare_cloud_python(code)
-    code_bytes=len(prepared_code.encode('utf-8'))
-    job['sceneAdapter']['executionBytes']=code_bytes
-    if code_bytes>262144:raise RuntimeError(f'원격 Python 코드가 262144바이트 제한을 초과했습니다: {code_bytes}바이트. 실행 정보를 생략하지 않았습니다.')
+    job['sceneAdapter']['executionBytes'] = len(prepared_code.encode('utf-8'))
     job.setdefault('pipelineTiming',{})['python_execution_preparation']=time.monotonic()-prepared_started
+    job['sceneDesign'] = design
+    emit('checkpoint', None)
     project_id = await ensure_project(client, job, emit)
     content = await invoke(client, 'get_project', {'projectId': project_id}, emit)
     project = content.get('project') or {}
@@ -89,10 +101,15 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             'expectedSceneSequence': sequence, 'waitSeconds': 8,
             'code': prepared_code,
         }, emit)
-    except OperationLookupUnconfirmed:
+    except (RuntimeError, TimeoutError, ConnectionError, httpx.RequestError) as error:
+        if not operation_recovery_needed(error):
+            raise
         record['status'] = 'unknown'
         emit('checkpoint', None)
-        raise
+        emit('log', '[previs-recovery] 장면 구성 중 연결 중단 · 기존 작업 상태 재확인')
+        content = await invoke(client, 'get_operation', {
+            'projectId': project_id, 'operationId': operation_id,
+        }, emit)
     job.setdefault('pipelineTiming',{})['remote_build_wall']=time.monotonic()-remote_started
     operation = content.get('operation') or {}
     if operation.get('projectId') != project_id or operation.get('id') != operation_id:

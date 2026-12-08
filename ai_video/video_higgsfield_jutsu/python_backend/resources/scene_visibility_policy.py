@@ -87,7 +87,7 @@ def _surface_contains(point,footprint,tolerance=.02):
     return not signs or all(signs) or not any(signs)
 
 
-def validate_environment_execution(plan, frames):
+def validate_environment_execution(plan, frames, *, excluded_by_frame=None):
     """Check final measured visibility and support contact; missing evidence never proves success."""
     roles=scene_visibility_roles(plan);checks=[]
     relations=(plan.get('spatialContext') or {}).get('relations',[])
@@ -97,11 +97,14 @@ def validate_environment_execution(plan, frames):
     for frame in frames:
         objects={s['id']:s for s in frame.get('subjects',[])}
         time=frame.get('time',0)
+        excluded=excluded_by_frame.get(frame.get('frame'),()) if excluded_by_frame else ()
         for ident in roles['protected']:
+            if ident in excluded:continue
             obj=objects.get(ident)
             checks.append({'kind':'protected_visibility','subject':ident,'time':time,
                            'status':'observed' if obj and obj.get('rendered') is True else 'missing' if obj else 'unverified'})
         for relation in relations:
+            if relation['subject'] in excluded or relation['target'] in excluded:continue
             if relation.get('scope')=='initial' and time>1/24:continue
             actor=objects.get(relation['subject']);target=objects.get(relation['target'])
             if relation.get('kind') in ('left_of','right_of','behind','in_front_of'):

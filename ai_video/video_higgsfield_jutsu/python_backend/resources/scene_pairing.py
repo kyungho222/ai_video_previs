@@ -1,7 +1,7 @@
 """Shared contact goals for character pairs, independent of the camera."""
 
 
-def _scene_pair_goals(tracks, rigs, samples, busy, time):
+def _scene_pair_goals(tracks, rigs, samples, busy, time, scopes):
     from mathutils import Vector
 
     requests={}
@@ -10,10 +10,21 @@ def _scene_pair_goals(tracks, rigs, samples, busy, time):
     active=[row for row in tracks if row['start']<=time<row['end']]
     lookup={(row['subject'],row.get('target'),row['action']):row for row in active}
     for (actor,partner,action),row in lookup.items():
-        if partner not in rigs or 'R_Hand' not in rigs[partner]['parts']:
+        if actor==partner or partner not in rigs or 'R_Hand' not in rigs[partner]['parts']:
             continue
-        mutual=action in ('handshake','hold_hands','hug')
+        mutual=action in MUTUAL_PAIR_ACTIONS
+        key=(actor,partner,action,row['start'],row['end'])
+        if not interaction_track_enabled(scopes,row,time):
+            requests[key]=(None,None)
+            continue
         reverse=lookup.get((partner,actor,action)) if mutual else None
+        if reverse and not interaction_track_enabled(scopes,reverse,time):
+            reverse=None
+        if mutual and not reverse and any(
+                other['subject']==partner and other.get('target')==actor and other['action']==action
+                and interaction_track_enabled(scopes,other,time) for other in tracks):
+            # Authored reciprocal actions use their shared window only.
+            continue
         if reverse and actor>partner:
             continue
         joints={ident:human_pose(samples[ident])['joints'] for ident in (actor,partner)}
@@ -32,12 +43,32 @@ def _scene_pair_goals(tracks, rigs, samples, busy, time):
             ('L','R'),key=lambda palm:(point(partner,palm+'_Shoulder')-point(actor,hand+'_Shoulder')).length_squared)
         start=max(row['start'],reverse['start']) if reverse else row['start']
         end=min(row['end'],reverse['end']) if reverse else row['end']
-        edge=min(.2,(end-start)/4)
         elapsed=time-start
-        weight=max(0.,min(1.,elapsed/edge,(end-time)/edge))
+        duration=end-start
+        if action in ('high_five','fist_bump'):
+            # Reach, make brief contact, then separate before the action ends.
+            hold_half=min(.08,duration*.10)
+            reach=duration*.5-hold_half
+            weight=max(0.,min(1.,elapsed/reach,(end-time)/reach))
+        else:
+            edge=min(.2,duration/4)
+            weight=max(0.,min(1.,elapsed/edge,(end-time)/edge))
+        # If the shared window is shorter than a pose ramp it still has one contact
+        # sample, provided a frame falls inside the authored window.
+        first=_scene_math.ceil(start*24-1.e-8)
+        last=_scene_math.ceil(end*24-1.e-8)-1
+        peak=max(first,min(last,round((start+end)*12)))
+        if first<=last and abs(time-peak/24)<1.e-8:
+            weight=1.
         anchored=[]
         joined=None
-        if action in ('hold_hands','handshake'):
+        one=row.get('handPosition')
+        two=reverse.get('handPosition') if reverse else None
+        if one is not None and two is not None and (Vector(one)-Vector(two)).length>.01:
+            requests[key]=(None,None)
+            requests[(partner,actor,action,reverse['start'],reverse['end'])]=(None,None)
+            continue
+        if action in ('hold_hands','handshake','high_five','fist_bump','shared_heart','link_arms'):
             a,b=point(actor,hand+'_Shoulder'),point(partner,other+'_Shoulder')
             normal=b-a
             normal.z=0
@@ -46,9 +77,15 @@ def _scene_pair_goals(tracks, rigs, samples, busy, time):
                 normal.z=0
             unit=normal.normalized()
             center=(a+b)/2
-            center.z-=.38 if action=='hold_hands' else .23-.036*_scene_math.sin(elapsed*13)
-            if row.get('handPosition') is not None:
-                center=Vector(row['handPosition'])
+            if action=='handshake':
+                center.z+=-.23+.036*_scene_math.sin(elapsed*13)
+            else:
+                center.z+={'hold_hands':-.38,'high_five':.26,'fist_bump':-.15,'shared_heart':.38,'link_arms':-.20}[action]
+            if action in ('shared_heart','link_arms'):
+                forward=roots[actor].to_quaternion() @ Vector((0,.20,0))
+                center+=forward
+            if one is not None or two is not None:
+                center=Vector(one if one is not None else two)
             ra=.06*rigs[actor]['root'].scale.x
             rb=.06*rigs[partner]['root'].scale.x
             anchored=[(actor,hand,center-unit*ra),(partner,other,center+unit*rb)]
@@ -66,20 +103,37 @@ def _scene_pair_goals(tracks, rigs, samples, busy, time):
                     anchor.z-=.18*rigs[target]['root'].scale.z
                     anchored.append((ident,palm,anchor))
         else:
-            anchor=point(partner,other+'_Shoulder')
+            if action=='pat_head':
+                height=1.88-human_pose(samples[partner])['crouch']
+                anchor=roots[partner] @ Vector((0,.03,height))
+            elif action=='shoulder_link':
+                opposite='R' if other=='L' else 'L'
+                anchor=point(partner,other+'_Shoulder').lerp(point(partner,opposite+'_Shoulder'),.22)
+            else:
+                anchor=point(partner,other+'_Shoulder')
             outward=point(actor,hand+'_Shoulder')-anchor
             outward.z=0
             anchor+=outward.normalized()*.105*rigs[partner]['root'].scale.x
-            if action=='pat_shoulder':
+            if action in ('pat_shoulder','pat_head'):
                 anchor.z+=.052+.042*abs(_scene_math.sin(elapsed*10))
+            elif action=='shoulder_link':
+                anchor.z+=.06*rigs[partner]['root'].scale.z
             else:
                 anchor.z-=.11*rigs[partner]['root'].scale.z
             anchored=[(actor,hand,anchor)]
-        key=(actor,partner,action,row['start'],row['end'])
         hands={(ident,palm) for ident,palm,_ in anchored}
-        blocked=bool(hands & (busy | claims)) or (mutual and not reverse and
-                    (samples[partner].get('gesture_action') or samples[partner]['action']) in
-                    ARM_ACTIONS+PROP_ACTIONS+('hold','reach','point','wave','wave_both','clap','handshake'))
+        def occupied(ident,palm):
+            state=samples[ident]
+            gesture=state.get('gesture_action') or state['action']
+            partner_id=partner if ident==actor else actor
+            if gesture==action and action_target(state)==partner_id:
+                return False
+            return (gesture in ARM_ACTIONS+PROP_ACTIONS+(
+                'hold','reach','point','wave','wave_both','clap','handshake','hand_heart','arms_up')
+                and scene_arm_uses_side(gesture,palm,state))
+        blocked=bool(hands & (busy | claims)) or any(occupied(ident,palm) for ident,palm in hands)
+        blocked=blocked or any(not scene_arm_can_reach(roots[ident],joints[ident][palm+'_Shoulder'],anchor)
+                               for ident,palm,anchor in anchored)
         observation=(None if blocked else anchored,joined) if weight>=.999 else ([],None)
         requests[key]=observation
         if reverse:

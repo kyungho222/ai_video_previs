@@ -202,7 +202,8 @@ _CAMERA_PHASE_BOUNDARY = re.compile(
     r'|(?:에서|으로|로)\s*시작(?:하여|해서|한\s*뒤|해|하고)\s*'
     r'|(?<=[샷업])(?:에서|부터)\s*', re.I)
 _CAMERA_VIEW = re.compile(r'정면|옆모습|측면|후면|뒷모습|front\s+view|side\s+view|rear\s+view|profile', re.I)
-_CAMERA_GROUP = re.compile(r'전체|(?:두|세|네|다섯|여섯|\d+)\s*(?:사람|명)|투샷|그룹|모두|\bboth\b|\bgroup\b|two[- ]shot', re.I)
+_CAMERA_GROUP = re.compile(r'전체|(?:두|세|네|다섯|여섯|\d+)\s*(?:사람|명)|투\s*샷|그룹|모두|\bboth\b|\bgroup\b|two[- ]shot', re.I)
+_TWO_SHOT = re.compile(r'투\s*샷|\btwo[- ]shot\b', re.I)
 
 
 def _camera_source_lines(section):
@@ -227,8 +228,12 @@ def _camera_source_lines(section):
     return lines
 
 
-def _source_camera_framing(text):
+def _source_camera_framing(text, *, inferred_two_shot=False):
     values = {value for pattern, value in _CAMERA_FRAMINGS if re.search(pattern, text, re.I)}
+    if not values and inferred_two_shot and _TWO_SHOT.search(text):
+        return 'medium'
+    if not values and inferred_two_shot and re.search(r'얼굴|\bfaces?\b', text, re.I) and _source_camera_movement(text)=='push':
+        return 'close'
     return next(iter(values)) if len(values) == 1 else None
 
 
@@ -247,7 +252,7 @@ def _source_camera_focus(phase, section, subjects):
         number = {'두':2, '세':3, '네':4, '다섯':5, '여섯':6}.get(count[1], 0) if count else 0
         if count and count[1].isdigit():
             number = int(count[1])
-        if not number and re.search(r'투샷|two[- ]shot|\bboth\b', phase, re.I):
+        if not number and (_TWO_SHOT.search(phase) or re.search(r'\bboth\b', phase, re.I)):
             number = 2
         if len(candidates) >= 2 and (not number or number == len(candidates)):
             return list(dict.fromkeys([s['id'] for s in candidates] + targets))
@@ -270,9 +275,10 @@ def _source_camera_movement(text):
     return None
 
 
-def _apply_source_camera(result, request, changes):
+def _apply_source_camera(result, request, changes, *, sections=None):
     """Compile explicit source camera phases without splitting performance tracks."""
-    sections = source_scene_sections(request)
+    if sections is None:
+        sections = source_scene_sections(request)
     beats = _rows(result.get('beats'))
     if not sections and len(beats) == 1:
         sections = [{'text': str(request or '')}]
@@ -290,13 +296,21 @@ def _apply_source_camera(result, request, changes):
     for card, indices in by_card.items():
         section = sections[card]['text']
         lines = _camera_source_lines(section)
+        reaction_targets = []
         if len(lines) == 1:
             line = lines[0]
             phases = [phase.strip(' ,.') for phase in _CAMERA_PHASE_BOUNDARY.split(line) if phase.strip(' ,.')]
+            reaction = re.match(r'^([^.!?]+?)\s*(?:의\s*)?얼굴(?:에서|부터)\s*([^.!?]+?)\s*(?:의\s*)?얼굴(?:로|까지)\s*(?:이어지\w*\s*)?(?:리액션|반응)\s*샷', line)
+            if reaction:
+                pair = [_source_camera_focus(phrase, section, subjects) for phrase in reaction.groups()]
+                if all(len(focus)==1 for focus in pair) and pair[0]!=pair[1]:
+                    phases = list(reaction.groups())
+                    reaction_targets = pair
             named_reframe = (len(phases) == 2
                              and _source_camera_movement(phases[1]) in ('pan', 'track')
                              and all(_source_camera_focus(phase, section, subjects) for phase in phases))
-            if not named_reframe and not (2 <= len(phases) <= 4 and all(_source_camera_framing(phase) for phase in phases)):
+            if not reaction_targets and not named_reframe and not (2 <= len(phases) <= 4 and all(
+                    _source_camera_framing(phase, inferred_two_shot=True) for phase in phases)):
                 phases = [line]
         elif 2 <= len(lines) <= 4 and all(
                 re.match(r'^(?:시작|초반|중간|중반|후반|마무리|종료|끝|start|end)[ \t]*[:：]', line, re.I)
@@ -310,8 +324,8 @@ def _apply_source_camera(result, request, changes):
         for phase_index, phase in enumerate(phases):
             index = indices[min(phase_index, len(indices) - 1)]
             setup = deepcopy(beats[index]['camera'])
-            framing = _source_camera_framing(phase)
-            focus = _source_camera_focus(phase, section, subjects)
+            framing = 'close' if reaction_targets else _source_camera_framing(phase, inferred_two_shot=len(phases) > 1)
+            focus = reaction_targets[phase_index] if reaction_targets else _source_camera_focus(phase, section, subjects)
             movement = _source_camera_movement(phase)
             if framing:
                 setup['framing'] = framing
@@ -321,12 +335,24 @@ def _apply_source_camera(result, request, changes):
                 # Continuous target/framing changes already interpolate existing
                 # camera bounds between these shots. Avoid applying a second zoom.
                 setup['movement'] = movement if movement in ('orbit', 'pan', 'track') else 'locked'
+                if phase_index and framing=='close' and movement=='push' and any(
+                    action.get('subject') in setup.get('focus', [])
+                    and action.get('action') in ('walk','run','move')
+                    for action in beats[index].get('actions', [])
+                ):
+                    setup['movement'] = 'track'
+                if movement is None and framing == 'close' and any(
+                        action.get('subject') in setup.get('focus', [])
+                        and action.get('action') in ('stand_up', 'sit', 'sit_up', 'kneel', 'crouch')
+                        for action in beats[index].get('actions', [])):
+                    # Fit the moving head, not the union of seated and upright poses.
+                    setup['movement'] = 'track'
                 if phase_index:
-                    setup['transition'] = _source_transition(phase) or 'continuous'
+                    setup['transition'] = 'cut' if reaction_targets else _source_transition(phase) or 'continuous'
             elif movement:
                 setup['movement'] = movement
             if (len(phases) > 1 or framing or focus or movement or _CAMERA_VIEW.search(phase)):
-                evidence = phase if _CAMERA_VIEW.search(phase) or len(phases) == 1 else phases[0]
+                evidence = line if reaction_targets else phase if _CAMERA_VIEW.search(phase) or len(phases) == 1 else phases[0]
                 setup['directionEvidence'] = evidence
             setups.append(setup)
         if len(phases) > 1 and len(indices) == 1:
@@ -344,6 +370,53 @@ def _apply_source_camera(result, request, changes):
             if beats[index]['camera'] != setup:
                 beats[index]['camera'] = setup
                 changes.append({'beat':index,'reason':'source_camera_direction','sourceQuote':line})
+
+
+def restore_source_camera_phases(design, request, *, sections=None):
+    """Recover explicit shot phases in partial designs, keeping authored action windows."""
+    from .scenario.sessions import deduplicate_scenario_echo
+    from .scene_contract import SCENE_SCHEMA
+    from .scene_direction import compile_camera_phases
+
+    request = deduplicate_scenario_echo(request)
+    if sections is None:
+        sections = source_scene_sections(request)
+    if not sections:
+        return design, []
+    grouped = {}
+    for scene in design['scenes']:
+        grouped.setdefault(scene.get('sourceCard'), []).append(scene)
+    actions_by_card = {}
+    for track in design.get('tracks', []):
+        actions_by_card.setdefault(track.get('sourceCard'), []).append(track)
+    draft = {'subjects': design['subjects'], 'beats': [
+        {'card': card, 'camera': deepcopy(rows[0]['camera']), 'actions': actions_by_card.get(card, [])}
+        for card, rows in grouped.items()
+        if type(card) is int and 0 <= card < len(sections) and len(rows) == 1
+    ]}
+    _apply_source_camera(draft, request, [], sections=sections)
+    shot_sets = {beat['card']: beat['cameraShots'] for beat in draft['beats'] if beat.get('cameraShots')}
+    if not shot_sets:
+        return design, []
+    maximum = SCENE_SCHEMA['properties']['scenes']['maxItems']
+    compiled, changes = [], []
+    shot_count = len(design['scenes'])
+    for scene in design['scenes']:
+        card = scene.get('sourceCard')
+        shots = shot_sets.get(card) or []
+        if not shots or shot_count + len(shots) - 1 > maximum:
+            compiled.append(scene)
+            continue
+        start, end = scene['start'], scene['end']
+        total = sum(shot['weight'] for shot in shots)
+        if min((end - start) * shot['weight'] / total for shot in shots) < 1 / 24 - 1e-9:
+            compiled.append(scene)
+            continue
+        compiled.extend(compile_camera_phases(scene, shots))
+        shot_count += len(shots) - 1
+        changes.append({'reason': 'restored_source_camera_phases', 'sourceCard': card,
+                        'interval': [start, end], 'count': len(shots)})
+    return ({**design, 'scenes': compiled}, changes) if changes else (design, [])
 
 
 def normalize_initial_facing_references(subjects):
@@ -451,17 +524,18 @@ def prepare_authored_direction(value, request, *, duration=None):
     for requirement in _rows(result.get('requirements')):
         if not isinstance(requirement,dict) or requirement.get('kind')!='camera' or requirement.get('value')!='close':
             continue
-        subjects = requirement.get('subjects')
-        if (not isinstance(subjects,list) or len(subjects)!=1 or not isinstance(subjects[0],str)
-                or subjects[0] not in ids or not source_quote_match(requirement.get('sourceQuote'),request)):
+        requirement_subjects = requirement.get('subjects')
+        if (not isinstance(requirement_subjects,list) or len(requirement_subjects)!=1
+                or not isinstance(requirement_subjects[0],str) or requirement_subjects[0] not in ids
+                or not source_quote_match(requirement.get('sourceQuote'),request)):
             continue
         for index in _rows(requirement.get('beats')):
             if type(index) is int and 0<=index<len(beats) and isinstance(beats[index],dict):
                 camera=beats[index].get('camera')
                 if isinstance(camera,dict) and camera.get('focus') is None:
-                    camera['focus']=subjects[:]
+                    camera['focus']=requirement_subjects[:]
                     changes.append({'beat':index,'reason':'source_camera_subjects','source':'user',
-                        'sourceQuote':requirement['sourceQuote'],'after':subjects[:]})
+                        'sourceQuote':requirement['sourceQuote'],'after':requirement_subjects[:]})
     # Recover source-linked incidental motion without inventing root travel.
     positions = {s['id']:s.get('position') for s in _rows(result.get('subjects')) if isinstance(s,dict)}
     for index,beat in enumerate(beats):
@@ -709,6 +783,19 @@ def assess_intent(direction, design, runtime, request, *, corrections=(), measur
                     # Only a measured camera can confirm camera requirements; other semantic claims stay unknown.
                     measured = runtime.get('cameraQuality') or {}
                     status = 'matched' if measured.get('status') == 'matched' else 'unknown'
+            elif row.get('kind') == 'action' and isinstance(value,str) and value.startswith('forbid:'):
+                from .resources.scene_motion import MUTUAL_PAIR_ACTIONS
+                action=value[7:]
+                present=any(t['action']==action and
+                    (not subjects or t['subject'] in subjects or
+                     action in MUTUAL_PAIR_ACTIONS and t.get('target') in subjects)
+                    and any(t['start']<window['end'] and t['end']>window['start'] for window in selected)
+                    for t in tracks)
+                if present:
+                    status='mismatch'
+                    issues.append({'kind':'prohibited_action_present','id':row.get('id'),'value':value,'subjects':subjects})
+                elif selected:
+                    status='matched'
             elif row.get('kind') == 'action':
                 represented = all(any(t['action'] == value and t['subject'] == subject for t in tracks
                                      if any(t['start'] < s['end'] and t['end'] > s['start'] for s in selected)) for subject in subjects)

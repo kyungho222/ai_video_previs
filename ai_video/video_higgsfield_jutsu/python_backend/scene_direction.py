@@ -6,7 +6,7 @@ from .contract_validation import contract_issues
 
 from .scene_contract import SCENE_SCHEMA, CAMERA, SceneValidationError, obj, array, validate_scene, action_channel
 from .resources.scene_props import is_display_prop
-from .resources.scene_motion import independent_hold_pair
+from .resources.scene_motion import independent_gesture_pair
 
 
 _action = deepcopy(SCENE_SCHEMA['properties']['tracks']['items'])
@@ -274,10 +274,11 @@ def compile_direction(value, duration, titles=(), *, adjustments=None, source=No
                     fail(p + '.position', 'simultaneous channels require the same root position and yaw')
                 else:
                     actor_roots[actor] = root
-                parallel_hold = channel=='gesture' and all(
-                    independent_hold_pair(prior,action) for j,prior in enumerate(actions[:row])
+                prior_gestures=[prior for j,prior in enumerate(actions[:row])
                     if j not in gesture_slots and isinstance(prior,dict) and prior.get('subject')==actor
-                    and action_channel(prior.get('action'),prior.get('bodyPart'))=='gesture')
+                    and action_channel(prior.get('action'),prior.get('bodyPart'))=='gesture']
+                parallel_hold=(channel=='gesture' and len(prior_gestures)==1
+                               and independent_gesture_pair(prior_gestures[0],action))
                 if (actor, channel) in actors and not ordered_root and row not in gesture_slots and not parallel_hold:
                     fail(p + '.subject', 'overlapping actions in the same channel are unsupported')
                 if not ordered_root and channel in ('movement', 'posture') and any((actor, x) in actors for x in ('movement', 'posture')):
@@ -597,24 +598,38 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
                     'status':'deferred', 'requestedShots':len(shots)})
             shots = []
         if shots:
-            parent=scenes.pop();at=shot_start
-            for shot_index,shot in enumerate(shots):
-                finish=end if shot_index==len(shots)-1 else at+(end-shot_start)*shot['weight']/total
-                setup=shot['camera'];compiled={k:deepcopy(v) for k,v in setup.items() if k in CAMERA['properties']}
-                compiled['directionPolicy']=camera_execution_policy(setup,compiled['focus'])
-                scenes.append({**deepcopy(parent),'start':at,'end':finish,'camera':compiled})
-                # Entry styling and end-state goals belong to the beat boundaries.
-                if shot_index:
-                    scenes[-1].pop('appearanceDefaults', None)
-                    scenes[-1].pop('appearanceChanges', None)
-                if shot_index<len(shots)-1:scenes[-1].pop('continuity',None)
-                at=finish
+            parent = scenes.pop()
+            scenes.extend(compile_camera_phases(parent, shots))
         cursor = end
     return {'description': source.get('description'), 'subjects': deepcopy(subjects),
             **({'flow':deepcopy(source['flow'])} if source.get('flow') else {}),
             **({'appearanceDefaults':deepcopy(source['appearanceDefaults'])} if source.get('appearanceDefaults') else {}),
             **({'initialOwnership':deepcopy(source['initialOwnership'])} if source.get('initialOwnership') else {}),
             'background': deepcopy(source.get('background')), 'tracks': tracks, 'scenes': scenes}
+
+
+def compile_camera_phases(scene, shots):
+    """Split the camera coverage while retaining the parent scene's outer boundaries."""
+    start, end = scene['start'], scene['end']
+    total = sum(shot['weight'] for shot in shots)
+    compiled = []
+    at = start
+    for index, shot in enumerate(shots):
+        last = index == len(shots) - 1
+        finish = end if last else at + (end - start) * shot['weight'] / total
+        setup = shot['camera']
+        camera = {key: deepcopy(value) for key, value in setup.items() if key in CAMERA['properties']}
+        camera['directionPolicy'] = camera_execution_policy(setup, camera['focus'])
+        row = {**deepcopy(scene), 'start': at, 'end': finish, 'camera': camera}
+        # Entry styling and end-state goals belong to the parent boundaries.
+        if index:
+            row.pop('appearanceDefaults', None)
+            row.pop('appearanceChanges', None)
+        if not last:
+            row.pop('continuity', None)
+        compiled.append(row)
+        at = finish
+    return compiled
 
 
 def camera_execution_policy(camera, focus):

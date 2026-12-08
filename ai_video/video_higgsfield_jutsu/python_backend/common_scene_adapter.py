@@ -92,11 +92,14 @@ def retain_spatial_context(design, relations, *, diagnostics=None):
     return result
 
 
-def prepare_scene_execution(design, *, relations, request, limits=None, revision_request=None, allow_camera_split=True):
+def prepare_scene_execution(design, *, relations, request, limits=None, revision_request=None, allow_camera_split=True, authored_direction=False):
     # The AI returns a complete revised scene. Do not resurrect its removals
     # from historical nouns or reapply superseded source constraints.
     effective_request=request if revision_request is None else revision_request
-    execution, objects=merge_requested_props(effective_request,design)
+    if authored_direction:
+        execution, objects = deepcopy(design), {'added': [], 'skipped': []}
+    else:
+        execution, objects = merge_requested_props(effective_request, design)
     # Source-backed ground supports reuse the existing resolver, authored or recovered.
     from .scene_intent import source_scene_sections
     from .scene_state import _support_contains
@@ -106,33 +109,37 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     initial=sections[0]['text'] if sections else effective_request
     people=[s for s in execution['subjects'] if s['kind']=='human']
     relations,reference_report=normalize_relation_references(execution,relations)
-    from .office_layout import prepare_office_layout
-    generated_objects = {row['id'] for row in objects['added']}
-    execution, relations, office_layout = prepare_office_layout(
-        execution, relations, effective_request, generated_objects)
-    from .meeting_layout import prepare_meeting_layout
-    execution, relations, meeting_layout = prepare_meeting_layout(
-        execution, relations, effective_request, generated_objects, allow_camera_split=allow_camera_split)
-    from .cafe_layout import prepare_cafe_layout
-    execution, relations, cafe_layout = prepare_cafe_layout(execution, relations, effective_request, generated_objects)
-    from .kitchen_layout import prepare_kitchen_layout
-    execution, relations, kitchen_layout = prepare_kitchen_layout(execution, relations, effective_request, generated_objects)
-    from .store_layout import prepare_store_layout
-    execution, relations, store_layout = prepare_store_layout(execution, relations, effective_request, generated_objects)
-    from .park_layout import prepare_park_layout
-    execution, relations, park_layout = prepare_park_layout(execution, relations, effective_request, generated_objects)
-    from .intersection_layout import prepare_intersection_layout
-    execution, relations, intersection_layout = prepare_intersection_layout(
-        execution, relations, effective_request, generated_objects)
-    from .event_layout import prepare_event_layout
-    execution, relations, event_layout = prepare_event_layout(execution, relations, effective_request, generated_objects)
-    from .subway_layout import prepare_subway_layout
-    execution, relations, subway_layout = prepare_subway_layout(execution, relations, effective_request, generated_objects)
-    from .space_layout import prepare_space_layout
-    execution, relations, space_layout = prepare_space_layout(
-        execution, relations, effective_request, generated_objects)
-    from .backpack_motion import prepare_timed_backpack
-    execution, backpack_motion = prepare_timed_backpack(execution, effective_request)
+    office_layout = meeting_layout = cafe_layout = kitchen_layout = store_layout = {'issues': []}
+    park_layout = intersection_layout = event_layout = subway_layout = space_layout = {'issues': []}
+    backpack_motion = None
+    if not authored_direction:
+        from .office_layout import prepare_office_layout
+        generated_objects = {row['id'] for row in objects['added']}
+        execution, relations, office_layout = prepare_office_layout(
+            execution, relations, effective_request, generated_objects)
+        from .meeting_layout import prepare_meeting_layout
+        execution, relations, meeting_layout = prepare_meeting_layout(
+            execution, relations, effective_request, generated_objects, allow_camera_split=allow_camera_split)
+        from .cafe_layout import prepare_cafe_layout
+        execution, relations, cafe_layout = prepare_cafe_layout(execution, relations, effective_request, generated_objects)
+        from .kitchen_layout import prepare_kitchen_layout
+        execution, relations, kitchen_layout = prepare_kitchen_layout(execution, relations, effective_request, generated_objects)
+        from .store_layout import prepare_store_layout
+        execution, relations, store_layout = prepare_store_layout(execution, relations, effective_request, generated_objects)
+        from .park_layout import prepare_park_layout
+        execution, relations, park_layout = prepare_park_layout(execution, relations, effective_request, generated_objects)
+        from .intersection_layout import prepare_intersection_layout
+        execution, relations, intersection_layout = prepare_intersection_layout(
+            execution, relations, effective_request, generated_objects)
+        from .event_layout import prepare_event_layout
+        execution, relations, event_layout = prepare_event_layout(execution, relations, effective_request, generated_objects)
+        from .subway_layout import prepare_subway_layout
+        execution, relations, subway_layout = prepare_subway_layout(execution, relations, effective_request, generated_objects)
+        from .space_layout import prepare_space_layout
+        execution, relations, space_layout = prepare_space_layout(
+            execution, relations, effective_request, generated_objects)
+        from .backpack_motion import prepare_timed_backpack
+        execution, backpack_motion = prepare_timed_backpack(execution, effective_request)
     people=[s for s in execution['subjects'] if s['kind']=='human']
     for support in execution['subjects']:
         if scene_environment_type(support.get('label')) not in ('stage','floor','road','terrain'):continue
@@ -159,7 +166,7 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     relations,provenance=prioritize_relations(execution,relations,effective_request)
     from .scene_execution_links import prepare_execution_links
     execution,link_report=prepare_execution_links(execution,relations=relations,request=effective_request,
-        duration=max(s['end'] for s in execution['scenes']))
+        duration=max(s['end'] for s in execution['scenes']), authored_direction=authored_direction)
     execution=retain_spatial_context(execution,relations)
     if objects['skipped']:
         raise RelationError('필수 객체 수가 씬 한도를 초과합니다: '+str(objects['skipped']))
@@ -208,14 +215,15 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
                                'reason':'support_axes_or_placeholder_geometry_unconfirmed'})
         else:
             usable_supports.append(relation)
-    execution, relation_quality=reconcile_relations(execution,spatial,
-        limits=derive_movement_limits(effective_request,execution) if limits is None else limits)
+    placement_limits=derive_movement_limits(effective_request,execution) if limits is None else limits
+    execution, relation_quality=reconcile_relations(execution,spatial,limits=placement_limits)
     relation_quality['referenceValidation']=reference_report
     if reference_report['issues']:
         import logging,json
         logging.getLogger('uvicorn.error').warning('[previs-reference] %s',json.dumps(reference_report,ensure_ascii=False))
         relation_quality.update(status='unresolved_references',passed=False)
-    execution,distance_changes=apply_initial_distances(execution,provenance['distances'],limits)
+    execution,distance_changes=apply_initial_distances(execution,provenance['distances'],placement_limits,
+        seat_spacing=provenance['seatSpacing'],supports=usable_supports)
     if provenance['distances']:
         execution['executionConstraints']={'distances':[{k:r[k] for k in ('subject','target','distance')} for r in provenance['distances']]}
     execution,dependencies=recalculate_relative_execution(execution,effective_request)
@@ -225,13 +233,23 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
                            distanceCorrections=distance_changes,initialOwnership=ownership,gazeRecovery=gaze_changes)
     if provenance['distances']:
         execution['executionConstraints']={'distances':[{k:r[k] for k in ('subject','target','distance')} for r in provenance['distances']]}
-    execution, state=resolve_scene_state(execution,usable_supports)
+    repaired_seats={row['subject']:row['target'] for row in distance_changes
+                    if row['reason']=='overlapping_roots_to_seat_ends'}
+    from .scene_correction import source_requests_elevation
+    floor_seat_fallback = {row['relation']['subject'] for row in contacts['changes']
+                           if row['reason']=='between_is_not_support_contact'
+                           and row['relation']['subject'] not in attached}
+    state_options={'repaired_seats':repaired_seats,'source_sections':sections,'limits':placement_limits,
+                   'floor_seat_fallback':floor_seat_fallback if not source_requests_elevation(initial) else ()}
+    execution, state=resolve_scene_state(execution,usable_supports,**state_options)
     # Geometry corrected from an actual pose can alter a support's top. Resolve
     # its dependents again before facing and before camera key generation.
     execution,post_state_geometry=correct_scene(execution,request=effective_request)
     if post_state_geometry['changes']:
         correction['changes'].extend(post_state_geometry['changes'])
-        execution,state=resolve_scene_state(execution,usable_supports)
+        first_state_changes=state['changes']
+        execution,state=resolve_scene_state(execution,usable_supports,**state_options)
+        state['changes']=[*first_state_changes,*[row for row in state['changes'] if row not in first_state_changes]]
     support_warnings=deepcopy(state['warnings'])+unresolved
     execution, initial=resolve_initial_states(execution)
     from .scene_execution_links import refresh_execution_links
@@ -241,6 +259,10 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     execution,late_background=prevent_background_intrusions(execution, relations, request=effective_request)
     terrain=resolve_terrain_paths(execution)
     state['terrain']=terrain
+    from .compound_layout import prepare_compound_layout
+    execution, compound_layout = prepare_compound_layout(execution)
+    correction['compoundLayout'] = compound_layout
+    state['warnings'].extend(compound_layout['issues'])
     state['warnings'].extend(terrain['warnings'])
     correction['backgroundPlacementAfterMotion']=late_background
     state['warnings'].extend(late_background['warnings'])

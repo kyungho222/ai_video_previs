@@ -2,8 +2,8 @@
 from copy import deepcopy
 import math
 import re
-from .resources.scene_props import CATALOG, scene_prop_parts
-from .resources.scene_motion import initial_posture_action
+from .resources.scene_props import CATALOG, scene_prop_key, scene_prop_parts, scene_support_bounds
+from .resources.scene_motion import initial_posture_action, _scene_rotate_xy
 from .scene_source_patterns import REAR_WALL_SOURCE
 
 class RelationError(ValueError):
@@ -518,6 +518,30 @@ def normalize_relation_references(design, relations):
     return kept,report
 
 
+_OPPOSITE_SEAT_ENDS = re.compile(r'양\s*(?:쪽\s*)?끝|opposite\s+ends|either\s+end', re.I)
+_MEASURED_DISTANCE = re.compile(r'\d+(?:\.\d+)?\s*(?:cm\b|m\b|센티미터|미터|met(?:er|re)s?\b|ft\b|feet\b)', re.I)
+
+
+def _qualitative_shared_seat(relation, relations, objects, request):
+    evidence = relation.get('evidence') or ''
+    pair = {relation['subject'], relation['target']}
+    if (relation.get('referenceFrame') != 'screen' or not evidence or evidence not in request
+            or _MEASURED_DISTANCE.search(evidence)
+            or any(objects.get(ident, {}).get('kind') != 'human' for ident in pair)):
+        return None
+    links = [row for row in relations if row.get('kind') == 'supported_by' and row['subject'] in pair]
+    targets = {row['target'] for row in links}
+    if len(targets) != 1 or {row['subject'] for row in links} != pair:
+        return None
+    support = next(iter(targets))
+    if scene_prop_key(objects.get(support, {}).get('label')) not in ('sofa', 'bench', 'subway_seat'):
+        return None
+    quotes = [quote for row in links if (quote := row.get('evidence')) and quote in request]
+    if any(_MEASURED_DISTANCE.search(quote) for quote in quotes):
+        return None
+    return support if any(_OPPOSITE_SEAT_ENDS.search(quote) for quote in quotes) else None
+
+
 def prioritize_relations(design, relations, request):
     """Only source-supported directional constraints may relocate authored staging."""
     from .resources.scene_props import scene_environment_type
@@ -582,11 +606,21 @@ def prioritize_relations(design, relations, request):
             if 0<distance<=50:
                 distances.append({'subject':relation['subject'],'target':relation['target'],
                     'kind':'distance','scope':'initial','referenceFrame':'world','distance':distance,'evidence':evidence})
-    # New structured distance relations never rely on scene-specific wording.
-    distances.extend(r for r in kept if r.get('kind')=='distance' and isinstance(r.get('distance'),(int,float)))
+    # Opposite ends of a seat describe blocking. A model-estimated screen
+    # distance must not override that geometry as an exact world-space length.
+    objects={obj['id']:obj for obj in design.get('subjects', [])}
+    seat_spacing=[]
+    for relation in kept:
+        if relation.get('kind')!='distance' or not isinstance(relation.get('distance'),(int,float)):
+            continue
+        support = _qualitative_shared_seat(relation, kept, objects, request)
+        if support:
+            seat_spacing.append({**relation, 'support':support, 'reason':'qualitative_shared_seat_spacing'})
+        else:
+            distances.append(relation)
     kept=[r for r in kept if r.get('kind')!='distance']
     return kept,{'status':'classified','relations':rows,'suppressed':suppressed,'distances':distances,
-                'scopeChanges':scope_changes}
+                'seatSpacing':seat_spacing,'scopeChanges':scope_changes}
 
 
 def normalize_initial_ownership(design, request=''):
@@ -756,8 +790,57 @@ def _reanchor_inherited_roots(result, origins):
     return changes
 
 
-def apply_initial_distances(design,distances,limits=None):
+def _place_shared_seat_pair(result, objects, relation, supports, limits):
+    """Assign coincident seated actors to distinct positions along the seat."""
+    pair={relation['subject'],relation['target']}
+    seat=objects[relation['support']]
+    actors=[obj for ident,obj in objects.items() if ident in pair]
+    initial_sits={track['subject']:track for track in result['tracks'] if track['subject'] in pair
+                  and track['start']==0 and track['action']=='sit' and track.get('initialPosture')
+                  and track.get('target') in (None,seat['id'])}
+    if ({row['subject'] for row in supports if row['target']==seat['id']}!=pair
+            or any(track['subject']==seat['id'] and track['position']!=seat['position'] for track in result['tracks'])
+            or any((actor.get('initialState') or {}).get('posture')!='sitting' and actor['id'] not in initial_sits
+                   for actor in actors)):
+        return []
+    first, second=actors
+    if math.dist(first['position'][:2],second['position'][:2])>1e-6:
+        return []
+    low,high=scene_support_bounds(seat)
+    # Keep each root inside the cushion rather than at the outer edge.
+    left=low[0]*seat['size'][0]+.25*first['size'][0]
+    right=high[0]*seat['size'][0]-.25*second['size'][0]
+    if left>=right:
+        return []
+    depth=(low[1]+high[1])*.5*seat['size'][1]
+    placements=[]
+    for actor,seat_x in zip(actors,(left,right)):
+        offset=_scene_rotate_xy([seat_x,depth,0],seat['yaw'])
+        before=actor['position'][:]
+        after=[seat['position'][i]+offset[i] for i in range(2)]+[before[2]]
+        policy=limits.get(actor['id'],{})
+        maximum=policy.get('maxTranslation')
+        if policy.get('locked') or (maximum is not None and math.dist(before,after)>maximum):
+            return []
+        placements.append((actor,before,after))
+    changes=[]
+    for actor,before,after in placements:
+        actor['position']=after
+        track=initial_sits.get(actor['id'])
+        if track and track['position'][:2]==before[:2]:
+            previous=track['position'][:]
+            track['position']=[*after[:2],previous[2]]
+            changes.append({'subject':actor['id'],'start':track['start'],'field':'track.position',
+                            'before':previous,'after':track['position'][:],'reason':'initial_sit_follows_seat_placement'})
+        changes.append({'subject':actor['id'],'target':seat['id'],'field':'position','before':before,'after':after[:],
+                        'reason':'overlapping_roots_to_seat_ends'})
+    return changes
+
+
+def apply_initial_distances(design,distances,limits=None,*,seat_spacing=(),supports=()):
     result=deepcopy(design);objects={s['id']:s for s in result['subjects']};changes=[]
+    for relation in seat_spacing:
+        changes.extend(_place_shared_seat_pair(result,objects,relation,supports,limits or {}))
     for r in distances:
         a,b=objects.get(r['subject']),objects.get(r['target'])
         if not a or not b:continue
@@ -824,7 +907,7 @@ def recalculate_relative_execution(design,request):
             amount=re.search(r'(\d+(?:\.\d+)?)\s*(?:m\b|미터)',quote,re.I)
             motion={'reference':'target','distance':.6 if step else float(amount[1]) if amount else None,'evidence':quote}
         if motion.get('reference')!='target' or motion.get('mode') in (
-                'slow','backward','sideways','detour','stairs_up','stairs_down','ramp'):continue
+                'backward','sideways','detour','stairs_up','stairs_down','ramp'):continue
         origin=sample_track(result,t['subject'],t['start'])['position']
         target=sample_track(result,t['target'],t['start'])['position']
         actor=objects[t['subject']];partner=objects[t['target']]
@@ -890,7 +973,7 @@ def recalculate_relative_execution(design,request):
         before=deepcopy(t);end=t['end']
         t.update(position=endpoint,motion=deepcopy(motion))
         quote=motion.get('evidence') or ''
-        if (motion.get('mode')=='approach' and quote and quote in request
+        if (motion.get('mode') in ('approach','slow') and quote and quote in request
                 and not re.search(r'뒤로|뒷걸음|옆으로|드리프트|backward|sideways|drift',quote,re.I)):
             t['yaw']=face_camera_yaw(origin,target,t['yaw'])
         # Reserve the remainder for a completed stop, without delaying concurrent speech.

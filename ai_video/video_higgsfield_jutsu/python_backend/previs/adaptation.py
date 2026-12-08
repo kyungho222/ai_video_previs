@@ -6,6 +6,8 @@ from ..scene_relations import RelationError, prioritize_relations, normalize_rel
 from ..scene_contract import SCENE_SCHEMA, validate_scene
 from ..scene_state import resolve_initial_states, resolve_scene_state
 from ..scene_direction import camera_target_diagnostics
+from ..scene_intent import restore_source_camera_phases
+from ..scenario.sessions import deduplicate_scenario_echo
 from ..common_scene_adapter import prepare_scene_execution, retain_spatial_context
 from ..scene_adapter_completion import adapt_with_completion, reserve_source_scene_windows
 
@@ -198,7 +200,7 @@ def prepare_source_dialogue(design, source, duration, registry=()):
 
 def prepare_execution(design, job, emit):
     scene_count = None if job.get('pipeline', {}).get('version') == 'direction-v2' else len(job.get('scenarioTitles') or []) or None
-    source = job.get('scenePrompt') or job.get('request', '')
+    source = deduplicate_scenario_echo(job.get('scenePrompt') or job.get('request', ''))
     direction = job.get('sceneDirection')
     source_cards = job.get('scenarioSourceCards') if not job.get('baseSnapshot') else None
     if direction:
@@ -207,6 +209,15 @@ def prepare_execution(design, job, emit):
         design = reserved['execution']
         if reserved['adjustments']:
             job.setdefault('directionAdjustments', []).extend(reserved['adjustments'])
+    if scene_count is None:
+        design, camera_changes = restore_source_camera_phases(design, source, sections=source_cards)
+        if camera_changes:
+            job.setdefault('directionAdjustments', []).extend(camera_changes)
+    if direction:
+        from ..compound_layout import exclude_prohibited_tracks
+        design, removed = exclude_prohibited_tracks(design, direction.get('requirements') or [], source)
+        if removed:
+            job.setdefault('directionAdjustments', []).extend(removed)
     context_reports=[]
     if isinstance(design.get('spatialContext'),dict):
         design=retain_spatial_context(design,design['spatialContext'].get('relations') or [],diagnostics=context_reports)
@@ -214,9 +225,9 @@ def prepare_execution(design, job, emit):
     try:
         prepared = prepare_scene_execution(design,
             relations=(job.get('sceneDirection') or {}).get('relations') or [],
-            request=job.get('scenePrompt') or job.get('request', ''),
+            request=source,
             revision_request=job.get('request','') if job.get('baseSnapshot') else None,
-            allow_camera_split=scene_count is None)
+            allow_camera_split=scene_count is None, authored_direction=bool(direction))
     except RelationError as error:
         job['relationQuality'] = {'status': 'warning', 'error': str(error)}
         emit('log', '[previs-relations] 관계 보정 오류 · 기존 유효 장면으로 계속: ' + str(error))
@@ -306,15 +317,17 @@ def prepare_execution(design, job, emit):
     from ..scene_direction import direction_candidate
     from ..scene_execution_audit import audit_execution_fields
     expected=direction_candidate(job['sceneDirection'],job['duration'],
-        source_text=job.get('scenePrompt') or job.get('request','')) if job.get('sceneDirection') else design
+        source_text=source) if job.get('sceneDirection') else design
     if job.get('sceneDirection'):
         expected=reserve_source_scene_windows({'direction':job['sceneDirection'],'execution':expected,'adjustments':[]},
             source, job['duration'], sections=source_cards)['execution']
+        if scene_count is None:
+            expected, _ = restore_source_camera_phases(expected, source, sections=source_cards)
     from ..scene_state import resolve_scene_flow
     expected,_=resolve_scene_flow(expected)
     if job.get('sceneDirection'):
         resolved_relations,_=normalize_relation_references(design,job['sceneDirection'].get('relations') or [])
-        _,provenance=prioritize_relations(design,resolved_relations,job.get('scenePrompt') or job.get('request',''))
+        _,provenance=prioritize_relations(design,resolved_relations,source)
         distances=[{k:r[k] for k in ('subject','target','distance')} for r in provenance.get('distances',[])]
         if distances:
             expected={**expected,'executionConstraints':{'distances':distances}}
@@ -333,7 +346,7 @@ def prepare_execution(design, job, emit):
     from ..scene_execution_audit import apply_dialogue_plan_changes
     expected=apply_dialogue_plan_changes(expected,dialogue.get('changes',[]))
     job['sceneAdapter']['executionIntegrity']=audit_execution_fields(expected,design,
-        [prepared['correction'],prepared['sceneState'],prepared['relationQuality']],job.get('scenePrompt') or job.get('request',''))
+        [prepared['correction'],prepared['sceneState'],prepared['relationQuality']],source)
     return design
 
 

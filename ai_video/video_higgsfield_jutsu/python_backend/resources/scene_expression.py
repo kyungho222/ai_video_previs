@@ -32,10 +32,9 @@ def _scene_expression_values(sample):
 def _scene_face_create(ident, head):
     face={}
     for side in ('L','R'):
-        for name,color in (('Eye',(.9,.9,.86)),('Pupil',(.035,.038,.043)),('Brow',(.07,.055,.05)),('Lip',(.14,.047,.047))):
+        for name,color in (('Eye',(.9,.9,.86)),('Pupil',(.035,.038,.043)),('Brow',(.07,.055,.05))):
             key=side+name
             face[key]=_scene_primitive(ident+'_Face_'+key,'sphere',(0,0,0),(1,1,1),color,head)
-    face['Mouth']=_scene_primitive(ident+'_Face_Mouth','sphere',(0,0,0),(1,1,1),(.08,.026,.026),head)
     from mathutils import Matrix
     # Cancel the proxy head's static primitive scale while retaining its animated transform.
     compensate=Matrix.Diagonal((*[1/v for v in head.scale],1.))
@@ -45,31 +44,20 @@ def _scene_face_create(ident, head):
 
 
 def _scene_face_key(face,sample,values,frame):
-    eye,brow,slope,corner,width,opening,*_=values
+    eye,brow,slope=values[:3]
     weights=sample.get('expressionWeights',{})
     time=sample.get('expressionSeconds',0)
     look=0. if sample.get('gazeTarget') else (
         -.013*weights.get('thoughtful',0)+.015*weights.get('embarrassed',0)*_scene_math.sin(6*time))
-    # Articulation belongs to the vocal channel. A visible reaction alone is silent.
-    articulation=scene_vocal_opening(sample) if sample else 0.
-    baseline=.006+opening
-    opening+=articulation
-    half=.045*width
     def key(name,position,size,tilt=0):
         obj=face[name]
         obj.location,obj.scale,obj.rotation_euler=position,size,(0,tilt,0)
         _pv_key(obj,frame)
-    key('Mouth',(0,.115,-.075-opening*.23),(1.62*half,.014,.006+opening))
-    face['Mouth']['vocalBaseline']=baseline
-    face['Mouth'].keyframe_insert(data_path='["vocalBaseline"]',frame=frame)
     for side,sign in (('L',-1),('R',1)):
         x=sign*.052
         key(side+'Eye',(x,.116,.048),(.059,.023,.037*eye))
         key(side+'Pupil',(x+look,.13,.047-.005*weights.get('sad',0)),(.021,.012,.026*min(1.,eye)))
         key(side+'Brow',(x,.104,.084+brow),(.064,.018,.011),sign*-slope)
-        height=corner+opening*.10
-        key(side+'Lip',(sign*half/2,.123,-.076+height/2),
-            (_scene_math.hypot(half,height)*1.12,.014,.010),-_scene_math.atan2(height,sign*half) % _scene_math.pi)
 
 
 def _scene_expression_body(sample,pose,values):

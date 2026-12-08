@@ -1,5 +1,4 @@
 export function initUsageHistory({request, apiUrl, openHistoryJob}) {
-  const historyPanel = document.getElementById('usage-history-panel');
   const records = document.getElementById('usage-history-records');
   const status = document.getElementById('usage-history-status');
   const refresh = document.getElementById('usage-history-refresh');
@@ -8,6 +7,12 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
   let deleting = false;
   let nextOffset = null;
   let showHidden = false;
+  const batchStorageKey = 'usageHistory.deletionBatches';
+  let deletionBatches = new Map();
+  try {
+    deletionBatches = new Map(JSON.parse(sessionStorage.getItem(batchStorageKey) || '[]'));
+  } catch {}
+  let deletionPoll;
   const hiddenView = document.createElement('button');
   hiddenView.type = 'button';
   hiddenView.textContent = '숨긴 기록 보기';
@@ -30,50 +35,107 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
 
   function updateSelection() {
     const inputs = selections();
-    const count = inputs.filter(input => input.checked).length;
-    selectAll.checked = inputs.length > 0 && count === inputs.length;
-    selectAll.indeterminate = count > 0 && count < inputs.length;
-    selectAll.disabled = deleting || loading || inputs.length === 0;
+    const pending = new Set([...deletionBatches.values()].flat());
+    for (const input of inputs) {
+      input.disabled = pending.has(input.dataset.historyJob);
+      if (input.disabled) input.checked = false;
+      const button = input.closest('article').querySelector('button[data-history-delete]');
+      button.textContent = input.disabled ? '삭제 처리 대기 중…' : '기록 삭제';
+      button.disabled = deleting || input.disabled;
+    }
+    const available = inputs.filter(input => !input.disabled);
+    const count = available.filter(input => input.checked).length;
+    selectAll.checked = available.length > 0 && count === available.length;
+    selectAll.indeterminate = count > 0 && count < available.length;
+    selectAll.disabled = deleting || loading || available.length === 0;
     bulkDelete.disabled = deleting || loading || count === 0;
-    bulkDelete.textContent = deleting ? '삭제 중…' : count ? '선택 삭제 (' + count + ')' : '선택 삭제';
+    bulkDelete.textContent = deleting ? '삭제 요청 중…' : count ? '선택 삭제 (' + count + ')' : '선택 삭제';
   }
 
   selectAll.addEventListener('change', () => {
-    for (const input of selections()) input.checked = selectAll.checked;
+    for (const input of selections()) if (!input.disabled) input.checked = selectAll.checked;
     updateSelection();
   });
 
-  bulkDelete.addEventListener('click', async () => {
-    if (deleting || loading) return;
-    const selected = selections().filter(input => input.checked);
-    if (!selected.length || !window.confirm('선택한 ' + selected.length + '개 사용기록과 응답 JSON을 삭제할까요?\n연결된 원본·생성 영상과 전용 파일도 삭제됩니다. 다른 기록에서 공유하는 파일은 유지됩니다.')) return;
-    deleting = true;
-    const controls = [...historyPanel.querySelectorAll('button, input')].map(node => ({node, disabled:node.disabled}));
-    for (const {node} of controls) node.disabled = true;
-    updateSelection();
+  function saveDeletionBatches() {
+    try { sessionStorage.setItem(batchStorageKey, JSON.stringify([...deletionBatches])); } catch {}
+  }
+
+  function scheduleDeletionPoll() {
+    if (!deletionPoll && deletionBatches.size) deletionPoll = setTimeout(pollDeletions, 2000);
+  }
+
+  async function pollDeletions() {
+    let completed = 0;
     let removed = 0;
-    const failures = [];
-    try {
-      for (const input of selected) {
+    const errors = [];
+    if (!loading) {
+      for (const [id, jobIds] of [...deletionBatches]) {
         try {
-          await request('/api/usage-history/' + encodeURIComponent(input.dataset.historyJob), {method:'DELETE'});
-          const article = input.closest('article');
-          for (const player of article.querySelectorAll('video')) player.pause();
-          article.remove();
-          removed += 1;
+          const batch = await request('/api/usage-history/deletion-batches/' + encodeURIComponent(id));
+          if (loading) break;
+          if (batch.state === 'queued') continue;
+          deletionBatches.delete(id);
+          if (batch.state === 'completed') {
+            completed += jobIds.length;
+            const removedIds = new Set(jobIds);
+            for (const input of selections()) {
+              if (!removedIds.has(input.dataset.historyJob)) continue;
+              const article = input.closest('article');
+              for (const player of article.querySelectorAll('video')) player.pause();
+              article.remove();
+              removed++;
+            }
+          } else {
+            errors.push(jobIds.length + '개 기록 · ' + batch.detail);
+          }
         } catch (error) {
-          failures.push(input.dataset.historyJob + ' · ' + error.message);
+          if (error.status === 404) deletionBatches.delete(id);
+          errors.push('삭제 상태를 확인하지 못했습니다. ' + error.message);
         }
       }
-      if (nextOffset !== null) nextOffset = Math.max(0, nextOffset - removed);
-      status.textContent = removed + '개 기록 삭제 완료' + (failures.length ? ' · 삭제하지 못한 ' + failures.length + '개는 선택 상태로 유지됩니다. ' + failures.join(' / ') : '');
+    }
+    if (nextOffset !== null) nextOffset = Math.max(0, nextOffset - removed);
+    saveDeletionBatches();
+    updateSelection();
+    if (completed || errors.length) {
+      status.textContent = [completed ? completed + '개 기록 삭제 완료' : '', ...errors].filter(Boolean).join(' · ');
+    }
+    deletionPoll = undefined;
+    scheduleDeletionPoll();
+  }
+
+  async function submitDeletion(inputs) {
+    if (deleting || loading) return;
+    deleting = true;
+    updateSelection();
+    try {
+      const jobIds = inputs.map(input => input.dataset.historyJob);
+      for (const input of inputs) {
+        for (const player of input.closest('article').querySelectorAll('video')) player.pause();
+      }
+      const batch = await request('/api/usage-history/deletion-batches', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({jobIds})
+      });
+      deletionBatches.set(batch.batchId, batch.jobIds);
+      saveDeletionBatches();
+      scheduleDeletionPoll();
+      status.textContent = batch.jobIds.length + '개 기록 삭제 요청 접수 · 서버에서 배치 처리 중';
+    } catch (error) {
+      status.textContent = '삭제 요청을 접수하지 못했습니다. ' + error.message;
     } finally {
       deleting = false;
-      for (const {node, disabled} of controls) node.disabled = disabled;
       updateSelection();
     }
+  }
+
+  bulkDelete.addEventListener('click', () => {
+    const selected = selections().filter(input => input.checked && !input.disabled);
+    if (!selected.length || !window.confirm('선택한 ' + selected.length + '개 사용기록과 응답 JSON을 삭제할까요?\n연결된 원본·생성 영상과 전용 파일도 삭제됩니다. 다른 기록에서 공유하는 파일은 유지됩니다.')) return;
+    void submitDeletion(selected);
   });
   updateSelection();
+  scheduleDeletionPoll();
   const stateLabels = {completed:'완료', failed:'실패', running:'진행 중', preparing:'준비 중',
     queued:'대기', submitting:'요청 중', downloading:'저장 중', archived:'보관 기록'};
 
@@ -208,33 +270,17 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
     });
     const deleteButton = element('button', '기록 삭제');
     deleteButton.type = 'button';
+    deleteButton.dataset.historyDelete = '';
     deleteButton.setAttribute('aria-label', 'Job ' + item.jobId + ' 기록 삭제');
-    deleteButton.addEventListener('click', async () => {
+    deleteButton.addEventListener('click', () => {
       if (!window.confirm('Job ' + item.jobId + '의 사용기록과 응답 JSON을 삭제할까요?\n연결된 원본·생성 영상과 전용 파일도 삭제됩니다. 다른 기록에서 공유하는 파일은 유지됩니다.')) return;
-      deleteButton.disabled = true;
-      hideButton.disabled = true;
-      deleteButton.textContent = '삭제 중…';
-      try {
-        await request('/api/usage-history/' + encodeURIComponent(item.jobId), {method:'DELETE'});
-        for (const player of article.querySelectorAll('video')) player.pause();
-        article.remove();
-        updateSelection();
-        if (nextOffset !== null) nextOffset = Math.max(0, nextOffset - 1);
-        status.textContent = '기록을 삭제했습니다. 표시 중인 기록 ' + records.children.length + '개';
-      } catch (error) {
-        status.textContent = '기록을 삭제하지 못했습니다. ' + error.message;
-      } finally {
-        deleteButton.disabled = false;
-        hideButton.disabled = false;
-        deleteButton.textContent = '기록 삭제';
-      }
+      void submitDeletion([selection]);
     });
     const hideButton = element('button', item.hidden ? '숨기기 해제' : '숨기기');
     hideButton.type = 'button';
     hideButton.setAttribute('aria-label', 'Job ' + item.jobId + (item.hidden ? ' 숨기기 해제' : ' 숨기기'));
     hideButton.addEventListener('click', async () => {
       hideButton.disabled = true;
-      deleteButton.disabled = true;
       try {
         await request('/api/usage-history/' + encodeURIComponent(item.jobId) + '/visibility', {
           method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({hidden:!item.hidden})
@@ -248,7 +294,7 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
         status.textContent = '기록 표시 상태를 변경하지 못했습니다. ' + error.message;
       } finally {
         hideButton.disabled = false;
-        deleteButton.disabled = false;
+        updateSelection();
       }
     });
     article.append(heading, grid, detailsButton, hideButton, deleteButton, json);

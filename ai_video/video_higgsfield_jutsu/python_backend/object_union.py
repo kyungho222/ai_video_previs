@@ -346,6 +346,82 @@ def _registry_instance_limit(label, kind, source):
     return max(found,default=1)
 
 
+def _restore_missing_reach_targets(result, registry, source):
+    """Bind undeclared reach targets only when both the scene and its source name one prop."""
+    from .scene_execution_links import _mentions_entity
+    from .scene_intent import source_scene_sections
+    from .scenario.contract import scene_directive
+
+    rows = result['subjects']
+    by_id = {row['id']: row for row in rows}
+    registered = {row['id']: row for row in registry['objects']}
+    sections = source_scene_sections(source)
+    changes = []
+    for index, beat in enumerate(result.get('beats') or []):
+        if not isinstance(beat, dict):
+            continue
+        card = beat.get('card')
+        if sections and (type(card) is not int or not 0 <= card < len(sections)):
+            continue
+        actions = beat.get('actions') or []
+        dangling = [(i, action) for i, action in enumerate(actions)
+                    if isinstance(action, dict) and isinstance(action.get('target'), str)
+                    and action['target'] in registry['candidateIds'] and action['target'] not in by_id]
+        if len(dangling) != 1:
+            continue
+        action_index, action = dangling[0]
+        actor = by_id.get(action.get('subject'))
+        if (action.get('action') != 'reach' or not actor or actor.get('kind') != 'human'
+                or actor['id'] not in registered or action.get('ownership') or action.get('releaseTarget')):
+            continue
+        roles = {role for role, _ in _mentions(_registry_source(beat.get('intent')))}
+        if len(roles) != 1:
+            continue
+        role, = roles
+        aliases = '|'.join(re.escape(alias) for alias in sorted(CATALOG[role][0], key=len, reverse=True))
+        mention = re.compile(r'(?<![A-Za-z가-힣])(?:' + aliases + r')', re.I)
+        scope = _visual_inventory_source(_registry_source(sections[card]['text'] if sections else source))
+        evidence = []
+        for line in scope.splitlines():
+            directive = scene_directive(re.sub(r'^\s*[-*+]\s+', '', line))
+            if directive and directive[0] != 'action':
+                continue
+            for sentence in re.split(r'(?<=[.!?。])\s+', directive[1] if directive else line):
+                if (not re.search(r'(?:내리|내려)[치친쳐]|두드[리린려]|손.{0,12}뻗|손.{0,12}닿|만[지진져]|'
+                                  r'\b(?:reach|touch|tap|slam|strike)\w*\b', sentence, re.I)
+                        or re.search(r'않|말고|금지|번갈아|각각|\b(?:not|never|both|each)\b', sentence, re.I)
+                        or not _mentions_entity(sentence, actor)):
+                    continue
+                if {key for key, _ in _mentions(sentence)} == {role} and len(mention.findall(sentence)) == 1:
+                    evidence.append(sentence.strip())
+        matches = [row for row in registered.values() if row.get('kind') == 'prop'
+                   and row.get('role') == role and row.get('required')]
+        if len(set(evidence)) != 1 or len(matches) != 1:
+            continue
+        entry = matches[0]
+        ident = entry['id']
+        existing = {row['id'] for row in rows if row.get('kind') == 'prop' and _registry_role(row) == role}
+        if existing - {ident} or (ident in by_id and by_id[ident].get('kind') != 'prop'):
+            continue
+        if ident not in by_id:
+            if len(rows) >= 24 or entry.get('source') != 'prompt':
+                continue
+            layout = {'subjects': rows, 'tracks': [], 'scenes': [{'camera': beat.get('camera') or {}}]}
+            populated, _ = merge_requested_props(entry['label'], layout)
+            prop = next((row for row in populated['subjects'] if row['id'] == ident), None)
+            if prop is None:
+                continue
+            rows.append(prop)
+            by_id[ident] = prop
+        original = action['target']
+        action['target'] = ident
+        changes.append({'path': f'beats[{index}].actions[{action_index}].target',
+                        'objectId': ident, 'before': original, 'after': ident,
+                        'sourceQuote': evidence[0], 'reason': 'source_backed_reach_target',
+                        'status': 'approximated'})
+    return changes
+
+
 def bind_object_registry(value, registry, source, *, warning_only=False):
     """Authorize source-backed proposals and bind unambiguous legacy aliases."""
     from .scene_contract import KINDS, SceneValidationError
@@ -410,7 +486,9 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
     # the earlier registry boundary too, so supported recovery is reachable.
     from .scene_intent import normalize_initial_facing_references
     initial_changes=normalize_initial_facing_references(rows)
-    if initial_changes:report.setdefault('normalizationChanges',[]).extend(initial_changes)
+    target_changes = _restore_missing_reach_targets(result, registry, source)
+    if initial_changes or target_changes:
+        report['normalizationChanges'] = initial_changes + target_changes
     ids = [row.get('id') for row in rows if isinstance(row,dict)]
     kinds = {row.get('id'):row.get('kind') for row in rows if isinstance(row,dict)}
     for i,row in enumerate(rows):

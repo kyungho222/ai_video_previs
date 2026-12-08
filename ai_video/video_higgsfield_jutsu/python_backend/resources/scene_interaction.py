@@ -1,8 +1,9 @@
 """Contact-driven blocking for registered props, packaged with the shared scene compiler."""
 
 _OPERATION_KINDS = {
+    'swing_equipment': ('sports_racket','baseball_bat','golf_club','billiard_cue','oar','fishing_rod'),
     'open_slide': ('sliding_door','subway_door'), 'close_slide': ('sliding_door','subway_door'),
-    'wash_hands': ('sink',), 'brush_teeth': ('toothbrush',), 'wipe_face': ('towel',),
+    'wash_hands': ('sink',), 'brush_teeth': ('toothbrush',), 'brush_hair': ('hairbrush',), 'wipe_face': ('towel',),
     'remove_blanket': ('blanket',), 'remove_bag': ('bag',),
     'grab_overhead': ('subway_strap',), 'fasten_belt': ('car',), 'unfasten_belt': ('car',),
     'steer': ('car',), 'shift_gear': ('car',), 'pole_plant': ('trekking_pole',),
@@ -10,14 +11,14 @@ _OPERATION_KINDS = {
     'curl_weight': ('dumbbell',), 'bench_press': ('barbell','dumbbell'),
     'open_door': ('door','fridge'), 'close_door': ('door','fridge'), 'open_drawer': ('drawer',),
     'close_drawer': ('drawer',), 'press_button': ('button','printer','keyboard','mouse'),
-    'use_phone': ('phone',), 'answer_phone': ('phone',), 'read_book': ('book',),
+    'toast': ('cup','drink','bottle'), 'selfie': ('phone',), 'use_phone': ('phone',), 'answer_phone': ('phone',), 'read_book': ('book',),
     'turn_page': ('book',), 'write': ('pen',), 'type_keyboard': ('keyboard',),
     'use_mouse': ('mouse',), 'drink': ('cup','drink','bottle'), 'eat': ('food','fork','spoon'),
     'pour': ('cup','drink','bottle'), 'wear_bag': ('bag',), 'chop': ('knife',),
 }
-_HELD_TASKS = ('brush_teeth','wipe_face','use_cooking_tool','pole_plant','curl_weight','bench_press')
-_HANDHELD_OPERATIONS = ('use_phone','answer_phone','write','drink','eat','pour','wear_bag','chop') + _HELD_TASKS
-_BODY_CONTROLLED = ('answer_phone','write','drink','eat','pour','wear_bag','chop')
+_HELD_TASKS = ('brush_teeth','brush_hair','wipe_face','use_cooking_tool','pole_plant','curl_weight','bench_press')
+_HANDHELD_OPERATIONS = ('swing_equipment','toast','selfie','use_phone','answer_phone','write','drink','eat','pour','wear_bag','chop') + _HELD_TASKS
+_BODY_CONTROLLED = ('swing_equipment','toast','selfie','answer_phone','write','drink','eat','pour','wear_bag','chop')
 
 
 def _prop_ease(value):
@@ -89,7 +90,7 @@ def _interaction_source_hand(actor, hand):
     return actor['parts']['L_Hand' if hand=='left' else 'R_Hand']
 
 
-def _interaction_grip_goal(actor, prop, sample, owner, name, other, scene, weight):
+def _interaction_grip_goal(actor, prop, sample, owner, name, other, scene, weight, toast_goal=None):
     """Solve a held prop from its functional point, using the same wrist grip."""
     from mathutils import Euler, Vector
     root=prop['root']
@@ -103,7 +104,36 @@ def _interaction_grip_goal(actor, prop, sample, owner, name, other, scene, weigh
     sign=-1 if owner=='left' else 1
     sx,sy,sz=root.scale
     rotation=Euler((0,0,body_yaw),'XYZ').to_quaternion()
-    if name=='answer_phone':
+    if name=='swing_equipment':
+        gear=scene_prop_key(root.get('previs_label'))
+        if gear in ('oar','fishing_rod'):
+            pulse=_scene_math.sin(sample.get('gesture_seconds',sample['seconds'])*5)
+            destination=body @ Vector((sign*(.46+.12*pulse),.47+.24*pulse,.78 if gear=='oar' else 1.58))
+            tip=Vector((0,0,.84*sz))
+            forward=Vector((sign*.36,.57+.12*pulse,-.48 if gear=='oar' else .36))
+            rotation=(body.to_quaternion() @ forward).to_track_quat('Z','Y')
+        else:
+            if not other:
+                return None
+            center=_prop_world_extent(other,scene)
+            destination=Vector([(a+b)*.5 for a,b in center])
+            tip=(Vector((.16*sx,0,.09*sz)) if gear=='golf_club' else
+                 Vector((0,0,.93*sz if gear in ('baseball_bat','billiard_cue') else .74*sz)))
+            relative=body.inverted() @ destination
+            relative-=Vector((sign*.31,.10,1.36-human_pose(sample)['crouch']))
+            if gear=='golf_club':
+                relative=-relative
+            if relative.length>1e-6:
+                rotation=(body.to_quaternion() @ relative).to_track_quat('Z','Y')
+    elif name=='toast':
+        destination=toast_goal
+        tip=Vector((0,0,.80*sz))
+    elif name=='selfie':
+        crouch=human_pose(sample)['crouch']
+        destination=body @ Vector((sign*.18,.47,1.60-crouch))
+        tip=Vector((0,-.06*sy,.78*sz))
+        rotation=Euler((-.13,0,body_yaw),'XYZ').to_quaternion()
+    elif name=='answer_phone':
         destination=head_point+head_basis @ Vector((sign*.167,0,0))
         tip=Vector((0,-.075*sy,.77*sz))
     elif name in ('drink','eat'):
@@ -300,11 +330,61 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
             row['wear']=(owner,offset)
             row['hands'][owner]=body @ Vector((-.27 if owner=='left' else .27,-.12,1.48-human_pose(sample)['crouch']))
         elif action in _BODY_CONTROLLED:
+            if action=='toast':
+                other_id=sample.get('interactionTarget')
+                fellow_owners=grips.get(other_id,{}).get('holders',{})
+                partner=next(iter(fellow_owners),None)
+                partner_sample=samples.get(partner,{})
+                if (not other or partner==ident or len(fellow_owners)!=1
+                        or scene_prop_key(other['root'].get('previs_label')) not in _OPERATION_KINDS['toast']
+                        or (partner_sample.get('gesture_action') or partner_sample.get('action'))!='toast'
+                        or action_target(partner_sample)!=other_id or partner_sample.get('interactionTarget')!=target):
+                    row['failure']='reciprocal_toast_requires_two_held_cups'
+                    continue
+                a=actor['root'].matrix_world
+                b=rigs[partner]['root'].matrix_world
+                a_point=a @ Vector((0,.20,1.37-human_pose(sample)['crouch']))
+                b_point=b @ Vector((0,.20,1.37-human_pose(partner_sample)['crouch']))
+                axis=b.translation-a.translation
+                axis.z=0.
+                if axis.length<.10:
+                    row['failure']='toast_requires_separate_actors'
+                    continue
+                sx,sy,_=prop['root'].scale
+                row['toastGoal']=(a_point+b_point)/2-axis.normalized()*.36*max(sx,sy)
+                row['toastPartner']=partner
+                local_start=sample.get('gesture_start',start)
+                partner_start=partner_sample.get('gesture_start',time)
+                shared_start=max(local_start,partner_start)
+                shared_end=min(local_start+sample.get('gesture_duration',0),
+                               partner_start+partner_sample.get('gesture_duration',0))
+                if not shared_start<=time<shared_end:
+                    row['failure']='toast_outside_shared_window'
+                    continue
+                row['phase']=(time-shared_start)/(shared_end-shared_start)
             row['control']=(prop,owner,other)
             if action=='chop' and scene_prop_key(other['root'].get('previs_label'))=='ingredient':
                 row['ingredient']=other
         elif action=='read_book':
             row['failure']='book_support_or_hold_required'
+    for ident,row in requests.items():
+        partner=requests.get(row.get('toastPartner'))
+        if row['action']!='toast' or row.get('failure') or not partner or partner.get('failure'):
+            if row['action']=='toast' and not row.get('failure'):
+                row['failure']='toast_partner_unavailable'
+            continue
+        for contact in (row,partner):
+            actor=rigs[contact['actor']]
+            prop,hand,other=contact['control']
+            bounds=_prop_world_extent(prop,scene)
+            center=Vector([(lo+hi)/2 for lo,hi in bounds])
+            offset=grips[contact['target']].get('contactOffset',(0,0,0))
+            sample={**samples[contact['actor']],'heldHands':{hand:list(center-Vector(offset))}}
+            pose=_interaction_grip_goal(actor,prop,sample,hand,'toast',other,scene,1.,contact['toastGoal'])
+            shoulder=human_pose(sample)['joints'][hand[0].upper()+'_Shoulder']
+            if not pose or not scene_arm_can_reach(actor['root'].matrix_world,shoulder,pose['goal']):
+                row['failure']=partner['failure']='toast_pair_out_of_reach'
+                break
     return requests
 
 
@@ -322,7 +402,12 @@ def _scene_apply_interaction_request(row,sample,actor,scene):
     if row.get('control'):
         prop,hand,destination=row['control']
         weight*=_prop_ease((1-phase)/.16)
-        control=_interaction_grip_goal(actor,prop,sample,hand,row['action'],destination,scene,weight)
+        if row['action']=='swing_equipment':
+            weight=_prop_ease(phase/.49)*_prop_ease((1-phase)/.49)
+        if row['action']=='toast':
+            weight=_prop_ease(phase/.42)*_prop_ease((1-phase)/.42)
+        control=_interaction_grip_goal(actor,prop,sample,hand,row['action'],destination,scene,weight,
+                                       toast_goal=row.get('toastGoal'))
         if not control:
             row['failure']='held_anchor_unavailable'
             return

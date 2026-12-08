@@ -27,7 +27,48 @@ def _mentions_entity(text,subject):
     return any(re.search(r'(?<![A-Za-z0-9_])'+re.escape(term)+r'(?![A-Za-z0-9_])',text,re.I) for term in terms if term)
 
 
-def prepare_execution_links(design,*,relations,request,duration):
+def _authored_seat_links(design,relations,objects,duration):
+    """Convert explicit sit/stand windows to ordinary attachment intervals."""
+    seats={}
+    for row in relations:
+        a,b=objects.get(row.get('subject')),objects.get(row.get('target'))
+        if (a and b and a['kind']=='human' and b['kind']=='prop' and row.get('kind') in ('inside','rides_with')
+                and scene_anchor_definitions(b).get('seat') is not None):
+            seats.setdefault(a['id'],set()).add(b['id'])
+    links=[]
+    consumed=set()
+    for actor,parents in seats.items():
+        actions=sorted((row for row in design['tracks'] if row['subject']==actor
+                        and row['action'] in ('sit','stand_up') and row.get('target') in parents),
+                       key=lambda row:row['start'])
+        if not actions:
+            continue
+        initial=(objects[actor].get('initialState') or {}).get('posture')=='sitting'
+        active=(actions[0]['target'],0.) if initial and actions[0]['action']=='stand_up' else None
+        intervals=[]
+        for action in actions:
+            target=action['target']
+            if action['action']=='sit' and active is None:
+                active=(target,action['start'] if action.get('initialPosture') else action['end'])
+            elif action['action']=='stand_up' and active and active[0]==target:
+                intervals.append((*active,action['start']))
+                active=None
+        if active:
+            intervals.append((*active,duration))
+        consumed.update((actor,row['target']) for row in actions)
+        for parent,start,end in intervals:
+            if end<=start:
+                continue
+            child,fixture=objects[actor],objects[parent]
+            seat=scene_anchor_definitions(fixture)['seat']
+            offset=[axis*scale for axis,scale in zip(seat,fixture['size'])]
+            offset[2]-=.51*child['size'][2]
+            links.append({'subject':actor,'parent':parent,'offset':offset,'yawOffset':0.,
+                          'start':start,'end':end,'anchor':'seat'})
+    return links,consumed
+
+
+def prepare_execution_links(design,*,relations,request,duration,authored_direction=False):
     result=deepcopy(design);report={'changes':[],'issues':[],'aiCalls':0}
     from .scene_relations import prepare_initial_ownership
     result,relations,ownership=prepare_initial_ownership(result,relations,request)
@@ -48,16 +89,24 @@ def prepare_execution_links(design,*,relations,request,duration):
     links={'attachments':[],'contacts':[],'requirements':[],'duration':duration};result['executionLinks']=links
     sections=re.split(r'(?:장면|scene)\s*\d+[^\n]*\n',request,flags=re.I)[1:]
     candidates=[]
+    handled=set()
+    if authored_direction:
+        authored,handled=_authored_seat_links(result,relations,objects,duration)
+        links['attachments'].extend(authored)
+        if authored:
+            report['changes'].extend({'subject':link['subject'],'target':link['parent'],
+                                      'reason':'authored_seat_interval','start':link['start'],'end':link['end']}
+                                     for link in authored)
     for relation in relations:
         a,b=objects.get(relation.get('subject')),objects.get(relation.get('target'))
-        if not a or not b:continue
+        if not a or not b or (a['id'],b['id']) in handled:continue
         kind=relation.get('kind');kind='attached_to' if kind=='moves_with' else kind;anchors=scene_anchor_definitions(b)
         seated=(a.get('initialState') or {}).get('posture')=='sitting'
         evidence=relation.get('evidence','')
         clauses=[line for line in request.splitlines() if _mentions_entity(line,a)]
         if evidence and evidence in request:clauses.append(evidence)
         seat_evidence=any(re.search(r'운전석|탑승|승객|운전자|driver|passenger|aboard|sit[^.\n]*inside',line,re.I) for line in clauses)
-        if kind=='supported_by' and not(seated and seat_evidence and anchors.get('seat')):continue
+        if kind=='supported_by' and (authored_direction or not(seated and seat_evidence and anchors.get('seat'))):continue
         if kind not in ('inside','attached_to','rides_with','supported_by'):continue
         candidates.append((a,b,kind,seated,anchors))
     parents={};invalid=False
@@ -121,7 +170,7 @@ def prepare_execution_links(design,*,relations,request,duration):
                     'after':[link['start'],link['end']],'reason':'authored_vehicle_seat_timeline'})
         if link['end']>link['start'] and link not in links['attachments']:
             links['attachments'].append(link)
-        windows=_contact_windows(request,a,b,result['scenes'],duration)
+        windows=() if authored_direction else _contact_windows(request,a,b,result['scenes'],duration)
         for begin,finish in windows:
             for hand in ('left','right'):
                 key=hand+'_contact'
@@ -357,6 +406,7 @@ def enforce_motion_clearance(design,request=''):
         direct_hits = blockers()
         if not direct_hits:
             continue
+        before_detour = deepcopy(track)
         original_motion = track.get('motion')
         blocked_end = automatic and any(
             penetration(end_position,foreign[key][-1],margins[key])>0 for key in direct_hits)
@@ -387,14 +437,45 @@ def enforce_motion_clearance(design,request=''):
         boxes = [box for key in direct_hits for box in foreign[key]] if automatic else foreign[target]
         low=[min(box[0][i] for box in boxes)-clearance-.1 for i in (0,1)]
         high=[max(box[1][i] for box in boxes)+clearance+.1 for i in (0,1)]
-        for route in ([] if blocked_end else _detour_routes(start_position,end_position,low,high)):
-            if any(abs(value)>50 for point in route for value in point):
+        routes = [(end_position, route) for route in _detour_routes(start_position,end_position,low,high)] if not blocked_end else []
+        if (blocked_end and not explicit_coordinate and target in objects and original_motion
+                and original_motion.get('reference')=='target' and original_motion.get('distance') is None
+                and original_motion.get('mode') in (None,'approach','slow')
+                and original_motion.get('evidence') and original_motion['evidence'] in request):
+            goal = sample_track(result,target,track['end'])['position']
+            alternatives = [end_position[:axis]+[side]+end_position[axis+1:]
+                            for axis in (0,1) for side in (low[axis],high[axis])]
+            for endpoint in sorted(alternatives,key=lambda p:math.dist(p[:2],goal[:2])):
+                if (math.dist(endpoint[:2],goal[:2]) >= math.dist(start_position[:2],goal[:2])
+                        or any(penetration(endpoint,foreign[key][-1],margins[key])>0 for key in candidates)
+                        or math.dist(endpoint[:2],goal[:2]) < max(.2,(objects[actor]['size'][0]+objects[target]['size'][0])*.25+.15)):
+                    continue
+                routes.extend((endpoint,route) for route in [[],*_detour_routes(start_position,endpoint,low,high)])
+        for endpoint,route in routes:
+            if any(abs(value)>50 for point in [endpoint,*route] for value in point):
                 continue
-            track['motionPath']=route
+            track['position']=endpoint
+            if route:
+                track['motionPath']=route
+            else:
+                track.pop('motionPath',None)
             if not blockers():
+                if automatic and original_motion and original_motion.get('mode')!='detour':
+                    changes.append({'subject':actor,'field':'motion.mode','before':original_motion.get('mode'),
+                                    'after':'detour','reason':'obstacle_detour_uses_safe_path'})
+                if endpoint != end_position:
+                    track['yaw']=face_camera_yaw(endpoint,goal,track['yaw'])
+                    for hold in result['tracks']:
+                        if (hold['subject']==actor and hold['action']=='idle'
+                                and hold['start']==track['end'] and hold['position']==end_position):
+                            hold.update(position=endpoint[:],yaw=track['yaw'])
+                    changes.append({'subject':actor,'target':target,'field':'position','before':end_position,
+                                    'after':endpoint,'reason':'relative_approach_ends_clear_of_obstacle'})
+                changes.append({'subject':actor,'before':before_detour,'after':deepcopy(track),
+                                'reason':'obstacle_detour_uses_safe_path'})
                 changes.append({'subject':actor,'target':target,'field':'motionPath',
-                                'after':deepcopy(route),'reason':'office_aisle_detour' if automatic and office_aisle else
-                                'obstacle_detour_preserves_destination',
+                                'after':deepcopy(route),'reason':('relative_approach_detour' if endpoint!=end_position else
+                                'office_aisle_detour' if automatic and office_aisle else 'obstacle_detour_preserves_destination'),
                                 **({'obstacles':sorted(direct_hits)} if automatic else {})})
                 break
         else:
@@ -414,7 +495,8 @@ def enforce_motion_clearance(design,request=''):
         if track['action'] not in ('move','walk','run','fly'):continue
         relevant=[v for v in pairs if track['subject'] in (v['subject'],v['target'])]
         if not relevant:continue
-        parents={v['subject']:v['parent'] for v in result.get('executionLinks',{}).get('attachments',[])}
+        parents={v['subject']:v['parent'] for v in result.get('executionLinks',{}).get('attachments',[])
+                 if v['start']<track['end'] and v['end']>track['start']}
         def depends(child,parent):
             seen=set()
             while child in parents and child not in seen:

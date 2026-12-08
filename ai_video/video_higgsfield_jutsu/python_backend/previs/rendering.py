@@ -8,7 +8,7 @@ from uuid import uuid4
 from ..cloud_python import prepare_cloud_python, motion_requirements
 
 
-from ..remote_tools import tool_kind, result_data, call_tool, settle_operation
+from ..remote_tools import tool_kind, result_data, call_tool, settle_operation, operation_recovery_needed
 
 
 SCENE_REVIEW_LIMIT = 5
@@ -163,7 +163,9 @@ async def finalize_current_previs(client, job, history, emit, *, settled_operati
         "log",
         "[previs-finalize] 추가 조회·수정을 종료하고 현재 장면의 영상 생성·회수를 진행합니다.",
     )
-    job["finalization"] = {"projectId": project_id, "state": "checking"}
+    previous = job.get("finalization") or {}
+    render_id = previous.get("operationId") if previous.get("projectId") == project_id else None
+    job["finalization"] = previous if render_id else {"projectId": project_id, "state": "checking"}
     emit("checkpoint", None)
 
     async def invoke(kind, arguments):
@@ -232,6 +234,28 @@ async def finalize_current_previs(client, job, history, emit, *, settled_operati
             )
             message += f" 품질 검증 경고 {len(warnings)}개가 남아 있습니다."
         return completion_result(job, message)
+
+    async def resume_render(operation_id):
+        emit("log", "[previs-recovery] 기존 렌더 작업 상태와 MP4를 조회합니다.")
+        arguments = {"projectId": project_id, "operationId": operation_id}
+        content, _ = await invoke("get_operation", arguments)
+        operation = content.get("operation") or {}
+        if (operation.get("projectId") != project_id or operation.get("id") != operation_id
+                or operation.get("status") != "succeeded"):
+            raise RuntimeError("기존 렌더 작업의 완료 여부를 확인하지 못했습니다.")
+        return content
+
+    if render_id:
+        content = await resume_render(render_id)
+        for record in reversed(job.get("codeOperations", [])):
+            if record.get("projectId") == project_id and record.get("operationId") == render_id:
+                record["status"] = "succeeded"
+                emit("checkpoint", None)
+                break
+        result = await retrieve(content["operation"])
+        if result:
+            return result
+        raise RuntimeError("기존 렌더 작업에서 게시된 MP4 파일을 찾지 못했습니다.")
 
     if (
         settled_operation
@@ -347,10 +371,13 @@ async def finalize_current_previs(client, job, history, emit, *, settled_operati
         )
         record["status"] = "failed" if status in ("failed", "timed_out", "expired") else "unknown"
         emit("checkpoint", None)
-        raise
+        if record["status"] == "failed" or not operation_recovery_needed(error):
+            raise
+        content = await resume_render(operation_id)
     finally:
         job.setdefault('pipelineTiming',{})['mp4_render_remote_wall']=time.monotonic()-render_started
     record["status"] = "succeeded"
+    emit("checkpoint", None)
     retrieval_started=time.monotonic()
     result = await retrieve(content.get("operation") or {})
     job['pipelineTiming']['artifact_resolution_wall']=time.monotonic()-retrieval_started

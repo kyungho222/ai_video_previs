@@ -286,7 +286,8 @@ def audit_execution_measurements(plan, runtime):
     for subject in plan.get('subjects',[]):
         if not any(s.get('id')==subject['id'] and s.get('worldPosition') is not None for row in frames for s in row['subjects']):
             record('required_measurement_missing','unverified',subject=subject['id'],field='worldPosition')
-    if any(t['action']=='speak' for t in plan.get('tracks',[])):
+    mouth_preview_disabled = runtime.get('mouthPreviewEnabled') is False
+    if not mouth_preview_disabled and any(t['action']=='speak' for t in plan.get('tracks',[])):
         last_frame=round(max((shot['end'] for shot in plan.get('scenes',[])),default=0)*24)
         for subject in plan.get('subjects',[]):
             if subject['kind']!='human':
@@ -542,4 +543,5 @@ def audit_execution_measurements(plan, runtime):
         if issue not in flow['checks']:
             record('scene_flow_unresolved',issue['status'],**{k:v for k,v in issue.items() if k!='status'})
     return {'passed':not issues,'status':'unverified' if issues and all(i['status']=='unverified' for i in issues) else 'mismatch' if issues else 'sampled',
-            'checks':checks,'issues':issues,'evidence':'evaluated_blender_measurements'}
+            'checks':checks,'issues':issues,'evidence':'evaluated_blender_measurements',
+            **({'mouthMotion':'not_assessed'} if mouth_preview_disabled else {})}

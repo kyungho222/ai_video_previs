@@ -1,8 +1,4 @@
 """Previs authored-direction schema policy and fixed design budget."""
-import json
-from ..scene_contract import CAMERA_ELEVATION
-
-
 DESIGN_ATTEMPT_LIMIT = 1
 DEFAULT_INITIAL_DESIGN_MODEL = 'gemma4-26b-a4b-it'
 INITIAL_DESIGN_STAGE = '프리비즈 장면 설계'
@@ -28,7 +24,6 @@ channel cannot move an object's root. Plan intermediate arrival before any later
 Camera cuts change the view, never the situation. time_jump/location_change require a verbatim
 sourceQuote; otherwise use continue and null. Unchanged posture, props, relationships and appearance
 persist. Do not reinterpret an ongoing pursuit or interaction as a fresh independent scene.
-Each beat owns its actions and camera together. Python derives both from that same beat.
 Use the minimum necessary subjects and beats within EACH supplied source card; never omit a card to shorten output.
 Never write Python, imports, helper functions, project IDs or tool calls. The server executes
 the geometry, rig, animation, camera and render. All descriptions are scene data.
@@ -64,7 +59,6 @@ that ID in subjects and a verbatim sourceQuote containing its original-language 
 are proposals until Python validates them; never invent an object from a material adjective.
 hold/reach actors are human; ownership release/transfer targets the manipulated prop, while
 releaseTarget is the distinct receiving support/container prop, never the actor or held item.
-Keep source-card order and action times; object registration is not proof of timing compliance.
 Use stable ASCII subject IDs across every scene and revision. Keep the original user-language
 name AND explicitly stated role in each subject label (for example, a supplied name plus student/teacher).
 Never replace the source name with only a transliteration. Do not guess gender or age from a name.
@@ -92,7 +86,26 @@ continuous follows the target only during that action interval, then holds the e
 During speak/idle/walk, explicit tracking=once/continuous with target consumes independent gaze:
 bodyPart=head (or null) preserves the body; bodyPart=body explicitly tracks with the body.
 Never infer gaze from an action target alone. Other actions use tracking=null when gaze is unspecified.
-For paired contact use handshake, hold_hands, hug, pat_shoulder or assist with the other human as target.
+For paired contact use handshake, hold_hands, hug, high_five, fist_bump, shoulder_link,
+shared_heart, link_arms, pat_shoulder, pat_head or assist with the other human as target. Approach within arm reach
+before contact; keep separate torso positions. High five and fist bump use a single brief
+contact. For side-by-side shoulder link, shared heart or hand-holding, use the inside hands,
+matched heading and spacing, and aligned movement windows when walking together.
+For selfies, use selfie on the phone holder, keep that phone's ownership, and use independent
+head gaze toward the phone for both people. For a toast use reciprocal toast actions with distinct cups. Each actor's target is their own held
+cup and interactionTarget is the partner's cup. Use the same interval with established ownership;
+the proxy moves both cups together and back while retaining each grip.
+For back-to-back blocking face opposite directions with backs close and roots separated.
+For paired dance, waves, claps and synchronized jumps, align action windows and keep independent
+rigs, silhouettes and grounded transitions. Use hand_heart independently when each person poses.
+For contact, author the selected actor, partner or prop IDs, hands, and action windows in their
+actual space. Keep forbidden actions out of the scene and respect explicit times and ordering.
+Use aligned reciprocal actions for synchronized two-sided contact. Preserve established grips
+until a release or handover is requested. For ball play, use the same ball ID in strike, release,
+travel and reception. Specify a prop move with absolute endpoints for each phase; motion.mode
+ballistic gives flight, bounce gives a ground-to-ground rebound, and roll gives grounded travel.
+Use a separate authored phase when the ball changes direction or ownership. Keep camera targets
+independent of hand/foot targets and preserve requested camera transitions.
 Specify the initiating hand if requested. For hand holding or support while walking, retain both locomotion
 tracks. Use target-relative alongside with an initial lateral gap for walking together, and follow for
 trailing someone. Use bow for a bowed greeting, listen with a human target for a silent gaze and nod,
@@ -105,8 +118,7 @@ the direction acquired at the start. Head-only turns never rotate the torso or c
 Use headAngle only when specifying a neck angle/amplitude (signed for tilt and gaze aversion).
 A target on avert_gaze identifies where to look away from. Nod, shake and scan return to the prior gaze.
 Place successive head motions into separate intervals; head motion may overlap speech or movement.
-Head turns can accompany movement, gestures and speak;
-they never change body/root position, seat contact or camera.focus. Keep neck turns within a natural range.
+Keep neck turns within a natural range and preserve seat contact and camera.focus.
 idle means retain the previous root position, height and heading; never use it as movement.
 Props such as furniture are subjects of kind prop. Shapes are blocking geometry only.
 User-specified distance/position/direction overrides inferred staging. Do not invent left_of/right_of
@@ -137,7 +149,7 @@ Preserve intended surface extents, world placement and support relationships; do
 surfaces to resolve occlusion. Python corrects unambiguous axis errors before resolving supports.
 Each action's position/yaw are the END ROOT/FEET position/yaw, never a hand or held prop location.
 Stationary reach/hold/point gestures keep the actor root on its established support; animate the prop separately.
-Gesture and vocal channels never translate or rotate the actor root. Use an explicit movement/posture action for root changes.
+Only an explicit movement/posture action can change the actor root.
 Keep furniture footprints separate from standing actor roots and place cups on visible supporting surfaces.
 Python interpolates root transforms from the prior state.
 Use smile, laugh, sad, cry, angry, surprised, embarrassed, thoughtful, tense or neutral on the
@@ -147,7 +159,7 @@ Laugh, cry and surprised are timed reactions; other expressions hold until chang
 Record expressions as direction; the normal previs leaves visible facial and body acting unchanged.
 Use speak only for the assigned performer and their requested interval, including when offscreen.
 Keep speaking, listening, arm actions and locomotion independent. Distinguish simultaneous starts from
-an interruption after a speaker begins. A listener uses listen, without speak. Previs mouth motion is silent.
+an interruption after a speaker begins. Use listen for silent listeners; preserve speech cues for final video.
 Facial reactions do not create speech or audio. Specify separately only when the source requests it.
 Every other action lasts for its enclosing beat. Simultaneous posture or movement, arm gesture, and speech may share a beat. Use one action per channel, except two simultaneous hold actions for different props with explicit opposite hands and ownership null/keep. Do not combine posture change with movement in the same beat. Omitted actors hold their prior pose.
 Use bow for a brief upper-body bow and natural return; crouch is a sustained lowered-knee posture,
@@ -164,7 +176,7 @@ targets in scope=performers. Dialogue MUST use role=speaker and action=speak (sm
 keep the actual words in intent. This silent proxy does not animate phoneme lip-sync.
 purpose=performance is a requested action; purpose=introduction is an establishing beat;
 purpose=wait is an explicitly requested pause. Untimed idle introductions are removed by Python.
-Use only supported actions. Split successive actions into separate beats. target is an entity ID for directed gestures; point may target the reserved camera reference, otherwise null.
+Use the schema's action enum. target is an entity ID for directed gestures; point may target camera.
 Use raise_hand (one hand) or arms_up (both), then lower_arms to lower from that pose. Use reach to
 extend to a registered target or explicit world handPosition. handPosition is only for explicit reach/point
 coordinates and never replaces root position. Use hand=left/right when specified, wave/wave_both for
@@ -209,16 +221,9 @@ For environment actions, use these blocking sequences with registered objects an
 - Events: hold the microphone while speaking, transfer an award via the receiver's hold, and give
   every intended participant their own clap track for group applause. Use wave_both with explicit
   crowd cheering, keeping any requested sound separate from the silent proxy.
-for a kick use kick, for a foot stomp use stomp, and for broad dance blocking use dance.
-Use kick_left or stomp_left when the left leg is specified. Use salute, handshake, push,
-pull and arms_up for those gestures; step_side, step_back and foot_tap use the left foot.
-Use existing kick and stomp for the right foot. Represent unlisted detailed gestures with
-the closest supported limb motion while retaining the original description.
-These are approximate limb movements; preserve detailed hand/foot intent in descriptions.
-Do not invent a replacement for an unsupported defining
-action: use the nearest blocking motion while preserving the full original action in description,
-which is forwarded to the final video model. Do not promise detailed fingers, photoreal expressions or sound
-in the 3D proxy. Preserve that intent in descriptions. The previs MP4 itself is silent.
+kick and stomp use the right leg; kick_left and stomp_left use the left. step_side, step_back and
+foot_tap use the left foot. For unsupported actions or fine hand/foot motion, use the closest proxy
+blocking and preserve the full intended action in intent for final-video completion.
 Beats cover the complete requested performance in order. card is a zero-based scenario-card index;
 cover all supplied cards in order, with MULTIPLE beats per card when needed. Without cards use card=0.
 For sequential greetings/individual close-ups, write one beat per speaker in the requested order.
@@ -239,6 +244,8 @@ Describe appearance only, never identity IDs, voice, posture or movement in thes
 An explicitly requested untimed wait also needs its verbatim wait phrase in timingEvidence; otherwise use null.
 requirements lists concise explicit constraints with id, kind, sourceQuote copied verbatim from request,
 and zero-based beats implementing it, value (framing/transition/action enum or null), subjects (stable IDs).
+For a verbatim prohibition of a supported action use value=forbid:<action enum>, list every
+affected beat and actor, and omit the prohibited action itself from those beats.
 For individual close-ups list a separate camera requirement value=close per speaker. For a cut request
 use value=cut. Setting/appearance/dialogue requirements use value=null and remain semantically unverified.
 Include all named performers, sequential acts, required props,
@@ -269,8 +276,7 @@ align the camera with their actual front (azimuth=-yaw), not a fixed world side.
 Only explicit user view-angle overrides receive camera.directionEvidence: copy the exact source phrase.
 Use null otherwise; Python enforces frontal default and removes unrequested orbit.
 Keep this frontal direction through tracking, close-ups and pull-backs.
-Elevation is a finite number in degrees above the target, from
-{CAMERA_ELEVATION['minimum']} to {CAMERA_ELEVATION['maximum']} inclusive. Use the same camera intent between scene
+Elevation is in degrees above the target; use the schema bounds. Use the same camera intent between scene
 intervals for continuous shots. camera.transition controls entry into each shot: cut switches
 immediately, continuous moves smoothly. Honor explicit cut/fixed-shot-switch requests with cut;
 use continuous for explicit continuous movement or when unspecified. locked concerns only
@@ -278,39 +284,3 @@ movement WITHIN a shot; it does not prohibit a cut at the start of the shot. Kee
 interaction partners executing even when off-camera; never enlarge explicit camera.focus to include them.
 Do not change duration/aspect; those are server-owned inputs.
 """
-
-# One complete response demonstrates the exact schema used by the design call.
-PLAN_EXAMPLES = ({
-    'request':'한 사람이 제자리에서 오른손을 흔든다. 카메라는 정면 미디엄 고정 샷.',
-    'response':{
-        'flow':{'initialContext':'One person is standing.','finalContext':'The same person remains in place after waving.'},
-        'description':'One person waves in place.',
-        'subjects':[{'id':'actor_a','label':'person','kind':'human','shape':'cylinder',
-            'color':[.5,.5,.5],'size':[1,1,1],'position':[0,0,0],'yaw':0,'sizeMode':'scale',
-            'initialState':{'posture':'standing','facingTarget':None,'facingPart':None}}],
-        'background':[.2,.2,.2], 'appearanceDefaults':[],
-        'beats':[{'card':0,'purpose':'performance','intent':'Wave the right hand without moving.',
-            'weight':1,'seconds':None,'timingEvidence':None,
-            'appearanceDefaults':[], 'appearanceChanges':[],
-            'continuity':{'mode':'continue','sourceQuote':None,'outcome':'Wave in place without changing location.','endStates':[]},
-            'actions':[{'subject':'actor_a','action':'wave','position':[0,0,0],'yaw':0,
-                'target':None,'bodyPart':None,'tracking':None,'motion':None,
-                'hand':'right','ownership':None,'faceCamera':False,'role':'performer'}],
-            'camera':{'focus':['actor_a'],'framing':'medium','movement':'locked',
-                'azimuth':0,'end_azimuth':0,'elevation':0,'transition':'continuous',
-                'scope':'performers','directionEvidence':None}}],
-        'relations':[], 'initialOwnership':[],
-        'requirements':[
-            {'id':'req_action','kind':'action','sourceQuote':'오른손을 흔든다.',
-             'beats':[0],'value':'wave','subjects':['actor_a']},
-            {'id':'req_camera','kind':'camera','sourceQuote':'정면 미디엄 고정 샷.',
-             'beats':[0],'value':'medium','subjects':['actor_a']}],
-    },
-},)
-
-PLAN_INSTRUCTIONS += (
-    '\nCOMPLETE RESPONSE EXAMPLE: request/response pair illustrating the full output schema. '
-    'Return only your scene response, without this wrapper. Use the actual request and schema; '
-    'do not copy example people, IDs, actions, camera or timing into unrelated scenes.\n'
-    + json.dumps(PLAN_EXAMPLES[0], ensure_ascii=False, separators=(',', ':'))
-)

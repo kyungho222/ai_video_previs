@@ -8,6 +8,7 @@ from .policy import DEFAULT_REPAIR_MODEL, DESIGN_ATTEMPT_LIMIT, DESIGN_REPAIR_ST
 from .planning import plan_scene, _record_validation_warning
 from .rendering import finalize_current_previs
 from ..scene_recovery import fallback_previs_scene
+from ..remote_tools import operation_recovery_needed
 from .execution import run_scene, SceneDesignError, execution_validation_issues
 from .projects import invoke, ensure_project
 from .jobs import execute_job
@@ -30,14 +31,26 @@ async def build_scene(request, client, job, history, emit):
         record(error,'planning')
         design=fallback_previs_scene(job)
         emit('log','[previs-fallback] 설계 오류 기록 · 기존 장면 또는 최소 프리비즈로 계속 · 추가 AI 호출 없음')
+    resumed_before_submission = False
+    prepared = False
     while True:
         before=len(job.get('codeOperations',[]))
         try:
             # Quality warnings no longer trigger a second model design request.
-            return await run_scene(client,job,design,history,emit,correction_request=None)
+            return await run_scene(client, job, design, history, emit, correction_request=None,
+                                   **({'prepared': True} if prepared else {}))
         except recoverable as error:
-            record(error,'execution')
             operations=job.get('codeOperations',[])[before:]
+            if not operations and operation_recovery_needed(error):
+                if resumed_before_submission:
+                    record(error,'execution')
+                    raise
+                resumed_before_submission = True
+                design = job.get('sceneDesign') or design
+                prepared = 'executionBytes' in job.get('sceneAdapter', {})
+                emit('log', '[previs-recovery] 연결 복구 후 직전 설계로 진행 · AI 재설계 없음')
+                continue
+            record(error,'execution')
             if any(op.get('status') not in ('succeeded','failed') for op in operations):
                 # The operation may still be mutating/rendering remotely.
                 raise
@@ -54,6 +67,7 @@ async def build_scene(request, client, job, history, emit):
             if (job.get('projectCreation') or {}).get('state') in ('submitted','unconfirmed'):
                 raise
             design=fallback_previs_scene(job,prefer_existing=False)
+            prepared = False
             emit('log','[previs-fallback] 실행 오류 기록 · 최소 구성으로 대체 후 렌더링 계속 · 대체 최대 1회')
 
 async def run(agent, job, history, emit):

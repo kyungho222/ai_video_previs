@@ -1,12 +1,15 @@
 import ast
+import io
 import json
 from pathlib import Path
 import re
+import tokenize
 from .code_validation import previs_api_contract
 from .creative_policy import KOREAN_ATMOSPHERE_RULE
 
 RESOURCES = Path(__file__).parent / "resources"
 MARKER = "# JUTSU_GENERATED_CODE_START\n"
+HIGGSFIELD_PYTHON_BYTES = 256 * 1024
 
 CAMERA_FOUR_ELEMENT_POLICY = """CAMERA FOUR-ELEMENT PLAN
 Always consider all four camera elements when generating or revising a previs:
@@ -294,6 +297,37 @@ def select_runtime_dependencies(sources, code):
     return ''.join(source for i, (_, source) in enumerate(units) if i in selected)
 
 
+def _compact_python_spacing(source):
+    """Pack Python as source text, preserving literals and executable syntax."""
+    lines = source.split('\n')
+    edits = {}
+    previous = None
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            row, column = token.start
+            if (previous and previous.end[0] == row and previous.end[1] < column
+                    and tokenize.OP in (previous.type, token.type)
+                    and not (token.string == '.' and previous.type == tokenize.NUMBER)
+                    and not (previous.string == '.' and token.type == tokenize.NUMBER)):
+                start = previous.end[1]
+                if not lines[row - 1][start:column].strip():
+                    edits.setdefault(row - 1, []).append((start, column))
+            previous = token
+        if not edits:
+            return source
+        for index, spans in edits.items():
+            line = lines[index]
+            for start, end in reversed(spans):
+                line = line[:start] + line[end:]
+            lines[index] = line
+        compact = '\n'.join(lines)
+        if ast.dump(ast.parse(compact, type_comments=True)) == ast.dump(ast.parse(source, type_comments=True)):
+            return compact
+    except (SyntaxError, tokenize.TokenError):
+        pass
+    return source
+
+
 def prepare_cloud_python(code, requirements=None):
     if not isinstance(code, str):
         raise ValueError("Python code required")
@@ -349,16 +383,20 @@ def prepare_cloud_python(code, requirements=None):
     if "build_declarative_scene" in build_calls and not support:
         from .previs.compiler import _pack_runtime
         selected_source = _pack_runtime(selected_source)
-    return (
+    prelude = (
         selected_source
         + support
         + "\n_jutsu_motion_requirements="
         + repr(requirements or {})
         + "\n"
         + MARKER
-        + reset
-        + code
     )
+    body = reset + code
+    if len((prelude + body).encode('utf-8')) > HIGGSFIELD_PYTHON_BYTES:
+        body = _compact_python_spacing(body)
+        if len((prelude + body).encode('utf-8')) > HIGGSFIELD_PYTHON_BYTES:
+            prelude = _compact_python_spacing(prelude)
+    return prelude + body
 
 
 def split_scene_render(code):

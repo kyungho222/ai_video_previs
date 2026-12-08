@@ -204,6 +204,30 @@ def normalize_scene(value, *, request=''):
             if isinstance(name, str):
                 normalized = _ACTIONS.get(name.casefold(),name.casefold())
                 motion=action.get('motion')
+                if normalized == 'approach' and (
+                    any(row.get('id') == action.get('subject') and row.get('kind') == 'human' for row in subjects)
+                    and any(row.get('id') == action.get('target') != action.get('subject') for row in subjects)
+                    and (motion is None or isinstance(motion, dict) and motion.get('reference') in (None, 'target'))
+                ):
+                    before = deepcopy(motion)
+                    normalized = 'walk'
+                    motion = {'distance': None, 'evidence': None, 'mode': 'approach',
+                              **(motion or {}), 'reference': 'target'}
+                    if motion['mode'] is None:
+                        motion['mode'] = 'approach'
+                    if not motion['evidence']:
+                        from .scene_intent import source_scene_sections
+                        sections = source_scene_sections(request)
+                        card = beat.get('card')
+                        local = sections[card]['text'] if type(card) is int and 0<=card<len(sections) else ''
+                        quote = re.search(r'거리(?:가|를)\s*좁(?:혀지(?:며|고|는|면서)|혀진다|히(?:며|고|면서)|힌다)', local)
+                        if quote:
+                            motion['evidence'] = quote[0]
+                            if not re.search(r'\d+(?:\.\d+)?\s*(?:미터|m\b)|한\s*걸음',local,re.I):
+                                motion['distance'] = None
+                    action['motion'] = motion
+                    changes.append({'path':path+'.motion','before':before,'after':deepcopy(motion),
+                                    'reason':'registered_target_approach'})
                 if (normalized=='move' and isinstance(motion,dict)
                         and motion.get('mode') in ('slow','backward','sideways','detour','stairs_up','stairs_down','ramp')
                         and any(row.get('id')==action.get('subject') and row.get('kind')=='human' for row in subjects)):

@@ -4,7 +4,7 @@ import math
 import re
 from .contract_validation import contract_issues, preserve_optional_fields
 
-from .resources.scene_motion import ARM_ACTIONS, EXPRESSION_ACTIONS, HEAD_ACTIONS, PAIR_ACTIONS, PROP_ACTIONS, independent_hold_pair
+from .resources.scene_motion import ARM_ACTIONS, EXPRESSION_ACTIONS, HEAD_ACTIONS, PAIR_ACTIONS, PROP_ACTIONS, independent_gesture_pair
 
 HUMAN_POSTURES = ('sit', 'crouch', 'stand_up', 'kneel', 'lie_prone', 'lean', 'bend', 'sit_up', 'press_pedal')
 HUMAN_GESTURES = ('bow', 'salute', 'handshake', 'push', 'pull', 'arms_up', 'kick_left', 'stomp_left', 'step_side', 'step_back', 'foot_tap')
@@ -96,12 +96,20 @@ SCENE_SCHEMA['properties']['executionConstraints']=obj({'distances':array(obj({
     'subject':TEXT,'target':TEXT,'distance':NUMBER}))})
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['initialPosture'] = {'type': 'boolean'}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['motion']['properties']['mode']={
-    'type':['string','null'],'enum':[None,'approach','follow','alongside','retreat','slow','backward','sideways','detour','stairs_up','stairs_down','ramp']}
+    'type':['string','null'],'enum':[None,'approach','follow','alongside','retreat','slow','backward','sideways','detour','stairs_up','stairs_down','ramp','linear','ballistic','bounce','roll']}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['motionPath'] = {
     **array({'type':'array','items':{'type':'number','minimum':-50,'maximum':50},'minItems':3,'maxItems':3}),
     'minItems':1,'maxItems':32,
 }
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['faceCamera'] = {'type': 'boolean'}
+SCENE_SCHEMA['properties']['tracks']['items']['properties']['fixturePose']={
+    'type':'object','properties':{
+        'pitch':{'type':'number','minimum':-180,'maximum':180},
+        'roll':{'type':'number','minimum':-180,'maximum':180},
+        'widthScale':{'type':'number','minimum':.08,'maximum':2.},
+    },'additionalProperties':False,
+}
+
 
 # Presentation intent is kept separate from measured transforms and voice identity.
 APPEARANCE_RECORD = obj({'subject': TEXT, 'attributes': array(obj({'name': TEXT, 'value': TEXT}))})
@@ -243,20 +251,36 @@ def validate_scene(value, duration, scene_count=None):
         number(s.get('yaw'), -720, 720, path + '.yaw')
     issues.extend(physical_size_issues(value.get('subjects')))
     links=value.get('executionLinks') if isinstance(value.get('executionLinks'),dict) else {}
-    parent_map={}
+    attachments = []
     for n,row in enumerate(links.get('attachments',[]) if isinstance(links.get('attachments',[]),list) else []):
-        if not isinstance(row,dict):continue
-        a,b=row.get('subject'),row.get('parent')
-        if not isinstance(a,str) or not isinstance(b,str):continue
-        if a not in ids or b not in ids or a==b:fail(f'executionLinks.attachments[{n}]','invalid parent reference')
-        if a in parent_map:fail(f'executionLinks.attachments[{n}]','conflicting parent intervals are unsupported')
-        parent_map[a]=b
-        if finite(row.get('start')) and finite(row.get('end')) and not 0<=row['start']<row['end']<=duration:fail('executionLinks.attachments','invalid interval')
-    for node in parent_map:
-        seen=set()
-        while node in parent_map:
-            if node in seen:fail('executionLinks.attachments','attachment_cycle');break
-            seen.add(node);node=parent_map[node]
+        if not isinstance(row,dict):
+            continue
+        child,parent=row.get('subject'),row.get('parent')
+        if not isinstance(child,str) or not isinstance(parent,str):
+            continue
+        if child not in ids or parent not in ids or child==parent:
+            fail(f'executionLinks.attachments[{n}]','invalid parent reference')
+            continue
+        start,end=row.get('start'),row.get('end')
+        if not finite(start) or not finite(end) or not 0<=start<end<=duration:
+            fail(f'executionLinks.attachments[{n}]','invalid interval')
+            continue
+        attachments.append((start,end,child,parent))
+    for moment in sorted({start for start,_,_,_ in attachments}):
+        parent_map={}
+        for start,end,child,parent in attachments:
+            if start<=moment<end:
+                if child in parent_map:
+                    fail('executionLinks.attachments','overlapping parent intervals')
+                parent_map[child]=parent
+        for node in parent_map:
+            seen=set()
+            while node in parent_map:
+                if node in seen:
+                    fail('executionLinks.attachments','attachment_cycle')
+                    break
+                seen.add(node)
+                node=parent_map[node]
     for row in links.get('contacts',[]) if isinstance(links.get('contacts',[]),list) else []:
         if not isinstance(row,dict):continue
         if not isinstance(row.get('subject'),str) or not isinstance(row.get('target'),str):continue
@@ -278,15 +302,18 @@ def validate_scene(value, duration, scene_count=None):
         interaction_target=t.get('interactionTarget')
         if interaction_target is not None and (not isinstance(interaction_target,str)
                 or kinds.get(interaction_target)!='prop' or interaction_target==target
-                or t.get('action') not in ('write','pour','chop','use_cooking_tool')):
+                or t.get('action') not in ('write','pour','chop','use_cooking_tool','toast','swing_equipment')):
             fail(path+'.interactionTarget','tool interaction requires a distinct registered destination prop')
         if t.get('action') in PROP_ACTIONS and (not isinstance(target,str) or kinds.get(target)!='prop'):
             fail(path+'.target','prop interaction requires a registered prop')
         if t.get('action') in ('sit_up','press_pedal') and kinds.get(target) != 'prop':
             fail(path+'.target','supported posture requires a registered prop')
-        if t.get('action') in PAIR_ACTIONS + ('listen',) and (not isinstance(target,str) or kinds.get(target)!='human'):
+        if t.get('action') in PAIR_ACTIONS + ('listen',) and (not isinstance(target,str) or kinds.get(target)!='human' or target==actor):
             fail(path+'.target','character interaction requires a registered human partner')
         mode=(t.get('motion') or {}).get('mode') if isinstance(t.get('motion'),dict) else None
+        if mode in ('ballistic','bounce','roll') and (kinds.get(actor)!='prop' or t.get('action') not in ('move','fly')
+                or (t.get('motion') or {}).get('reference')!='absolute' or t.get('motionPath')):
+            fail(path+'.motion','object physics requires a prop, absolute endpoints and no intermediate path')
         if mode=='alongside' and (t.get('action') not in ('walk','run','move')
                 or not isinstance(target,str) or kinds.get(target)!='human'
                 or t['motion'].get('reference')!='target'):
@@ -309,9 +336,9 @@ def validate_scene(value, duration, scene_count=None):
             overlap = known_actor and start < previous.get(key, 0) - 1e-6
             if known_actor and key[1]=='gesture':
                 prior=gestures.setdefault(actor,[])
-                if overlap and prior and start>=prior[-1]['start']-1e-6 and isinstance(target,str) and kinds.get(target)=='prop':
-                    overlap=not all(independent_hold_pair(row,t) and kinds.get(row['target'])=='prop'
-                                    for row in prior if start<row['end']-1e-6)
+                if overlap and prior and start>=prior[-1]['start']-1e-6 and isinstance(target,str):
+                    overlapping=[row for row in prior if start<row['end']-1e-6]
+                    overlap=len(overlapping)!=1 or not independent_gesture_pair(overlapping[0],t)
                 prior.append(t)
             if end - start < 1 / 24 - 1e-9 or overlap:
                 fail(path, 'actor tracks must be ordered, nonoverlapping and last at least one frame')
@@ -323,8 +350,8 @@ def validate_scene(value, duration, scene_count=None):
             fail(path + '.position[2]', 'track.position.z must be at or above ground')
         if t.get('handPosition') is not None:
             vector(t['handPosition'],-50,50,path+'.handPosition')
-            if t.get('action') not in ('reach','point'):
-                fail(path+'.handPosition','world hand positions require reach or point')
+            if t.get('action') not in ('reach','point','handshake','hold_hands','high_five','fist_bump','shared_heart','link_arms'):
+                fail(path+'.handPosition','world hand positions require a supported hand-contact action')
         number(t.get('yaw'), -720, 720, path + '.yaw')
     # Intent reservations, not proof of physical grip: a receiving hand cannot
     # simultaneously own a different prop. Release frees its hand at completion.
@@ -529,7 +556,7 @@ def execution_scene(value, duration, *, titles=(), request=''):
             candidate={**track,'action':action,'target':target}
             previous_end=max((row['end'] for row in normalized_tracks if row['subject']==subject
                               and row.get('channel')=='gesture' and
-                              (kinds.get(row['target'])!='prop' or not independent_hold_pair(row,candidate))),default=0)
+                              not independent_gesture_pair(row,candidate)),default=0)
         start = max(previous_end, number(track.get('start'), 0, duration))
         minimum_span = 1 / 24 + 1e-6
         if duration - start < minimum_span:

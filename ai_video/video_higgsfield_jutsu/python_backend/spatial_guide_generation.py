@@ -187,12 +187,20 @@ def guide_scene_context(scene_brief, user_request, mapping, requested_appearance
                  if sum(other == obj for other, _ in assignments) == 1}
     if not authority:
         return {'sceneBrief': scene_brief, 'userAppearanceRequest': user_request}
+    if isinstance(scene_brief, dict) and 'subjects' in scene_brief:
+        scene_brief = {**scene_brief, 'subjects': [
+            {key: value for key, value in subject.items() if key != 'label'}
+            if subject.get('id') in authority else subject
+            for subject in scene_brief['subjects']
+        ]}
     return {'sceneBrief': {
         'storyContext': scene_brief,
         'appearanceAuthority': authority,
         'scope': 'Story supplies actions, location, props and camera. For the listed object IDs, '
-                 'use requestedAppearance for resolved attributes and the assigned image for identity '
-                 'and features without a resolved value.'},
+                 'use the assigned asset for face, apparent age, gender and other physical traits. '
+                 'Role IDs, labels and story descriptions cannot override asset age or gender. '
+                 'Apply only the resolved wardrobe and hairstyle changes in requestedAppearance; '
+                 'the remaining requestedAppearance attributes describe asset defaults.'},
         'userAppearanceRequest': {'scope': 'unassigned_roles_only',
                                   'source': 'sceneBrief.storyContext'}}
 
@@ -221,8 +229,9 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
             '' if snapshot is not None else brief if user_request is None else user_request,
             bundle['mapping'], expected_appearance)
         if snapshot is not None:
+            delivered_snapshot = scene_context['sceneBrief'].get('storyContext', snapshot)
             entry['snapshotDelivery'] = {'version': 'instant-state-v1', 'time': frame['time'],
-                'characters': len(json.dumps(snapshot, ensure_ascii=False)),
+                'characters': len(json.dumps(delivered_snapshot, ensure_ascii=False)),
                 'excluded': ['future_actions', 'dialogue', 'mesh_bounds', 'joint_samples', 'duplicate_initial_state']}
         authority = scene_context['sceneBrief']
         if isinstance(authority, dict) and 'appearanceAuthority' in authority:
@@ -359,6 +368,11 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     entity["editImageNumbers"] = sorted(
                         {edit_indices[value] for value in entity.pop("assetIndices")}
                     )
+                appearance_request = scene_context['userAppearanceRequest']
+                if (isinstance(appearance_request, str) and appearance_request
+                        and appearance_request == scene_context['sceneBrief']
+                        and len(json.dumps(appearance_request, ensure_ascii=False)) > len('{"source":"sceneBrief"}')):
+                    appearance_request = {'source': 'sceneBrief'}
                 prompt = (
                     (SINGLE_CHARACTER_RULE+' ' if self.character_layout=='single' else '') +
                     ASSET_AUTHORITY_RULES + ' ' + ACTIVITY_SPACE_RULES +
@@ -377,7 +391,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     "not as a pasted photo or copied source layout. Keep a coherent support surface, human scale, perspective "
                     "and contact lighting around the established actors. Preserve Image 1's front/side/back view. "
                     "3. SCENE STATE: Use sceneBrief for location and action at this timestamp. Do not execute later actions early. "
-                    "Keep a perched animal perched if perched in Image 1. Do not execute later actions or invent a more dramatic composition. "
+                    "Keep animals perched as shown and preserve the composition. "
                     "Maintain connected indoor/outdoor geography and persistent doorway, wall and prop structures across endpoints. "
                     "An exterior appearance reference can establish the adjacent building while the current layout remains indoors. "
                     "The normalized bbox for each entity is a spatial constraint: retain its screen center and approximate extent with natural asset proportions. "
@@ -395,9 +409,8 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                             "time": frame["time"],
                             **({} if snapshot is not None else {"activityContext": guide_activity_context(execution_contract, frame['time'])}),
                             "sceneBrief": scene_context["sceneBrief"],
-                            "userAppearanceRequest": scene_context["userAppearanceRequest"],
+                            "userAppearanceRequest": appearance_request,
                             "requestedAppearance": expected_appearance,
-                            "cameraSummary": "Use the exact camera of Image 1.",
                             "visibleEntities": entities,
                             'environmentAppearanceReferences':[
                                 {**({'image':edit_indices[ref['assetIndex']]} if ref['assetIndex'] in edit_indices else {}),
@@ -408,7 +421,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                                 for ref in environment_refs],
                             "excludedEntities": hidden,
                         },
-                        ensure_ascii=False,
+                        ensure_ascii=False, separators=(',', ':'),
                     )
                 )
                 body = {
@@ -450,6 +463,15 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                           "Camera motion must not be replaced with actor locomotion."
                     )
                     body["images"].append({"image_url": image_data_url(target)})
+                entry['inputBudget'] = {
+                    'path': 'execution_snapshot' if snapshot is not None else 'scene_brief_fallback',
+                    'promptCharacters': len(body['prompt']),
+                    'sceneBriefCharacters': len(json.dumps(scene_context['sceneBrief'], ensure_ascii=False)),
+                    'userAppearanceRequestCharacters': len(
+                        json.dumps(appearance_request, ensure_ascii=False, separators=(',', ':'))
+                    ),
+                    'imageCount': len(body['images']),
+                }
                 try:
                     content = await self.image_editor(body)
                     with Image.open(BytesIO(content)) as image:
@@ -481,7 +503,11 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                         + str(len(verify_sheets))
                         + "=numbered asset contact sheets, then an optional previous-scene reference, final image=generated spatial guide. "
                         "Contact sheet regions and source references: " + json.dumps(verify_refs, ensure_ascii=False) + ". "
-                        "Compare every requestedAppearance attribute to the candidate at this timestamp; a face match does not prove the requested costume or other attributes. Report an observed mismatch in sceneStatePreserved and issues. "
+                        "For roles listed in appearanceAuthority, use the assigned image to judge face, apparent age and gender. "
+                        "An age or gender difference between the asset and the role is a casting choice: asset matches that differ from the role description are valid. "
+                        "Do not fail assetIdentityPreserved or sceneStatePreserved for that casting difference. "
+                        "Reject an actual wrong or swapped asset identity. Check resolved wardrobe and hairstyle in requestedAppearance at this timestamp and report observed style mismatches in sceneStatePreserved and issues. "
+                        "For unbound roles and other entities, check their resolved requestedAppearance where supplied and use the scenario for the remaining attributes. "
                         "Check only entities expected visible in this frame; preserve hidden/offscreen state. Judge asset identity/proportions/materials, camera composition/positions, removal of proxy geometry, and intended cast count. "
                         "Use registered character references and requestedAppearance for assigned role appearance; use source layout for geometry/camera, not character identity. "
                         "For backgrounds judge atmosphere compatibility, not exact landmarks or source framing, unless exact reproduction is explicitly requested. "
@@ -552,7 +578,11 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                                   'missingFields': [key for key in checks if key not in verification],
                                   'invalidFields': [key for key in checks if key in verification and type(verification[key]) is not bool]}
                     entry['verificationDiagnostic'] = diagnostic
-                    logging.getLogger('uvicorn.error').warning('[spatial-guide-verification] 검증 불일치 · %s', json.dumps(diagnostic, ensure_ascii=False))
+                    logger = logging.getLogger('uvicorn.error')
+                    logger.info('[spatial-guide-verification] 에셋 변경 · index=%s · 항목=%s',
+                                index, ', '.join(diagnostic['failedFields']) or diagnostic['code'])
+                    logger.debug('[spatial-guide-verification] 검증 상세 · %s',
+                                 json.dumps(diagnostic, ensure_ascii=False))
                 else:
                     entry.pop('verificationDiagnostic', None)
                     if entry['status']=='unverified':

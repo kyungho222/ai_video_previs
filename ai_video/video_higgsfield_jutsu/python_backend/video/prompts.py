@@ -29,7 +29,7 @@ from .policy import (
     SPEECH_LANGUAGE_RULES,
 )
 
-PROMPT_POLICY_VERSION = "previs-compact-python-v41-offscreen-dialogue"
+PROMPT_POLICY_VERSION = "previs-compact-python-v42-scoped-direction"
 
 
 def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_duration, performances=(),
@@ -562,13 +562,15 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                           voice_plan=None, asset_files=(), bundle=None, reference_mode='video',
                           spatial_input='references', presentation='', audio_rule='', vocal_cues=None,
                           supports_reference_edit=False, camera_staging=False, requirements=(), object_links=None, asset_bindings=None,
-                          max_length=None, opening_conflicts=(), wan_dialogue=False, compact_profile=""):
+                          max_length=None, opening_conflicts=(), wan_dialogue=False, compact_profile="",
+                          scoped_wan_mp4=False):
     """Assemble selected direction once; all integrity/provenance stays internal."""
     from ..previs_reference import select_video_direction, _contract_json, continuous_shot_groups
     from ..character_direction import resolve_scene_appearance
-    from .policy import PREVIS_VIDEO_EDIT_RULES
+    from .policy import WAN_MP4_STAGING_RULE, WAN_MP4_STAGING_USE
     started=time.monotonic()
     sends_video=reference_mode in ('video','spatial_motion')
+    scoped_wan_mp4 = scoped_wan_mp4 and reference_mode == 'video' and bool(asset_files)
     full_mp4 = (compact_profile == 'seedance-v2' and reference_mode == 'video'
                 and not camera_staging and not opening_conflicts
                 and output_duration == contract['duration'] and bool(contract['samples']))
@@ -628,7 +630,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         if text:
             sections.append({'name':name,'text':name.upper().replace('_',' ')+'\n'+text,'protected':protected})
     references=[]
-    if sends_video and camera_staging:
+    if scoped_wan_mp4:
+        references.append(WAN_MP4_STAGING_RULE)
+    elif sends_video and camera_staging:
         from .camera_mp4 import CAMERA_MP4_RULE
         references.append(CAMERA_MP4_RULE)
     elif sends_video:references.append('Video 1 is the confirmed executed staging, paths, action order and camera reference. Preserve its actual structure; improve appearance and fine performance. It is not a new storyboard prompt.')
@@ -661,7 +665,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         if spatial_input=='references':
             references.append(f'Image {len(asset_files)+1} is the opening composition only; retain its visibility, pose and framing. Do not repeat it as a later reset.')
         else:references.append('The starting image fixes the opening and connected setting: continue its actors and architecture, never fade it into a rebuilt duplicate scene. Weather alone does not relocate it; explicit moves/location changes remain allowed.')
-    references.append(f'Output {output_duration}s; times are output seconds, already scaled. Sheet panels are asset views, never extra actors.')
+    references.append(f'Output {output_duration}s; times are output seconds, already scaled.')
+    if asset_images and asset_files:
+        references.append('No asset sheets, split panels or headless bodies on screen. Render each linked actor complete.')
     if (vocal_cues or {}).get('suppressedPerformances'):
         references.append('audioIntent=silent_listener is a faulty vocal proxy, not speech. '
             'Follow ASSIGNED CUES for speakers/order; silent listeners stay silent even if a proxy says speak.')
@@ -670,13 +676,13 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         asset_bindings if asset_bindings is not None else contract.get('bindings', []))
     references.append(cast_summary)
     references.append('IDs, headings and state labels are instructions, never on-screen text.')
-    add('references','\n'.join(references))
     profiles={c.get('character_id'):c for c in (voice_plan or {}).get('characters',[])}
     bindings={b['characterId']:b for b in (asset_bindings if asset_bindings is not None else contract.get('bindings',[]))}
     known_ids={s['id'] for s in contract['execution']['subjects']}
     if any(i not in known_ids for b in bindings.values() for i in b.get('objectIds',[])):
         raise ValueError('에셋 연결이 실행 원본에 없는 객체를 참조합니다.')
     cast_ids={};cast_rows=[];used_assets=set()
+    bound_character_images = False
     for index,actor in enumerate(cast,1):
         binding=bindings.get(actor['character_id'],{});objects=binding.get('objectIds',[])
         ident=objects[0] if len(objects)==1 else 'unresolved_cast_'+str(index)
@@ -694,10 +700,18 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                      and (not reference.get('bbox') or a.get('bbox')==reference['bbox'])]
             if asset_images and len(matches)==1:images.append(matches[0])
             elif asset_images:conflicts.append({'kind':'asset_image_link_unresolved','cast':ident})
-        if images:row['images']=list(dict.fromkeys(images))
+        if images:
+            row['images']=list(dict.fromkeys(images))
+            if len(objects) == 1 and any(asset_files[i - 1].get('role') == 'character' for i in images):
+                bound_character_images = True
         row['voice'],voice_conflicts=project_voice_profile(actor,profiles,ident)
         conflicts.extend(voice_conflicts)
         cast_rows.append(row)
+    if sends_video and bound_character_images:
+        references.append(
+            'Where they conflict, bound CAST ASSETS images take priority for appearance over Video 1 and story descriptions. '
+            'Keep resolved wardrobe and hairstyle changes.')
+    add('references','\n'.join(references))
     known_ids={s['id'] for s in contract['execution']['subjects']}
     for entity in (bundle or {}).get('mapping',{}).get('entities',[]):
         roots=list(dict.fromkeys((object_links or {}).get(i,i) for i in entity.get('sourceObjectIds',[])))
@@ -799,9 +813,11 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             camera_delivery.extend(deepcopy(group_rows));continue
         if group.get('requestedContinuous'):
             checkpoints=deepcopy(group_rows)
-            for row in checkpoints:row['transition']='continuous'
+            for row in checkpoints[1:]:row['transition']='continuous'
             combined={'time':group['time'][:],'continuousTake':True,'checkpoints':checkpoints,
-                'rule':'Connect timed framing/view/motion checkpoints smoothly in the same space; no cuts or scene resets. Action and speech times stay unchanged.'}
+                'rule':'Connect timed framing/view/motion checkpoints smoothly in the same space; no cuts or scene resets inside the take. Action and speech times stay unchanged.'}
+            if checkpoints[0].get('transition') == 'cut':
+                combined['transition'] = 'cut'
         else:
             combined=deepcopy(group_rows[0]);combined['time']=group['time'][:];combined['continuousTake']=True
         views=[]
@@ -885,8 +901,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     add('state_continuity',continuity)
     # Quote/lyric extraction is lexical preservation, not action interpretation.
     # Preserve repeated lines inside a script; dedup only its identical source copy.
-    scripts=[];script_sources={};seen_scripts=set();retained=[];seen_latest=set()
-    norm=lambda s:' '.join(s.split())
+    scripts=[];retained=[]
     quote=re.compile(r'“([^”]+)”|"([^"\n]+)"|‘([^’]+)’',re.S)
     literals=[]
     from ..scenario.contract import scene_directive
@@ -908,12 +923,11 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         projected_sources.append((source_name,projected))
     no_speech=sorted([list(w) for w in {tuple(w) for w in no_speech}])
     for source_name,text in projected_sources:
+        if source_name == 'original' and scene_prompt == user_prompt:
+            dedup.append({'kind':'original_request_duplicate','characters':len(text)})
+            continue
         for block in re.split(r'\n[ \t]*\n',text or ''):
             if not block.strip():continue
-            key=norm(block)
-            if source_name=='original' and any(key in existing for existing in seen_latest):
-                dedup.append({'kind':'original_request_duplicate','characters':len(block)});continue
-            if source_name=='latest':seen_latest.add(key)
             if not quote.search(block) and not re.search(r'(?im)^\s*(?:가사|lyrics|대사|dialogue|script)\s*[:：]',block):
                 retained.append((source_name,block))
                 continue
@@ -934,9 +948,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                 if not block.strip():continue
             scripted=bool(quote.search(block) or re.search(r'(?im)^\s*(?:가사|lyrics|대사|dialogue|script)\s*[:：]',block))
             if scripted:
-                if source_name=='original' and key in seen_scripts:
-                    dedup.append({'kind':'script_source_duplicate','characters':len(block)});continue
-                scripts.append(block);script_sources[block]=source_name;seen_scripts.add(key)
+                scripts.append((source_name,block))
                 literals.extend(next(group for group in match.groups() if group is not None) for match in quote.finditer(block))
                 if not quote.search(block) and re.search(r'(?im)^\s*(?:가사|lyrics|대사|dialogue|script)\s*[:：]',block):literals.append(block)
             else:retained.append((source_name,block))
@@ -1042,7 +1054,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         retained_scripts=[]
         available_wordings=Counter(c['text'] for c in cues if c.get('speakers')
             and 'unresolved existing actor' not in c['speakers'])
-        for block in scripts:
+        for source_name,block in scripts:
             quoted=[next(g for g in match.groups() if g is not None) for match in quote.finditer(block)]
             remainder=quote.sub('',block)
             contexts={c.get('deliveryContext') for c in cues if c['text'] in quoted and c.get('deliveryContext')}
@@ -1062,7 +1074,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             if quoted and not remainder.strip() and all(available_wordings[t]>=n for t,n in occurrences.items()):
                 dedup.append({'kind':'script_fully_represented_by_assigned_cues','characters':len(block)})
                 available_wordings.subtract(occurrences)
-            else:retained_scripts.append(block)
+            else:retained_scripts.append((source_name,block))
         scripts=retained_scripts
         # The generator is not a JSON reference resolver. Give every prescribed
         # utterance its literal words, including intentional repeats and overlap.
@@ -1081,13 +1093,13 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         def cue_reference(match):
             text=next(g for g in match.groups() if g is not None)
             return '[wording '+str(wordings.index(text)+1)+']' if text in wordings else match.group(0)
-        for block in scripts:
+        for source_name,block in scripts:
             projected=quote.sub(cue_reference,block)
             for index,text in enumerate(wordings,1):
                 projected=re.sub(r'(?m)^'+re.escape(text)+r'$', '[wording '+str(index)+']',projected)
-            retained.append((script_sources[block],projected))
+            retained.append((source_name,projected))
             dedup.append({'kind':'script_remainder_preserved_nonspoken',
-                'source':script_sources[block],'characters':len(block),
+                'source':source_name,'characters':len(block),
                 'assignedWordsReferenced':True})
         scripts=[]
         dedup.append({'kind':'structured_cue_wording_shared_with_script','count':len(wordings)})
@@ -1101,10 +1113,10 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     if ensembles:
         voice+='SIMULTANEOUS VOCALS: layer these CAST voices at the listed times, not alternating; invent no lyrics.\n'+json.dumps(ensembles,ensure_ascii=False,separators=(',',':'))+'\n'
     # Unassigned source text stays in the existing context, never the audio contract.
-    for block in scripts:
-        retained.append((script_sources[block],block))
+    for source_name,block in scripts:
+        retained.append((source_name,block))
         dedup.append({'kind':'unassigned_script_preserved_nonspoken',
-            'source':script_sources[block],'characters':len(block)})
+            'source':source_name,'characters':len(block)})
     conflicts.extend(deepcopy([issue for issue in (vocal_cues or {}).get('unresolved', [])
                                if not confirmed_line_without_proxy_track(issue)]))
     for conflict in conflicts:
@@ -1117,20 +1129,13 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         voice+='NO SPEECH INTERVALS\n'+json.dumps(no_speech,separators=(',',':'))+'\n'
     if cues or ensembles or voice_links['performances'] or no_speech or dialogue_field_only:add('voice_dialogue',voice)
     if data['delegatedDetails']:add('delegated_details',data['delegatedDetails'])
-    # Structured source provenance may certify exact duplicate text, not vague
-    # semantic similarity. Unprovable prose stays available to the existing AI.
     supplied='\n'.join(s['text'] for s in sections)
     remaining=[]
-    remaining_keys=set()
     last_source=None
     for source_name,block in retained:
-        if block in supplied:
-            dedup.append({'kind':'proven_requirement_text_duplicate','characters':len(block)})
-        elif source_name=='latest' or norm(block) not in remaining_keys:
-            label=('LATEST USER REQUEST\n' if source_name=='latest' else 'UNIQUE ORIGINAL CONTEXT\n') if source_name!=last_source else ''
-            remaining.append(label+block)
-            last_source=source_name
-            remaining_keys.add(norm(block))
+        label=('LATEST USER REQUEST\n' if source_name=='latest' else 'UNIQUE ORIGINAL CONTEXT\n') if source_name!=last_source else ''
+        remaining.append(label+block)
+        last_source=source_name
     # Normalize known legacy direction headers only outside quoted dialogue.
     # Keep original source on the server; preserve literal spoken wording.
     def parenthetical_directions(block):
@@ -1150,50 +1155,6 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             if '“' in line:curly=True
             if '”' in line:curly=False
         return '\n'.join(lines)
-    # Remove only exact, unique source sentences already delivered as structured
-    # intent. Repeated source occurrences can be separate performances and stay.
-    # Never interpret similarity or discard unmatched visual/sound details.
-    represented={}
-    def collect_direction_strings(value, section_name):
-        if isinstance(value,dict):
-            for key,item in value.items():
-                if key in ('intent','detail','sourceQuote') and isinstance(item,str):
-                    represented.setdefault(item,section_name)
-                else:collect_direction_strings(item,section_name)
-        elif isinstance(value,list):
-            for item in value:collect_direction_strings(item,section_name)
-    for item in sections:
-        if item['name'] in ('scene_flow','state_continuity','delegated_details'):
-            try:collect_direction_strings(json.loads(item['text'].split('\n',1)[1]),item['name'])
-            except (ValueError,IndexError):pass
-    retained_text='\n'.join(remaining) if compact_profile == 'seedance-v2' else '\n'.join(block for _,block in retained)
-    duplicates={text:area for text,area in represented.items()
-        if len(text)>=12 and re.search(r'[.!?。！？]$',text.strip())
-        and retained_text.count(text)==1 and not quote.search(text)}
-    removed_directions=set()
-    def dedup_source_directions(block):
-        lines=[]
-        for line in block.splitlines():
-            source_line = re.sub(r'^\s*[-*]\s+', '', line) if compact_profile == 'seedance-v2' else line
-            directive=scene_directive(source_line)
-            if directive and directive[0] in ('action','camera','sound'):
-                for text in duplicates:
-                    offset=directive[1].find(text)
-                    prefix=directive[1][:offset].rstrip()
-                    if offset>=0 and (not prefix or prefix[-1] in '.!?。！？'):
-                        line=line.replace(text,'',1);removed_directions.add(text)
-                if compact_profile == 'seedance-v2':
-                    updated = scene_directive(re.sub(r'^\s*[-*]\s+', '', line))
-                    if updated and updated[1] == '' and directive[1]:
-                        continue
-            lines.append(line)
-        return '\n'.join(lines)
-    remaining=[dedup_source_directions(block) for block in remaining]
-    retained=[(name,dedup_source_directions(block)) for name,block in retained]
-    for text in sorted(removed_directions):
-        area=duplicates[text]
-        dedup.append({'kind':'source_direction_exactly_represented','source':text,
-                      'destinationSection':area,'originalRetained':'server_source'})
     remaining=[parenthetical_directions(block) for block in remaining]
     # Text already represented verbatim in structured evidence must keep its
     # original header; only model-facing context needs header projection.
@@ -1303,7 +1264,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         from .policy import ASSET_REBUILD_BASE_RULES
         asset_rules = ASSET_REBUILD_BASE_RULES + ' ' + ASSET_AUTHORITY_RULES
     policies = delivery_common_policies(asset_rules=asset_rules, presentation=presentation,
-        audio_rule=audio_rule, reference_edit=sends_video and supports_reference_edit)
+        audio_rule=audio_rule, reference_edit=sends_video and supports_reference_edit and not scoped_wan_mp4)
     add('common_policies', '\n'.join(policies))
     sections[:] = normalize_sections(sections)
     prompt='\n\n'.join(s['text'] for s in sections)
@@ -1375,6 +1336,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             'internalVoiceProfileId':a.get('voice_profile_id'),'modelCastReference':cast_ids[a['character_id']],
             'providerVoiceId':None,'method':'text_conditioning'} for a in cast],
         'coverage':selected['coverage'],'diagnostics':diagnostics}
+    if scoped_wan_mp4:
+        record['requestedReferenceUse'] = WAN_MP4_STAGING_USE
     if wan_timed_dialogue:
         record['wanTimedDialogue'] = WAN_NATURAL_DIALOGUE if natural_single_speech else WAN_SYNCHRONIZED_DIALOGUE
     record['sha256']=hashlib.sha256(_contract_json(record).encode()).hexdigest()
@@ -1524,13 +1487,85 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         record = compact_delivery_for_budget(record, max_length, profile=compact_profile,
                                              mp4_samples=contract['samples'] if full_mp4 else ())
         verify_delivery_prompt(contract, record, record['prompt'])
+    if scoped_wan_mp4:
+        record = _compact_wan_timed_direction(record)
+        verify_delivery_prompt(contract, record, record['prompt'])
     return record
+
+
+def _timed_direction_section(section):
+    """Group adjacent equal-time rows while keeping each actor and state field."""
+    from itertools import groupby
+
+    name = section['name']
+    if name not in ('key_actions', 'state_continuity'):
+        return section
+
+    def records(value):
+        if isinstance(value, list):
+            return value
+        if 'defaults' in value:
+            return [value['defaults'] | row for row in records(value['records'])]
+        return [{key: item for key, item in zip(value['columns'], row, strict=True)
+                 if item is not None or not value.get('nullMeansOmitted')} for row in value['rows']]
+
+    header, _, body = section['text'].partition('\n')
+    data = json.loads(body)
+    if name == 'key_actions':
+        rows = ([row for group in data['groups'] for row in records(group)]
+                if isinstance(data, dict) and 'groups' in data else records(data))
+    else:
+        rows = records(data['changes'])
+    if not rows or any('time' not in row or any(value is None for value in row.values()) for row in rows):
+        return section
+    fields = list(dict.fromkeys(key for row in rows for key in row if key != 'time'))
+    columns = sorted(fields, key=lambda key: -sum(key in row for row in rows))
+    blocks = []
+    for window, block in groupby(rows, key=lambda row: row['time']):
+        items = []
+        for row in block:
+            items.append([row.get(key) for key in columns])
+            while items[-1] and items[-1][-1] is None:
+                items[-1].pop()
+        blocks.append([window, items])
+    restored = [
+        {'time': window, **{key: item for key, item in zip(columns, row) if item is not None}}
+        for window, items in blocks for row in items
+    ]
+    if restored != rows:
+        raise ValueError('시간별 행동·상태를 원본으로 복원할 수 없습니다.')
+    packed = {'columns': columns, 'timedRows': blocks}
+    value = packed if name == 'key_actions' else {**data, 'changes': packed}
+    text = header + '\n' + json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+    return {**section, 'text': text} if len(text) < len(section['text']) else section
+
+
+def _compact_wan_timed_direction(delivery):
+    from ..previs_reference import _contract_json
+
+    source = delivery['sections']
+    sections = [_timed_direction_section(section) for section in source]
+    originals = {row['name']: row['text'] for row, packed in zip(source, sections) if row != packed}
+    if not originals:
+        return delivery
+    prompt = '\n\n'.join(row['text'] for row in sections)
+    diagnostics = {**delivery['diagnostics'], 'finalCharacters': len(prompt),
+                   'sectionCharacters': {row['name']: len(row['text']) for row in sections},
+                   'timedDirectionSavedCharacters': len(delivery['prompt']) - len(prompt)}
+    if budget := diagnostics.get('deliveryBudget'):
+        diagnostics['deliveryBudget'] = {**budget, 'afterCharacters': len(prompt),
+                                         'targetMet': len(prompt) <= budget['target']}
+    result = {**delivery, 'sections': sections, 'prompt': prompt, 'diagnostics': diagnostics,
+              'timedDirectionProjection': {'sourceTexts': originals, 'sourceHash': delivery['sha256'],
+                                           'sourceDiagnostics': delivery['diagnostics']}}
+    result['sha256'] = hashlib.sha256(_contract_json({k:v for k,v in result.items() if k!='sha256'}).encode()).hexdigest()
+    return result
 
 
 def compact_delivery_for_budget(delivery, target, *, profile="", mp4_samples=()):
     from ..previs_reference import _contract_json
 
-    revision = 4 if mp4_samples else 2
+    revision = 5
     sections = compact_delivery_sections(delivery['sections'], profile=profile, revision=revision, mp4_samples=mp4_samples)
     prompt = '\n\n'.join(row['text'] for row in sections)
     if len(prompt) >= len(delivery['prompt']):
@@ -1540,8 +1575,7 @@ def compact_delivery_for_budget(delivery, target, *, profile="", mp4_samples=())
                                   'sourceDiagnostics': delivery['diagnostics']}
     if profile:
         result['budgetProjection']['profile'] = profile
-    if profile == 'seedance-v2':
-        result['budgetProjection']['revision'] = revision
+    result['budgetProjection']['revision'] = revision
     if mp4_samples:
         result['budgetProjection']['mp4Observations'] = True
     result['diagnostics'] = {**delivery['diagnostics'], 'finalCharacters': len(prompt),
@@ -1557,6 +1591,7 @@ def compact_delivery_for_budget(delivery, target, *, profile="", mp4_samples=())
 
 def verify_delivery_prompt(contract, delivery, prompt):
     from ..previs_reference import verify_execution_contract, _contract_json
+    from .policy import WAN_MP4_STAGING_RULE, WAN_MP4_STAGING_USE
     verify_execution_contract(contract)
     if delivery.get('sourceContractSha256')!=contract['sha256']:
         raise ValueError('전달용 연출과 확정 프리비즈 원본이 다릅니다.')
@@ -1568,6 +1603,22 @@ def verify_delivery_prompt(contract, delivery, prompt):
     body={k:v for k,v in delivery.items() if k!='sha256'}
     if hashlib.sha256(_contract_json(body).encode()).hexdigest()!=delivery.get('sha256'):
         raise ValueError('선별된 전달 연출 정보가 변경됐습니다.')
+    if delivery.get('requestedReferenceUse') == WAN_MP4_STAGING_USE:
+        refs = next((row['text'] for row in delivery['sections'] if row['name'] == 'references'), '')
+        if WAN_MP4_STAGING_RULE not in refs or prompt.count(WAN_MP4_STAGING_RULE) != 1:
+            raise ValueError('WAN 카메라·공간 참조 정책이 누락되거나 중복됐습니다.')
+    if timed := delivery.get('timedDirectionProjection'):
+        original = {k:v for k,v in delivery.items() if k!='timedDirectionProjection'}
+        original['sections'] = [
+            {**row, 'text': timed['sourceTexts'].get(row['name'], row['text'])}
+            for row in delivery['sections']
+        ]
+        original['prompt'] = '\n\n'.join(row['text'] for row in original['sections'])
+        original.update(sha256=timed['sourceHash'], diagnostics=timed['sourceDiagnostics'])
+        if ([_timed_direction_section(row) for row in original['sections']] != delivery['sections']
+                or prompt != delivery['prompt']):
+            raise ValueError('제출된 시간별 행동·상태가 원본과 다릅니다.')
+        return verify_delivery_prompt(contract, original, original['prompt'])
     if any(prompt.count(s['text'])!=1 for s in delivery['sections'] if s['protected']):
         raise ValueError('선별된 필수 연출 영역이 누락·변경 또는 중복됐습니다.')
     if projection := delivery.get('budgetProjection'):

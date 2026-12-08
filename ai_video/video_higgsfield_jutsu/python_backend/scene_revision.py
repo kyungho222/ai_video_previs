@@ -21,6 +21,7 @@ def resolve_revision_baseline(service, source_job_id, session_id=None):
         raise ValueError('수정 대상 프리비즈와 sessionId가 일치하지 않습니다.')
     return {**{key:data.get(key) for key in ('scenePrompt','sceneDesign','sceneDirection','sceneState','scenarioTitles',
              'remoteProjects','duration','aspect','plan','workSettings')},
+            **({'previsCharacterAssets': data['previsCharacterAssets']} if 'previsCharacterAssets' in data else {}),
             'id':source_job_id,'sceneId':data.get('sceneId') or source_job_id,
             'version':version,'sessionId':saved_session}
 

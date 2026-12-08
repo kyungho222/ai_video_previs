@@ -9,11 +9,13 @@ def _scene_prepare_environment_action(row, actor, prop, sample, owner, side, oth
         crouch=human_pose(sample)['crouch']
         sign=-1 if owner=='left' else 1
         pulse=(1-_scene_math.cos(sample['gesture_seconds']*7))/2
-        if action in ('brush_teeth','wipe_face'):
+        if action in ('brush_teeth','brush_hair','wipe_face'):
             head=actor['parts']['Head']
             head_basis=body.to_quaternion() @ head.rotation_euler.to_quaternion()
-            goal=body @ head.location + head_basis @ Vector(
-                (sign*(.10+.055*pulse),.23,.02 if action=='wipe_face' else -.07))
+            offset=(sign*(.21-.06*pulse),.06,.10+.08*pulse)
+            if action!='brush_hair':
+                offset=(sign*(.10+.055*pulse),.23,.02 if action=='wipe_face' else -.07)
+            goal=body @ head.location + head_basis @ Vector(offset)
         elif action=='curl_weight':
             goal=body @ Vector((sign*.32,.26+.11*pulse,.97+.45*pulse-crouch))
         elif action=='bench_press':

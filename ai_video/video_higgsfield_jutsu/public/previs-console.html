@@ -230,7 +230,7 @@ h1{font-size:21px;margin:3px 0}
 <label id="usage-db-control" hidden style="padding:8px 16px;font-size:13px;white-space:nowrap"><input id="usage-db-enabled" type="checkbox" role="switch"> 사용량 DB 등록 <strong id="usage-db-state">OFF</strong></label>
 <div id="status" role="status">연결 상태 확인중…</div>
 <nav aria-label="영상 생성 기능"><a href="https://api-aipro.chatbaram.com/v1/previs/wan-upload.html">완성된 프리비즈 업로드 → Wan 생성</a></nav>
-<div id="queue-status" role="status">동시 실행 최대 2개 · 초과 요청은 순서대로 대기</div>
+<div id="queue-status" role="status">작업 상태 확인 중…</div>
 </div>
 <nav class="console-tabs" role="tablist" aria-label="콘솔 보기"><button id="console-shortform-tab" type="button" class="active" role="tab" aria-selected="true" aria-controls="shortform-panel" data-console-view="shortform">시나리오 생성</button><button id="console-chat-tab" type="button" role="tab" aria-selected="false" aria-controls="console-panel" tabindex="-1" data-console-view="chat">프리비즈 생성</button><button id="console-history-tab" type="button" role="tab" aria-selected="false" aria-controls="usage-history-panel" tabindex="-1" data-console-view="history">History</button></nav>
 <section id="console-panel" class="console-view" role="tabpanel" aria-labelledby="console-chat-tab" hidden><div class="workspace"><section class="chat"><div class="chat-heading"><h2>채팅 <span>AI · 3D Jutsu</span></h2><div class="chat-actions" role="group" aria-label="채팅 화면 관리"><button id="load-previs" type="button" title="저장된 프리비즈와 Wan 작업 결과 불러오기" >프리비즈 불러오기</button><button id="versions" type="button">버전 기록</button><button id="reset" type="button" title="채팅·작업 로그를 비우고 새 대화 시작. 저장된 영상과 로그인은 유지됩니다.">초기화</button><button id="refresh" type="button" title="콘솔 페이지 새로고침">새로고침</button></div></div><div id="messages" aria-live="polite"><p class="welcome">원하는 장면과 동작, 배경, 카메라 구도를 입력하세요.</p></div></section><aside><section class="logs"><h2>작업 로그 <span>Higgsfield Cloud MCP</span></h2><div id="logs"></div></section><section class="debug"><nav><button class="active" data-tab="payload">Payload</button><button data-tab="response">Response</button></nav><pre id="debug">프리비즈·영상 생성 요청을 보내면 실제 Payload와 Response가 표시됩니다.</pre></section></aside></div>
@@ -300,10 +300,10 @@ contentFilterToggle.addEventListener("change", updateContentFilterLabel);
 updateContentFilterLabel();
 document.querySelector("nav[aria-label] a").href = apiBase + "/wan-upload.html";
 const [{initUsageHistory}, {renderVideoValidation}, {createApiClient}, {initPrevis}, {initShortform}] = await Promise.all([
-  import(apiBase + '/usage-history.js?v=20261201-history-split'),
+  import(apiBase + '/usage-history.js?v=20261208-batch-delete'),
   import(apiBase + '/video-validation.js'),
   import(apiBase + '/api-client.js'),
-  import(apiBase + '/previs-console.js?v=20261208-previs-retry'),
+  import(apiBase + '/previs-console.js?v=20261208-source-continuity'),
   import(apiBase + '/shortform.js?v=20261208-scene-time')
 ]);
 const {

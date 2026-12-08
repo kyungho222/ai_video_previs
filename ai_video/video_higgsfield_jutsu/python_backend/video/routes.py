@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse
 from pymysql import MySQLError
 from ai_video.model_gateway import canonical_model
 from ..media_archive import MediaExpired, ArchiveError
+from ..scenario.sessions import deduplicate_scenario_echo
 from ..job_repository import VIDEO_QUEUE_LIMIT
 from ..pipeline_log import log_request, logger
 from ..scene_flow import FIRST_SCENE_CONTINUITY
@@ -49,6 +50,7 @@ def create_video_router(service):
     router.include_router(create_previs_upload_router(manager.previs))
     from ..stylesheet_routes import create_stylesheet_router
     stylesheet_router = create_stylesheet_router(service.config, manager.assets)
+    manager.stylesheet_router = stylesheet_router
     router.include_router(stylesheet_router)
     from .gif_export import GifExports
     gif_exports = GifExports()
@@ -265,6 +267,7 @@ def create_video_router(service):
         prompt, duration, resolution = (
             body.get(k) for k in ("prompt", "duration", "resolution")
         )
+        prompt = deduplicate_scenario_echo(prompt)
         if not isinstance(request_id, str) or not re.fullmatch(UUID, request_id):
             raise HTTPException(400, detail="요청 ID가 올바르지 않습니다.")
         if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 8000:
@@ -358,6 +361,16 @@ def create_video_router(service):
                             stylesheet_router.catalog.import_selection, sheet_selection)
                 resolved_assets = manager.assets.resolve(
                     [a['id'] for a in resolved_assets] + [a['id'] for a in sheet_assets])
+            # A background, prop or audio selection can supplement the previs cast.
+            if resolved_assets and not any(asset['role'] == 'character' for asset in resolved_assets):
+                if previous_job:
+                    early_cast = [a for a in previous_job['options'].get('assets', []) if a['role'] == 'character']
+                else:
+                    reference = source_scene_reference(service, source)
+                    early_cast = (reference or {}).get('previsCharacterAssets') or []
+                if early_cast:
+                    resolved_assets = manager.assets.resolve(
+                        [a['id'] for a in early_cast] + [a['id'] for a in resolved_assets])
         except StylesheetError as error:
             raise HTTPException(error.status, detail=str(error)) from None
         except AssetError as error:
@@ -400,7 +413,7 @@ def create_video_router(service):
                         or source_scene_reference(service, source) or {})
         await prepare_video_usage(service, options, body, source=usage_source, previous_job=previous_job,
                                   settings=work_settings, metadata=work_metadata, request_id=request.state.pipeline_id)
-        options["scenePrompt"] = manager.scene_prompt(source)
+        options["scenePrompt"] = deduplicate_scenario_echo(manager.scene_prompt(source))
         from ..audio_policy import resolve_audio_mix_mode
         try:
             options['audioMixMode'] = resolve_audio_mix_mode(

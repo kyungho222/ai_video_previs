@@ -1,5 +1,7 @@
 """Previs input, job status, revision and media HTTP endpoints."""
 import asyncio
+from hashlib import sha256
+from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path
@@ -16,11 +18,73 @@ from ..usage_registration import prepare_previs_usage
 from ..repositories import runtime_base
 from ..pipeline_log import log_request, logger as pipeline_logger
 from ..prompt_filter import filter_user_prompts, PromptFilterError
-from ..scenario.sessions import scenario_prompt
+from ..scenario.sessions import deduplicate_scenario_echo, scenario_previs_input
 from ..work_settings import request_work_metadata, effective_chat_model
 from ..media_archive import MediaExpired, ArchiveError
 from ..retention_policy import is_expired
 UUID = r"[a-f0-9-]{36}"
+
+
+def _submission_response(job, session, *, reused=False):
+    response={"jobId":job["id"],"sessionId":session,"duration":job["duration"],
+              "sceneId":job["sceneId"],"version":job["version"],"baseVersion":job["baseVersion"]}
+    if reused:
+        response["reused"]=True
+    return response
+
+
+def _archived_submission(service,record):
+    if not record or record.get('state')!='completed' or not record.get('previsRequestFingerprint'):
+        return None
+    job_id=record['jobId']
+    index=record.get('previsMediaIndex')
+    if type(index) is not int:
+        return None
+    try:
+        archive=service.archive.previs(job_id,index)
+    except (FileNotFoundError,MediaExpired,ArchiveError):
+        return None
+    source={'jobId':job_id,'mediaIndex':index}
+    media={'name':'previs.mp4','mediaType':'video/mp4','url':f'/api/jobs/{job_id}/media/{index}',
+           'expiresAt':archive['expiresAt'],'videoSource':source,'wanSource':source,
+           'scenePrompt':record.get('scenePrompt',''),'sourceDuration':record['duration']}
+    if record.get('workSettings'):
+        media['workSettings']=record['workSettings']
+    return {**_submission_response({**record,'id':job_id},record['sessionId'],reused=True),'media':[media]}
+
+
+def _reusable_submission(service,session_id,fingerprint):
+    if not session_id:
+        return None
+    lookup=getattr(service.store,'latest_submission',None)
+    match=lookup(session_id) if lookup else None
+    if not match:
+        history=getattr(service,'usage_history',None)
+        historical=getattr(history,'latest_session_submission',None)
+        record=historical(session_id) if historical else None
+        if record and record.get('previsRequestFingerprint')==fingerprint:
+            archived=_archived_submission(service,record)
+            if archived:
+                archived.pop('media')
+                return archived
+        return None
+    data=match['data']
+    if data.get('previsRequestFingerprint')!=fingerprint:
+        return None
+    if match['state']=='running':
+        return _submission_response(data,session_id,reused=True)
+    if match['state']!='completed':
+        return None
+    for media in data.get('media',[]):
+        archived=media.get('archive') or {}
+        if media.get('mediaType')=='video/mp4' and archived.get('key'):
+            try:
+                service.archive.path(archived['key'])
+            except (FileNotFoundError,MediaExpired,ArchiveError):
+                continue
+            return _submission_response(data,session_id,reused=True)
+    return None
+
 
 def create_previs_router(service):
     router = APIRouter()
@@ -78,16 +142,15 @@ def create_previs_router(service):
                     raise HTTPException(404, detail="저장된 시나리오가 없습니다. 시나리오를 다시 생성하세요.") from None
                 # A body sessionId may refer to the existing previs chat, not a scenario.
         if scenario is not None:
-            requirements = body["message"].strip()
-            requirements = re.sub(r"^추가\s*요청사항\s*[:：]\s*", "", requirements).strip()
+            merged_message, message_value = scenario_previs_input(scenario, body["message"])
             body = {
                 **body,
                 **{key: value for key, value in scenario["settings"].items() if key not in ("model", "duration")},
-                "message": scenario_prompt(scenario) + ("\n\n추가 요청사항:\n" + requirements if requirements else ""),
+                "message": merged_message,
                 "scenarioTitles": [scene["title"] for scene in scenario["scenes"]],
                 "sessionId": scenario_session_id,
             }
-        message = body["message"].strip()
+        message = deduplicate_scenario_echo(body["message"]).strip()
         if not message or len(message) > 8000:
             pipeline_logger.warning(
                 "[요청 %s] 프리비즈 입력 검증 실패 · header_session=%s body_session=%s "
@@ -134,6 +197,29 @@ def create_previs_router(service):
         except ValueError as error:
             raise HTTPException(400,detail=str(error)) from None
         inspection_usage = []
+        assets = []
+        if 'assets' in body or 'category' in body:
+            from ..stylesheet_assets import normalize_stylesheet_selection, StylesheetError
+            from ..video.errors import AssetError
+            manager = service.video_manager
+            try:
+                selection = [row for row in normalize_stylesheet_selection(body) if row['type'] == 'character']
+                assets = [asset for asset in manager.assets.resolve(body.get('assets', []))
+                          if asset['role'] == 'character']
+                if selection:
+                    if len(assets) + len(selection) > manager.assets.max_images:
+                        raise StylesheetError('참고 이미지와 디자인시트의 합계가 제한을 초과했습니다.')
+                    sheets = manager.stylesheet_router
+                    async with sheets.import_slots:
+                        imported = await asyncio.to_thread(sheets.catalog.import_selection, selection)
+                    assets = manager.assets.resolve(list(dict.fromkeys(
+                        asset['id'] for asset in [*assets, *imported])))
+            except FileNotFoundError:
+                raise HTTPException(404, detail='선택한 에셋이 없습니다. 파일을 다시 선택하세요.') from None
+            except StylesheetError as error:
+                raise HTTPException(error.status, detail=str(error)) from None
+            except AssetError as error:
+                raise HTTPException(400, detail=str(error)) from None
         try:
             new_scene = body.get("newScene", False)
             if type(new_scene) is not bool:
@@ -145,6 +231,19 @@ def create_previs_router(service):
                     re.I,
                 )
             )
+            reuse_settings={
+                'message':message,'aspect':aspect,'duration':body.get('duration'),
+                'model':canonical_model(model),'sourceJobId':body.get('sourceJobId'),
+                'scenarioTitles':scenario_titles,'work':work_metadata,
+                'filter':body.get('contentFilterEnabled',True),
+                'assets':[(asset.get('sha256') or asset.get('id'),asset.get('role')) for asset in assets],
+                'selectedAssets':('assets' in body or 'category' in body),
+            }
+            fingerprint=None if new_scene else sha256(json.dumps(
+                reuse_settings,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+            if fingerprint and (reused:=_reusable_submission(service,session_id,fingerprint)):
+                pipeline_logger.info("[요청 %s] 기존 프리비즈 재사용 · 작업 %s",request.state.pipeline_id,reused['jobId'])
+                return reused
             baseline_prompt = service.store.prompt_context(session_id, new_scene=new_scene)
             revision_base=None
             revision_source=body.get('sourceJobId')
@@ -175,14 +274,17 @@ def create_previs_router(service):
             )
             # The scenario is already in the completed baseline; persist only the
             # new correction so it stays distinct and receives priority.
-            store_message = (revision_instruction(scenario_prompt(scenario), message)
-                             if scenario is not None and baseline_prompt and requirements else
+            store_message = (message_value
+                             if scenario is not None and baseline_prompt and message_value else
                              revision_instruction(baseline_prompt,message) if baseline_prompt else message)
+            if fingerprint and (reused:=_reusable_submission(service,session_id,fingerprint)):
+                return reused
             job, session, history = service.store.create(
                 store_message, session_id, duration, aspect, new_scene=new_scene,
                 **({"scenario_titles": scenario_titles} if scenario_titles else {}),
                 **({"work_settings": {"model": model, **work_metadata}} if work_metadata else {}),
                 baseline=revision_base,
+                **({'request_fingerprint':fingerprint} if fingerprint else {}),
             )
         except PromptFilterError as error:
             raise HTTPException(error.status_code, detail=str(error)) from None
@@ -193,6 +295,10 @@ def create_previs_router(service):
             job["scenarioSourceCards"] = scenario_source_cards(scenario)
         job["chatModel"] = model
         job["sessionId"] = session
+        if assets or 'assets' in body or 'category' in body:
+            job['previsCharacterAssets'] = assets
+        elif revision_base and 'previsCharacterAssets' in revision_base:
+            job['previsCharacterAssets'] = revision_base['previsCharacterAssets']
         await prepare_previs_usage(service, job, body, scenario=scenario,
                                    metadata=work_metadata, request_id=request.state.pipeline_id)
         job["promptFilter"] = prompt_filter
@@ -217,14 +323,7 @@ def create_previs_router(service):
             tracker(job["id"], task)
         service.tasks.add(task)
         task.add_done_callback(service.tasks.discard)
-        return {
-            "jobId": job["id"],
-            "sessionId": session,
-            "duration": duration,
-            "sceneId": job["sceneId"],
-            "version": job["version"],
-            "baseVersion": job["baseVersion"],
-        }
+        return _submission_response(job, session)
 
     @router.get("/api/sessions/{session_id}/versions")
     async def scene_versions(session_id: str):
@@ -304,6 +403,16 @@ def create_previs_router(service):
         while True:
             data = service.store.get(job_id, cursor)
             if data is None:
+                record=service.usage_history.get(job_id)
+                archived=_archived_submission(service,record)
+                if archived:
+                    value={'message':'보관된 프리비즈 MP4를 불러왔습니다.',
+                           'media':archived['media'],'sceneId':archived['sceneId'],'version':archived['version'],
+                           'baseVersion':archived['baseVersion']}
+                    event={'sequence':0,'type':'complete','value':value,
+                           'time':datetime.fromtimestamp(record['createdAt'],timezone.utc).isoformat()}
+                    return {'state':'completed','events':[event] if complete_only or after<0 else [],
+                            'ai_usage':service.usage_history.usage(job_id),'previsDiagnostics':{}}
                 raise HTTPException(404, detail="작업을 찾을 수 없습니다.")
             if not complete_only or data['state'] != 'running':
                 if complete_only:

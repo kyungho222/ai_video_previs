@@ -6,7 +6,8 @@ import re
 import tokenize
 from functools import lru_cache
 from pathlib import Path
-from ..resources.scene_motion import ENVIRONMENT_PROP_ACTIONS
+from ..resources.scene_interaction import _BODY_CONTROLLED, _HELD_TASKS
+from ..resources.scene_motion import ENVIRONMENT_PROP_ACTIONS, PROP_INTERACTION_ACTIONS
 from ..resources.scene_props import scene_prop_key
 from ..scene_contract import EXPRESSION_ACTIONS, PAIR_ACTIONS, validate_scene
 
@@ -41,6 +42,10 @@ def _pack_runtime(source):
         elif kind != tokenize.ENDMARKER and start_of_statement:
             lines[row - 1] = ' ' * depth + lines[row - 1][col:]
             start_of_statement = False
+        elif kind != tokenize.ENDMARKER and col and not line[:col].strip():
+            # Continuation indentation is not a block indent. String contents
+            # stay inside their tokens and the AST check guards the result.
+            lines[row - 1] = lines[row - 1][col:]
     packed = ''.join(lines)
     # Retain the reviewed source if packing changes any executable syntax or literal.
     try:
@@ -55,6 +60,19 @@ def _runtime_source(path):
     return _pack_runtime(path.read_text('utf-8'))
 
 
+def _replace_source_nodes(source, replacements):
+    """Use AST byte offsets so Korean labels and comments stay intact."""
+    encoded = source.encode('utf-8')
+    offsets = [0]
+    for line in encoded.splitlines(keepends=True):
+        offsets.append(offsets[-1] + len(line))
+    for node, replacement in reversed(replacements):
+        start = offsets[node.lineno - 1] + node.col_offset
+        end = offsets[node.end_lineno - 1] + node.end_col_offset
+        encoded = encoded[:start] + replacement.encode('utf-8') + encoded[end:]
+    return encoded.decode('utf-8')
+
+
 def _scene_prop_source(path, plan):
     source = path.read_text('utf-8')
     keys = {scene_prop_key(subject.get('label')) for subject in plan['subjects']}
@@ -65,10 +83,7 @@ def _scene_prop_source(path, plan):
                 if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
                 and node.value.id == 'CATALOG' and isinstance(node.slice, ast.Constant)
                 and isinstance(node.slice.value, str))
-    offsets = [0]
-    for line in source.encode('utf-8').splitlines(keepends=True):
-        offsets.append(offsets[-1] + len(line))
-    spans = []
+    replacements = []
     for statement in tree.body:
         table = None
         if (isinstance(statement, ast.Assign) and len(statement.targets)==1
@@ -85,35 +100,99 @@ def _scene_prop_source(path, plan):
                    and isinstance(value, ast.Tuple) and len(value.elts) == 2
                    for key, value in zip(table.keys, table.values)):
             continue
-        for key, value in zip(table.keys, table.values):
-            if key.value in keys:
-                continue
-            # Retain aliases and ordering for the same label resolution. Geometry
-            # for additional prop types is selected by the subject labels above.
-            geometry = value.elts[1]
-            start = offsets[geometry.lineno - 1] + geometry.col_offset
-            end = offsets[geometry.end_lineno - 1] + geometry.end_col_offset
-            spans.append((start, end))
-    encoded = source.encode('utf-8')
-    for start, end in sorted(spans, reverse=True):
-        encoded = encoded[:start] + b'[]' + encoded[end:]
-    return _pack_runtime(encoded.decode('utf-8'))
+        # Resolve every scene label against the full catalog before filtering.
+        # Keeping the winning key and the original order preserves alias ties.
+        entries = [ast.get_source_segment(source, key) + ':' + ast.get_source_segment(source, value)
+                   for key, value in zip(table.keys, table.values) if key.value in keys]
+        replacements.append((table, '{' + ',\n'.join(entries) + '}'))
+    return _pack_runtime(_replace_source_nodes(source, replacements))
+
+
+class _UnusedBranchPruner(ast.NodeTransformer):
+    """Remove unreachable equality checks in known action dispatch functions."""
+
+    def __init__(self, variable, values, groups):
+        self.variable = variable
+        self.values = values
+        self.groups = groups
+
+    def visit_If(self, node):
+        # A known-false first conjunct short-circuits the rest of the test.
+        test = node.test
+        if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+            test = test.values[0]
+        if (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
+                and test.left.id == self.variable and len(test.ops) == 1):
+            operation, right = test.ops[0], test.comparators[0]
+            choices = None
+            if isinstance(operation, ast.Eq) and isinstance(right, ast.Constant):
+                choices = (right.value,)
+            elif isinstance(operation, ast.In):
+                if isinstance(right, ast.Name):
+                    choices = self.groups.get(right.id)
+                elif isinstance(right, ast.Tuple) and all(isinstance(item, ast.Constant) for item in right.elts):
+                    choices = tuple(item.value for item in right.elts)
+            if choices is not None and self.values.isdisjoint(choices):
+                return self.visit(ast.Module(body=node.orelse, type_ignores=[])).body
+        return self.generic_visit(node)
+
+
+def _specialized_source(path, inputs, groups=None):
+    source = path.read_text('utf-8')
+    replacements = []
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.FunctionDef) and node.name in inputs:
+            variable, values = inputs[node.name]
+            original = ast.dump(node)
+            pruned = _UnusedBranchPruner(variable, values, groups or {}).visit(node)
+            if ast.dump(pruned) != original:
+                replacement = ast.unparse(pruned)
+                try:
+                    compile(replacement, str(path), 'exec')
+                except SyntaxError:
+                    continue  # Keep the reviewed definition if specialization leaves an invalid suite.
+                replacements.append((node, replacement))
+    return _pack_runtime(_replace_source_nodes(source, replacements))
+
+
+def _interaction_source(path, actions):
+    if actions.isdisjoint(PROP_INTERACTION_ACTIONS):
+        # Shared interpolation still drives fixtures, attachments and placement.
+        source = path.read_text('utf-8')
+        ease = next(node for node in ast.parse(source).body
+                    if isinstance(node, ast.FunctionDef) and node.name == '_prop_ease')
+        return _pack_runtime(ast.get_source_segment(source, ease) + '\n')
+    return _specialized_source(path, {
+        '_interaction_grip_goal': ('name', actions),
+        '_scene_interaction_requests': ('action', actions),
+        '_scene_commit_interactions': ('name', actions),
+    }, {'ENVIRONMENT_PROP_ACTIONS': ENVIRONMENT_PROP_ACTIONS, '_BODY_CONTROLLED': _BODY_CONTROLLED})
 
 
 def compile_scene(plan, duration, aspect, *, job_id=None, _expression_preview=False):
     plan = validate_scene(plan, duration)
     resources = Path(__file__).resolve().parents[1] / 'resources'
-    files = ['scene_motion.py', 'scene_props.py', 'scene_visibility_policy.py', 'scene_interaction.py']
-    if any(track['action'] in ENVIRONMENT_PROP_ACTIONS for track in plan['tracks']):
-        files.append('scene_environment_actions.py')
+    actions = {track['action'] for track in plan['tracks']}
+    modes = {(track.get('motion') or {}).get('mode') for track in plan['tracks']}
+    # Physics helpers come from the cloud dependency resolver once, through the
+    # remaining calls in the mode-specific sampler.
+    sources = [
+        _specialized_source(resources / 'scene_motion.py', {'_scene_segment_position': ('mode', modes)}),
+        _scene_prop_source(resources / 'scene_props.py', plan),
+        _runtime_source(resources / 'scene_visibility_policy.py'),
+        _interaction_source(resources / 'scene_interaction.py', actions),
+    ]
+    if not actions.isdisjoint(ENVIRONMENT_PROP_ACTIONS):
+        sources.append(_specialized_source(resources / 'scene_environment_actions.py', {
+            '_scene_prepare_environment_action': ('action', actions),
+        }, {'_HELD_TASKS': _HELD_TASKS}))
     if any(track['action'] in PAIR_ACTIONS + ('handshake',) and track.get('target') for track in plan['tracks']):
-        files.append('scene_pairing.py')
-    expression_preview = _expression_preview and any(track['action'] in EXPRESSION_ACTIONS for track in plan['tracks'])
+        sources.append(_specialized_source(resources / 'scene_pairing.py', {'_scene_pair_goals': ('action', actions)}))
+    expression_preview = _expression_preview and not actions.isdisjoint(EXPRESSION_ACTIONS)
     if expression_preview:
-        files.append('scene_expression.py')
-    files.append('scene_runtime.py')
-    source = '\n'.join(_scene_prop_source(resources/name, plan) if name=='scene_props.py'
-                       else _runtime_source(resources/name) for name in files)
+        sources.append(_runtime_source(resources / 'scene_expression.py'))
+    sources.append(_runtime_source(resources / 'scene_runtime.py'))
+    source = '\n'.join(sources)
     # repr(JSON) is a Python literal: labels and descriptions can never become source.
     return ('import json\n' + source + '\n_scene_plan=json.loads('
             + repr(json.dumps(plan, ensure_ascii=False, allow_nan=False, separators=(',', ':'))) + ')\n'

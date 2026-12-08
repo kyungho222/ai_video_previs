@@ -44,7 +44,7 @@ class UsageHistory:
         identifier = job.get('id')
         if not isinstance(identifier, str) or not re.fullmatch(UUID, identifier):
             return
-        fields = ('request', 'scenePrompt', 'chatModel', 'sessionId', 'version', 'promptFilter', 'plan', 'workSettings', 'usageMemberId', 'usageJobId', 'usageDbName', 'usageLogEnabled', 'usageLogOverride', 'requestId', 'directorAttempts', 'unresolvedValidation', 'intentQuality', 'generationOutcome', 'completionStatus', 'requestCompliance', 'pythonValidationWarnings', 'previsFallback')
+        fields = ('previsRequestFingerprint', 'sceneId', 'baseVersion', 'duration', 'request', 'scenePrompt', 'chatModel', 'sessionId', 'version', 'promptFilter', 'plan', 'workSettings', 'usageMemberId', 'usageJobId', 'usageDbName', 'usageLogEnabled', 'usageLogOverride', 'requestId', 'directorAttempts', 'unresolvedValidation', 'intentQuality', 'generationOutcome', 'completionStatus', 'requestCompliance', 'pythonValidationWarnings', 'previsFallback')
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             if db.execute('SELECT 1 FROM history_deleted WHERE job_id=?',(identifier,)).fetchone():
@@ -55,8 +55,18 @@ class UsageHistory:
             record = json.loads(previous['data']) if previous else {'jobId':identifier, 'kind':kind}
             record.update({key:job[key] for key in fields if key in job})
             record['state'] = state
+            if state=='completed' and record.get('previsRequestFingerprint'):
+                record['previsMediaIndex']=next((i for i,item in enumerate(job.get('media',[]))
+                    if item.get('mediaType')=='video/mp4' and item.get('archive')),None)
+
             db.execute('INSERT INTO history_jobs VALUES(?,?,?) ON CONFLICT(job_id) DO UPDATE SET data=excluded.data',
                        (identifier,json.dumps(redact(record),ensure_ascii=False),created or time.time()))
+
+    def latest_session_submission(self, session_id):
+        with self.db() as db:
+            row=db.execute("SELECT data,created FROM history_jobs WHERE json_extract(data,'$.sessionId')=? "
+                           "ORDER BY created DESC,rowid DESC LIMIT 1",(session_id,)).fetchone()
+        return {**json.loads(row['data']),'createdAt':row['created']} if row else None
 
     def latest_completed_session_job(self, session_id):
         """Recover revision provenance after process-local state is lost."""
@@ -79,12 +89,16 @@ class UsageHistory:
                        (row['id'],job_id,json.dumps(value,ensure_ascii=False)))
 
     def delete(self, job_id):
+        self.delete_many((job_id,))
+
+    def delete_many(self, job_ids):
+        rows = [(job_id,) for job_id in job_ids]
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
-            db.execute('INSERT OR IGNORE INTO history_deleted VALUES(?)',(job_id,))
-            db.execute('DELETE FROM history_usage WHERE job_id=?',(job_id,))
-            db.execute('DELETE FROM history_jobs WHERE job_id=?',(job_id,))
-            db.execute('DELETE FROM history_hidden WHERE job_id=?',(job_id,))
+            db.executemany('INSERT OR IGNORE INTO history_deleted VALUES(?)', rows)
+            db.executemany('DELETE FROM history_usage WHERE job_id=?', rows)
+            db.executemany('DELETE FROM history_jobs WHERE job_id=?', rows)
+            db.executemany('DELETE FROM history_hidden WHERE job_id=?', rows)
 
     def set_note(self, job_id, note):
         with self.db() as db:

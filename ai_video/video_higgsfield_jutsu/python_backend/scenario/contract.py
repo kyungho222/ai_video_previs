@@ -1,4 +1,5 @@
 """Scenario wire schemas and output text normalization."""
+import math
 import re
 
 from .sections import (
@@ -12,7 +13,6 @@ from .sections import (
 
 MIN_SCENES = 3
 MAX_SCENES = 40
-SCENARIO_DURATIONS = (5, 10, 15, 30, 45, 60)
 COMMON_GUIDE_TITLE = '공통 연출 가이드'
 DIALOGUE_SPEAKER_PREFIX = r'(?:(?:화자|speaker)[ \t]*[:：][ \t]*)?'
 
@@ -253,30 +253,29 @@ def number_scenario_cast(scenes):
     return [{**scene, 'title': rewrite(scene['title']), 'prompt': rewrite_prompt(scene['prompt'])} for scene in scenes]
 
 
+def _scenario_seconds(raw):
+    if isinstance(raw, str):
+        match = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*(?:초|s|sec|seconds)?\s*', raw, re.I)
+        raw = float(match[1]) if match else None
+    if type(raw) not in (int, float) or not 0 < raw < math.inf:
+        raise ValueError('시나리오 영상 길이는 0보다 큰 초 단위 숫자로 입력하세요.')
+    return int(raw) if isinstance(raw, float) and raw.is_integer() else raw
+
+
 def resolve_scenario_duration(body, text):
     """Read explicit total length only; do not turn an action duration into a total."""
-    from ..work_settings import resolve_previs_duration
-    from ..video.prompts import timeline_duration
     unquoted = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”', '', text or '')
-    declared = set()
-    timeline = timeline_duration(unquoted)
-    if timeline is not None:
-        declared.add(timeline)
     patterns = (
-        r'(?:전체\s*(?:영상\s*)?|영상\s*)(?:길이|시간|분량)\s*[:=]?\s*(\d+(?:\.0+)?)\s*초',
-        r'(\d+(?:\.0+)?)\s*초\s*(?:분량(?:의)?(?:\s*영상)?|(?:짜리\s*)?(?:영상|숏폼|시나리오))',
-        r'\b(?:video|total)\s+(?:duration|length)\s*(?:is|=|:)?\s*(\d+(?:\.0+)?)\s*(?:seconds?|s)\b',
+        r'(?:전체\s*(?:영상\s*)?|영상\s*)(?:길이|시간|분량)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*초',
+        r'(\d+(?:\.\d+)?)\s*초\s*(?:분량(?:의)?(?:\s*영상)?|(?:짜리\s*)?(?:영상|숏폼|시나리오))',
+        r'\b(?:video|total)\s+(?:duration|length)\s*(?:is|=|:)?\s*(\d+(?:\.\d+)?)\s*(?:seconds?|s)\b',
+        r'(?m)^\s*(?:#{1,6}\s*)?(?:TIMELINE|타임라인)\s*[—–:\-]?\s*(\d+(?:\.\d+)?)\s*(?:초|s(?:ec(?:onds)?)?\b)',
     )
-    for pattern in patterns:
-        for match in re.finditer(pattern, unquoted, re.I):
-            declared.add(resolve_previs_duration({'duration':match[1]}, ''))
-    selected = resolve_previs_duration({'duration':body['duration']}, '') if body.get('duration') is not None else None
+    declared = {_scenario_seconds(match[1]) for pattern in patterns for match in re.finditer(pattern, unquoted, re.I)}
+    selected = _scenario_seconds(body['duration']) if body.get('duration') is not None else None
     if len(declared) > 1 or (selected is not None and declared and selected not in declared):
         raise ValueError('duration과 요청문의 전체 영상 길이가 다릅니다. 동일한 시간으로 지정하세요.')
-    duration = selected if selected is not None else next(iter(declared), None)
-    if duration is not None and duration not in SCENARIO_DURATIONS:
-        raise ValueError('시나리오 영상 길이는 5, 10, 15, 30, 45, 60초 중에서 선택하세요.')
-    return duration
+    return selected if selected is not None else next(iter(declared), None)
 
 
 def scenario_time_issues(scenes, duration, source):
@@ -309,8 +308,6 @@ def scenario_time_issues(scenes, duration, source):
         if not windows:
             return issues
         duration = max(end for _, end, _ in windows)
-        if duration not in SCENARIO_DURATIONS:
-            issues.append({'kind': 'unsupported_duration', 'duration': duration})
     declarations = [float(match[1]) for scene in scenes
                     for heading, body in scenario_sections(scene['prompt']) if heading in ('기본 설정', '씬별 기본 설정')
                     for match in re.finditer(r'(?m)^[ \t]*(?:[-*][ \t]+)?영상[ \t]*길이[ \t]*[:：][ \t]*(\d+(?:\.\d+)?)\s*초',
@@ -318,7 +315,7 @@ def scenario_time_issues(scenes, duration, source):
     if declarations and set(declarations) != {duration}:
         issues.append({'kind': 'declared_duration_mismatch', 'declared': declarations, 'duration': duration})
     for start, end, index in windows:
-        if not 0 <= start < end <= duration:
+        if not math.isfinite(end) or not 0 <= start < end <= duration:
             issues.append({'kind':'out_of_bounds', 'scene':index, 'range':[start,end], 'duration':duration})
     for previous, current in zip(windows, windows[1:]):
         if current[0] < previous[0]:
@@ -535,7 +532,7 @@ SCENARIO_REQUEST = {
                     "title": {"type": "string", "minLength": 1, "maxLength": 120},
                     "summary": {"type": "string", "minLength": 1, "maxLength": 4000},
                     "model": {"type": "string", "description": "Defaults to the configured chat model."},
-                    "duration": {"type": "integer", "enum": list(SCENARIO_DURATIONS),
+                    "duration": {"type": "number", "exclusiveMinimum": 0,
                                  "description": "Optional total video duration in seconds."},
                     "db_name": {"type": "string"},
                     "chatbotid": {"anyOf": [{"type": "string"}, {"type": "integer"}]},

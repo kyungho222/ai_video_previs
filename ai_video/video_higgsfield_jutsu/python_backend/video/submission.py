@@ -13,7 +13,7 @@ from .models import VideoCapabilities, provider_checks_prompt_length
 from ..previs_reference import verify_execution_contract, verify_execution_source, execution_contract_prompt
 from ..camera_reference import source_scene_reference
 from .errors import VideoError
-from .policy import PREVIS_VIDEO_EDIT_RULES
+from .policy import PREVIS_VIDEO_EDIT_RULES, WAN_MP4_STAGING_USE
 
 @dataclass(frozen=True)
 class SubmissionInputs:
@@ -53,6 +53,11 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     generation_prompt = inputs.generation_prompt
     scene_prompt = inputs.scene_prompt
     contract = metadata.get('executionContract')
+    requested_reference_use = (metadata.get('deliveryDirection') or {}).get('requestedReferenceUse')
+    if requested_reference_use == WAN_MP4_STAGING_USE and not (
+        contract and capabilities.provider == 'wan' and mode == 'video' and sends_video and asset_files
+    ):
+        raise VideoError('카메라·공간 참조 정책에는 WAN 참조 영상과 에셋 이미지가 필요합니다.')
     if contract:
         try:
             verify_execution_contract(contract)
@@ -164,9 +169,12 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
                     referenceVideoKind='camera_staging' if separated else 'original' if sends_video else None,
                     imageCount=sum(t in ('reference_image','first_frame','last_frame') for t in media_types),
                     startingImageCount=media_types.count('first_frame'))
-    delivery['requestedUse'] = ('structure_preserving_video_edit' if contract and delivery['referenceVideoSent']
-                                and getattr(client,'supports_reference_edit',False)
-                                and PREVIS_VIDEO_EDIT_RULES in prepared['prompt'] else 'generative_reference')
+    if requested_reference_use == WAN_MP4_STAGING_USE:
+        delivery['requestedUse'] = requested_reference_use
+    else:
+        delivery['requestedUse'] = ('structure_preserving_video_edit' if contract and delivery['referenceVideoSent']
+                                    and getattr(client,'supports_reference_edit',False)
+                                    and PREVIS_VIDEO_EDIT_RULES in prepared['prompt'] else 'generative_reference')
     delivery['providerInterpretation'] = 'not_independently_verified'
     if character_selection.get('action') == 'use_references':
         delivery.update(characterReferences=character_selection['referenceImages'],

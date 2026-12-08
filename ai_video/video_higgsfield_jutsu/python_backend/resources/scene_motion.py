@@ -1,16 +1,24 @@
 """Pure Python animation sampling; the same code runs locally and in Blender."""
 import math as _scene_math
 
+if globals().get('__package__'):
+    from .object_motion import previs_ballistic_between, previs_bounce_sample
+
+OBJECT_FLIGHT_MODES = ('ballistic', 'bounce', 'roll')
+
+
 EXPRESSION_ACTIONS = ('smile','laugh','sad','cry','angry','surprised','embarrassed','thoughtful','tense','neutral')
 _TRANSIENT_EXPRESSIONS = ('laugh','cry','surprised')
 
-ENVIRONMENT_PROP_ACTIONS = ('wash_hands','brush_teeth','wipe_face','use_cooking_tool','remove_blanket',
+ENVIRONMENT_PROP_ACTIONS = ('wash_hands','brush_teeth','brush_hair','wipe_face','use_cooking_tool','remove_blanket',
     'remove_bag','grab_overhead','fasten_belt','unfasten_belt','steer','shift_gear','pole_plant','curl_weight',
     'bench_press','open_slide','close_slide')
-PROP_ACTIONS = ('open_door','close_door','open_drawer','close_drawer','press_button',
+PROP_ACTIONS = ('open_door','close_door','open_drawer','close_drawer','press_button','selfie','toast','swing_equipment',
                 'use_phone','answer_phone','read_book','turn_page','write','type_keyboard',
                 'use_mouse','drink','eat','pour','wear_bag','chop') + ENVIRONMENT_PROP_ACTIONS
-PAIR_ACTIONS = ('hold_hands','hug','pat_shoulder','assist')
+PROP_INTERACTION_ACTIONS = PROP_ACTIONS + ('push', 'pull')
+MUTUAL_PAIR_ACTIONS = ('handshake','hold_hands','hug','high_five','fist_bump','shared_heart','link_arms')
+PAIR_ACTIONS = MUTUAL_PAIR_ACTIONS[1:] + ('pat_shoulder','assist','shoulder_link','pat_head')
 ARM_ACTIONS = ('lower_arms','gesture','cross_arms','clasp_hands','hands_in_pockets',
                'touch_head','rest_chin','cover_face','hands_on_hips','stretch','balance','wash_face','throw_arm') + PAIR_ACTIONS
 _ARM_HELD = ('hold','raise_hand','hand_heart','arms_up','point','reach',
@@ -82,6 +90,44 @@ def camera_step(previous, desired, velocity, dt, max_speed, max_acceleration):
     return [a + b * dt for a, b in zip(previous, speed)], speed
 
 
+def interaction_scopes(plan):
+    """Collect object participation across real space/time changes, not camera cuts."""
+    ranges = []
+    for shot in plan.get('scenes', ()):
+        discontinuity = (shot.get('continuity') or {}).get('mode') in ('time_jump', 'location_change')
+        if not ranges or discontinuity:
+            ranges.append([shot['start'], shot['end'], set()])
+        scope = ranges[-1]
+        scope[1] = shot['end']
+        scope[2].update(shot.get('camera', {}).get('focus', ()))
+    for start, end, participants in ranges:
+        participants.update(row['subject'] for row in plan['tracks']
+                            if row['start'] < end and row['end'] > start)
+    known = set().union(*(row[2] for row in ranges))
+    return ranges, known
+
+
+def interaction_track_enabled(scopes, track, time):
+    ranges, known = scopes
+    if len(ranges) < 2:
+        return True
+    active = next((row for row in ranges if row[0] <= time < row[1]), None)
+    if active is None or not active[0] <= track['start'] < active[1]:
+        return False
+    participants = active[2]
+    return all(not ref or ref not in known or ref in participants
+               for ref in (track.get('target'), track.get('interactionTarget'), track.get('releaseTarget')))
+
+
+def _active_attachments(plan, subject, time):
+    intervals = [a for a in plan.get('executionLinks', {}).get('attachments', []) if a['subject']==subject]
+    active = [a for a in intervals if a['start'] <= time < a['end']]
+    if active:
+        return active
+    terminal = max((shot['end'] for shot in plan.get('scenes', ())), default=None)
+    return [a for a in intervals if a['end']==time==terminal]
+
+
 def _scene_target_position(plan, subject_id, time, trail=()):
     """Position-only dependency evaluation never re-enters target-facing headings."""
     if subject_id in trail:raise ValueError('attachment_cycle')
@@ -94,7 +140,7 @@ def _scene_target_position(plan, subject_id, time, trail=()):
         destination = _scene_action_destination(position, track)
         position = _scene_segment_position(plan,subject,track,position,destination,u,trail)
         if time<track['end']:break
-    links=[a for a in plan.get('executionLinks',{}).get('attachments',[]) if a['subject']==subject_id and a['start']<=time<=a['end']]
+    links=_active_attachments(plan,subject_id,time)
     if links:
         link=links[0];parent=link['parent']
         point=_scene_target_position(plan,parent,time,(*trail,subject_id))
@@ -107,14 +153,34 @@ def _scene_target_position(plan, subject_id, time, trail=()):
 def _scene_action_destination(position, track):
     if track['action'] in ('sit_up','press_pedal'):
         return position[:]
-    return [*position[:2], track['position'][2]] if track['action'] == 'stand_up' else track['position']
+    if track['action'] == 'stand_up' and not track.get('motionPath'):
+        return [*position[:2], track['position'][2]]
+    return track['position']
 
 
 def _scene_segment_position(plan, actor, track, origin, destination, u, trail=()):
     motion = track.get('motion') or {}
     mode = motion.get('mode')
     progress = u*u*(3-2*u)
-    if actor['kind']=='human' and track['action']=='jump':
+    if actor['kind']=='prop' and mode in OBJECT_FLIGHT_MODES:
+        duration=track['end']-track['start']
+        if mode=='ballistic':
+            return list(previs_ballistic_between(origin,destination,duration,u*duration)['position'])
+        if mode=='bounce' and abs(origin[2]-destination[2])<=1e-6:
+            radius=max(.005,actor['size'][2]*.5)
+            restitution=.55
+            velocity=[(destination[i]-origin[i])/duration for i in (0,1)]
+            velocity.append(.5*9.81*duration/(1+restitution))
+            center=[origin[0],origin[1],origin[2]+radius]
+            result=previs_bounce_sample(center,velocity,u*duration,radius=radius,
+                                        floor=origin[2],restitution=restitution)
+            x,y,z=result['position']
+            return [x,y,max(origin[2],z-radius)]
+        if mode=='roll':
+            progress=u*(2-u)
+    if mode=='linear':
+        progress=u
+    elif actor['kind']=='human' and track['action']=='jump':
         progress = min(1.,max(0.,(u-.18)/.64))
     elif mode=='slow':
         # A trapezoid gives steady cruise with a short ease at either end.
@@ -250,6 +316,18 @@ def independent_hold_pair(first, second):
             and first['hand']!=second['hand'] and first['target']!=second['target'])
 
 
+def independent_gesture_pair(first, second):
+    if independent_hold_pair(first,second):
+        return True
+    paired=(*PAIR_ACTIONS,'handshake')
+    one_hand=('reach','point','wave','raise_hand','throw_arm','hold')
+    return (first.get('target') is not None and second.get('target') is not None
+            and first.get('hand') in ('left','right') and second.get('hand') in ('left','right')
+            and first['hand']!=second['hand']
+            and ((first['action'] in paired and first['action']!='hug' and second['action'] in one_hand)
+                 or (second['action'] in paired and second['action']!='hug' and first['action'] in one_hand)))
+
+
 def sample_track(plan, subject_id, time, *, gaze_observer=None):
     tracks = [t for t in plan['tracks'] if t.get('subject') == subject_id]
     primary = linked_root_sample(plan, subject_id, time)
@@ -258,6 +336,10 @@ def sample_track(plan, subject_id, time, *, gaze_observer=None):
         channel_tracks = [t for t in tracks if t.get('channel')==channel or (
             channel=='gesture' and 'channel' not in t and t['action'] in ARM_ACTIONS+PROP_ACTIONS)]
         active = [t for t in channel_tracks if t['start'] <= time < t['end']]
+        if channel=='gesture' and len(active)==2 and independent_gesture_pair(*active) and not independent_hold_pair(*active):
+            paired=next(t for t in active if t['action'] in (*PAIR_ACTIONS,'handshake'))
+            channel_tracks=[t for t in channel_tracks if t is not paired]
+            active=[t for t in active if t is not paired]
         if channel_tracks and time >= channel_tracks[0]['start']:
             sample = _sample_single_track({**plan, 'tracks': channel_tracks}, subject_id, time)
             persistent = channel=='gesture' and sample['action'] in _ARM_HELD
@@ -484,17 +566,6 @@ def camera_lock_intervals(plan,index):
     return list(range(first,last+1))
 
 
-def scene_vocal_opening(sample):
-    """A silent blocking cue driven by its vocal track, with no phoneme inference."""
-    if sample.get('vocal_action')=='speak':
-        elapsed=sample['vocal_seconds']
-    elif sample['action']=='speak':
-        elapsed=sample['seconds']
-    else:
-        return 0.
-    return .012+.030*abs(_scene_math.sin(17*elapsed+.65*_scene_math.sin(7*elapsed)))
-
-
 def execution_sample_frames(plan, first, last, fps=24):
     """Include camera/action boundaries, not only a few arbitrary fractions."""
     frames = {first, last}
@@ -672,7 +743,8 @@ def held_prop_targets(plan, samples, links, time=None):
     return targets
 
 
-def update_prop_grips(plan, samples, links, hands, contact_points, time, *, placement_ready=None):
+def update_prop_grips(plan, samples, links, hands, contact_points, time, *, placement_ready=None,
+                      transfer_ready=None):
     """Maintain confirmed ownership until a matching release or handover."""
     subjects = {s['id']:s for s in plan['subjects']}
     moving = {t['subject'] for t in plan['tracks'] if t['start'] <= time < t['end']
@@ -718,8 +790,12 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time, *, plac
             if hand is None and side=='right':
                 hand=hands.get(actor)
             contact=contact_points.get(prop)
-            if ownership=='transfer' and (not previous or not set(previous)-{actor}):
-                continue
+            if ownership=='transfer':
+                if not previous or not set(previous)-{actor} or transfer_ready is not None and (prop,actor) not in transfer_ready:
+                    continue
+                if contact is not None and transfer_ready is not None:
+                    offset=links[prop].get('contactOffset',[0,0,0])
+                    contact=[a-b for a,b in zip(contact,offset)]
             if hand is None or contact is None or sum((a-b)**2 for a,b in zip(hand,contact)) > .08**2:
                 continue
             sample = samples[actor]
@@ -744,7 +820,7 @@ def measured_contact_validation(plan, frames, pair_reports=()):
     for index, track in enumerate(plan['tracks']):
         key=tuple(track.get(field) for field in ('subject','target','action','start','end'))
         pair=pairs.get(key)
-        if pair is None and key[2] in ('handshake','hold_hands','hug'):
+        if pair is None and key[2] in MUTUAL_PAIR_ACTIONS:
             pair=pairs.get((key[1],key[0],*key[2:]))
         if pair or track['action'] in PAIR_ACTIONS:
             status=pair['status'] if pair else 'unverified'
@@ -1218,17 +1294,16 @@ def linked_root_sample(plan,subject_id,time,trail=()):
     subject=next(s for s in plan['subjects'] if s['id']==subject_id)
     tracks=[t for t in plan['tracks'] if t['subject']==subject_id and (t.get('channel') in ('movement','posture') or 'channel' not in t and not scene_is_head_only(t) and t['action'] not in ARM_ACTIONS+PROP_ACTIONS+EXPRESSION_ACTIONS)]
     attachments=[a for a in plan.get('executionLinks',{}).get('attachments',[]) if a['subject']==subject_id]
-    ended=[a for a in attachments if a.get('anchor')=='seat' and a['end']<=time
-           and any(t['action']=='stand_up' and t.get('target')==a['parent'] and t['start']==a['end']
-                   for t in tracks)]
+    links=_active_attachments(plan,subject_id,time)
+    ended=[a for a in attachments if a not in links and a['end']<=time]
     release=None
     if ended:
         departed=max(ended,key=lambda a:a['end'])
-        parent=linked_root_sample(plan,departed['parent'],departed['end'],(*trail,subject_id))
+        before=_scene_math.nextafter(departed['end'],float('-inf'))
+        parent=linked_root_sample(plan,departed['parent'],before)
         point=[a+b for a,b in zip(parent['position'],_scene_rotate_xy(departed['offset'],parent['yaw']))]
         release=(departed['end'],point,parent['yaw']+departed['yawOffset'])
     result=_sample_single_track({**plan,'tracks':tracks,'_all_tracks':plan['tracks']},subject_id,time,release)
-    links=[a for a in attachments if a['start']<=time<=a['end'] and not (a in ended and time>=a['end'])]
     if len(links)>1:raise ValueError('conflicting_parents')
     if not links:return result
     link=links[0];parent=linked_root_sample(plan,link['parent'],time,(*trail,subject_id))
@@ -1241,7 +1316,7 @@ def linked_root_sample(plan,subject_id,time,trail=()):
 
 def _scene_position_heading(plan,subject_id,time,trail=()):
     if subject_id in trail:raise ValueError('attachment_cycle')
-    links=[a for a in plan.get('executionLinks',{}).get('attachments',[]) if a['subject']==subject_id and a['start']<=time<=a['end']]
+    links=_active_attachments(plan,subject_id,time)
     if links:
         return _scene_position_heading(plan,links[0]['parent'],time,(*trail,subject_id))+links[0]['yawOffset']
     tracks=[{**t,'target':None} for t in plan.get('_all_tracks',plan['tracks']) if t['subject']==subject_id and t.get('channel') not in ('gesture','vocal','gaze','expression') and not scene_is_head_only(t)]

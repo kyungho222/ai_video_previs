@@ -58,6 +58,19 @@ export function videoModelTarget(model) {
   return null;
 }
 
+export function scenarioOnlyRequirements(requirements, scenario) {
+  if (!scenario) return requirements;
+  const original = scenario.replace(/\r\n/g, '\n').trim();
+  const preview = requirements.replace(/\r\n/g, '\n').trim()
+    .replace(/^추가\s*요청사항\s*[:：]\s*/, '')
+    .replace(/^시나리오 준비 완료 · 보내기를 누르면 프리비즈를 생성합니다\.\n\n/, '');
+  if (preview === original) return '';
+  if (preview.startsWith(original + '\n\n')) {
+    return preview.slice(original.length).trim().replace(/^추가\s*요청사항\s*[:：]\s*/, '');
+  }
+  return requirements;
+}
+
 export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSettings}) {
   const $ = id => document.getElementById(id);
   const previsTasks = createPrevisTasks(sessionStorage, 'previs.activeJobs.v2:' + location.pathname);
@@ -102,6 +115,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     chatBusy = false,
     chatSubmitting = false,
     shortformBusy = false,
+    runningServerJobs = null,
     maxConcurrentJobs = 2,
     maxQueuedVideoJobs = null;
   const sourceCards = new Set(),
@@ -137,16 +151,37 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     return Number(chatSubmitting) + previsTasks.watching.size + Number(shortformBusy) + wanSubmitting.size + new Set([...wanWatching, ...wanActiveSources.keys()]).size;
   }
 
+  function renderQueueStatus() {
+    const element = $('queue-status');
+    if (!element) return;
+    const serverLabel = runningServerJobs === null ? '서버 작업 수 확인 불가' : '서버 작업 중 ' + runningServerJobs + '개';
+    const limitLabel = maxQueuedVideoJobs ? '영상 생성 대기열 최대 ' + maxQueuedVideoJobs + '개' : '영상 생성 대기열 한도 확인 중';
+    const label = `이 화면에서 추적 중인 작업 ${activeCount()}개 / ${serverLabel} (최대 ${maxConcurrentJobs}개) / ${limitLabel}`;
+    if (element.textContent !== label) element.textContent = label;
+  }
+
+  async function refreshQueueStatus() {
+    if (!document.hidden) {
+      try {
+        const workload = await request('/api/console/workload');
+        runningServerJobs = workload.runningJobs;
+        maxConcurrentJobs = workload.maxConcurrentJobs;
+        maxQueuedVideoJobs = workload.maxQueuedVideoJobs;
+      } catch {
+        runningServerJobs = null;
+      }
+      renderQueueStatus();
+    }
+    setTimeout(refreshQueueStatus, 5000);
+  }
+
   function updateBusy() {
     busy = activeCount() > 0;
     $('send').disabled = chatBusy;
     $('reset').disabled = chatSubmitting || shortformBusy || wanSubmitting.size > 0;
     $('refresh').disabled = chatSubmitting || shortformBusy || wanSubmitting.size > 0;
     if ($('load-previs')) $('load-previs').disabled = sourcesLoading;
-    if ($('queue-status')) {
-      const queueLabel = maxQueuedVideoJobs ? '영상 생성 대기열 최대 ' + maxQueuedVideoJobs + '개' : '초과 요청은 순서대로 대기';
-      $('queue-status').textContent = '이 화면에서 추적 중인 작업 ' + activeCount() + '개 · 서버 동시 실행 최대 ' + maxConcurrentJobs + '개 · ' + queueLabel;
-    }
+    renderQueueStatus();
     for (const [panel, update] of wanPanels) {
       if (panel.isConnected) update();
       else wanPanels.delete(panel);
@@ -506,6 +541,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     if (chatBusy) return;
     const duration = Number($('duration').value);
     let requirements = $('input').value.trim();
+    if (!revisionSourceJobId) requirements = scenarioOnlyRequirements(requirements, scenarioPrompt);
     if (!requirements && revisionSourceJobId && revisionSettings) {
       const changes = [];
       if (duration !== Number(revisionSettings.duration))
@@ -608,6 +644,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     }
   });
   void refreshAuthDisplay();
+  void refreshQueueStatus();
   restoreRetryDraft(previsTasks.retry());
   restorePrevis();
   void loadSources(false);

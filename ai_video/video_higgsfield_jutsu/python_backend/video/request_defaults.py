@@ -39,6 +39,12 @@ def inherit_video_request(body, manager, service, *, read_reference):
         reference = manager.previs.get(source['uploadedId'])[0]
 
     inherited = []
+    if 'assets' not in body and 'category' not in body:
+        inherited_assets = saved.get('assets', []) if previous else reference.get('previsCharacterAssets', [])
+        asset_ids = [asset['id'] for asset in inherited_assets or []]
+        if asset_ids:
+            body['assets'] = asset_ids
+            inherited.append('assets')
     if 'prompt' not in body:
         prompt = saved.get('prompt') or manager.scene_prompt(source)
         if not isinstance(prompt, str) or not prompt.strip():

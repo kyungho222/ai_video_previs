@@ -809,6 +809,11 @@ async def validate_video_result(
 
     critical_moments = critical_moments or []
     digest_value = await asyncio.to_thread(digest)
+    audio_verification = {
+        "status": "not_assessed",
+        "lipSync": "not_assessed",
+        "reason": "영상 표본 검증 범위에 실제 발화 내용, 화자, 음색, 입 모양 동기화가 포함되지 않습니다.",
+    }
     if (
         not contract_error and isinstance(cached, dict)
         and cached.get("version") == OUTPUT_VALIDATION_VERSION
@@ -822,7 +827,7 @@ async def validate_video_result(
         and isinstance(cached.get("checks"), list)
         and cached.get("status") in ("passed", "issues_found", "incomplete", "unavailable")
     ):
-        return cached
+        return {**cached, "audioVerification": audio_verification}
     report = {
         "version": OUTPUT_VALIDATION_VERSION,
         "videoSha256": digest_value,
@@ -830,7 +835,7 @@ async def validate_video_result(
         "criticalMoments": critical_moments,
         "characterDirection": character_direction,
         "sceneFlowPolicy": scene_flow_policy,
-        "audioVerification": {"status": "not_assessed", "reason": "영상 표본 검증은 실제 화자 수와 음색을 판정하지 않습니다."},
+        "audioVerification": audio_verification,
         "status": "unavailable",
         "checks": [],
         "appearanceTimeline": deepcopy(appearance_timeline),

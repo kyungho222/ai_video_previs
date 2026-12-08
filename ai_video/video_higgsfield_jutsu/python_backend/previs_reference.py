@@ -369,6 +369,11 @@ def continuous_shot_groups(contract, output_duration, *, source=None):
                 and all(same_camera(measured[0],c) for c in measured[1:]))
         previous=scenes[index-1] if index else None
         requested=source_camera_transition(source,scene.get('sourceCard')) if source else None
+        if (source and previous and type(scene.get('sourceCard')) is int
+                and previous.get('sourceCard') == scene['sourceCard']):
+            # Card text only describes its entry. The compiled phase owns
+            # transitions inside the card, including an explicitly timed cut.
+            requested = setup.get('transition', 'continuous')
         same_setup=bool(previous and
             {k:v for k,v in previous.get('camera',{}).items() if k!='transition'}==
             {k:v for k,v in setup.items() if k!='transition'})
@@ -378,6 +383,7 @@ def continuous_shot_groups(contract, output_duration, *, source=None):
             and setup.get('transition','continuous')=='continuous'
             and same_camera(previous_camera,measured[0]))
         requested_join=bool(groups and requested=='continuous' and previous
+            and setup.get('transition','continuous')!='cut'
             and abs(previous['end']-scene['start'])<=1e-6
             and scene.get('continuity',{}).get('mode','continue')=='continue')
         if requested_join:

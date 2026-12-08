@@ -101,7 +101,7 @@ def cast_reference_summary(subjects, cast, bindings):
     return text, details
 
 
-def _project_mp4_observations(values, samples, *, deduplicate=False, media_roles=False):
+def _project_mp4_observations(values, samples, *, deduplicate=False, media_roles=False, strict_evidence=False):
     """Delegate only measured visual detail to the matching, full-length video."""
     def expand(value):
         if isinstance(value, list):
@@ -149,7 +149,7 @@ def _project_mp4_observations(values, samples, *, deduplicate=False, media_roles
         visible[round(sample['time'], 6)] = previous & current
         previous = current
     state = values.get('state_continuity', {})
-    if 'changes' in state:
+    if 'changes' in state and not strict_evidence:
         travel = {'travel_start', 'travel_stop', 'travel_direction_change'}
         state['changes'] = [row for row in expand(state['changes']) if not (
             row.get('kind') in travel
@@ -193,7 +193,7 @@ def _project_mp4_observations(values, samples, *, deduplicate=False, media_roles
         # is already carried by the enclosing timed beat.
         rows = expand(group)
         for action in rows:
-            if (media_roles and action.get('evidence') == 'sampled'
+            if (media_roles and not strict_evidence and action.get('evidence') == 'sampled'
                     and action.get('channel') == 'movement' and action.get('travel')
                     and action['travel'] != 'stationary'
                     and action.get('action') not in ('stop', 'fall', 'jump')
@@ -206,6 +206,9 @@ def _project_mp4_observations(values, samples, *, deduplicate=False, media_roles
                     action.pop('travel')
             completion = action.get('completion')
             if not isinstance(completion, dict):
+                continue
+            if strict_evidence:
+                # A beat outcome does not prove this actor, target or completion status.
                 continue
             text = completion.get('intent')
             window = action.get('time')
@@ -298,7 +301,7 @@ def compact_delivery_sections(sections, *, profile="", revision=2, mp4_samples=(
         if name in structured:
             values[name] = json.loads(body)
         elif name in ('common_policies', 'voice_dialogue'):
-            policy = compact_delivery_policy(name, body)
+            policy = compact_delivery_policy(name, body, concise=revision >= 5)
             if profile in ('seedance', 'seedance-v2'):
                 policy = compact_seedance_policy(name, body, policy).strip()
             row['text'] = header + '\n' + policy
@@ -317,7 +320,11 @@ def compact_delivery_sections(sections, *, profile="", revision=2, mp4_samples=(
                 if key == 'view' and item == 'preserve source camera path bend':
                     continue
                 if key == 'completionRule' and isinstance(item, str) and item.startswith('FINAL MODEL COMPLETION:'):
-                    item = ('Complete unresolvedCore and pending action/flow tasks. Keep confirmed windows, cuts, '
+                    item = ('Complete unresolvedCore and pending action/flow tasks. Keep confirmed timing, cuts, '
+                            'actions, camera, cast and voices. For missing scenes only, redistribute provisional '
+                            'time in source order; keep explicit times. sourceCards start at 0.'
+                            if revision >= 5 else
+                            'Complete unresolvedCore and pending action/flow tasks. Keep confirmed windows, cuts, '
                             'actions and camera. Only for missing scenes redistribute provisional times in source '
                             'order; keep explicit times. sourceCards are zero-based. Keep cast and voice bindings.')
                 if key == 'rule' and isinstance(item, str):
@@ -330,6 +337,12 @@ def compact_delivery_sections(sections, *, profile="", revision=2, mp4_samples=(
                             'Connect camera checkpoints smoothly; no resets or timing changes.',
                     }
                     item = next((v for prefix, v in shortened.items() if item.startswith(prefix)), item)
+                if revision >= 5 and profile != 'seedance-v2' and key == 'propRule' and item == (
+                    'Hands in heldProps stay occupied for their intervals; gestures never remove, '
+                    'merge or release a prop. Only listed transfers/releases change ownership.'
+                ):
+                    item = ('Keep heldProps in their assigned hands. Gestures preserve each prop. '
+                            'Only listed transfers/releases change owners.')
                 if key == 'unresolvedCore':
                     def keep_task(row):
                         if row.get('kind') == 'vocal_mode_sequence_unresolved':
@@ -362,7 +375,7 @@ def compact_delivery_sections(sections, *, profile="", revision=2, mp4_samples=(
     media_roles = profile == 'seedance-v2' and bool(mp4_samples) and revision >= 4
     if mp4_samples:
         outcomes = _project_mp4_observations(values, mp4_samples, deduplicate=revision >= 3,
-                                             media_roles=media_roles)
+                                             media_roles=media_roles, strict_evidence=revision >= 5)
         duration = None
         camera = values.get('camera', [])
         shots = camera.get('shots', []) if isinstance(camera, dict) else camera
@@ -391,8 +404,9 @@ def compact_delivery_sections(sections, *, profile="", revision=2, mp4_samples=(
                                           if key in ('hair', 'clothing') and isinstance(value, str))
         for row in compact:
             if row['name'] == 'user_context':
-                row['text'] = _deduplicate_timed_context(row['text'], outcomes, duration=duration,
-                                                        windows=windows, styles=styles)
+                row['text'] = _deduplicate_timed_context(row['text'], outcomes if revision < 5 else {},
+                                                        duration=duration, windows=windows,
+                                                        styles=styles if revision < 5 else None)
     projected = {name: project(value) for name, value in values.items()}
     opening = projected.get('opening', {}).get('objects', [])
     if isinstance(opening, dict):
@@ -467,7 +481,8 @@ def compact_delivery_sections(sections, *, profile="", revision=2, mp4_samples=(
             lines = []
             for line in row['text'].splitlines():
                 if line.startswith('Output ') and '; times are output seconds, already scaled.' in line:
-                    line = line.split(';', 1)[0] + '; times in seconds. Sheets show asset views.'
+                    line = line.split(';', 1)[0] + '; times in seconds.' + (
+                        ' Sheets show asset views.' if revision < 5 or 'Sheet panels' in line else '')
                 if line.startswith('Cast: ') and line.endswith('never add actors to resolve them.'):
                     line = line.split(', including hidden/offscreen ones.', 1)[0] + ' total, including offscreen.'
                 if shortened := short_refs.get(line, line):
@@ -479,13 +494,14 @@ def compact_delivery_sections(sections, *, profile="", revision=2, mp4_samples=(
 
     if profile in ('seedance', 'seedance-v2'):
         compact = seedance_sections(compact, use_events=profile == 'seedance-v2' and revision >= 2,
-                                    full_mp4=bool(mp4_samples) and revision >= 3, media_roles=media_roles)
+                                    full_mp4=bool(mp4_samples) and revision >= 3, media_roles=media_roles,
+                                    strict_evidence=revision >= 5)
     if profile == 'seedance-v2':
         compact = seedance_final_sections(compact, revision=revision, full_mp4=bool(mp4_samples) and revision >= 3)
     return compact
 
 
-def seedance_sections(sections, *, use_events=False, full_mp4=False, media_roles=False):
+def seedance_sections(sections, *, use_events=False, full_mp4=False, media_roles=False, strict_evidence=False):
     """Use short lines for visual records while retaining uncommon fields."""
     import json
 
@@ -622,7 +638,12 @@ def seedance_sections(sections, *, use_events=False, full_mp4=False, media_roles
                     if k in ('posture', 'presence', 'ownership', 'contact', 'rendered')}
                     for obj in opening}
         events = []
+        reset_times = iter(space_changes)
+        reset_at = next(reset_times, None)
         for row in changes:
+            while reset_at is not None and reset_at <= row['time']:
+                previous.clear()
+                reset_at = next(reset_times, None)
             if (row.get('kind') != 'state_change' or set(row) - {'kind', 'time', 'object', 'objects', 'state'}
                     or not isinstance(row.get('state'), dict)):
                 events.append(row)
@@ -632,7 +653,7 @@ def seedance_sections(sections, *, use_events=False, full_mp4=False, media_roles
                 prior = previous.setdefault(actor, {})
                 previous_presence = prior.get('presence')
                 delta = {k: v for k, v in row['state'].items()
-                         if not (k == 'presence' and (v == 'unknown' or
+                         if not (not strict_evidence and k == 'presence' and (v == 'unknown' or
                                  (has_video and (not media_roles or
                                   (v == 'in_frame' and previous_presence not in ('hidden', 'offscreen'))))))
                          and (k not in prior or prior[k] != v)}
@@ -651,6 +672,11 @@ def seedance_sections(sections, *, use_events=False, full_mp4=False, media_roles
 
     bodies = {row['name']: row['text'].split('\n', 1)[1] for row in sections}
     opening = records(json.loads(bodies['opening'])['objects']) if 'opening' in bodies else []
+    space_changes = []
+    if strict_evidence and 'scene_flow' in bodies:
+        flow = json.loads(bodies['scene_flow'])
+        space_changes = sorted(beat['time'][0] for beat in records(flow.get('beats', []))
+                               if beat.get('time') and beat.get('mode') in ('time_jump', 'location_change'))
     actions = []
     if use_events and 'key_actions' in bodies:
         data = json.loads(bodies['key_actions'])
@@ -726,7 +752,7 @@ def seedance_sections(sections, *, use_events=False, full_mp4=False, media_roles
                 # owned by KEY ACTIONS. A different measured posture stays visible.
                 for event in changes:
                     state = event.get('state') or {}
-                    if 'posture' in state and any(action.get('object') == event.get('object')
+                    if not strict_evidence and 'posture' in state and any(action.get('object') == event.get('object')
                             and action.get('channel') == 'posture' and action['time'][0] == event['time']
                             and action.get('action') == state['posture'] for action in actions):
                         state.pop('posture')
@@ -735,6 +761,13 @@ def seedance_sections(sections, *, use_events=False, full_mp4=False, media_roles
                 if data.get('propRule') == ('Hands in heldProps stay occupied for their intervals; gestures never remove, '
                         'merge or release a prop. Only listed transfers/releases change ownership.'):
                     data['propRule'] = '소지 손 유지. 지정 전달·놓기만 소유권 변경.'
+                if strict_evidence and data.get('heldProps'):
+                    holds = records(data['heldProps'])
+                    fields = ('prop', 'owner', 'hand', 'time')
+                    if all(set(hold) == set(fields) for hold in holds):
+                        lines.append('소지(소품/소유자/손/시간): ' +
+                                     encode([[hold[key] for key in fields] for hold in holds]))
+                        data.pop('heldProps')
                 if supports := data.get('supports'):
                     rows = records(supports)
                     if all(set(item) == {'object', 'support', 'kind'} and item['kind'] == 'supported_by'
@@ -746,7 +779,7 @@ def seedance_sections(sections, *, use_events=False, full_mp4=False, media_roles
                     data.pop('rule')
                     lines.append('동시 동작·순서·접촉·소지 유지. 동선·가시성은 Video 1 기준.')
                 staging = data.get('relativeStaging')
-                if has_video and staging and all(
+                if has_video and not strict_evidence and staging and all(
                         item.get('reference') == 'evaluated camera projection'
                         and set(item) <= {'time', 'left', 'right', 'reference'}
                         for item in records(staging)):
@@ -779,6 +812,12 @@ def seedance_sections(sections, *, use_events=False, full_mp4=False, media_roles
                         lines.append('월드 위치 고정: ' + encode([item['object'] for item in roots]) + ' ' + encode(shared['time']))
                     else:
                         lines.append('Roots ' + encode([item['object'] for item in roots]) + ': ' + encode(shared))
+                elif strict_evidence and all(
+                    set(item) == {'object','time','state','anchor'}
+                    and item['state'] == 'stationary' and item['anchor'] == 'world (camera-independent)'
+                    for item in roots
+                ):
+                    lines.append('월드 위치 고정(객체/시간): ' + encode([[item['object'],item['time']] for item in roots]))
                 else:
                     lines.append(table(roots, ('object', 'time', 'state', 'anchor')))
             tasks = data.get('unresolvedCore')

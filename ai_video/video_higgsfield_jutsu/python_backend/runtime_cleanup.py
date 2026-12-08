@@ -181,41 +181,44 @@ class RuntimeCleanup:
         return bool(set(IDENTIFIER.findall(text)) & ids) or any(
             text == path or text.startswith(path.rstrip('/')+'/') for path in paths)
 
-    def plan(self, *, delete_job_id=None, now=None, grace_seconds=GRACE_SECONDS):
+    def plan(self, *, delete_job_id=None, delete_job_ids=(), now=None, grace_seconds=GRACE_SECONDS):
         with LIFECYCLE_LOCK:
+            selected_ids = set(delete_job_ids)
+            if delete_job_id is not None:
+                selected_ids.add(delete_job_id)
+            if any(not IDENTIFIER.fullmatch(identifier) for identifier in selected_ids):
+                raise ValueError('작업 ID 형식이 올바르지 않습니다.')
             jobs, videos = self._idle()
             records = self._records()
-            if delete_job_id is not None and not IDENTIFIER.fullmatch(delete_job_id):
-                raise ValueError('작업 ID 형식이 올바르지 않습니다.')
-            kept = [r for r in records if r['jobId'] != delete_job_id]
+            kept = [r for r in records if r['jobId'] not in selected_ids]
             kept_ids = {r['jobId'] for r in kept}
             kept_videos = [v for v in videos if self._source_id(v) in kept_ids]
             stored = [self.service.usage_history.get(r['jobId']) for r in kept] if hasattr(self.service.usage_history, 'get') else []
             keep_values = [kept, stored, kept_videos, [job for ident, _, job in jobs if ident in kept_ids]]
             protected_ids, protected_paths = self._references(keep_values)
-            owned = {delete_job_id} if delete_job_id else set()
-            owned.update(v['id'] for v in videos if self._source_id(v) == delete_job_id and delete_job_id)
+            owned = selected_ids | {v['id'] for v in videos if self._source_id(v) in selected_ids}
             selected_videos = [v for v in videos if v['id'] in owned]
-            selected_records = [r for r in records if r['jobId'] == delete_job_id]
-            if delete_job_id and hasattr(self.service.usage_history, 'get'):
-                selected_records.append(self.service.usage_history.get(delete_job_id))
-            owned_assets, _ = self._references([selected_videos, selected_records]) if delete_job_id else (set(), set())
+            selected_records = [r for r in records if r['jobId'] in selected_ids]
+            if hasattr(self.service.usage_history, 'get'):
+                selected_records.extend(self.service.usage_history.get(identifier) for identifier in selected_ids)
+            owned_assets, _ = self._references([selected_videos, selected_records]) if selected_ids else (set(), set())
             current = time.time() if now is None else now
             files = []
             for relative, path in self._files():
                 if self._protected(relative, protected_ids, protected_paths):
                     continue
-                stat = path.stat()
                 path_ids = set(IDENTIFIER.findall(relative.as_posix()))
-                if delete_job_id:
+                if selected_ids:
                     targeted = bool(path_ids & owned) or (
                         relative.parts[:2] in {('data', 'wan-assets'), ('data', 'scenario-sessions')} and bool(path_ids & owned_assets))
                     if not targeted:
                         continue
-                elif stat.st_mtime > current - grace_seconds:
+                stat = path.stat()
+                if not selected_ids and stat.st_mtime > current - grace_seconds:
                     continue
                 files.append({'path':relative.as_posix(), 'size':stat.st_size, 'mtimeNs':stat.st_mtime_ns})
-            return {'jobId':delete_job_id, 'files':files, 'filesPlanned':len(files),
+            return {'jobId':delete_job_id, 'jobIds':sorted(selected_ids), 'ownedIds':sorted(owned),
+                    'files':files, 'filesPlanned':len(files),
                     'bytesPlanned':sum(item['size'] for item in files),
                     'historyRecordsKept':len(kept), 'graceSeconds':grace_seconds,
                     'protectedIds':sorted(protected_ids), 'protectedPaths':sorted(protected_paths)}
@@ -229,7 +232,8 @@ class RuntimeCleanup:
         with LIFECYCLE_LOCK:
             self._idle()
             # Recompute from live History; never accept arbitrary client-supplied file lists.
-            current = self.plan(delete_job_id=plan.get('jobId'), grace_seconds=plan.get('graceSeconds', GRACE_SECONDS))
+            current = self.plan(delete_job_id=plan.get('jobId'), delete_job_ids=plan.get('jobIds', ()),
+                                grace_seconds=plan.get('graceSeconds', GRACE_SECONDS))
             allowed = {item['path']:item for item in current['files']}
             paths = []
             for item in plan['files']:
@@ -272,10 +276,9 @@ class RuntimeCleanup:
                     parent = parent.parent
             # Remove pre-existing empty test/output folders as well, without following links.
             directories_removed = 0
-            owned_directories = {plan['jobId']} if plan.get('jobId') else set()
-            if owned_directories:
-                owned_directories.update(v['id'] for v in self.manager.store.all_jobs()
-                                         if self._source_id(v) == plan['jobId'])
+            owned_directories = set(current['ownedIds'])
+            protected_ids = set(current['protectedIds'])
+            protected_paths = set(current['protectedPaths'])
             directory_candidates = []
             for parent, directories, _ in os.walk(self.root, followlinks=False):
                 directories[:] = [name for name in directories if not _linked(Path(parent)/name)]
@@ -288,10 +291,9 @@ class RuntimeCleanup:
                     relative = path.relative_to(self.root)
                     if not self._eligible(relative/'cleanup-marker.json'):
                         continue
-                    if plan.get('jobId') and not (set(IDENTIFIER.findall(relative.as_posix())) &
-                        owned_directories):
+                    if owned_directories and not (set(IDENTIFIER.findall(relative.as_posix())) & owned_directories):
                         continue
-                    if self._protected(relative, set(current['protectedIds']), set(current['protectedPaths'])):
+                    if self._protected(relative, protected_ids, protected_paths):
                         continue
                     try:
                         self._safe(relative).rmdir()
@@ -305,5 +307,20 @@ class RuntimeCleanup:
         with LIFECYCLE_LOCK:
             result = self.apply(self.plan(delete_job_id=job_id))
             self.service.usage_history.delete(job_id)
+            return result
+
+    def delete_history_batch(self, job_ids):
+        job_ids = tuple(job_ids)
+        if not job_ids:
+            raise ValueError('삭제할 작업을 선택하세요.')
+        with LIFECYCLE_LOCK:
+            result = self.apply(self.plan(delete_job_ids=job_ids))
+            history = self.service.usage_history
+            delete_many = getattr(history, 'delete_many', None)
+            if delete_many is not None:
+                delete_many(job_ids)
+            else:
+                for job_id in job_ids:
+                    history.delete(job_id)
             return result
 

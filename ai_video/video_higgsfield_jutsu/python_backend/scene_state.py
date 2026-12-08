@@ -400,10 +400,59 @@ def resolve_terrain_paths(design):
     return {'changes':changes,'warnings':warnings,'aiCalls':0}
 
 
-def resolve_scene_state(design, supports):
+def _seat_exit_destination(seat, actor, root, yaw, limits):
+    if not _support_contains(seat, root) or abs((yaw-seat['yaw']+180)%360-180)>45:
+        return None
+    _, high = scene_support_bounds(seat)
+    _, local_y, _ = _scene_rotate_xy([root[i]-seat['position'][i] for i in range(3)], -seat['yaw'])
+    # The ankle anchor needs room for the heel behind it.
+    distance = high[1]*seat['size'][1] + .15*actor['size'][1] - local_y
+    maximum = limits.get('maxTranslation')
+    if not 0 < distance <= .8*actor['size'][1] or (maximum is not None and distance>maximum):
+        return None
+    offset = _scene_rotate_xy([0,distance,0], seat['yaw'])
+    return [root[i]+offset[i] for i in range(3)]
+
+
+def resolve_scene_state(design, supports, *, repaired_seats=None, source_sections=(), limits=None, floor_seat_fallback=()):
     result = deepcopy(design)
+    repaired_seats = repaired_seats or {}
+    limits = limits or {}
     objects = {s['id']:s for s in result['subjects']}
     changes, warnings, actors = [], [], {}
+    from .scene_execution_links import _mentions_entity
+    for card, section in enumerate(source_sections):
+        rises = [t for t in result['tracks'] if t.get('sourceCard')==card and t['action']=='stand_up']
+        if len(rises)!=2 or rises[0]['start']!=rises[1]['start'] or rises[0]['subject']==rises[1]['subject']:
+            continue
+        ordered_rises = []
+        for line in section['text'].splitlines():
+            if not re.match(r'^\s*(?:[-*]\s*)?(?:행동|action)\s*[:：]',line,re.I):
+                continue
+            if re.search(r'동시에|함께|나란히|simultaneously|together|\d+(?:\.\d+)?\s*초',line,re.I):
+                continue
+            for clause in re.split(r'[.!?]',line):
+                verb = re.search(r'일어나|일어선|\bstands?\s+up\b',clause,re.I)
+                if not verb:
+                    continue
+                named = [t for t in rises if _mentions_entity(clause[:verb.start()],objects[t['subject']])]
+                if len(named)==1:
+                    ordered_rises.append((named[0],clause.strip()))
+        if (len(ordered_rises)!=2 or ordered_rises[0][0] is ordered_rises[1][0]
+                or not re.search(r'이후|뒤이어|이어서|이내|결국|\bthen\b|\bfinally\b',ordered_rises[1][1],re.I)):
+            continue
+        (first,_),(second,quote)=ordered_rises
+        split=min(first['end'],first['start']+1)
+        if not second['start']+.25 <= split <= second['end']-.25:
+            continue
+        first_before,second_before=deepcopy(first),deepcopy(second)
+        first['end']=split
+        second['start']=split
+        if re.search(r'벌떡\s*일어나',quote):
+            second['end']=min(second['end'],split+.7)
+        for track,before in ((first,first_before),(second,second_before)):
+            changes.append({'subject':track['subject'],'before':before,'after':deepcopy(track),
+                            'reason':'source_ordered_rise','sourceQuote':quote})
     links = {}
     for relation in supports:
         a, b = relation.get('subject'), relation.get('target')
@@ -457,6 +506,16 @@ def resolve_scene_state(design, supports):
             actors[ident]={'rootAnchor':'feet','supportId':support['id'],'status':'unresolved','transitions':[]}
             continue
         seated_initial=bool(initial_seat or (actor.get('initialState') or {}).get('posture')=='sitting')
+        use_floor = (ident in floor_seat_fallback and not targets and initial_seat is None
+                     and (actor.get('initialState') or {}).get('posture') in ('sitting', 'floor_sitting'))
+        if use_floor:
+            change(actor, [*actor['position'][:2], 0], ident, 'position', 'unsupported_seat_uses_floor')
+            initial = actor['initialState']
+            if initial['posture'] != 'floor_sitting':
+                changes.append({'subject':ident,'field':'initialState.posture','before':initial['posture'],
+                                'after':'floor_sitting','reason':'unsupported_seat_uses_floor'})
+                initial['posture'] = 'floor_sitting'
+            seated_initial = True
         surface= support_top(support) if support else None
         offset=.51*actor['size'][2] if seated_initial else scene_geometry_base(actor)
         base = max(0,surface-offset) if support else 0 if initial_seat else actor['position'][2]
@@ -487,6 +546,7 @@ def resolve_scene_state(design, supports):
         root_yaw=actor['yaw']
         for t in tracks:
             action = t['action']
+            released_seat = None
             if action=='idle':
                 change(t,root_position[:],ident,'track.position','idle_inherits_root')
                 t['yaw']=root_yaw
@@ -527,6 +587,8 @@ def resolve_scene_state(design, supports):
                 seated = False
                 if seat_only:
                     previous=support
+                    if seated_initial and repaired_seats.get(ident)==previous['id']:
+                        released_seat = previous
                     parents=links.get(previous['id'],[])
                     support=objects[parents[0]] if len(parents)==1 else None
                     surface=support_top(support) if support else None
@@ -541,15 +603,40 @@ def resolve_scene_state(design, supports):
                 change(t,root_position[:],ident,'track.position','supported_posture_preserves_root')
                 t['yaw']=root_yaw
             if action == 'stand_up':
-                change(t,root_position[:],ident,'track.position','stand_up_preserves_foot_placement')
-                t['yaw']=root_yaw
+                if not t.get('motionPath'):
+                    card = t.get('sourceCard', t.get('sourceBeat'))
+                    source = source_sections[card]['text'] if isinstance(card,int) and 0<=card<len(source_sections) else ''
+                    stand = re.search(r'일어나|일어선|\bstand(?:s|ing)?\s+up\b|\bsprings?\s+(?:up|to (?:his|her|their) feet)\b',source,re.I)
+                    policy = limits.get(ident,{})
+                    destination = (_seat_exit_destination(released_seat,actor,root_position,root_yaw,policy)
+                                   if released_seat and stand and not policy.get('locked') and not t.get('motion')
+                                   and t.get('target') in (None,released_seat['id']) else None)
+                    if destination and (not support or _support_contains(support,destination)):
+                        waypoint = [(a+b)*.5 for a,b in zip(root_position,destination)]
+                        t['motionPath'] = [waypoint]
+                        destination[2] = base
+                        change(t,destination,ident,'track.position','stand_up_clears_seat_front')
+                        quick_rise = re.search(r'벌떡\s*일어나|\bsprings?\s+(?:up|to (?:his|her|their) feet)\b',source,re.I)
+                        if quick_rise:
+                            end = min(t['end'],t['start']+.7)
+                            if end < t['end']:
+                                changes.append({'subject':ident,'start':t['start'],'field':'track.end',
+                                                'before':t['end'],'after':end,'reason':'source_quick_rise',
+                                                'sourceQuote':quick_rise[0]})
+                                t['end'] = end
+                    else:
+                        change(t,root_position[:],ident,'track.position','stand_up_preserves_foot_placement')
+                if t['yaw'] != root_yaw:
+                    changes.append({'subject':ident,'field':'yaw','before':t['yaw'],'after':root_yaw,
+                                    'reason':'stand_up_preserves_body_heading'})
+                    t['yaw']=root_yaw
             grounded = mode in ('grounded','jump_from_support')
             if grounded and support:
                 if not _support_contains(support,t['position']):
                     grounded=False
                     mode='unresolved_support_exit'
                     warnings.append({'subject':ident,'start':t['start'],'reason':mode})
-            if grounded or (mode=='seated' and support):
+            if grounded or (mode=='seated' and (support or use_floor)):
                 desired=surface-(.51*actor['size'][2] if mode=='seated' else scene_geometry_base(actor)) if support else base
                 change(t,[*t['position'][:2],max(0,desired)],ident,'track.position','grounded_root_on_support')
             state['transitions'].append({'start':t['start'],'end':t['end'],'action':action,'mode':mode,

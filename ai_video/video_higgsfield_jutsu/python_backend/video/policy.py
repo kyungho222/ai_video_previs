@@ -10,7 +10,7 @@ INDEPENDENT_REACTION_RULES = 'Characters react independently and causally. Prese
 
 BACKGROUND_REFERENCE_RULES = 'BACKGROUND REFERENCE: Background assets guide setting character, time of day, lighting, palette and atmosphere, unless the user explicitly requests exact reproduction. Explicit user location and spatial requirements take priority. Reconstruct a coherent environment around the established staging; do not copy the reference camera, flat photo composition, incidental vehicles, signs or exact layout. Match perspective, human scale, support surfaces, contact and lighting; keep the reconstructed environment continuous across shots.'
 
-ASSET_AUTHORITY_RULES = 'CHARACTER REFERENCES: Preserve each linked asset’s face. Apply the resolved wardrobe and hairstyle at their stated times; use the asset for other appearance. Default personas yield to the requested role and acting. Unbound roles follow prompt appearance. Follow user direction for actions, speech, timing, props and camera. Keep identities and current appearance across cuts.' + ' ' + BACKGROUND_REFERENCE_RULES
+ASSET_AUTHORITY_RULES = 'CHARACTER REFERENCES: Linked assets define face, apparent age, gender and other physical traits over story labels and previs proxies. Apply resolved wardrobe and hairstyle at their stated times. Default personas yield to the requested role and acting. Unbound roles follow prompt appearance. Follow user direction for actions, speech, timing, props and camera. Preserve current appearance across cuts.' + ' ' + BACKGROUND_REFERENCE_RULES
 
 ASSET_REBUILD_BASE_RULES = 'Replace proxy characters and props completely with their matching assets. Keep identity, object count and resolved appearance through all viewpoints; no mixed proxy shapes.'
 ASSET_REBUILD_RULES = ASSET_REBUILD_BASE_RULES
@@ -32,6 +32,16 @@ PREVIS_VIDEO_EDIT_RULES = (
     'actor/object count, identity bindings, root paths, event timing, contacts and camera motion/cuts. '
     'Replace blocking-proxy appearance using the registered assets; improve expression, fine articulation, '
     'lighting and requested audio. Do not generate a new storyboard or replace the confirmed staging.'
+)
+
+WAN_MP4_STAGING_USE = 'spatial_camera_video_edit'
+WAN_MP4_STAGING_RULE = (
+    'Edit Video 1 using its actor and prop positions, spatial layout, travel paths, '
+    'and camera angle, framing, motion and cuts at their shown times. '
+    'Follow text for posture, fine motion, interaction, prop handling, contact, ownership, '
+    'state continuity, gaze, gesture, expression, dialogue, delivery and sound. '
+    'Replace mannequin appearance with linked assets and apply resolved styling changes. '
+    'Rebuild movement naturally; avoid copying proxy joint motion.'
 )
 
 
@@ -104,7 +114,7 @@ def delivery_common_policies(*, asset_rules, presentation='', audio_rule='', ref
     return result
 
 
-def compact_delivery_policy(section, body):
+def compact_delivery_policy(section, body, *, concise=False):
     """Short forms for known fixed policies. Keep all job-specific lines verbatim."""
     voice = {
         "Speak only assigned cue text verbatim; preserve speakers/order/repeats. Dialogue/lyrics stay offscreen unless display is requested.":
@@ -123,11 +133,36 @@ def compact_delivery_policy(section, body):
                        "Add no unrequested entities, events or text. " + SCREEN_TEXT_RULE),
         CONTINUITY_RULES: "Keep spatial, object, contact and camera continuity. Reach final framing through motion; honor explicit cuts/time jumps.",
         INDEPENDENT_REACTION_RULES: "React independently and causally; honor synchronization and stillness. Avoid unrequested repeats.",
-        ASSET_REBUILD_RULES: "Replace proxies fully with matching assets. Each sheet shows one character across views. Keep asset faces and resolved wardrobe and hairstyle across shots; use assets for other appearance. Default personas yield to requested roles and acting. Unbound roles follow prompt appearance. "
+        ASSET_REBUILD_RULES: "Replace proxies fully with matching assets. Each sheet shows one character across views. Asset face, age and gender override story labels. Keep other asset traits and resolved wardrobe and hair across shots. Default personas yield to requested roles and acting. Unbound roles follow prompt appearance. "
             "Background assets guide atmosphere, lighting and setting; rebuild coherent perspective, scale and support around staging unless exact reproduction is requested.",
     }
     common[ASSET_REBUILD_BASE_RULES + ' ' + ASSET_AUTHORITY_RULES] = common[ASSET_REBUILD_RULES].replace(
         'Each sheet shows one character across views. ', '')
+    if concise:
+        from ..creative_policy import KOREAN_ATMOSPHERE_RULE
+
+        common[MOTION_RULES] = (
+            'Honor latest permitted requests. Preserve event order, counts, timing, targets and facing. '
+            'Animate coherent anatomy, support, weight and contact. Add no unrequested entities or events. '
+            + SCREEN_TEXT_RULE
+        )
+        asset = (
+            'Replace each proxy with its matching asset. Asset face, age, gender and other traits govern; '
+            'keep resolved wardrobe and hair across shots. Use requested roles and acting. Unbound roles follow the prompt. '
+            'Background references guide setting, light and atmosphere; rebuild coherent scale, perspective and support '
+            'unless exact reuse is requested.'
+        )
+        common[ASSET_REBUILD_RULES] = asset + ' A sheet depicts one character across views.'
+        common[ASSET_REBUILD_BASE_RULES + ' ' + ASSET_AUTHORITY_RULES] = asset
+        common[KOREAN_ATMOSPHERE_RULE] = (
+            'Default to natural Korean setting, decor and props. Honor specified places, eras, cultures, '
+            'styles and references. Use traditional elements only where they fit.'
+        )
+        common['Audio: generate only the requested voices, music, ambience and effects; honor explicit silence '
+               'and prohibitions. Generated audio does not imply background music. Keep the requested voices intelligible.'] = (
+            'Generate only requested voices, music, ambience and effects. Honor silence and prohibitions. '
+            'Add no implied music. Keep requested voices intelligible.'
+        )
     voice.update({
         'Named speakers use lip sync; never substitute a narrator.': '',
     })
@@ -162,7 +197,7 @@ def compact_seedance_policy(section, original, compact):
             MOTION_RULES: '최신 허용 요청 우선. 사건·수량·시간·방향·스타일 유지. 자연스러운 관절·접지·접촉. 인물·사건·텍스트 임의 추가 금지. 지정 문구와 현장 표지 유지, 자막은 요청 시만.',
             CONTINUITY_RULES: '공간·소품·동작·카메라 연속성 유지. 명시된 컷·시간 전환 적용.',
             INDEPENDENT_REACTION_RULES: '인물별 독립 반응. 지정된 동시 동작과 정지 유지, 임의 반복 금지.',
-            ASSET_REBUILD_RULES: '대역은 대응 에셋으로 완전히 교체. 시트는 한 인물의 여러 시점. 얼굴·적용 의상·헤어 유지. 배경은 참조의 장소·빛·분위기에 맞춰 배치와 원근을 재구성.',
+            ASSET_REBUILD_RULES: '대역은 대응 에셋으로 교체. 시트는 한 인물의 여러 시점. 배역 설명보다 에셋 얼굴·나이·성별 우선. 적용 의상·헤어 유지. 배경은 참조의 장소·빛·분위기에 맞춰 배치와 원근 재구성.',
             KOREAN_ATMOSPHERE_RULE: '미지정 배경은 한국적 분위기. 지정한 장소·시대·문화·스타일 우선.',
         }
         replacements[ASSET_REBUILD_BASE_RULES + ' ' + ASSET_AUTHORITY_RULES] = replacements[ASSET_REBUILD_RULES]

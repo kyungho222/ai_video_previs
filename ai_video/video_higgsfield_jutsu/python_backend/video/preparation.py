@@ -36,6 +36,7 @@ from .prompts import (
 from ..camera_reference import scene_project_id, prepare_camera_reference, source_scene_reference
 from ..media_archive import ArchiveError
 from ..scenario_snapshots import scenario_frames, capture_scenario_snapshots
+from ..scenario.sessions import deduplicate_scenario_echo
 from ..work_settings import video_analysis_model
 from .models import provider_checks_prompt_length, validate_video_input, video_prompt_target
 from .validation import validate_video_request
@@ -70,6 +71,8 @@ def selected_delivery_preflight(contract, options, source_scene, presentation, c
         camera_staging=bool(options.get('cameraMp4Reference')),
         max_length=video_prompt_target(capabilities.prompt_limit, capabilities.prompt_target),
         compact_profile=capabilities.prompt_profile)
+    if capabilities.provider == 'wan' and args['reference_mode'] == 'video':
+        args.update(scoped_wan_mp4=True, asset_files=options.get('assets') or ())
     if capabilities.prompt_profile != 'seedance-v2':
         return build_delivery_prompt(contract, **args)
 
@@ -100,7 +103,12 @@ def selected_delivery_preflight(contract, options, source_scene, presentation, c
 
 async def _prepare_submission(self, job, owner, reference, folder, update):
     job_id = job["id"]
-    options = job["options"]
+    # Queued jobs may predate removal of the duplicated scenario at intake.
+    options = dict(job["options"])
+    for key in ("prompt", "scenePrompt"):
+        if key in options:
+            options[key] = deduplicate_scenario_echo(options[key])
+    job = {**job, "options": options}
     scene_flow = options.get("sceneFlowPolicy")
     api_key = self.service.config.get("OPENAI_API_KEY")
     review_model = video_analysis_model(self.service, options)
@@ -167,7 +175,10 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         early_sections=[s['text'] for s in early_delivery['sections'] if s['protected']]
         early_prompt = '\n\n'.join(dict.fromkeys(early_sections))
         metadata['deliveryPreflight']={'diagnostics':early_delivery['diagnostics'],
-            'requiredCharacters':len(early_prompt),'limit':capabilities.prompt_limit,'mediaStatus':'not_submitted'}
+            'requiredCharacters':len(early_prompt),'limit':capabilities.prompt_limit,'mediaStatus':'not_submitted',
+            'characters':len(early_delivery['prompt']),
+            'sections':{s['name']:len(s['text']) for s in early_delivery['sections']},
+            'castAndVoice': 'estimated' if capabilities.prompt_profile == 'seedance-v2' else 'not_bound'}
         if provider_checks_prompt_length(capabilities, mode):
             metadata['deliveryPreflight']['lengthPolicy'] = 'provider_validation_after_media_binding'
         elif len(early_prompt) > capabilities.prompt_limit:
@@ -227,10 +238,12 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
     guide_context = None
     guide_directory = folder / "guides"
     requested_spatial_input = spatial_input
+    previs_bindings = {row['assetId']: row['objectId'] for row in scene_reference.get('previsAssetBindings', [])}
     asset_files = []
     for asset in options.get("assets", []):
         current, path = self.assets.get(asset["id"])
-        asset_files.append({**current, "path": path})
+        object_id = current.get('sourceObjectId') or previs_bindings.get(asset['id'])
+        asset_files.append({**current, "path": path, **({'sourceObjectId': object_id} if object_id else {})})
     from ..character_profiles import apply_cast_profile, for_asset, pin_character_profiles, reference_profile
     pinned_profiles = pin_character_profiles(metadata, asset_files)
     if 'characterProfiles' not in metadata:
@@ -338,12 +351,15 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         metadata["characterAssetParts"] = parts
         metadata['characterAssetLayout']='single'
         update(metadata=metadata)
-    records = character_records(options.get("assets", []), bundle, parts=parts)
+    records = character_records(asset_files, bundle, parts=parts)
     if confirmed:
-        from ..asset_object_bindings import resolve_character_links
+        from ..asset_object_bindings import casting_role_order, resolve_character_links
+        for record in records:
+            record.update(appearance_authority='registered_asset', casting_kind='human')
         records, metadata['characterLinkStatus'] = resolve_character_links(
             records, confirmed['execution']['subjects'], metadata.get('executionObjectLinks'),
-            request=options.get('prompt') or scene_prompt)
+            request=options.get('prompt') or scene_prompt, auto_assign=True,
+            role_order=casting_role_order(confirmed['execution']['subjects'], confirmed.get('samples', [])))
     cast = self.store.register_characters(records) if records else []
     if pinned_profiles:
         profile_request = '\n'.join(dict.fromkeys((scene_prompt, options.get('prompt', ''))))
@@ -687,6 +703,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
             object_links=metadata.get('executionObjectLinks'),asset_bindings=metadata.get('executionAssetBindings'),
             opening_conflicts=(metadata.get('previsConflictFallback') or {}).get('fields', ()),
             wan_dialogue=client.capabilities.provider == 'wan',
+            scoped_wan_mp4=client.capabilities.provider == 'wan',
             max_length=video_prompt_target(client.capabilities.prompt_limit, client.capabilities.prompt_target),
             compact_profile=client.capabilities.prompt_profile)
     except VoiceContractError as error:
@@ -826,6 +843,18 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
         'sections':diagnostics['sectionCharacters'],'finalCandidate':len(prompt),
         'beforeCompression':diagnostics.get('deliveryBudget',{}).get('beforeCharacters',len(delivery['prompt'])),
         'excessCharacters':max(0,len(prompt)-client.capabilities.prompt_limit)}
+    if preflight := metadata.get('deliveryPreflight'):
+        estimated = preflight.get('sections', {})
+        measured = diagnostics['sectionCharacters']
+        preflight['finalComparison'] = {
+            'candidateCharacters': len(prompt),
+            'sectionCharacterDelta': {key: measured.get(key, 0) - estimated.get(key, 0)
+                                      for key in sorted(measured.keys() | estimated.keys())},
+            'castAndVoice': 'final_direction',
+            'contextSources': {key: len(value or '') for key, value in
+                               (('userRequest', generation_prompt), ('scenePrompt', scene_prompt))},
+            'boundAssetCount': len(metadata.get('executionAssetBindings') or ()),
+        }
     provider_length_check = provider_checks_prompt_length(client.capabilities, mode)
     if len(prompt)>client.capabilities.prompt_limit and not provider_length_check:
         save({'status':'selected_delivery_exceeds_limit','promptCharacters':len(prompt),

@@ -7,7 +7,7 @@ import re
 import time
 
 import httpx
-from ai_video.jutsu_auth.connection_state import ConnectionFailure
+from ai_video.jutsu_auth.connection_state import ConnectionFailure, classify_failure
 
 
 
@@ -92,14 +92,19 @@ def repairable_operation_failure(data):
 
 
 class OperationLookupUnconfirmed(RuntimeError):
-    def __init__(self, arguments, response):
+    def __init__(self, arguments, response, *, pending=False):
         self.project_id = arguments["projectId"]
         self.operation_id = arguments["operationId"]
         self.tool_response = response
         super().__init__(
-            f"원격 작업 접수 여부를 확인하지 못했습니다. "
-            f"projectId={self.project_id} · operationId={self.operation_id}"
+            ("원격 작업의 종료 상태를 확인하지 못했습니다. " if pending else
+             "원격 작업 접수 여부를 확인하지 못했습니다. ")
+            + f"projectId={self.project_id} · operationId={self.operation_id}"
         )
+
+
+def operation_recovery_needed(error):
+    return isinstance(error, OperationLookupUnconfirmed) or classify_failure(error)['retryable']
 
 
 def _operation_matches(data, arguments):
@@ -178,15 +183,14 @@ async def call_tool(
         last_attempt = attempt == max_attempts - 1
         try:
             result = await client.call(name, copy.deepcopy(original_arguments))
-        except ConnectionFailure as error:
-            if not error.details.get('retryable') or read_only and last_attempt:
+        except (ConnectionFailure, TimeoutError, ConnectionError, httpx.TransportError) as error:
+            if not classify_failure(error)['retryable'] or read_only and last_attempt:
                 raise
             recover = getattr(client, 'recover_connection', None)
-            if recover is None:
-                raise
             if emit:
                 emit('log', '[previs-auth] 연결 복구 · 기존 프로젝트/작업 ID 유지 · 변경 명령 재전송 없음')
-            await recover()
+            if recover is not None:
+                await recover()
             if not read_only:
                 project_id = original_arguments.get('projectId')
                 operation_id = original_arguments.get('operationId')
@@ -204,8 +208,9 @@ async def call_tool(
                 if not _operation_matches(result_data(result), original_arguments):
                     raise error
                 return result
+            await sleep(attempt + 1)
             continue
-        except (TimeoutError, ConnectionError, httpx.RequestError, RuntimeError):
+        except (httpx.RequestError, RuntimeError):
             if not read_only or last_attempt:
                 raise
             if emit:
@@ -285,14 +290,11 @@ async def settle_operation(client, response, emit, *, sleep=asyncio.sleep, now=t
         "projectId": data["operation"]["projectId"],
         "operationId": data["operation"]["id"],
     }
+    confirmed_response = response
     polls = 0
     while not terminal(data):
         if now() - started > 330:
-            raise RuntimeError(
-                "원격 작업의 종료 상태를 확인하지 못했습니다. 동일 편집을 재실행하지 말고 operationId="
-                + arguments["operationId"]
-                + " 상태를 확인하세요."
-            )
+            raise OperationLookupUnconfirmed(arguments, confirmed_response, pending=True)
         await sleep(2)
         emit(
             "payload",
@@ -320,6 +322,7 @@ async def settle_operation(client, response, emit, *, sleep=asyncio.sleep, now=t
             emit("log", "[previs-recovery] 불완전한 상태 응답 · 이전 작업 ID로 다시 조회합니다.")
             continue
         data = candidate
+        confirmed_response = response
     emit(
         "log", f"[previs-timing] 원격 작업 완료 대기: {now() - started:.2f}초 (상태 조회 {polls}회)"
     )

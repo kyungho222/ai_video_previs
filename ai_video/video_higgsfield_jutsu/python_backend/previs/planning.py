@@ -110,17 +110,31 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                           for s in executed]
         actual_overrides=[s for s in actual_overrides if len(s)>1]
         payload['revision']={'sourceJobId':job['baseSnapshot'].get('id'), 'baseVersion':job.get('baseVersion'),
-                             'latestRequest':current_request,
                              'executedObjectOverrides':actual_overrides,
                              'rule':'Return the complete revised scene. Apply requested object removals and changes to actions, staging, camera and timing. Preserve unrelated baseline details. Latest request supersedes old constraints.'}
     hints = extract_prompt_hints(current_request if revising else job.get('scenePrompt') or current_request)
     job['pythonPromptHints'] = hints
     # Identity facts are owned by the registry, not repeated as competing hints.
-    payload['pythonExtractedHints'] = {key:value for key,value in hints.items() if key not in ('people','objects')}
+    payload['pythonExtractedHints'] = {key:value for key,value in hints.items()
+                                      if value and key not in ('people','objects')}
     registry_source = current_request if revising else job.get('scenePrompt') or current_request
     if not job.get('objectRegistry'):
         job['objectRegistry'] = build_object_registry(registry_source, baseline=payload.get('baseline'), assets=job.get('assets') or ())
     payload['objectRegistry'] = job['objectRegistry']
+    if job.get('previsCharacterAssets'):
+        from ..character_direction import previs_character_cast
+        objects = [row for row in job['objectRegistry']['objects'] if row['required']]
+        assignments, _ = previs_character_cast(job['previsCharacterAssets'], objects, registry_source)
+        job['previsAssetBindings'] = assignments
+        if assignments:
+            assets_by_id = {asset['id']: asset for asset in job['previsCharacterAssets']}
+            payload['casting'] = {
+                'assignments': [{**row, 'assetLabel': assets_by_id[row['assetId']].get('label', '')}
+                                for row in assignments],
+                'rule': 'For each assigned object, the asset supplies face, apparent age, gender and physical appearance. '
+                        'Story labels identify roles only. Keep their actions, timing and dialogue. '
+                        'Carry only explicitly requested clothing and hairstyle in appearance fields.',
+            }
     emit('checkpoint', None)
     from ..scene_intent import source_scene_sections
     stored_cards = job.get('scenarioSourceCards') if not revising else None
@@ -138,7 +152,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             payload['request'] = registry_source
         payload['baseline'] = job.get('rawSceneDirection') or payload['baseline']
         payload['executionFeedback'] = feedback
-    messages = [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}]
+    messages = [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}]
     budget_key='runtimeRepairDesignBudget' if feedback else 'designBudget'
     budget = job.setdefault(budget_key, {'used': 0, 'limit': DESIGN_ATTEMPT_LIMIT})
     budget['limit'] = DESIGN_ATTEMPT_LIMIT

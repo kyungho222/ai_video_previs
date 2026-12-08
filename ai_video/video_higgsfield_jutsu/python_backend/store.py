@@ -158,8 +158,19 @@ class JobStore(MemoryDatabase):
                     return value.get('scenePrompt', '')
         return ''
 
+    def latest_submission(self, session_id):
+        if not session_id:
+            return None
+        with self.db() as db:
+            self._expire(db)
+            row=db.execute(
+                "SELECT j.state,j.data FROM scene_versions v JOIN jobs j ON j.id=v.job "
+                "WHERE v.session=? ORDER BY v.rowid DESC LIMIT 1",(session_id,),
+            ).fetchone()
+        return {'state':row[0],'data':json.loads(row[1])} if row else None
+
     def create(self, message, session_id=None, duration=5, aspect="16:9", new_scene=False, *,
-               scenario_titles=None, work_settings=None, baseline=None):
+               scenario_titles=None, work_settings=None, baseline=None, request_fingerprint=None):
         if baseline is not None and (not isinstance(baseline,dict) or not baseline.get('id')
                                      or not baseline.get('sceneDesign')):
             raise ValueError('수정 기준 프리비즈의 장면 정보를 확인할 수 없습니다.')
@@ -264,6 +275,8 @@ class JobStore(MemoryDatabase):
                     [item["content"] for item in history[-20:] if item["role"] == "user"]
                 ),
             }
+            if request_fingerprint:
+                job['previsRequestFingerprint']=request_fingerprint
             titles = scenario_titles or (base_snapshot or {}).get("scenarioTitles")
             if titles:
                 job["scenarioTitles"] = titles

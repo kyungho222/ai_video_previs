@@ -477,7 +477,7 @@ def validate_vocal_contract(cast_rows, contract, *, duration=None):
     fatal = {'speaker_unresolved', 'vocal_speaker_unresolved', 'vocal_voice_binding_unresolved',
              'vocal_execution_owner_unresolved', 'group_members_unresolved', 'speaker_language_conflict',
              'vocal_timing_unresolved', 'duplicate_vocal_metadata_conflict', 'empty_vocal_text',
-             'legacy_unconfirmed_voice_event'}
+             'legacy_unconfirmed_voice_event', 'source_dialogue_unresolved'}
     events = contract.get('cues', []) + contract.get('performances', [])
     issues.extend(row for row in contract.get('conflicts', []) if row.get('kind') in fatal
         and (row.get('kind') != 'vocal_execution_owner_unresolved' or events))
@@ -495,8 +495,9 @@ def validate_vocal_contract(cast_rows, contract, *, duration=None):
             issues.append({'kind': 'invalid_vocal_language', 'utteranceId': row.get('utteranceId')})
     if issues:
         raise VoiceContractError(issues)
-    return {'status': 'passed', 'utterances': len(contract.get('cues', [])),
+    return {'status': 'passed', 'scope': 'submission_input', 'utterances': len(contract.get('cues', [])),
             'performances': len(contract.get('performances', [])), 'outputAudio': 'not_assessed',
+            'outputLipSync': 'not_assessed',
             'voiceReferenceType': 'internal_cast_reference_not_provider_voice_id'}
 
 
@@ -853,6 +854,8 @@ def verify_vocal_submission(metadata, prompt, *, duration):
     rows = json.loads(cast_section.split('\n',1)[1])
     contract = {'bindings':delivery.get('vocalVoiceBindings',{}), 'cues':delivery.get('vocalCueContract',[]),
                 'performances':delivery.get('vocalPerformances',[]), 'conflicts':source.get('unresolved',[])}
+    if source.get('cues') and not contract['cues']:
+        raise VoiceContractError([{'kind': 'missing_final_vocal_contract'}])
     result = validate_vocal_contract(rows,contract,duration=duration)
     voice = next((s['text'] for s in sections if s['name']=='voice_dialogue'), '')
     submitted_voice = next((s['text'] for s in delivery['sections'] if s['name']=='voice_dialogue'), '')

@@ -5,6 +5,18 @@ import re
 from .resources.scene_props import CATALOG, scene_prop_parts, is_display_prop, scene_environment_type, scene_prop_key, scene_seat_xy
 
 
+def source_requests_elevation(request):
+    if request is None:
+        return True
+    physical = '\n'.join(line for line in request.splitlines()
+        if not re.match(r'^\s*(?:[-*]\s*)?(?:카메라|발성|camera|delivery)\s*[:：]', line, re.I))
+    return bool(re.search(
+        r'공중|떠\s*있|매달|띄[워운]|부유|높이\s*(?:[:=]?\s*\d|에(?:서)?\b)|고도|좌표|\d+\s*층|'
+        r'[\[(]\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*[\])]|'
+        r'\b(?:float\w*|levitat\w*|suspend\w*|height|altitude|coordinates?|elevated|upper\s+floor)\b',
+        physical, re.I))
+
+
 def correct_scene(design, *, request=None):
     result = deepcopy(design)
     changes = []
@@ -14,11 +26,7 @@ def correct_scene(design, *, request=None):
     # supporting/animation link, a positive base is an unsupported float, not
     # an invitation to swap coordinate axes. Legacy callers without source
     # context retain their prior behavior.
-    elevated = request is None or bool(re.search(
-        r'공중|떠\s*있|매달|띄[워운]|부유|높이|고도|좌표|\d+\s*층|'
-        r'[\[(]\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*[\])]|'
-        r'\b(?:float\w*|levitat\w*|suspend\w*|height|altitude|coordinates?|elevated|upper\s+floor)\b',
-        request or '',re.I))
+    elevated = source_requests_elevation(request)
     relations=(result.get('spatialContext') or {}).get('relations',[])
     linked={r.get('subject') for r in relations if r.get('kind') in
             ('supported_by','attached_to','inside','moves_with','rides_with')}
