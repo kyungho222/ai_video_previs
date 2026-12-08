@@ -38,7 +38,9 @@ def execution_validation_issues(validation):
             if not details.get('issues'):
                 details['checks']=[r for r in result.get('checks',[]) if isinstance(r,dict)
                     and r.get('status') not in ('observed','matched','pass','not_applicable')]
-            issues.append({'path': check, 'message': 'Runtime validation failed', 'details': details})
+            evidence = details.get('issues') or details.get('checks') or []
+            status = 'unverified' if evidence and all(row.get('status') == 'unverified' for row in evidence) else 'mismatch'
+            issues.append({'path': check, 'message': 'Runtime validation failed', 'status': status, 'details': details})
     return issues or [{'path': 'execution', 'message': 'Runtime validation failed', 'details': validation}]
 
 async def run_scene(client, job, design, history, emit,*,correction_request=None):
@@ -207,9 +209,12 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         'issues':quality['sourceEvidenceAudit']['issues'],'evidence':'literal_source_vs_plan'}
     if not validation['sourceEvidence']['passed']:validation['passed']=False
     if not validation.get('passed'):
-        quality['status'] = 'mismatch'
         quality['issues'].extend(i for i in execution_validation_issues(validation)
-                                 if i.get('path') != 'camera' or not runtime.get('cameraQuality'))
+                                 if i.get('path') != 'requiredMeasurements'
+                                 and (i.get('path') != 'camera' or not runtime.get('cameraQuality')))
+        if quality['issues']:
+            quality['status'] = ('mismatch' if any(i.get('status')!='unverified' for i in quality['issues'])
+                                 else 'unverified')
     quality['limitations'] = [r for r in job.get('directionAdjustments', [])
                               if r.get('reason') == 'front_start_only_for_turn']
     job['intentQuality'] = quality

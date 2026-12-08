@@ -138,6 +138,8 @@ def validate_scene_flow_measurements(plan, runtime):
     frames=runtime.get('screenComposition',{}).get('samples',[])
     for index,scene in enumerate(plan.get('scenes',[])):
         flow=scene.get('continuity') or {}
+        if flow.get('mode')=='location_change':
+            issues.append({'scene':index,'status':'unverified','reason':'location_activation_not_measured'})
         for goal in flow.get('endStates',[]):
             row={'scene':index,'subject':goal['subject'],'target':goal.get('target'),'status':'unverified'}
             unconfirmed=next((i for i in plan.get('flowResolution',{}).get('issues',[])

@@ -4,7 +4,7 @@ import math
 import re
 from .contract_validation import contract_issues, preserve_optional_fields
 
-from .resources.scene_motion import ARM_ACTIONS, EXPRESSION_ACTIONS, HEAD_ACTIONS, PAIR_ACTIONS, PROP_ACTIONS
+from .resources.scene_motion import ARM_ACTIONS, EXPRESSION_ACTIONS, HEAD_ACTIONS, PAIR_ACTIONS, PROP_ACTIONS, independent_hold_pair
 
 HUMAN_POSTURES = ('sit', 'crouch', 'stand_up', 'kneel', 'lie_prone', 'lean', 'bend', 'sit_up', 'press_pedal')
 HUMAN_GESTURES = ('bow', 'salute', 'handshake', 'push', 'pull', 'arms_up', 'kick_left', 'stomp_left', 'step_side', 'step_back', 'foot_tap')
@@ -263,6 +263,7 @@ def validate_scene(value, duration, scene_count=None):
         if row.get('subject') not in ids or row.get('target') not in ids:fail('executionLinks.contacts','invalid contact reference')
         if finite(row.get('start')) and finite(row.get('end')) and not 0<=row['start']<row['end']<=duration:fail('executionLinks.contacts','invalid interval')
     previous = {}
+    gestures = {}
     human_actions = HUMAN_GESTURES + HUMAN_POSTURES + HEAD_ACTIONS + ARM_ACTIONS + PROP_ACTIONS + EXPRESSION_ACTIONS + ('slap', 'point', 'raise_hand', 'wave', 'wave_both', 'hand_heart', 'clap', 'kick', 'stomp', 'dance', 'speak', 'hold', 'reach')
     for i, t in rows('tracks'):
         if not isinstance(t, dict):
@@ -305,10 +306,17 @@ def validate_scene(value, duration, scene_count=None):
         number(end, 0, duration, path + '.end')
         if finite(start) and finite(end):
             key = (actor, t.get('channel', 'legacy'))
-            if end - start < 1 / 24 - 1e-9 or (known_actor and start < previous.get(key, 0) - 1e-6):
+            overlap = known_actor and start < previous.get(key, 0) - 1e-6
+            if known_actor and key[1]=='gesture':
+                prior=gestures.setdefault(actor,[])
+                if overlap and prior and start>=prior[-1]['start']-1e-6 and isinstance(target,str) and kinds.get(target)=='prop':
+                    overlap=not all(independent_hold_pair(row,t) and kinds.get(row['target'])=='prop'
+                                    for row in prior if start<row['end']-1e-6)
+                prior.append(t)
+            if end - start < 1 / 24 - 1e-9 or overlap:
                 fail(path, 'actor tracks must be ordered, nonoverlapping and last at least one frame')
             if known_actor:
-                previous[key] = end
+                previous[key] = max(previous.get(key,0),end)
         vector(t.get('position'), -50, 50, path + '.position')
         pos = t.get('position')
         if isinstance(pos, list) and len(pos) > 2 and finite(pos[2]) and pos[2] < 0:
@@ -514,14 +522,20 @@ def execution_scene(value, duration, *, titles=(), request=''):
             action = 'move'
         channel = action_channel(action,track.get('bodyPart')) if 'channel' in track or track.get('bodyPart')=='head' or action in HEAD_ACTIONS + ARM_ACTIONS + PROP_ACTIONS + EXPRESSION_ACTIONS else 'legacy'
         key = (subject, channel)
-        start = max(previous.get(key, 0), number(track.get('start'), 0, duration))
+        target = reference(track.get('target'))
+        target = target if (target in ids and target != subject) or target == 'camera' else None
+        previous_end = previous.get(key, 0)
+        if channel=='gesture' and kinds.get(target)=='prop':
+            candidate={**track,'action':action,'target':target}
+            previous_end=max((row['end'] for row in normalized_tracks if row['subject']==subject
+                              and row.get('channel')=='gesture' and
+                              (kinds.get(row['target'])!='prop' or not independent_hold_pair(row,candidate))),default=0)
+        start = max(previous_end, number(track.get('start'), 0, duration))
         minimum_span = 1 / 24 + 1e-6
         if duration - start < minimum_span:
             repairs.append('출력 길이 밖의 동작 제외')
             continue
         end = number(track.get('end'), start + minimum_span, duration, duration)
-        target = reference(track.get('target'))
-        target = target if (target in ids and target != subject) or target == 'camera' else None
         normalized_tracks.append({'subject': subject, 'action': action, 'start': start, 'end': end,
             **{k:track[k] for k in ('bodyPart','tracking','hand','ownership') if track.get(k) in SCENE_SCHEMA['properties']['tracks']['items']['properties'][k]['enum'] and k in track},
             **({'motion':copy.deepcopy(track['motion'])} if isinstance(track.get('motion'),dict) and not contract_issues(track['motion'],SCENE_SCHEMA['properties']['tracks']['items']['properties']['motion']) else {}),
@@ -529,7 +543,7 @@ def execution_scene(value, duration, *, titles=(), request=''):
             **({'sourceBeat':track['sourceBeat']} if type(track.get('sourceBeat')) is int and track['sourceBeat'] >= 0 else {}),
             'position': vector(track.get('position'), -50, 50, [0, 0, 0], ground=True),
             'yaw': number(track.get('yaw'), -720, 720), 'target': target})
-        previous[key] = end
+        previous[key] = max(previous.get(key,0),end)
         preserve_optional_fields(track,normalized_tracks[-1],SCENE_SCHEMA['properties']['tracks']['items'],repairs,f'tracks[{len(normalized_tracks)-1}]')
     raw_scenes = source.get('scenes')
     raw_scenes = [s for s in raw_scenes if isinstance(s, dict)][:40] if isinstance(raw_scenes, list) else []

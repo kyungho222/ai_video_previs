@@ -393,6 +393,7 @@ def scene_support_part_indices(subject):
         return [0]
     key=scene_prop_key(subject.get('label'))
     if key=='fridge':return [6]
+    if key=='sink':return [2,3]
     if key=='retail_shelf':return [2]
     if key=='plate':return [1]
     if not parts:return [0]
@@ -433,6 +434,8 @@ def scene_anchor_definitions(subject):
                  'left_pedal':[-.28,.06,.27],'right_pedal':[-.16,.06,.27]}
         return {k:[v[0],v[1],v[2]-base] for k,v in anchors.items()}
     if key=='subway_strap':return {'grip':[0,0,.14]}
+    if key=='bag':
+        return {'carry_handle':[0,0,.99-scene_geometry_base(subject)/subject['size'][2]]}
     if key in ('chair','bench','subway_seat','sofa','bed','swivel_chair','driver_seat'):
         low,high=scene_support_bounds(subject)
         return {'seat':[(low[0]+high[0])/2,(low[1]+high[1])/2,high[2]]}

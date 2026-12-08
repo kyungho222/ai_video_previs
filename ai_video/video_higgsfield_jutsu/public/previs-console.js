@@ -64,7 +64,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   const jobChoices = new Map();
   const jobPicker = document.createElement('select');
   jobPicker.id = 'console-job-picker';
-  jobPicker.setAttribute('aria-label', '진행 중 또는 이전 작업 선택');
+  jobPicker.setAttribute('aria-label', '프리비즈 또는 영상 생성 작업 선택');
   jobPicker.style.maxWidth = '30rem';
   jobPicker.append(new Option('작업 목록 확인 중…', ''));
   const openJobButton = document.createElement('button');
@@ -102,7 +102,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     chatBusy = false,
     chatSubmitting = false,
     shortformBusy = false,
-    maxConcurrentJobs = 2;
+    maxConcurrentJobs = 2,
+    maxQueuedVideoJobs = null;
   const sourceCards = new Set(),
     wanCards = new Map(),
     wanWatching = new Set();
@@ -112,6 +113,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   const assetPreviewURLs = new Set();
   const videoConfig = request('/api/video/config').then(config => {
     if (Number.isInteger(config.maxConcurrentJobs) && config.maxConcurrentJobs > 0) maxConcurrentJobs = config.maxConcurrentJobs;
+    if (Number.isInteger(config.maxQueuedJobs) && config.maxQueuedJobs > 0) maxQueuedVideoJobs = config.maxQueuedJobs;
     updateBusy();
     return config;
   }).catch(error => ({
@@ -141,7 +143,10 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     $('reset').disabled = chatSubmitting || shortformBusy || wanSubmitting.size > 0;
     $('refresh').disabled = chatSubmitting || shortformBusy || wanSubmitting.size > 0;
     if ($('load-previs')) $('load-previs').disabled = sourcesLoading;
-    if ($('queue-status')) $('queue-status').textContent = '이 화면에서 추적 중인 작업 ' + activeCount() + '개 · 서버 동시 실행 최대 ' + maxConcurrentJobs + '개 · 초과 요청은 순서대로 대기';
+    if ($('queue-status')) {
+      const queueLabel = maxQueuedVideoJobs ? '영상 생성 대기열 최대 ' + maxQueuedVideoJobs + '개' : '초과 요청은 순서대로 대기';
+      $('queue-status').textContent = '이 화면에서 추적 중인 작업 ' + activeCount() + '개 · 서버 동시 실행 최대 ' + maxConcurrentJobs + '개 · ' + queueLabel;
+    }
     for (const [panel, update] of wanPanels) {
       if (panel.isConnected) update();
       else wanPanels.delete(panel);
@@ -778,18 +783,27 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     jobChoices.clear();
     const labels = {running:'진행 중',queued:'대기',preparing:'준비 중',submitting:'요청 중',
       downloading:'저장 중',completed:'완료',archived:'보관',failed:'실패'};
-    const items = responses[0].status === 'fulfilled' ? responses[0].value.items ?? [] : [];
-    for (const item of items) jobChoices.set('previs:' + item.jobId, {kind:'previs', item});
+    const previs = responses[0].status === 'fulfilled' ? responses[0].value.items ?? [] : [];
     const videos = responses[1].status === 'fulfilled' ? responses[1].value.jobs ?? [] : [];
-    for (const item of videos) jobChoices.set('video:' + item.id, {kind:'video', item});
     jobPicker.replaceChildren(new Option('최근 작업 선택 · 이전 기록은 History에서 불러오기', ''));
-    for (const [key, {kind,item}] of jobChoices) {
-      const id = item.jobId ?? item.id;
-      const title = (item.request || item.scenePrompt || '').replace(/\s+/g, ' ').slice(0,40);
-      const completion = kind === 'previs' && item.state === 'completed' ?
-        ({incomplete:'미완성 · 파일 저장됨',unverified:'파일 저장됨 · 연출 미검증'}[item.completionStatus]) : null;
-      jobPicker.append(new Option((kind === 'video' ? '영상' : '프리비즈') + ' · ' +
-        (completion ?? labels[item.state] ?? item.state) + ' · ' + id.slice(0,8) + (title ? ' · ' + title : ''), key));
+    for (const {kind, label, items} of [
+      {kind:'video', label:'영상 생성', items:videos},
+      {kind:'previs', label:'프리비즈 생성', items:previs}
+    ]) {
+      if (!items.length) continue;
+      const group = document.createElement('optgroup');
+      group.label = label;
+      for (const item of items) {
+        const id = kind === 'video' ? item.id : item.jobId;
+        const key = kind + ':' + id;
+        jobChoices.set(key, {kind, item});
+        const title = (item.request || item.scenePrompt || item.options?.prompt || '').replace(/\s+/g, ' ').slice(0,40);
+        const completion = kind === 'previs' && item.state === 'completed' ?
+          ({incomplete:'미완성 · 파일 저장됨',unverified:'파일 저장됨 · 연출 미검증'}[item.completionStatus]) : null;
+        group.append(new Option(label + ' · ' + (completion ?? labels[item.state] ?? item.state) +
+          ' · ' + id.slice(0,8) + (title ? ' · ' + title : ''), key));
+      }
+      jobPicker.append(group);
     }
     if (jobChoices.has(previous)) jobPicker.value = previous;
     openJobButton.disabled = !jobChoices.size;
@@ -924,6 +938,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       ['compare_first_frame', '합성 구도 이미지 + MP4'],
       ['compare_references', '멤버별 참조 이미지 + MP4']
     ]);
+    referenceMode.value = 'video';
     if (!config.identityComparisonModes) {
       for (const option of [...referenceMode.options])
         if (option.value.startsWith('compare_')) option.remove();

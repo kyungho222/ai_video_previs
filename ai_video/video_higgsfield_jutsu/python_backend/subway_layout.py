@@ -1,11 +1,14 @@
 """Block a subway exit in a fixed cabin frame, with travel visible through the windows."""
 from copy import deepcopy
+import math
 import re
 
 from .resources.scene_props import CATALOG, scene_prop_key
 from .scene_contract import SCENE_SCHEMA, action_channel
 from .scene_relations import source_has_coordinates
 from .scene_state import support_top
+from .scene_source_patterns import explicit_action_windows
+from .resources.scene_motion import _scene_rotate_xy
 
 CABIN = re.compile(r"지하철|전철\s*(?:객차|내부|안)|\b(?:subway|metro)\b|\btrain\s+(?:cabin|carriage)\b", re.I)
 INTERIOR = re.compile(r"객차|객실|차내|열차\s*안|지하철\s*(?:안|내부|탑승)|실내\s*통로|\b(?:interior|inside|carriage|cabin|on board|aboard)\b", re.I)
@@ -156,8 +159,71 @@ def _subway_exterior(result, window, until, report):
     report["changes"].append({"id": window["id"], "reason": "subway_window_travel", "stop": until})
 
 
+_SCREEN_DOOR = re.compile(r"스크린\s*도어|승강장\s*안전문|\bplatform screen doors?\b", re.I)
+_APERTURE_OPEN = re.compile(r"열(?:린다|리|어)|\bopen(?:s|ing)?\b", re.I)
+_CROSS = re.compile(r"통과|지나간|\b(?:passes?|walks?)\s+through\b", re.I)
+_NEGATED_DOOR = re.compile(r"열지\s*않|열리지\s*않|열지\s*말|닫힌\s*채|\b(?:not|never|closed)\b", re.I)
+
+
+def _prepare_timed_platform_crossing(design, request, report):
+    duration = max(shot["end"] for shot in design["scenes"])
+    introduction, windows = explicit_action_windows(request, duration)
+    if len(windows) != 3 or not CABIN.search(introduction) or not _SCREEN_DOOR.search(introduction):
+        return None
+    opening, crossing, stopping = windows
+    if (not _APERTURE_OPEN.search(opening[2]) or not _CROSS.search(crossing[2])
+            or not STOP.search(stopping[2]) or _NEGATED_DOOR.search(opening[2])
+            or not re.search(r"반대편|건너편|other side", stopping[2], re.I)):
+        return None
+    actors = [row for row in design["subjects"] if row["kind"] == "human"]
+    doors = [row for row in design["subjects"] if row["kind"] == "prop"
+             and scene_prop_key(row["label"]) in ("sliding_door", "subway_door")
+             and _SCREEN_DOOR.search(row["label"])]
+    if len(actors) != 1 or len(doors) != 1:
+        report["issues"].append({"kind": "platform_crossing_reference_unresolved"})
+        return None
+    actor, door = actors[0], doors[0]
+    if any(source_has_coordinates(request, row["position"], request) for row in (actor, door)):
+        return None
+    if any((t["subject"] == actor["id"] and t["action"] not in ("idle", "walk", "move"))
+           or (t["subject"] == door["id"] and t["action"] not in ("idle", "move"))
+           for t in design["tracks"]):
+        return None
+
+    result = deepcopy(design)
+    actor, door = (next(row for row in result["subjects"] if row["id"] == ident)
+                   for ident in (actor["id"], door["id"]))
+    center = [*door["position"][:2], actor["position"][2]]
+    relative = _scene_rotate_xy([a-b for a,b in zip(actor["position"], center)], -door["yaw"])
+    side = -1 if relative[1] < 0 else 1
+    clearance = max(.72 * actor["size"][1], door["size"][1] / 2 + .45)
+    offset = _scene_rotate_xy([0, side * clearance, 0], door["yaw"])
+    origin = [a+b for a,b in zip(center, offset)]
+    destination = [a-b for a,b in zip(center, offset)]
+    yaw = math.degrees(math.atan2(offset[0], -offset[1]))
+    actor.update(position=origin, yaw=yaw)
+    door.update(doorOpenAt=opening[0], doorOpenDuration=opening[1]-opening[0])
+    for key in ("doorInitialOpen", "doorCloseAt", "doorCloseDuration"):
+        door.pop(key, None)
+    actors_and_door = {actor["id"], door["id"]}
+    result["tracks"] = [t for t in result["tracks"] if t["subject"] not in actors_and_door]
+    result["tracks"].extend([
+        _track(actor["id"], "walk", crossing[0], crossing[1], destination, yaw,
+               motionPath=[center]),
+        _track(actor["id"], "idle", stopping[0], stopping[1], destination, yaw),
+    ])
+    result["tracks"].sort(key=lambda t:t["start"])
+    report["changes"].append({"id":actor["id"], "door":door["id"],
+                              "reason":"source_timed_platform_crossing",
+                              "sourceQuotes":[window[2] for window in windows]})
+    return result
+
+
 def prepare_subway_layout(design, relations, request, generated):
     report = {"changes": [], "issues": [], "aiCalls": 0}
+    timed = _prepare_timed_platform_crossing(design, request, report)
+    if timed is not None:
+        return timed, relations, report
     sequence = all(pattern.search(request) for pattern in (SIT, STOP, RISE, GRIP, OPEN, EXIT))
     if not (CABIN.search(request) and (INTERIOR.search(request) or sequence)) or any(
         source_has_coordinates(request, row["position"], request) for row in design["subjects"]

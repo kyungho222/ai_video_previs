@@ -85,6 +85,7 @@ def _scene_prepare_environment_action(row, actor, prop, sample, owner, side, oth
         initial=actor.setdefault('operationStarts',{}).setdefault((start,action,target),prop.get('componentValue',0.))
         final=.49*prop['componentDimensions'][0] if action=='open_slide' else 0.
         row['component']=initial+(final-initial)*_prop_ease(phase)
+        row['terminalValue']=final
     elif action=='remove_blanket':
         root=prop['root']
         center=Vector([(lo+hi)/2 for lo,hi in _prop_world_extent(prop,scene)])
@@ -93,13 +94,19 @@ def _scene_prepare_environment_action(row, actor, prop, sample, owner, side, oth
         row['translation']=initial[0]+shift
         row['hands'][side]=row['translation']+initial[1]+Vector(_scene_rotate_xy([0,-.30*prop['root'].scale.y,0],sample['yaw']))
     elif action=='remove_bag':
+        body=actor['root'].matrix_world
+        crouch=human_pose(sample)['crouch']
+        sign=-1 if side=='left' else 1
+        goal=Vector((sign*.28,-.09,1.40-crouch))
         if target not in worn or worn[target]['actor']!=ident:
             if owner==side:
-                row['done']=True
+                row['ownedHand']=side
+                carry=Vector((sign*.32,.14,1.01-crouch))
+                row['hands'][side]=body @ goal.lerp(carry,_prop_ease((phase-.8)/.16))
             else:
                 row['failure']='body_attachment_required'
             return
-        row['hands'][side]=actor['root'].matrix_world @ Vector((-.28 if side=='left' else .28,-.09,1.40))
+        row['hands'][side]=body @ goal
         if phase>=.8:
             row['detach']=side
-            row['crouch']=human_pose(sample)['crouch']
+            row['crouch']=crouch

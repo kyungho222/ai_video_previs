@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse
 from pymysql import MySQLError
 from ai_video.model_gateway import canonical_model
 from ..media_archive import MediaExpired, ArchiveError
+from ..job_repository import VIDEO_QUEUE_LIMIT
 from ..pipeline_log import log_request, logger
 from ..scene_flow import FIRST_SCENE_CONTINUITY
 from ..spatial_guides import spatial_guide_budget
@@ -138,6 +139,7 @@ def create_video_router(service):
                 for (name, _), item in manager.model_adapters.items()
             ],
             "maxConcurrentJobs": service.max_concurrent_jobs,
+            "maxQueuedJobs": VIDEO_QUEUE_LIMIT,
             "defaultPrompt": DEFAULT_VIDEO_PROMPT,
             "promptPolicyVersion": PROMPT_POLICY_VERSION,
             "region": default_region(capabilities),

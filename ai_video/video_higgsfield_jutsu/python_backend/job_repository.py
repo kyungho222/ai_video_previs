@@ -10,6 +10,7 @@ import time
 from uuid import uuid4
 
 
+VIDEO_QUEUE_LIMIT = 10
 
 class VideoJobs:
 
@@ -149,12 +150,15 @@ class VideoJobs:
                         f"이미 사용한 요청 ID입니다. 기존 {self.label} 작업 상태를 확인하세요."
                     )
                 return (self.decode(row), False)
-            if (
-                db.execute(
-                    "SELECT COUNT(*) FROM wan_jobs WHERE state IN ('queued','preparing','submitting','running','downloading')"
-                ).fetchone()[0]
-                >= 64
-            ):
+            unfinished, queued = db.execute(
+                "SELECT COUNT(*), COUNT(CASE WHEN state='queued' THEN 1 END) FROM wan_jobs "
+                "WHERE state IN ('queued','preparing','submitting','running','downloading')"
+            ).fetchone()
+            if queued >= VIDEO_QUEUE_LIMIT:
+                raise ValueError(
+                    f"{self.label} 대기열은 최대 {VIDEO_QUEUE_LIMIT}개입니다. 대기 중인 작업이 시작된 후 다시 요청하세요."
+                )
+            if unfinished >= 64:
                 raise ValueError(
                     f"{self.label} 대기 작업이 많습니다. 기존 작업이 완료된 후 요청하세요."
                 )

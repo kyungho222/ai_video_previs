@@ -6,6 +6,7 @@ from .contract_validation import contract_issues
 
 from .scene_contract import SCENE_SCHEMA, CAMERA, SceneValidationError, obj, array, validate_scene, action_channel
 from .resources.scene_props import is_display_prop
+from .resources.scene_motion import independent_hold_pair
 
 
 _action = deepcopy(SCENE_SCHEMA['properties']['tracks']['items'])
@@ -273,7 +274,11 @@ def compile_direction(value, duration, titles=(), *, adjustments=None, source=No
                     fail(p + '.position', 'simultaneous channels require the same root position and yaw')
                 else:
                     actor_roots[actor] = root
-                if (actor, channel) in actors and not ordered_root and row not in gesture_slots:
+                parallel_hold = channel=='gesture' and all(
+                    independent_hold_pair(prior,action) for j,prior in enumerate(actions[:row])
+                    if j not in gesture_slots and isinstance(prior,dict) and prior.get('subject')==actor
+                    and action_channel(prior.get('action'),prior.get('bodyPart'))=='gesture')
+                if (actor, channel) in actors and not ordered_root and row not in gesture_slots and not parallel_hold:
                     fail(p + '.subject', 'overlapping actions in the same channel are unsupported')
                 if not ordered_root and channel in ('movement', 'posture') and any((actor, x) in actors for x in ('movement', 'posture')):
                     fail(p + '.subject', 'simultaneous movement and posture changes are unsupported')

@@ -131,6 +131,8 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     from .space_layout import prepare_space_layout
     execution, relations, space_layout = prepare_space_layout(
         execution, relations, effective_request, generated_objects)
+    from .backpack_motion import prepare_timed_backpack
+    execution, backpack_motion = prepare_timed_backpack(execution, effective_request)
     people=[s for s in execution['subjects'] if s['kind']=='human']
     for support in execution['subjects']:
         if scene_environment_type(support.get('label')) not in ('stage','floor','road','terrain'):continue
@@ -173,6 +175,8 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     correction['intersectionLayout']=intersection_layout
     correction['eventLayout']=event_layout
     correction['subwayLayout']=subway_layout
+    if backpack_motion:
+        correction['backpackMotion']=backpack_motion
     correction['spaceLayout']=space_layout
     from .scene_background import prevent_background_intrusions
     execution, background_placement=prevent_background_intrusions(execution, relations, request=effective_request)
@@ -195,7 +199,7 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
         size=target.get('size') if target else None
         known_surface=bool(target and (scene_environment_type(target.get('label')) in ('floor','road','terrain','room')
                            or any(scene_prop_parts(target.get('label'))==CATALOG[key][1]
-                           for key in ('stage','table','counter','retail_shelf','fridge','cutting_board','podium','chair','subway_seat','sofa','bench','bed'))))
+                           for key in ('stage','table','counter','retail_shelf','fridge','cutting_board','podium','chair','subway_seat','sofa','bench','bed','nightstand','sink','weight_rack'))))
         if (target and (not scene_support_is_planar(target) or (target['id'] in generated and not known_surface) or
                 (isinstance(size,list) and len(size)==3 and size[2]>2*min(size[:2])
                     and scene_prop_key(target.get('label')) not in ('retail_shelf','fridge','podium')))):

@@ -4,7 +4,7 @@ import math
 import re
 
 from .resources.scene_motion import face_camera_yaw
-from .resources.scene_props import scene_prop_key
+from .resources.scene_props import scene_geometry_base, scene_prop_key
 from .scene_contract import SCENE_SCHEMA, action_channel
 from .scene_relations import source_has_coordinates
 from .scene_state import support_top
@@ -21,8 +21,8 @@ LAYOUTS = (
         'desk_lamp': (.02, -1.34, 'nightstand'),
     }),
     ('living_room', r'거실|소파.{0,40}(?:TV|리모컨)|\bliving room\b', {
-        'sofa': (0, -.57, 0), 'table': (0, .32, 0), 'tv': (1.75, .70, 0),
-        'remote': (-.19, .13, 'table'), 'cup': (.27, .17, 'table'),
+        'sofa': (0, -.48, 0), 'table': (0, -.02, 0), 'tv': (1.75, .70, 0),
+        'remote': (-.19, -.15, 'table'), 'cup': (.23, -.18, 'table'),
         'rug': (0, .17, 0), 'pot': (1.30, -.79, 0), 'cushion': (.70, -.71, 'sofa'),
     }),
     ('bathroom', r'욕실|세면대.{0,32}(?:손을 씻|수건)|\bbathroom\b', {
@@ -79,7 +79,7 @@ LAYOUTS = (
         'bleachers': (-4.2, 1.8, 0), 'display': (-3.5, 6.1, 1.7),
     }),
     ('gym', r'헬스장|덤벨.{0,30}(?:들어|랙)|\b(?:gym|fitness room)\b', {
-        'dumbbell': (.22, .39, 'weight_rack'), 'weight_rack': (0, .53, 0),
+        'dumbbell': (.20, .50, 'weight_rack'), 'weight_rack': (0, .53, 0),
         'barbell': (-1.74, -.17, .22), 'bench': (-1.6, .46, 0),
         'treadmill': (1.91, -.49, 0), 'mirror': (1.81, -1.44, 1.0),
     }),
@@ -125,7 +125,8 @@ def prepare_space_layout(design, relations, request, generated):
     movable = set(generated) - related - animated
     alt = name == 'workstation' and bool(re.search(r'\bALT\b|다른\s*배치|대체\s*배치', request, re.I))
     staged_relations = []
-    for key, (x, y, height) in fixtures.items():
+    fixture_order = sorted(fixtures.items(), key=lambda item: isinstance(item[1][2], str))
+    for key, (x, y, height) in fixture_order:
         obj = props.get(key)
         if obj is None or obj['id'] not in movable or obj.get('geometryLocked'):
             continue
@@ -140,16 +141,17 @@ def prepare_space_layout(design, relations, request, generated):
             dx, dy = x-local_x, y-local_y
             xy = [support['position'][0]+math.cos(radians)*dx-math.sin(radians)*dy,
                   support['position'][1]+math.sin(radians)*dx+math.cos(radians)*dy]
-            z = support_top(support)
-            staged_relations.append({'subject': obj['id'], 'target': support['id'],
-                                     'kind': 'supported_by', 'scope': 'initial',
-                                     'referenceFrame': 'world', 'evidence': request})
+            z = support_top(support)-scene_geometry_base(support)
+            if key not in ('pillow', 'blanket', 'cushion'):
+                staged_relations.append({'subject': obj['id'], 'target': support['id'],
+                                         'kind': 'supported_by', 'scope': 'initial',
+                                         'referenceFrame': 'world', 'evidence': request})
         else:
             xy, z = [origin[0]+x, origin[1]+y], height
         if key == 'ramp':
             obj['size'] = [1.35, 4.9, 1.13]
         if key == 'table' and name == 'living_room':
-            obj['size'] = [1.16, .56, .49]
+            obj['size'] = [1.16, .56, .67]
         if key == 'speaker' and name == 'workstation':
             obj['size'] = [.14, .13, .22]
         obj.update(position=[*xy, z], yaw=support['yaw'] if isinstance(height, str) else 0)
@@ -214,7 +216,8 @@ def prepare_space_layout(design, relations, request, generated):
         walk(actor, .40, .56, bed, bedside,
              motionPath=[[bed[0]+props['bed']['size'][0]/2+.21, bed[1]+.11, 0]])
         track(actor, 'turn', .56, .62, bedside, yaw=pickup_yaw)
-        track(actor, 'bend', .62, .76, bedside, 'nightstand' if 'nightstand' in props else None)
+        track(actor, 'bend', .62, .76, bedside, 'nightstand' if 'nightstand' in props else None,
+              yaw=pickup_yaw)
         grip(actor, 'phone', .64, .76, bedside, ownership='keep', yaw=pickup_yaw)
         track(actor, 'stand_up', .76, .84, bedside, yaw=pickup_yaw)
         track(actor, 'use_phone', .77, .88, bedside, 'phone', yaw=pickup_yaw)
@@ -229,7 +232,7 @@ def prepare_space_layout(design, relations, request, generated):
         track(actor, 'drink', .74, .99, p, 'cup')
     elif name == 'bathroom' and actor and {'sink', 'towel'} <= available and re.search(r'씻|wash', request, re.I):
         sink = props['sink']
-        p = [sink['position'][0], sink['position'][1]-sink['size'][1]/2-.14, 0]
+        p = [sink['position'][0], sink['position'][1]-sink['size'][1]/2-.08, 0]
         if sink['id'] in movable:
             sink['yaw'] = 180
         place(actor, p)
@@ -304,8 +307,8 @@ def prepare_space_layout(design, relations, request, generated):
             return result, relations, report
         if car['id'] in movable:
             place(car, [lane, start, support_top(road)])
-        track(car, 'move', .01, .56, [lane, y+1.2, support_top(road)])
-        track(car, 'move', .56, .78, [lane, y+2.25, support_top(road)], motion={'mode':'slow', 'reference':'absolute', 'distance':None, 'evidence':None})
+        track(car, 'move', .01, .78, [lane, y+2.25, support_top(road)],
+              motion={'mode':'slow', 'reference':'absolute', 'distance':None, 'evidence':None})
         if not people:
             camera_focus = [car['id']]
     elif name == 'mountain' and actor and 'ramp' in props and re.search(r'올라|오르|ascend|climb', request, re.I):
@@ -365,10 +368,13 @@ def prepare_space_layout(design, relations, request, generated):
         track(ball, 'move', .685, .93, [x+.12, y+.12, .04])
     elif name == 'gym' and actor and {'dumbbell', 'weight_rack'} <= available and re.search(r'들|lift', request, re.I):
         rack = props['weight_rack']['position']
-        p = [rack[0], rack[1]-.67, 0]
+        p = [rack[0], rack[1]-.46, 0]
         place(actor, p)
+        track(actor, 'bend', .05, .28, p, 'weight_rack')
         grip(actor, 'dumbbell', .08, .28, p, ownership='keep')
-        track(actor, 'curl_weight', .28, .80, p, 'dumbbell', hand='right')
+        track(actor, 'stand_up', .28, .37, p)
+        track(actor, 'curl_weight', .37, .77, p, 'dumbbell', hand='right')
+        track(actor, 'bend', .79, .99, p, 'weight_rack')
         grip(actor, 'dumbbell', .81, .98, p, ownership='release', releaseTarget=target('weight_rack'))
 
     if len(result['tracks'])+len(actions) > SCENE_SCHEMA['properties']['tracks']['maxItems'] or not actions:
@@ -390,7 +396,7 @@ def prepare_space_layout(design, relations, request, generated):
     camera = result['scenes'][0]['camera']
     if camera_focus:
         camera['focus'] = camera_focus
-    side_view = {'bedroom':85, 'building':85, 'platform':145, 'elevator':74}
+    side_view = {'bedroom':85, 'building':85, 'platform':180, 'elevator':74}
     if name in side_view and not re.search(r'카메라|촬영|구도|\bcamera\b|\bshot\b', request, re.I):
         if not camera.get('directionPolicy') and camera['movement'] == 'locked':
             # A side view remains outside the headboard or facade silhouette.

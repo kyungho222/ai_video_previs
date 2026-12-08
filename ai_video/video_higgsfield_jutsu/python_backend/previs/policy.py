@@ -149,7 +149,7 @@ Use speak only for the assigned performer and their requested interval, includin
 Keep speaking, listening, arm actions and locomotion independent. Distinguish simultaneous starts from
 an interruption after a speaker begins. A listener uses listen, without speak. Previs mouth motion is silent.
 Facial reactions do not create speech or audio. Specify separately only when the source requests it.
-Every other action lasts for its enclosing beat. Simultaneous posture or movement, arm gesture, and speech may share a beat. Use only one action per channel and do not combine posture change with movement in the same beat. Omitted actors hold their prior pose.
+Every other action lasts for its enclosing beat. Simultaneous posture or movement, arm gesture, and speech may share a beat. Use one action per channel, except two simultaneous hold actions for different props with explicit opposite hands and ownership null/keep. Do not combine posture change with movement in the same beat. Omitted actors hold their prior pose.
 Use bow for a brief upper-body bow and natural return; crouch is a sustained lowered-knee posture,
 not a polite bow. Use kneel for knees on a support, lie_down face up and lie_prone face down;
 name a bed or sofa as the action target, or use null for the floor. Use sit with a seat target for
@@ -193,9 +193,12 @@ For environment actions, use these blocking sequences with registered objects an
   and shift_gear on the car.
   Board in approach, enter, sit order with sit.target=car. Exit after stopping with stand_up.target=car
   and a separate walk outside. Use rides_with for the occupied interval. Do not infer motion of the car from a steering gesture.
-- Transit and hiking: use balance and grab_overhead on the strap. Use open_slide before walking
-  through a screen/elevator door and close_slide after clearing it. Attach a backpack with wear_bag
-  and use remove_bag to return it to a hand. Hold the trekking pole for pole_plant. For a rock, author
+- Transit and hiking: use balance and grab_overhead on the strap. A sliding door opens its panels;
+  keep the door root fixed. Preserve explicit opening, crossing and stop intervals. Use open_slide
+  before crossing, and close_slide only when closure is requested. For the same actor, use wear_bag
+  to attach the held bag and remove_bag to return it to the specified hand; ownership=transfer is
+  for an actual change of person. Preserve any explicit walking interval between those actions.
+  Hold the trekking pole for pole_plant. For a rock, author
   a supported step-up path and a final pose on the actual upper surface.
 - Ball: use kick/kick_left or throw_arm plus an explicit ball route beginning at contact/release.
   Catch with reach and hold at the arrival point. For dribbling, pair locomotion and short

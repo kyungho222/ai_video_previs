@@ -234,6 +234,8 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
                     row['failure']='door_sweep_intersects_actor'
                     continue
             row['component']=value
+            if action in ('open_door','close_door','open_drawer','close_drawer'):
+                row['terminalValue']=final
             point=_operation_geometry(prop,key,value)
             if action=='press_button':
                 row['tips']={side:point}
@@ -291,6 +293,10 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
             # At the endpoint the hand gives way to a shoulder/body anchor.
             body=actor['root'].matrix_world
             offset=[0.,-.24,1.16-human_pose(sample)['crouch']]
+            handle=prop['anchors'].get('carry_handle')
+            if handle and any(t['action']=='remove_bag' and t.get('target')==target for t in plan['tracks']):
+                offset[1]-=.1*prop['root'].scale.y
+                offset[2]=1.44-handle.location.z*prop['root'].scale.z-human_pose(sample)['crouch']
             row['wear']=(owner,offset)
             row['hands'][owner]=body @ Vector((-.27 if owner=='left' else .27,-.12,1.48-human_pose(sample)['crouch']))
         elif action in _BODY_CONTROLLED:
@@ -355,6 +361,8 @@ def _scene_commit_interactions(requests,rigs,grips,worn,released,report,scene,fr
         prop=rigs.get(target)
         record=report.setdefault((ident,row['start'],name,target),{'subject':ident,'target':target,
             'action':name,'start':row['start'],'samples':0,'matchedSamples':0,'maximumError':0.})
+        if 'terminalValue' in row:
+            record['expectedComponentValue']=row['terminalValue']
         if row.get('failure'):
             if not record.get('attachedToBody'):
                 record['reason']=row['failure']
@@ -367,6 +375,7 @@ def _scene_commit_interactions(requests,rigs,grips,worn,released,report,scene,fr
         error=max(contacts,default=0.)
         if phase>=.22:
             record['samples']+=1
+            record['handSamples']=record.get('handSamples',0)+bool(contacts)
             record['maximumError']=max(record['maximumError'],round(error,4))
             record['matchedSamples']+=error<=.06
         if error>.06:
@@ -410,9 +419,14 @@ def _scene_commit_interactions(requests,rigs,grips,worn,released,report,scene,fr
         if row.get('detach') and target in worn:
             hand=row['detach']
             palm=_interaction_source_hand(actor,hand).matrix_world.translation
-            root.location=palm
+            handle=prop['anchors'].get('carry_handle')
+            points=_scene_bounds([root],scene,'full')
+            center=Vector([(min(p[i] for p in points)+max(p[i] for p in points))/2 for i in range(3)])
+            contact=handle.matrix_world.translation if handle else center
+            root.location+=palm-contact
             worn.pop(target)
-            grips[target]={'holders':{ident:{'hand':hand,'offset':_scene_rotate_xy(
+            grips[target]={'contactOffset':list(center-contact),
+                'holders':{ident:{'hand':hand,'offset':_scene_rotate_xy(
                 list(root.location-actor['root'].location),-_scene_math.degrees(actor['root'].rotation_euler.z)),
                 'yawOffset':0.,'crouch':row['crouch']}}}
             _pv_key(root,frame)

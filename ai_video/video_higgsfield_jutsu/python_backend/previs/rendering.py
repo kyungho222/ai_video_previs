@@ -132,8 +132,9 @@ def completion_result(job, message="프리비즈 MP4 생성이 완료되었습�
     remaining=semantic_completion_handoff(job['sceneDirection'],job.get('request','')) if job.get('sceneDirection') else []
     for issue in remaining:
         if issue not in issues:issues.append(issue)
-    incomplete=bool(issues or (quality or {}).get('status')=='mismatch')
-    verified=bool(quality and quality.get('semanticStatus') in ('matched','verified') and not incomplete)
+    incomplete=bool(any(issue.get('status')!='unverified' for issue in issues)
+                    or (quality or {}).get('status')=='mismatch')
+    verified=bool(quality and quality.get('semanticStatus') in ('matched','verified') and not incomplete and not issues)
     compliance={'status':'violated' if incomplete else 'matched_samples' if verified else 'unverified',
                 'issues':issues,'scope':'previs_execution_and_available_measurements'}
     status='incomplete' if incomplete else 'completed' if verified else 'unverified'

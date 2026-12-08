@@ -351,6 +351,7 @@ def _scene_apply_human(rig, sample, frame, target=None):
         hand_name='left' if side=='L' else 'right'
         held=sample.get('heldHands',{}).get(hand_name)
         interaction_goal=sample.get('interactionHands',{}).get(hand_name)
+        parallel=sample.get('parallelHold') or {}
         desired_hand=None
         anchor_name=None
         local_target=None
@@ -359,6 +360,9 @@ def _scene_apply_human(rig, sample, frame, target=None):
             wrist=(0.,0.,0.)
         elif interaction_goal is not None:
             hand=root.matrix_world.inverted() @ Vector(interaction_goal)
+        elif parallel.get('hand')==hand_name and parallel.get('goal') is not None:
+            goal=root.matrix_world.inverted() @ Vector(parallel['goal'])
+            hand=hand.lerp(goal,min(1.,3*parallel['phase']))
         elif side in sample.get('pairHands',{}):
             hand=root.matrix_world.inverted() @ Vector(sample['pairHands'][side])
         elif ('face' in rig and side=='R' and sample.get('expressionWeights',{}).get('thoughtful')
@@ -1259,6 +1263,8 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports):
                         by_id[ident]['anchors']={name:list(a.matrix_world.translation) for name,a in rig.get('anchors',{}).items()}
                         if 'face' in rig:
                             face=rig['face']
+                            mouth=face['Mouth']
+                            by_id[ident]['mouthOpening']=round(float(mouth.scale.z-mouth['vocalBaseline']),5)
                             by_id[ident]['facialMeasurement']={
                                 'eyeHeight':round(float(face['LEye'].scale.z),5),
                                 'mouthHeight':round(float(face['Mouth'].scale.z),5),
@@ -1272,7 +1278,15 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports):
                     state = obj.get('state', {})
                     action = state.get('gesture_action') or state.get('action')
                     target_id = state.get('gesture_target') if state.get('gesture_action') is not None else state.get('target')
-                    side=sample_track(plan,ident,(frame-1)/24).get('gesture_hand') or 'right'
+                    gesture=sample_track(plan,ident,(frame-1)/24)
+                    side=gesture.get('gesture_hand') or 'right'
+                    if parallel:=gesture.get('parallelHold'):
+                        bounds=by_id[parallel['target']].get('worldBounds')
+                        palm=obj.get('joints',{}).get('L_Hand' if parallel['hand']=='left' else 'R_Hand')
+                        if bounds and palm:
+                            center=[(a+b)/2 for a,b in zip(bounds['min'],bounds['max'])]
+                            obj.setdefault('contacts',[]).append({'target':parallel['target'],'hand':parallel['hand'],
+                                'distance':round(_scene_math.dist(palm,center),5),'evidence':'measured_geometry'})
                     hand_key='L_Hand' if side=='left' else 'R_Hand'
                     if action not in ('hold','handshake') or target_id not in rigs or hand_key not in rigs[ident]['parts'] or (action=='handshake' and any(
                         row['subject']==ident and row['target']==target_id and row['action']==action for row in pair_reports
@@ -1287,7 +1301,8 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports):
                             continue
                         from mathutils import Vector
                         point = Vector(tuple((min(p[i] for p in bounds)+max(p[i] for p in bounds))/2 for i in range(3)))
-                    obj['contacts'] = [{'target':target_id,'hand':side,'distance':round(float((hand-point).length),5),'evidence':'measured_geometry'}]
+                    obj.setdefault('contacts',[]).append({'target':target_id,'hand':side,
+                        'distance':round(float((hand-point).length),5),'evidence':'measured_geometry'})
                 samples.append({'frame':frame, 'time':round((frame-1)/24,6), 'shot':index,'collisions':collisions,'groundHeight':max(float(p.z) for p in _scene_bounds([scene.objects['ENV_floor']],scene,'full')),
                     'camera':{'position':[round(float(v),4) for v in camera.matrix_world.translation],
                               'rotation':[round(float(v),4) for v in camera.matrix_world.to_euler()],
@@ -1431,6 +1446,7 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
     grip_targets = {t['target'] for t in plan['tracks'] if t['action']=='hold'
                     and any(s['id']==t.get('target') and s['kind']=='prop' for s in plan['subjects'])}
     grip_targets.update(link['prop'] for link in plan.get('initialOwnership',[]))
+    backpack_targets={t.get('target') for t in plan['tracks'] if t['action']=='remove_bag'}
     subject_by_id = {subject['id']: subject for subject in plan['subjects']}
     supported_pickups = {
         row.get('subject') for row in (plan.get('spatialContext') or {}).get('relations', [])
@@ -1507,11 +1523,15 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                 goal=actor.matrix_world @ Vector((-.32 if hand=='left' else .32,.18,1.22-human_pose(samples[owner])['crouch']))
                 points=_scene_bounds([root],scene,'full')
                 center=Vector(tuple((min(p[i] for p in points)+max(p[i] for p in points))/2 for i in range(3)))
-                root.location+=goal-center
+                handle=rigs[prop]['anchors'].get('carry_handle') if prop in backpack_targets else None
+                grip_point=handle.matrix_world.translation if handle else center
+                root.location+=goal-grip_point
                 samples[prop]['position']=list(root.location)
                 offset=[a-b for a,b in zip(root.location,actor.location)]
                 grips[prop]={'initial':True,'holders':{owner:{'offset':_scene_rotate_xy(offset,-samples[owner]['yaw']),
                     'yawOffset':samples[prop]['yaw']-samples[owner]['yaw'],'crouch':human_pose(samples[owner])['crouch'],'hand':hand}}}
+                if handle:
+                    grips[prop]['contactOffset']=list(center-grip_point)
                 grip_history.append({'frame':1,'time':0,'prop':prop,'before':[],'after':[owner],'hand':hand,'evidence':'source_initial_ownership'})
             bpy.context.view_layer.update()
         for ident, target_pose in held_prop_targets(plan, live, grips,t).items():
@@ -1586,6 +1606,10 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                         sample['reachBounds']=bounds
                         sample['targetResolution']='object_near_surface'
             if s['kind'] == 'human':
+                if parallel:=sample.get('parallelHold'):
+                    bounds=_scene_bounds([rigs[parallel['target']]['root']],scene,'full')
+                    if bounds:
+                        parallel['goal']=[(min(p[i] for p in bounds)+max(p[i] for p in bounds))/2 for i in range(3)]
                 if sample['action']=='press_pedal' and sample.get('target') in rigs:
                     anchor=rigs[sample['target']].get('anchors',{}).get(sample['pedalSide']+'_pedal')
                     if anchor:
@@ -1634,6 +1658,7 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                             wrist=[a-b for a,b in zip(goal,offset)]
                             weight=_prop_ease(sample.get('gesture_phase',1))
                             sample['heldHands'][hand]=_scene_mix(origin,wrist,weight)
+                            sample['targetResolution']='supported_placement_goal'
                             placement_goals[(target_id,s['id'])]=(goal,hand,sample.get('gesture_phase',1))
                 if s['id'] in pair_goals:
                     sample['pairHands']=pair_goals[s['id']]
@@ -1719,7 +1744,13 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                     for actor in after:
                         next_grips[ident]['holders'][actor]['pickupAt']=t
                 if before != after:
-                    grip_history.append({'frame':frame,'time':t,'prop':ident,'before':before,'after':after,'evidence':'measured_hand_contact'})
+                    event={'frame':frame,'time':t,'prop':ident,'before':before,'after':after,'evidence':'measured_hand_contact'}
+                    if before and after and ident in contacts:
+                        holders={**grips.get(ident,{}).get('holders',{}),**next_grips[ident]['holders']}
+                        event['contactDistances']={actor:_scene_math.dist(palm,contacts[ident])
+                            for actor,grip in holders.items()
+                            if (palm:=hands.get((actor,grip['hand']))) is not None}
+                    grip_history.append(event)
                 if before and not after:
                     root=rigs[ident]['root']
                     owner=before[0];side=grips[ident]['holders'][owner].get('hand','right')
@@ -1930,11 +1961,26 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
     projection = json.loads(scene.camera.get('previs_projection_warnings', '[]'))
     quality = camera_quality(samples, projection)
     for track in plan['tracks']:
+        operation=interaction_report.get((track['subject'],track['start'],track['action'],track.get('target')), {})
+        if 'expectedComponentValue' in operation:
+            fixture=rigs[track['target']]
+            mechanism=track['action'].split('_',1)[1]
+            part_name={'door':'part_0','drawer':'part_2','slide':'part_1'}[mechanism]
+            original=fixture.get('componentStart',{}).get(part_name)
+            if original is not None:
+                part=fixture['parts'][part_name]
+                frame=min(scene.frame_end,_scene_math.ceil(track['end']*24-1e-8))
+                scene.frame_set(frame)
+                observed=(part.rotation_euler.z if mechanism=='door' else
+                          part.location.y-original.y if mechanism=='drawer' else part.location.x-original.x)
+                operation['terminalMeasurement']={'frame':frame,'observed':round(observed,5),
+                    'expected':round(operation['expectedComponentValue'],5)}
         if track.get('releaseTarget'):
             key=(track['subject'],track['start'],'place',track['target'])
             interaction_report.setdefault(key,{'subject':track['subject'],'target':track['target'],
                 'action':'place','start':track['start'],'surface':track['releaseTarget'],
                 'status':'unverified','reason':'release_contact_unconfirmed'})
+    scene.frame_set(1)
     for record in interaction_report.values():
         if 'status' not in record:
             record['status']=('mismatch' if record.get('reason') else

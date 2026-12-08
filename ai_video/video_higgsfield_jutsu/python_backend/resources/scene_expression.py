@@ -51,15 +51,17 @@ def _scene_face_key(face,sample,values,frame):
     look=0. if sample.get('gazeTarget') else (
         -.013*weights.get('thoughtful',0)+.015*weights.get('embarrassed',0)*_scene_math.sin(6*time))
     # Articulation belongs to the vocal channel. A visible reaction alone is silent.
-    if sample.get('vocal_action')=='speak':
-        t=sample['vocal_seconds']
-        opening+=.033*abs(_scene_math.sin(21*t))*min(1.,4*sample['vocal_phase'],4*(1-sample['vocal_phase']))
+    articulation=scene_vocal_opening(sample) if sample else 0.
+    baseline=.006+opening
+    opening+=articulation
     half=.045*width
     def key(name,position,size,tilt=0):
         obj=face[name]
         obj.location,obj.scale,obj.rotation_euler=position,size,(0,tilt,0)
         _pv_key(obj,frame)
     key('Mouth',(0,.115,-.075-opening*.23),(1.62*half,.014,.006+opening))
+    face['Mouth']['vocalBaseline']=baseline
+    face['Mouth'].keyframe_insert(data_path='["vocalBaseline"]',frame=frame)
     for side,sign in (('L',-1),('R',1)):
         x=sign*.052
         key(side+'Eye',(x,.116,.048),(.059,.023,.037*eye))

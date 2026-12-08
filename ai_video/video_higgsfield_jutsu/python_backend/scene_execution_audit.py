@@ -5,7 +5,7 @@ import re
 from .resources.scene_props import CATALOG, scene_prop_parts
 from .object_union import _mentions, REFERENCE_NOUNS
 from .scene_contract import action_channel
-from .resources.scene_motion import sample_track, human_pose, face_camera_yaw, scene_is_gaze
+from .resources.scene_motion import PROP_ACTIONS, sample_track, human_pose, face_camera_yaw, scene_is_gaze
 
 
 def _history_rows(history):
@@ -200,11 +200,89 @@ def audit_source_evidence(source, design):
     return {'status':'mismatch' if unique else 'unknown','issues':unique,'checks':checks,'evidence':'literal_source_and_execution_plan','semanticCompleteness':'unverified'}
 
 
+def _measurement_number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _interval_coverage(times, start, end):
+    """Check boundary and midpoint evidence without claiming every frame was checked."""
+    first = math.ceil(start * 24 - 1e-6)
+    last = math.ceil(end * 24 - 1e-6) - 1
+    required = {first, (first + last) // 2, last}
+    frames = {round(time * 24) for time in times}
+    return last >= first and all(any(abs(frame - marker) <= 1 for frame in frames) for marker in required)
+
+
+def _audit_interactions(plan, runtime, frames, record):
+    kinds = {row['id']: row['kind'] for row in plan.get('subjects', [])}
+    observations = {(r.get('subject'), r.get('target'), r.get('action'), r.get('start')): r
+                    for r in runtime.get('propInteractions') or []}
+    mechanisms = {'open_door', 'close_door', 'open_drawer', 'close_drawer', 'open_slide', 'close_slide'}
+    for track in plan.get('tracks', []):
+        subject, target, action, start, end = (track.get(k) for k in ('subject','target','action','start','end'))
+        facts = dict(subject=subject, target=target, action=action, start=start, end=end)
+        result = observations.get((subject, target, action, start), {})
+        if (action in PROP_ACTIONS or action in ('push','pull','press_pedal') and kinds.get(target)=='prop'
+                or track.get('releaseTarget')):
+            support = {}
+            if track.get('releaseTarget'):
+                result = observations.get((subject, target, 'place', start), {})
+                support_rows = [row for row in (runtime.get('screenComposition', {}).get('contactValidation') or {}).get('checks', [])
+                                if row.get('kind') == 'release_support' and row.get('subject') == target
+                                and row.get('target') == track['releaseTarget']]
+                if len(support_rows) == 1:
+                    support = support_rows[0]
+            measured, matched = result.get('samples', 0), result.get('matchedSamples', 0)
+            measured, matched = support.get('measuredSamples', measured), support.get('contactSamples', matched)
+            hand_samples = result.get('handSamples',measured)
+            status = ('mismatch' if result.get('status') == 'mismatch' or matched < measured or support.get('status') == 'missing'
+                      else 'matched' if result.get('status') == 'matched' and measured
+                      and hand_samples==measured
+                      and (not track.get('releaseTarget') or support.get('status') == 'observed')
+                      else 'unverified')
+            record('prop_interaction', status, **facts, measuredSamples=measured, matchingSamples=matched,
+                   maximumError=result.get('maximumError'), reason=result.get('reason'))
+            if action in mechanisms:
+                terminal = result.get('terminalMeasurement') or {}
+                expected, observed = terminal.get('expected'), terminal.get('observed')
+                status = ('unverified' if not (_measurement_number(expected) and _measurement_number(observed))
+                          else 'matched' if abs(expected-observed) <= .02 else 'mismatch')
+                record('prop_final_state', status, **facts, expected=expected, observed=observed,
+                       measuredFrame=terminal.get('frame'))
+        if action != 'hold' or not target or track.get('ownership') in ('transfer','release'):
+            continue
+        hand = track.get('hand') or 'right'
+        rows = [row for row in frames if start <= row['time'] < end]
+        measured = [(row['time'], max(distances)) for row in rows if (distances := [
+            c['distance'] for obj in row['subjects'] if obj['id'] == subject
+            for c in obj.get('contacts', []) if c.get('target') == target and c.get('hand') == hand
+            and _measurement_number(c.get('distance'))])]
+        # The approach can precede the grip. Once acquired, the requested hold must persist.
+        acquired = next((time for time, error in measured if error <= .08), None)
+        remaining = [(time, error) for time, error in measured if acquired is not None and time >= acquired]
+        last_frame = math.ceil(end * 24 - 1e-6) - 1
+        status = ('mismatch' if (measured and acquired is None) or any(error > .08 for _, error in remaining)
+                  else 'matched' if acquired is not None and acquired <= (start + end) / 2
+                  and len(remaining) == sum(row['time'] >= acquired for row in rows)
+                  and len(remaining) >= 3 and round(remaining[-1][0] * 24) >= last_frame - 1
+                  else 'unverified')
+        record('hold_contact', status, **facts, hand=hand, acquiredAt=acquired,
+               measuredSamples=len(remaining), coverage='sampled_frames_only')
+    for interaction in runtime.get('characterInteractions') or []:
+        status = interaction.get('status')
+        if status == 'matched' and not interaction.get('measuredFrames'):
+            status = 'unverified'
+        record('character_contact', status if status in ('matched','mismatch') else 'unverified',
+               **{key: interaction.get(key) for key in ('subject','target','action','start','end',
+                   'measuredFrames','blockedFrames','mismatchFrames','maxError')})
+
+
 def audit_execution_measurements(plan, runtime):
     frames=(runtime.get('screenComposition') or {}).get('samples') or [];checks=[];issues=[]
     def record(kind,status,**facts):
         row={'kind':kind,'status':status,**facts};checks.append(row)
         if status!='matched':issues.append(row)
+    _audit_interactions(plan, runtime, frames, record)
     for subject in plan.get('subjects',[]):
         if not any(s.get('id')==subject['id'] and s.get('worldPosition') is not None for row in frames for s in row['subjects']):
             record('required_measurement_missing','unverified',subject=subject['id'],field='worldPosition')
@@ -335,9 +413,11 @@ def audit_execution_measurements(plan, runtime):
                'matched' if all(link['owner'] in s['ownership'] for s in observed) else 'mismatch',
                subject=link['prop'],owner=link['owner'],hand=link['hand'],measuredSamples=len(observed))
     for transfer in [t for t in plan.get('tracks',[]) if t.get('ownership')=='transfer']:
-        changes=[t['start'] for t in plan.get('tracks',[]) if t is not transfer
+        changes=[t['end'] if t.get('releaseTarget') else t['start'] for t in plan.get('tracks',[]) if t is not transfer
             and t.get('target')==transfer.get('target') and t.get('ownership') in ('transfer','release')
             and t['start']>=transfer['end']]
+        changes.extend(t['start'] for t in plan.get('tracks',[]) if t['subject']==transfer['target']
+                       and t['action'] in ('move','fly','fall') and t['start']>=transfer['end'])
         until=min(changes,default=float('inf'))
         # Final keyed frame can precede the authored endpoint by one 24fps frame.
         values=[s for row in frames if transfer['end']-1/24-1e-6<=row['time']<until
@@ -347,6 +427,43 @@ def audit_execution_measurements(plan, runtime):
             'matched' if all(set(s['ownership'])=={transfer['subject']} for s in observed) else 'mismatch')
         record('ownership_transfer',status,subject=transfer['target'],owner=transfer['subject'],
             hand=transfer.get('hand') or 'right',start=transfer['start'],end=transfer['end'],measuredSamples=len(observed))
+        receiver=transfer['subject'];prop=transfer['target'];start=transfer['start'];end=transfer['end']
+        changes=[event for event in runtime.get('propGripDiagnostics') or []
+                 if event.get('prop')==prop and _measurement_number(event.get('time'))
+                 and start-1e-6<=event['time']<end+1e-6 and receiver in event.get('after', [])
+                 and receiver not in event.get('before', [])]
+        event=changes[0] if len(changes)==1 else {}
+        donors=event.get('before', []); when=event.get('time')
+        facts=dict(subject=prop, owner=receiver, start=start, end=end, changedAt=when)
+        prior=[s['ownership'] for row in frames if when is not None and row['time']<when-1e-6
+               for s in row['subjects'] if s['id']==prop and isinstance(s.get('ownership'),list)]
+        pre_status=('unverified' if not event else 'mismatch' if len(donors)!=1 else
+                    'unverified' if not prior else 'matched' if set(prior[-1])==set(donors) else 'mismatch')
+        record('transfer_previous_owner',pre_status,**facts,previousOwners=donors)
+        change_status=('mismatch' if len(changes)>1 or event and set(event['after'])!={receiver}
+                       else 'matched' if event else 'unverified')
+        record('transfer_transition',change_status,**facts)
+        distances=event.get('contactDistances') or {}
+        required=[distances.get(owner) for owner in [*donors, receiver]]
+        contact_status=('unverified' if len(donors)!=1 or event.get('evidence')!='measured_hand_contact'
+                        or not all(map(_measurement_number,required))
+                        else 'matched' if max(required)<=.08 else 'mismatch')
+        record('transfer_contact',contact_status,**facts,distances=distances)
+        if event:
+            next_change = min((row['time'] for row in runtime.get('propGripDiagnostics') or []
+                if row.get('prop')==prop and _measurement_number(row.get('time'))
+                and row['time']>when and receiver in row.get('before',[]) and receiver not in row.get('after',[])),
+                default=float('inf'))
+            horizon=min(until,max((shot['end'] for shot in plan.get('scenes',[])),default=end))
+            ongoing=[(row['time'],s.get('ownership')) for row in frames if when<row['time']<horizon
+                     for s in row['subjects'] if s['id']==prop]
+            maintained=('mismatch' if next_change<horizon or any(isinstance(owners,list) and set(owners)!={receiver}
+                        for _,owners in ongoing) else 'matched' if ongoing
+                        and all(isinstance(owners,list) for _,owners in ongoing)
+                        and ongoing[-1][0]>=horizon-2/24-1e-6 else 'unverified')
+            record('transfer_ownership_maintenance',maintained,**facts,until=horizon,measuredSamples=len(ongoing))
+        else:
+            record('transfer_ownership_maintenance','unverified',**facts,measuredSamples=0)
     execution_links=plan.get('executionLinks') or {}
     for link in execution_links.get('attachments',[]):
         errors=[];seat_errors=[];tested=0
@@ -362,13 +479,19 @@ def audit_execution_measurements(plan, runtime):
         record('parent_motion','unverified' if len(errors)!=tested or not tested else 'matched' if max(errors)<=.03 else 'mismatch',subject=link['subject'],target=link['parent'],maximumError=max(errors,default=None))
         if seat_errors:record('seat_contact','matched' if max(seat_errors)<=.05 else 'mismatch',subject=link['subject'],target=link['parent'],maximumError=max(seat_errors))
     for contact in execution_links.get('contacts',[]):
-        tested=0;errors=[]
+        tested=0;errors=[];times=[]
         for row in frames:
             if not contact['start']<=row['time']<contact['end']:continue
             tested+=1;actor=next((s for s in row['subjects'] if s['id']==contact['subject']),{})
-            values=[c['distance'] for c in actor.get('anchorContacts',[]) if c['target']==contact['target'] and c['hand']==contact['hand'] and c['anchor']==contact['anchor']]
-            if values:errors.append(max(values))
-        record('sustained_contact','unverified' if len(errors)!=tested or not tested else 'matched' if max(errors)<=contact['tolerance'] else 'mismatch',subject=contact['subject'],target=contact['target'],hand=contact['hand'],maximumError=max(errors,default=None))
+            values=[c['distance'] for c in actor.get('anchorContacts',[]) if c['target']==contact['target'] and c['hand']==contact['hand'] and c['anchor']==contact['anchor'] and _measurement_number(c.get('distance'))]
+            if values:
+                errors.append(max(values));times.append(row['time'])
+        status=('mismatch' if any(error>contact['tolerance'] for error in errors)
+                else 'matched' if len(errors)==tested and _interval_coverage(times,contact['start'],contact['end'])
+                else 'unverified')
+        record('sustained_contact',status,subject=contact['subject'],target=contact['target'],hand=contact['hand'],
+               start=contact['start'],end=contact['end'],maximumError=max(errors,default=None),
+               measuredSamples=len(errors),sampledFrames=tested,coverage='sampled_frames_only')
     for requirement in execution_links.get('requirements',[]):
         if requirement['kind'].startswith('unsupported_'):
             record('execution_unsupported','unsupported',subject=requirement['subject'],target=requirement['target'],reason=requirement['kind'])

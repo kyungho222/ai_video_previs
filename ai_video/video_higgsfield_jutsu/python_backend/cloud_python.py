@@ -346,6 +346,9 @@ def prepare_cloud_python(code, requirements=None):
     ]
     code, support = _support_injected_source_inspection(code, sources)
     selected_source = select_runtime_dependencies(sources, reset + code + support)
+    if "build_declarative_scene" in build_calls and not support:
+        from .previs.compiler import _pack_runtime
+        selected_source = _pack_runtime(selected_source)
     return (
         selected_source
         + support

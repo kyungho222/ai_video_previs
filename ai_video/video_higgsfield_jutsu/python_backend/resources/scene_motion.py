@@ -243,6 +243,13 @@ def scene_sample_expression(tracks, time):
         t['action']=='neutral' and t['start']<=time for t in tracks) else {}
 
 
+def independent_hold_pair(first, second):
+    return (all(row.get('action')=='hold' and row.get('hand') in ('left','right')
+                and row.get('ownership') in (None,'keep') and isinstance(row.get('target'),str)
+                for row in (first,second))
+            and first['hand']!=second['hand'] and first['target']!=second['target'])
+
+
 def sample_track(plan, subject_id, time, *, gaze_observer=None):
     tracks = [t for t in plan['tracks'] if t.get('subject') == subject_id]
     primary = linked_root_sample(plan, subject_id, time)
@@ -275,6 +282,10 @@ def sample_track(plan, subject_id, time, *, gaze_observer=None):
                     primary['gesture_seconds']=primary['gesture_duration']
                 primary['ownership']=current.get('ownership')
                 primary['releaseTarget']=current.get('releaseTarget')
+                if len(active)==2 and independent_hold_pair(*active):
+                    second=active[1]
+                    primary['parallelHold']={'target':second['target'],'hand':second['hand'],
+                        'phase':(time-second['start'])/(second['end']-second['start'])}
                 previous=[t for t in channel_tracks if t['end']<=current['start']]
                 lowering=current['action']=='lower_arms'
                 if previous and (lowering or active and sample['seconds']<.15
@@ -487,7 +498,8 @@ def scene_vocal_opening(sample):
 def execution_sample_frames(plan, first, last, fps=24):
     """Include camera/action boundaries, not only a few arbitrary fractions."""
     frames = {first, last}
-    for row in [*plan.get('scenes', []), *plan.get('tracks', [])]:
+    for row in [*plan.get('scenes', []), *plan.get('tracks', []),
+                *(plan.get('executionLinks') or {}).get('contacts', [])]:
         start, end = row['start'], row['end']
         for time in (start, (start + end) / 2, end):
             frame = int(round(time * fps)) + first
@@ -497,6 +509,11 @@ def execution_sample_frames(plan, first, last, fps=24):
             for time in (track['start'],track['end']):
                 boundary=first+_scene_math.ceil(time*fps-1e-9)
                 frames.update(max(first,min(last,f)) for f in (boundary-1,boundary,boundary+1))
+        elif track['action']=='hold':
+            start,end=track['start'],track['end']
+            for time in (start+.25*(end-start),start+.75*(end-start),end):
+                frame=first+_scene_math.ceil(time*fps-1e-9)-1
+                frames.add(max(first,min(last,frame)))
     return sorted(frames)
 
 
@@ -616,7 +633,9 @@ def apply_locomotion_pose(plan, subject_id, time, sample, terrain_height=None, f
     sample['locomotionFeet'] = feet
     sample['locomotionFootYaw'] = yaws
     lowering=(.035 if action=='turn' else .072)*envelope
-    shift=(.032 if swing=='L' else -.032)*lift
+    # Keep walk weight transfer subtle while the opposite foot is planted.
+    lateral_weight_shift = .012 if action == 'walk' else .032
+    shift = (lateral_weight_shift if swing == 'L' else -lateral_weight_shift) * lift
     if terrain_height:
         for side,(x,y,z) in feet.items():
             hip_x=shift+(.13 if side=='R' else -.13)
@@ -671,6 +690,9 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time, *, plac
                 for t in plan['tracks'])
             if not released:
                 active.setdefault(prop,set()).add(actor)
+    candidates={}
+    occupied={(actor,grip['hand']):prop for prop,link in links.items()
+              for actor,grip in link['holders'].items() if actor in active.get(prop,())}
     for actor, sample in samples.items():
         target = action_target(sample)
         if ((sample.get('gesture_action') or sample['action']) == 'hold' and sample.get('ownership')!='release' and subjects[actor]['kind']=='human'
@@ -678,18 +700,25 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time, *, plac
             if actor in links.get(target,{}).get('releasedHolders',[]) and sample.get('ownership')!='transfer':continue
             if sample.get('ownership')=='transfer' and not links.get(target,{}).get('holders'):continue
             active.setdefault(target, set()).add(actor)
+            candidates[(target,actor)]=(sample.get('gesture_hand') or 'right',sample.get('ownership'))
+        if parallel:=sample.get('parallelHold'):
+            target,side=parallel['target'],parallel['hand']
+            if target not in moving and actor not in links.get(target,{}).get('releasedHolders',[]):
+                active.setdefault(target,set()).add(actor)
+                candidates[(target,actor)]=(side,None)
     result = {}
     for prop, holders in active.items():
         previous = links.get(prop, {}).get('holders', {})
         released=set(links.get(prop,{}).get('releasedHolders',[]))
         confirmed = {actor:previous[actor] for actor in holders if actor in previous}
         for actor in sorted(holders-set(confirmed)):
-            side=samples[actor].get('gesture_hand') or previous.get(actor,{}).get('hand','right')
+            side,ownership=candidates[(prop,actor)]
+            if occupied.get((actor,side),prop)!=prop:continue
             hand=hands.get((actor,side))
             if hand is None and side=='right':
                 hand=hands.get(actor)
             contact=contact_points.get(prop)
-            if samples[actor].get('ownership')=='transfer' and (not previous or not set(previous)-{actor}):
+            if ownership=='transfer' and (not previous or not set(previous)-{actor}):
                 continue
             if hand is None or contact is None or sum((a-b)**2 for a,b in zip(hand,contact)) > .08**2:
                 continue
@@ -697,7 +726,8 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time, *, plac
             offset = [a-b for a,b in zip(samples[prop]['position'], sample['position'])]
             confirmed[actor] = {'offset':_scene_rotate_xy(offset, -sample['yaw']),
                 'yawOffset':samples[prop]['yaw']-sample['yaw'], 'crouch':human_pose(sample)['crouch'],'hand':side,'acquiredAt':time}
-            if sample.get('ownership')=='transfer':
+            occupied[(actor,side)]=prop
+            if ownership=='transfer':
                 released.update(set(previous)-{actor});released.discard(actor)
                 confirmed={actor:confirmed[actor]}
                 break

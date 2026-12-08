@@ -259,6 +259,23 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
     bindings = execution_asset_bindings(design['subjects'], cast, object_links)
     deferred = [deepcopy(r) for r in ((source or {}).get('intentQuality') or {}).get('requirements', [])
                 if r.get('stage') == 'final' or r.get('status') not in ('implemented', 'matched', 'verified')]
+    audit = (source.get('intentQuality') or {}).get('measurementAudit') or {}
+    pending = {}
+    for row in audit.get('issues', []):
+        kind = row.get('kind')
+        if kind in ('ownership_transfer','transfer_previous_owner','transfer_transition','transfer_contact',
+                    'transfer_ownership_maintenance'):
+            key = (row.get('owner'), row.get('subject'), 'hold', row.get('start'), row.get('end'))
+            pending[key] = 'handover'
+        elif kind in ('character_contact','hold_contact','prop_interaction','prop_final_state'):
+            key = tuple(row.get(field) for field in ('subject','target','action','start','end'))
+            pending.setdefault(key, 'contact' if kind in ('character_contact','hold_contact') else 'prop operation')
+    for index, track in enumerate(design['tracks']):
+        key = tuple(track.get(field) for field in ('subject','target','action','start','end'))
+        if key in pending:
+            deferred.append({'kind':'contact','subjects':[key[0]],'target':key[1],'track':index,
+                             'stage':'previs','purpose':'structure','reason':'previs_measurement_unconfirmed',
+                             'detail':pending[key],'validationStatus':'unverified'})
     deferred.extend(legacy_release_issues)
     # Also cover archived jobs that predate semantic finalization diagnostics.
     # This is source comparison only, not another AI interpretation stage.
@@ -317,8 +334,10 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
                                'Joint/physical state is measured only where present; absent evidence is unknown.']}
     contacts = deepcopy((runtime.get('screenComposition') or {}).get('contactValidation') or {})
     contract['contactValidation'] = contacts
+    audited_tracks = {row['track'] for row in deferred if row.get('reason')=='previs_measurement_unconfirmed'}
     contract['deferred'].extend({'kind':'contact', **row, 'stage':'previs', 'purpose':'structure', 'reason':'previs_contact_not_confirmed'}
-                                for row in contacts.get('checks',[]) if row.get('status') != 'observed')
+                                for row in contacts.get('checks',[]) if row.get('status') != 'observed'
+                                and row.get('track') not in audited_tracks)
     contract['sha256'] = hashlib.sha256(_contract_json(contract).encode()).hexdigest()
     return contract
 
