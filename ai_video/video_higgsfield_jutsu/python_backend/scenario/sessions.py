@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from .contract import scenario_banner
+from .contract import order_scenario_sections, scenario_banner, strip_scenario_banner
 
 
 class ScenarioSessions:
@@ -38,10 +38,11 @@ def scenario_prompt(record):
     banner = scenario_banner(record['title'], record['summary'])
     if banner:
         sections.append(banner)
-    for index, scene in enumerate(record['scenes'], 1):
+    scenes = order_scenario_sections(record['scenes'])
+    for index, scene in enumerate(scenes, 1):
         prompt = scene['prompt']
-        if index == 1 and banner and prompt.startswith(banner + '\n\n'):
-            prompt = prompt[len(banner):].lstrip('\n')
+        if index == 1:
+            prompt = strip_scenario_banner(prompt, record['title'], record['summary'])
         if re.search(r'(?m)^##\s+씬\s+\d+', prompt):
             sections.append(prompt)
             continue

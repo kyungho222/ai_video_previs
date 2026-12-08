@@ -7,22 +7,307 @@ COMMON_GUIDE_TITLE = '공통 연출 가이드'
 DIALOGUE_SPEAKER_PREFIX = r'(?:(?:화자|speaker)[ \t]*[:：][ \t]*)?'
 
 
+COMMON_HEADINGS = ('기본 설정', '캐릭터', '캐릭터 및 보이스', '공통 카메라', '음악', '음성 및 연출 조건')
+SCENE_HEADING = re.compile(r'(?:씬|장면|scene|shot)[ \t]*\d+\b', re.I)
+GUIDE_HEADING = re.compile(r'(?:씬|장면)[ \t]*\d+[.：:]?[ \t]+' + COMMON_GUIDE_TITLE)
+
+
 def scenario_banner(title, summary):
-    return '\n\n'.join(label + value for label, value in (('제목: ', title), ('개요: ', summary)) if value)
+    return '\n\n'.join(label + value for label, value in (('# ', title), ('개요: ', summary)) if value)
 
 
-def format_common_guide(prompt, scene_count):
-    """Number the final guide after the timed scenes without adding a card."""
-    unquoted = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”', lambda m: re.sub(r'[^\r\n]', ' ', m[0]), prompt)
-    heading = f'## 씬 {scene_count + 1}. {COMMON_GUIDE_TITLE}'
-    guide = re.search(rf'(?m)^##[ \t]+씬[ \t]*\d+[.：:]?[ \t]+{COMMON_GUIDE_TITLE}[ \t]*$', unquoted)
-    if guide:
-        return prompt[:guide.start()] + heading + prompt[guide.end():]
-    shared = list(re.finditer(r'(?m)^##[ \t]+(?:카메라|음성 및 연출 조건)[ \t]*$', unquoted))
-    if shared and any(m[0].strip().endswith('음성 및 연출 조건') for m in shared):
-        start = shared[0].start()
-        return prompt[:start].rstrip() + '\n\n' + heading + '\n' + prompt[start:]
+def strip_scenario_banner(prompt, title, summary):
+    for banner in (scenario_banner(title, summary), scenario_banner(title, summary).replace('# ', '제목: ', 1)):
+        if banner and prompt.startswith(banner + '\n\n'):
+            return prompt[len(banner):].lstrip()
     return prompt
+
+
+def mask_dialogue(text):
+    return re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”',
+                  lambda match: re.sub(r'[^\r\n]', ' ', match[0]), text)
+
+
+def scenario_sections(text):
+    """Split on section headings outside quoted dialogue."""
+    headings = list(re.finditer(r'(?m)^##[ \t]+([^\r\n]+?)[ \t]*$', mask_dialogue(text)))
+    sections = [('', text[:headings[0].start()] if headings else text)]
+    for index, heading in enumerate(headings):
+        end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
+        sections.append((heading[1], text[heading.end():end]))
+    return sections
+
+
+def strip_generated_character_voices(prompt):
+    """Normalize old writer output without touching scene-local dialogue or delivery."""
+    section = re.compile(r'(?m)^##[ \t]+캐릭터(?: 및 보이스)?[ \t]*\r?\n([\s\S]*?)(?=^##[ \t]+|\Z)')
+    voice_label = r'보이스|목소리|화법|말투|음역|음색|공명|보이스 질감'
+    voice_only = re.compile(r'목소리|보이스|목청|화법|말투|억양|(?:중저|중고|중|저|고)음|하이톤|로우톤|음색')
+    visual = re.compile(r'남성|여성|남자|여자|학생|직장인|머리|피부|얼굴|눈|체형|의상|셔츠|원피스|재킷|치마|바지|차림|안경|신발|성격')
+    for match in reversed(list(section.finditer(mask_dialogue(prompt)))):
+        kept = []
+        for line in prompt[match.start(1):match.end(1)].splitlines():
+            line = re.sub(rf'[\[(（][ \t]*(?:{voice_label})[ \t]*[:：][^\]\)）]*[\]\)）]', '', line).rstrip()
+            line = re.sub(rf'(?:^|[,.·;][ \t]+)(?:[-*][ \t]+)?(?:{voice_label})[ \t]*[:：].*$', '', line).rstrip()
+            row = re.match(r'^([ \t]*(?:[-*][ \t]+)?[^:：]+[:：][ \t]*)(.*)$', line)
+            if row:
+                parts = re.split(r'([,;·][ \t]+|(?<=[.!?。])[ \t]+)', row[2])
+                retained = []
+                for index in range(0, len(parts), 2):
+                    part = parts[index].strip()
+                    if part and (not voice_only.search(part) or visual.search(part)):
+                        retained.append((parts[index - 1] if retained else '') + part)
+                line = row[1] + ''.join(retained) if retained else ''
+            if line.strip():
+                kept.append(line)
+        body = '## 캐릭터\n' + '\n'.join(kept) + '\n\n' if kept else ''
+        prompt = prompt[:match.start()] + body + prompt[match.end():]
+    return prompt.strip()
+
+
+_NUMERIC_CAST_AGE = r'(?P<age>\d{1,2}대(?:[ \t]*(?:초반|중반|후반))?|\d{1,3}(?:세|살))'
+_CAST_GENDER = r'(?P<gender>여성|남성|여자|남자|여아|남아|어린아이|어린이|아이|아동|청소년|소년|소녀)'
+_NUMERIC_CAST_LABEL = _NUMERIC_CAST_AGE + r'(?:의)?[ \t]*' + _CAST_GENDER
+_CAST_LIFE_STAGE = r'젊은[ \t]+(?:남성|여성)|중년[ \t]+(?:남성|여성)|나이[ \t]*든[ \t]+(?:남성|여성)|어린[ \t]*아이|청소년'
+_CAST_PARTICLES = ('에게서', '에게', '한테', '에서', '부터', '까지', '처럼', '으로', '이랑',
+                   '이', '가', '은', '는', '을', '를', '과', '와', '로', '랑', '의', '도', '만')
+_CAST_PARTICLE = r'(?P<particle>' + '|'.join(_CAST_PARTICLES) + r')?(?!\w)'
+
+
+def _life_stage_label(age, gender):
+    if age is None:
+        return ' '.join(gender.split()).replace('나이든', '나이 든').replace('어린 아이', '어린아이')
+    number = re.match(r'\d+', age)
+    years = int(number[0])
+    if years < 13 and '대' not in age:
+        return '어린아이'
+    if years < 20:
+        return '청소년'
+    if gender not in ('여성', '남성', '여자', '남자'):
+        return '어린아이' if gender in ('어린아이', '어린이', '아이', '아동', '여아', '남아') else '청소년'
+    stage = '젊은' if years < 40 else '중년' if years < 60 else '나이 든'
+    return stage + (' 여성' if gender in ('여성', '여자') else ' 남성')
+
+
+def _cast_particle(label, particle):
+    pairs = {'가':('이','가'), '이':('이','가'), '는':('은','는'), '은':('은','는'),
+             '를':('을','를'), '을':('을','를'), '와':('과','와'), '과':('과','와'),
+             '로':('으로','로'), '으로':('으로','로'), '랑':('이랑','랑'), '이랑':('이랑','랑')}
+    if particle not in pairs:
+        return particle or ''
+    ending = '영일이삼사오육칠팔구'[int(label[-1])] if label[-1] in '0123456789' else label[-1]
+    last = (ord(ending) - ord('가')) % 28
+    if last == 8 and particle in ('로', '으로'):
+        return '로'
+    return pairs[particle][int(last == 0)]
+
+
+
+def _remove_unused_cast_ordinals(scenes):
+    """A lone first alias does not establish a second member of the same cast group."""
+    ordinal = re.compile(
+        r'(?<!\w)(?P<order>(?:첫|두|세|네|다섯|\d+)[ \t]*번째)[ \t]+'
+        r'(?P<label>(?:젊은|중년|나이[ \t]*든)[ \t]*(?:남성|여성)|어린[ \t]*아이|청소년)'
+        + _CAST_PARTICLE)
+    first = {'첫번째', '1번째'}
+    groups = {}
+    for scene in scenes:
+        for field in ('title', 'prompt'):
+            for match in ordinal.finditer(mask_dialogue(scene[field])):
+                key = re.sub(r'[ \t]', '', match['label'])
+                groups.setdefault(key, set()).add(re.sub(r'[ \t]', '', match['order']))
+
+    def strip(text):
+        for match in reversed(list(ordinal.finditer(mask_dialogue(text)))):
+            key = re.sub(r'[ \t]', '', match['label'])
+            if groups[key] <= first:
+                text = text[:match.start()] + text[match.start('label'):]
+        return text
+
+    return [{**scene, 'title': strip(scene['title']), 'prompt': strip(scene['prompt'])} for scene in scenes]
+
+
+def use_demographic_cast_labels(scenes):
+    """Project cast labels to life stages outside the original quoted dialogue."""
+    from collections import Counter
+
+    numeric = re.compile(r'(?<!\w)' + _NUMERIC_CAST_LABEL + _CAST_PARTICLE)
+    cast_row = re.compile(r'(?m)^[ \t]*[-*][ \t]+([^:\n：]+)[ \t]*[:：][ \t]*([^\n]*)')
+    basis = re.compile(r'^(?:' + _NUMERIC_CAST_LABEL + r'|(?P<stage>' + _CAST_LIFE_STAGE + r'))(?=[ \t,./·]|$)')
+    names, readings = {}, {}
+    for scene in scenes:
+        for heading, body in scenario_sections(scene['prompt']):
+            if heading != '캐릭터':
+                continue
+            for name, description in cast_row.findall(mask_dialogue(body)):
+                name, description = name.strip(), description.strip()
+                identity = basis.fullmatch(name)
+                if not identity and re.fullmatch(r'[가-힣]{2,5}', name):
+                    identity = basis.match(description)
+                if identity:
+                    label = _life_stage_label(identity['age'], identity['gender'] or identity['stage'])
+                    names.setdefault(name, set()).add(label)
+                    readings[name] = identity[0]
+
+    labels = {name: next(iter(values)) for name, values in names.items() if len(values) == 1}
+    total, seen = Counter(labels.values()), Counter()
+    ordinals = ('첫 번째', '두 번째', '세 번째')
+    for name, label in labels.items():
+        if total[label] > 1:
+            index = seen[label]
+            seen[label] += 1
+            ordinal = ordinals[index] if index < len(ordinals) else f'{index + 1}번째'
+            labels[name] = f'{ordinal} {label}'
+
+    alternatives = '|'.join(re.escape(name) for name in sorted(labels, key=len, reverse=True))
+    aliases = re.compile(r'(?<!\w)(?P<name>' + alternatives + r')' + _CAST_PARTICLE) if labels else None
+    age_note = re.compile(r'(?P<label>' + _CAST_LIFE_STAGE + r')[ \t]*\([ \t]*' + _NUMERIC_CAST_AGE + r'[ \t]*\)')
+
+    def rewrite(text):
+        masked = mask_dialogue(text)
+        edits = [(m.start(), m.end(), labels[m['name']] + _cast_particle(labels[m['name']], m['particle']))
+                 for m in aliases.finditer(masked)] if aliases else []
+        for match in numeric.finditer(masked):
+            if any(start < match.end() and end > match.start() for start, end, _ in edits):
+                continue
+            label = _life_stage_label(match['age'], match['gender'])
+            edits.append((match.start(), match.end(), label + _cast_particle(label, match['particle'])))
+        for match in age_note.finditer(masked):
+            tail_start = match.end('label')
+            if not any(start < match.end() and end > tail_start for start, end, _ in edits):
+                edits.append((tail_start, match.end(), ''))
+        for start, end, replacement in sorted(edits, reverse=True):
+            text = text[:start] + replacement + text[end:]
+        return text
+
+    labeled = []
+    for scene in scenes:
+        prompt = scene['prompt']
+        for name, label in labels.items():
+            reading = readings[name]
+            if name == reading:
+                continue
+            # Avoid repeating the original demographic descriptor on the cast row.
+            intro = re.compile(rf'(?m)^([ \t]*[-*][ \t]+{re.escape(name)}[ \t]*[:：])[ \t]*'
+                               rf'{re.escape(reading)}(?=[ \t,./·]|$)[ \t]*[,·]?[ \t]*')
+            for match in reversed(list(intro.finditer(mask_dialogue(prompt)))):
+                prompt = prompt[:match.start()] + match[1] + ' ' + prompt[match.end():]
+        labeled.append({**scene, 'title': rewrite(scene['title']), 'prompt': rewrite(prompt)})
+    return _remove_unused_cast_ordinals(labeled)
+
+
+def number_scenario_cast(scenes):
+    """Normalize declared character aliases without touching quoted speech."""
+    from itertools import count
+
+    row = re.compile(r'(?m)^[ \t]*[-*][ \t]+([^:\r\n：]+)[ \t]*[:：]')
+    numbered = re.compile(r'(여성|여자|남성|남자)[ \t]*(\d+)')
+    demographic = re.compile(r'(?:(?:첫|두|세|네|다섯|\d+)[ \t]*번째[ \t]+)?'
+                             r'((?:젊은|중년|노년|나이[ \t]*든)[ \t]+)?(여성|여자|남성|남자)')
+    gender = {'여성': '여성', '여자': '여성', '남성': '남성', '남자': '남성'}
+    declarations = dict.fromkeys(match[1].strip() for scene in scenes
+        for heading, body in scenario_sections(scene['prompt']) if heading == '캐릭터'
+        for match in row.finditer(mask_dialogue(body)))
+    labels, descriptions, used = {}, {}, {'여성': set(), '남성': set()}
+    for label in declarations:
+        if match := numbered.fullmatch(label):
+            role, index = gender[match[1]], int(match[2])
+            used[role].add(index)
+            labels[label] = f'{role}{index}'
+    for label in declarations:
+        if match := demographic.fullmatch(label):
+            role = gender[match[2]]
+            index = next(i for i in count(1) if i not in used[role])
+            used[role].add(index)
+            labels[label] = f'{role}{index}'
+            if match[1]:
+                descriptions[labels[label]] = match[1].strip() + ' ' + role
+    if not labels:
+        return scenes
+    choices = '|'.join(re.escape(label) for label in sorted(labels, key=len, reverse=True))
+    aliases = re.compile(r'(?<!\w)(?P<label>' + choices + r')' + _CAST_PARTICLE)
+
+    def rewrite(text):
+        for match in reversed(list(aliases.finditer(mask_dialogue(text)))):
+            label = labels[match['label']]
+            text = text[:match.start()] + label + _cast_particle(label, match['particle']) + text[match.end():]
+        return text
+
+    def rewrite_prompt(prompt):
+        sections = []
+        prompt = rewrite(prompt)
+        if not descriptions:
+            return prompt
+        for heading, body in scenario_sections(prompt):
+            if heading == '캐릭터':
+                for match in reversed(list(row.finditer(mask_dialogue(body)))):
+                    description = descriptions.get(match[1].strip())
+                    tail = body[match.end():]
+                    content = tail.lstrip(' \t')
+                    if description and not content.startswith(description):
+                        addition = ' ' + description
+                        if content and not content.startswith(('\r', '\n')):
+                            addition += ', '
+                        body = body[:match.end()] + addition + content
+            sections.append((f'## {heading}' if heading else '') + body)
+        return ''.join(sections)
+
+    return [{**scene, 'title': rewrite(scene['title']), 'prompt': rewrite_prompt(scene['prompt'])} for scene in scenes]
+
+
+def order_scenario_sections(scenes):
+    """Move shared Markdown to the last card, keeping existing scene records."""
+    ordered = []
+    changed = False
+    shared = {heading: [] for heading in COMMON_HEADINGS}
+    cards = [scenario_sections(scene['prompt'].strip()) for scene in scenes]
+    final_shared = {(name, body.strip()) for name, body in cards[-1] if name in shared} if cards else set()
+    for index, (scene, sections) in enumerate(zip(scenes, cards)):
+        scene_indices = [i for i, (name, _) in enumerate(sections)
+                         if SCENE_HEADING.match(name) and not GUIDE_HEADING.fullmatch(name)]
+        if len(scene_indices) != 1:
+            ordered.append(dict(scene))
+            continue
+        boundary = scene_indices[0]
+        guide = next((i for i, (name, _) in enumerate(sections) if GUIDE_HEADING.fullmatch(name)), None)
+        # The old unnumbered footer used '카메라' immediately before the conditions.
+        # A local camera block may also use that name, so an explicit new footer wins.
+        conditions = next((i for i, (name, _) in enumerate(sections)
+                           if i > boundary and name == '음성 및 연출 조건'), None)
+        legacy_camera = (index == len(scenes) - 1 and conditions is not None
+                         and not any(name in COMMON_HEADINGS[:-1] for name, _ in sections[boundary + 1:]))
+        kept = []
+        for i, (name, body) in enumerate(sections):
+            body = body.strip() if i != boundary else body.rstrip()
+            if i == guide:
+                changed = True
+                if body:
+                    kept.append(body)
+                continue
+            if name == '카메라' and ((guide is not None and i > guide)
+                                   or (legacy_camera and abs(i - conditions) == 1)):
+                name = '공통 카메라'
+            if name in shared and (i < boundary or index == len(scenes) - 1
+                                   or (name, body) in final_shared):
+                changed = True
+                if body:
+                    shared[name].append(body)
+                continue
+            if name:
+                kept.append('## ' + name + '\n' + body.lstrip('\r\n'))
+            elif body:
+                kept.append(body)
+        # A Markdown separator is part of the footer boundary.
+        ordered.append({**scene, 'prompt': re.sub(r'(?m)\n[ \t]*---[ \t]*\Z', '', '\n\n'.join(kept).rstrip()).rstrip()})
+    if not changed:
+        return [dict(scene) for scene in scenes]
+    footer = []
+    for heading, bodies in shared.items():
+        if bodies:
+            footer.append('## ' + heading + '\n' + '\n\n'.join(dict.fromkeys(bodies)))
+    if ordered and footer:
+        ordered[-1]['prompt'] += '\n\n---\n\n' + '\n\n'.join(footer)
+    return ordered
 
 
 def resolve_scenario_duration(body, text):
@@ -143,16 +428,38 @@ def scene_directive(line):
     return ('other',text) if bracketed else None
 
 
-def format_scene_prompt(text, *, include_dialogue=True, plain_labels=False, sectioned=False):
+def format_scene_prompt(text, *, include_dialogue=True, plain_labels=False, sectioned=False, speaker_labels=False):
     """Present generated scenes in action/dialogue/camera/other order.
 
     The generator can exclude the dialogue group; other callers preserve it.
     Existing saved/user-edited prompts are not rewritten by this helper.
     """
+    if speaker_labels:
+        formatted = format_scene_prompt(text, include_dialogue=include_dialogue,
+                                        plain_labels=plain_labels, sectioned=sectioned)
+        lines = []
+        dialogue_marker = re.compile(r'^([ \t]*(?:[-*][ \t]+)?)(?:대사|dialogue)[ \t]*[:：][ \t]*', re.I)
+        speaker_marker = re.compile(r'^([ \t]*(?:[-*][ \t]+)?)(?:화자|speaker)[ \t]*[:：][ \t]*'
+                                    r'(?=[^:：\r\n]{1,80}[:：][ \t]*["“])', re.I)
+        for line, masked in zip(formatted.splitlines(keepends=True), mask_dialogue(formatted).splitlines(keepends=True)):
+            if dialogue_marker.match(masked):
+                marker = dialogue_marker.match(line)
+                body = line[marker.end():]
+                if not body.strip():
+                    continue
+                if re.fullmatch(r'없음\.?|없다\.?|none\.?', body.strip(), re.I):
+                    body = '발성: ' + body
+                line = marker[1] + body
+                masked = marker[1] + masked[marker.end():]
+            speaker = speaker_marker.match(line)
+            if speaker and line[:speaker.end()] == masked[:speaker.end()]:
+                line = speaker[1] + line[speaker.end():]
+            lines.append(line)
+        return ''.join(lines).strip()
     # New generated Markdown already owns its ordering. Do not regroup settings,
     # speaker lines and non-spoken delivery or rewrite multiline quoted words.
     # Legacy non-sectioned responses continue through the existing formatter.
-    if sectioned and include_dialogue and re.search(r'(?m)^##\s+(?:기본 설정|캐릭터 및 보이스|씬\s+\d+)', text):
+    if sectioned and include_dialogue and re.search(r'(?m)^##\s+(?:기본 설정|캐릭터|씬\s+\d+)', text):
         return text.strip()
     groups={key:[] for key in ('action','dialogue','camera','other')}
     labels={'action':'행동','camera':'카메라','sound':'음향','other':'기타'}

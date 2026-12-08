@@ -70,8 +70,59 @@ def project_identity_references(assets,timeline,bindings,directory):
     return result,report
 
 
-def recover_authored_appearance(design, request, *, change_sources=None):
-    """Recover explicit wardrobe fields only, without guessing prose or identities.
+def _filter_unconfirmed_style_defaults(design, humans, asset_objects, sources, notes):
+    from .scene_intent import source_scene_sections
+
+    aliases = {}
+    for subject in humans:
+        for name in (subject['id'], subject.get('label', '')):
+            if name:
+                key = re.sub(r'\s+', '', name).casefold()
+                aliases.setdefault(key, set()).add(subject['id'])
+    source_lines = []
+    for source in sources:
+        if not source:
+            continue
+        scenes = source_scene_sections(source)
+        opening = source[:source.find(scenes[0]['text'])] + scenes[0]['text'] if scenes else source
+        prose = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”|‘[^’]*’', '', opening)
+        for line in re.split(r'[\r\n]+|(?<=[.!?。])\s+', prose):
+            if not line.strip() or re.search(r'입지\s*않|착용하지|하지\s*(?:않|말)|\b(?:not|without)\b', line, re.I):
+                continue
+            names = set()
+            for alias, subjects in aliases.items():
+                pattern = r'(?<![\w])' + r'\s*'.join(map(re.escape, alias))
+                if re.search(pattern + r'(?=(?:은|는|이|가|의)?(?:\W|$))', line, re.I):
+                    names.update(subjects)
+            if not names and len(humans) == 1:
+                names = {humans[0]['id']}
+            if len(names) == 1:
+                source_lines.append((next(iter(names)), line.casefold()))
+
+    scenes = design.get('beats', design.get('scenes', []))
+    for owner in (design, *scenes[:1]):
+        for row in owner.get('appearanceDefaults', []):
+            ident = row.get('subject')
+            if ident not in asset_objects:
+                continue
+            kept = []
+            for attribute in row.get('attributes', []):
+                value = str(attribute.get('value') or '').strip().casefold()
+                pattern = r'(?<!\w)' + re.escape(value) + r'(?=\W|$|[은는이가을를의와과로])'
+                if not style_attribute(attribute.get('name')) or (value and any(
+                    ident == actor and re.search(pattern, line) for actor, line in source_lines
+                )):
+                    kept.append(attribute)
+                else:
+                    notes.append({'reason': 'asset_style_default_retained', 'subject': ident,
+                                  'ignoredAttribute': deepcopy(attribute)})
+            row['attributes'] = kept
+        if 'appearanceDefaults' in owner:
+            owner['appearanceDefaults'] = [row for row in owner['appearanceDefaults'] if row.get('attributes')]
+
+
+def recover_authored_appearance(design, request, *, change_sources=None, asset_objects=()):
+    """Recover explicit wardrobe and hairstyle fields without guessing identities.
 
     A shared wardrobe declaration is a baseline, including a trailing common
     field. Explicit scene changes retain their existing persistent precedence.
@@ -82,13 +133,17 @@ def recover_authored_appearance(design, request, *, change_sources=None):
     from .scene_intent import source_quote_match, source_scene_sections
     result=deepcopy(design);notes=[]
     humans=[s for s in result.get('subjects',[]) if s.get('kind')=='human']
+    if asset_objects:
+        _filter_unconfirmed_style_defaults(result, humans, set(asset_objects),
+                                           (request, *(change_sources or ())), notes)
     sections=source_scene_sections(request)
     for original in str(request or '').splitlines():
-        line=original.replace('**','').strip()
-        field=re.fullmatch(r'(?:공통\s*)?(?:의상|복장|wardrobe|clothing|costume)\s*[:：]\s*(.+)',line,re.I)
+        line=re.sub(r'^[-*]\s+', '', original.replace('**','').strip())
+        field=re.fullmatch(r'(?:공통\s*)?(?:(의상|복장|wardrobe|clothing|costume)|(?:헤어\s*스타일|머리\s*스타일|헤어|hairstyle|hair\s*style|hair))\s*[:：]\s*(.+)',line,re.I)
         if not field:continue
-        body=field[1].strip()
-        receipt={'sourceQuote':original.strip(),'attribute':'clothing'}
+        attribute='clothing' if field[1] else 'hair'
+        body=field[2].strip()
+        receipt={'sourceQuote':original.strip(),'attribute':attribute}
         if (re.search(r'["“”]|하지\s*(?:않|말)|착용하지|입지\s*않|경우|가정|예시|\b(?:not|if|example)\b',body,re.I)
                 or not humans):
             notes.append({**receipt,'reason':'source_appearance_unresolved'});continue
@@ -132,9 +187,9 @@ def recover_authored_appearance(design, request, *, change_sources=None):
             before=[deepcopy(r) for r in rows if r.get('subject')==ident]
             for row in rows:
                 if row.get('subject')==ident:
-                    row['attributes']=[a for a in row.get('attributes',[]) if a.get('name')!='clothing']
+                    row['attributes']=[a for a in row.get('attributes',[]) if style_attribute(a.get('name'))!=attribute]
             rows[:]=[r for r in rows if r.get('attributes')]
-            rows.append({'subject':ident,'attributes':[{'name':'clothing','value':value}],
+            rows.append({'subject':ident,'attributes':[{'name':attribute,'value':value}],
                          **({'sourceQuote':original.strip()} if changing else {})})
             if not changing:
                 # A latest common declaration supersedes stale inferred scene
@@ -143,7 +198,7 @@ def recover_authored_appearance(design, request, *, change_sources=None):
                     for local in scene.get('appearanceDefaults',[]):
                         if local.get('subject')==ident:
                             previous=deepcopy(local.get('attributes',[]))
-                            local['attributes']=[a for a in previous if a.get('name')!='clothing']
+                            local['attributes']=[a for a in previous if style_attribute(a.get('name'))!=attribute]
                             if previous!=local['attributes']:
                                 notes.append({**receipt,'reason':'source_appearance_supersedes_scene_default',
                                               'subject':ident,'before':previous,'value':value})
@@ -257,8 +312,8 @@ def _appearance_description_projection(description, overridden):
     """
     patterns = {
         'clothing': r'\b(?:wear\w*|dress\w*|outfit\w*|cloth\w*|uniform\w*|attire|jacket\w*|blazer\w*|shirt\w*|pants|trousers|skirt\w*|shoe\w*|sneaker\w*|boot\w*|sock\w*|tie|ties|bow|accessor\w*|necklace\w*|earring\w*|belt\w*|coat\w*|hoodie\w*|hat\w*|cap|scarf|scarves|glove\w*)\b|의상|옷|교복|한복|입[은고]|착용|신발|치마|바지|재킷|목걸이|귀걸이',
-        'hair': r'\b(?:hair\w*|bangs|ponytail\w*|braid\w*|beard\w*|moustache\w*|mustache\w*)\b|머리|헤어|앞머리|수염',
-        'face': r'\b(?:face|facial|eye\w*|nose|lip\w*|mouth|cheek\w*|chin|brow\w*|smil\w*)\b|얼굴|눈|코|입술|미소',
+        'hair': r'\b(?:hair\w*|bangs|ponytail\w*|braid\w*|bob|pixie|buzz\s*cut)\b|머리|헤어|단발|장발|숏컷',
+        'face': r'\b(?:face|facial|eye\w*|nose|lip\w*|mouth|cheek\w*|chin|brow\w*|smil\w*|beard\w*|moustache\w*|mustache\w*)\b|얼굴|눈|코|입술|미소|수염',
         'body': r'\b(?:body|build|height|tall|short|slim|muscular|shoulder\w*|anatomy|proportion\w*)\b|체형|신장|신체|어깨',
         'age': r'\b(?:teen\w*|young(?:er)?|old(?:er)?|elderly|adult|child\w*|aged|years?[- ]old)\b|\d+\s*(?:세|살|대)',
         'color': r'\b(?:colo[ur]\w*|black|white|red|blue|green|brown|blond\w*|purple|pink|navy|grey|gray)\b|색|검[은정]|흰|갈색',
@@ -301,19 +356,14 @@ def _appearance_description_projection(description, overridden):
 STYLE_ATTRIBUTE_NAMES = {
     'clothing': 'clothing', 'wardrobe': 'clothing', 'outfit': 'clothing',
     'costume': 'clothing', 'apparel': 'clothing', 'attire': 'clothing',
-    'accessory': 'accessories', 'accessories': 'accessories',
-    'style': 'style', 'fashion_style': 'style', 'clothing_style': 'style',
-    'hairstyle': 'hairstyle', 'hair_style': 'hairstyle', 'makeup': 'makeup',
-    'shoes': 'footwear', 'footwear': 'footwear',
+    'hair': 'hair', 'hairstyle': 'hair', 'hair_style': 'hair',
 }
 
 
-def style_attribute(name, *, profiled=False):
+def style_attribute(name):
     if not isinstance(name, str):
         return None
     key = re.sub(r'[ -]+', '_', name.strip().lower())
-    if profiled and key in {'age', 'gender', 'face', 'body', 'hair', 'description'}:
-        return key
     return STYLE_ATTRIBUTE_NAMES.get(key)
 
 
@@ -321,21 +371,20 @@ def project_cast_appearance(design, objects, output_duration, *, identity_refere
     """Project delivery copies; source descriptions and execution stay untouched.
 
     Resolve explicit per-state attributes before delivery. Preserve the original
-    baseline internally, but never send an excluded wardrobe alongside its replacement.
+    baseline internally, but omit superseded wardrobe and hair from delivery.
     """
     rows = deepcopy(objects)
     asset_objects = {row['id'] for row in design.get('subjects', [])
                      if row.get('kind') == 'human' and row['id'] in asset_objects}
     human_ids = {s['id'] for s in design.get('subjects', []) if s.get('kind') == 'human'}
     if asset_objects:
-        profiled_ids = {row['id'] for row in rows if row.get('usesCharacterProfile')}
         design = deepcopy(design)
         for owner in (design, *design.get('scenes', [])):
             for field in ('appearanceDefaults', 'appearanceChanges'):
                 if field in owner:
                     canonical = {(row.get('subject'), attr.get('name')) for row in owner[field]
                                  for attr in row.get('attributes', [])
-                                 if style_attribute(attr.get('name'), profiled=row.get('subject') in profiled_ids) == attr.get('name')
+                                 if style_attribute(attr.get('name')) == attr.get('name')
                                  and str(attr.get('value') or '').strip()}
                     projected = []
                     for row in owner[field]:
@@ -344,7 +393,7 @@ def project_cast_appearance(design, objects, output_duration, *, identity_refere
                             continue
                         attributes = []
                         for attr in row.get('attributes', []):
-                            name = style_attribute(attr.get('name'), profiled=row['subject'] in profiled_ids)
+                            name = style_attribute(attr.get('name'))
                             if name and (name == attr.get('name') or (row['subject'], name) not in canonical):
                                 attributes.append({**attr, 'name': name})
                         if attributes:
@@ -512,8 +561,7 @@ def guide_appearance_at(frame, *, timeline, mapping, object_links, design):
         appearance = entity.get('appearance')
         if registered:
             appearance = appearance or 'Use the assigned character image as the identity reference.'
-            authored = {target: value for key, value in (authored or {}).items()
-                        if (target := style_attribute(key, profiled=entity.get('usesCharacterProfile', False)))}
+            authored = {key: value for key, value in (authored or {}).items() if style_attribute(key)}
             if not authored:
                 result[entity['id']] = {'objectId': ident, 'attributes':
                     deepcopy(appearance) if isinstance(appearance, dict) else {'description': appearance}}
@@ -523,13 +571,14 @@ def guide_appearance_at(frame, *, timeline, mapping, object_links, design):
             if attributes and appearance:
                 # Resolve only this instant's confirmed overrides over the asset defaults.
                 # Later changes remain in the original timeline and cannot leak backwards.
-                current = {'subjects': [{'id': roots[0]}],
+                current = {'subjects': [{'id': ident, 'kind': subjects.get(ident, {}).get('kind')}],
                     'appearanceDefaults': [{'subject': roots[0], 'attributes': [
                         {'name': name, 'value': value} for name, value in attributes.items()]}],
                     'scenes': [{'start': 0, 'end': 1}]}
                 _, projected, _ = project_cast_appearance(current,
                     [{'id': roots[0], 'appearance': appearance}], 1,
-                    identity_references={roots[0]: 'assigned original asset image'})
+                    identity_references={ident: 'assigned original asset image'},
+                    asset_objects={ident} if registered else ())
                 attributes = deepcopy(projected['states'][0]['appearance'])
                 attributes.pop('identityReference', None)  # Image numbers already carry this link.
             result[entity['id']] = {'objectId': roots[0], 'attributes': attributes}

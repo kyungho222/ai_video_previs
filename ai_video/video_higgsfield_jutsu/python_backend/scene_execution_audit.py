@@ -108,6 +108,23 @@ def audit_source_evidence(source, design):
     """Conservative literal contradictions only; unresolved roles are never invented."""
     source=str(source or '')
     objects={s['id']:s for s in design.get('subjects',[])};issues=[];checks=[]
+    from .scene_intent import source_scene_sections, source_timing_windows
+    scenes = design.get('scenes', [])
+    duration = max((scene['end'] for scene in scenes), default=0)
+    windows = source_timing_windows(source_scene_sections(source), duration)
+    for card, window in enumerate(windows):
+        shots = [scene for scene in scenes if scene.get('sourceCard') == card]
+        start, end = window['interval']
+        actual = [[shot['start'], shot['end']] for shot in shots]
+        matched = (actual and math.isclose(actual[0][0], start, abs_tol=1e-6)
+                   and math.isclose(actual[-1][1], end, abs_tol=1e-6)
+                   and all(math.isclose(left[1], right[0], abs_tol=1e-6) for left, right in zip(actual, actual[1:])))
+        coverage_available = any('sourceCard' in scene for scene in scenes)
+        row = {'kind': 'source_scene_timing', 'sourceCard': card, **window, 'actualIntervals': actual,
+               'status': 'matched' if matched else 'mismatch' if coverage_available else 'unverified'}
+        checks.append(row)
+        if row['status'] == 'mismatch':
+            issues.append(row)
     mentioned=_mentions(str(source),include_unmodeled=True)
     for key,quote in mentioned:
         found=[s for s in objects.values() if s.get('kind')=='prop' and _object_type(s)==key]

@@ -1,6 +1,5 @@
 """Existing AI direction call and bounded Python recovery; no remote scene mutations."""
 import json
-import logging
 import time
 import hashlib
 from ..creative_policy import FRONT_CAMERA_RULE, KOREAN_ATMOSPHERE_RULE
@@ -14,9 +13,33 @@ from .policy import DESIGN_ATTEMPT_LIMIT, PLAN_INSTRUCTIONS
 from .adaptation import adapt_with_completion
 from copy import deepcopy
 from ..previs_diagnostics import validation_issue_details
+from ..pipeline_log import log_message
 
 
-def _record_validation_warning(job, report, stage, emit):
+def _emit_validation_summary(emit, report, stage):
+    issues = report.get('issues', [])
+    repairs = len(report.get('normalizationChanges', []))
+    deferred = len(report.get('deferredActions', [])) + len(report.get('deferredOwnership', []))
+    rejected = sum(item.get('status') == 'unresolved' for item in report.get('candidates', []))
+    if not emit or not (issues or repairs or deferred or rejected):
+        return
+    objects = list(dict.fromkeys(str(issue['objectId']) for issue in issues if issue.get('objectId')))
+    details = []
+    if objects:
+        details.append('대상 ' + ', '.join(log_message(object_id)[:48] for object_id in objects[:3]))
+        if len(objects) > 3:
+            details[-1] += f' 외 {len(objects) - 3}개'
+    if repairs:
+        details.append(f'보정 {repairs}건')
+    if deferred:
+        details.append(f'영상 위임 {deferred}건')
+    if rejected:
+        details.append(f'미등록 후보 {rejected}개')
+    suffix = ''.join(f' · {detail}' for detail in details)
+    emit('log', f"[previs-validation] {stage} · {report.get('status', '확인 필요')} · 문제 {len(issues)}건{suffix}")
+
+
+def _record_validation_warning(job, report, stage):
     if not report.get('issues'):
         return
     warning={'stage':stage,'status':'warning','issues':deepcopy(report['issues']),
@@ -24,13 +47,12 @@ def _record_validation_warning(job, report, stage, emit):
              'deferredOwnership':deepcopy(report.get('deferredOwnership',[]))}
     if warning not in job.setdefault('pythonValidationWarnings',[]):
         job['pythonValidationWarnings'].append(warning)
-    if emit:
-        emit('log','[previs-validation] 검증 미충족 기록 · 생성 계속: '+json.dumps(warning,ensure_ascii=False))
 
 
 def _verify_execution(execution, job, emit):
     report=verify_execution_registry(execution,job['objectRegistry'],warning_only=True)
-    _record_validation_warning(job,report,'execution_registry',emit)
+    _record_validation_warning(job,report,'execution_registry')
+    _emit_validation_summary(emit,report,'execution_registry')
 
 
 def _registered_direction(value, job, source, *, stage='registry',emit=None, warning_only=False):
@@ -49,27 +71,7 @@ def _registered_direction(value, job, source, *, stage='registry',emit=None, war
                      for k in ('designBudget','runtimeRepairDesignBudget','sceneAdapterCompletion')})
         job['objectRegistryValidation']={**report,'checks':[*previous.get('checks',[]),deepcopy(report)],
             'recoveryAttempts':previous.get('recoveryAttempts',[])}
-        if emit:
-            issue_count = len(report['issues'])
-            repair_count = len(report.get('normalizationChanges', []))
-            status = '정상' if report.get('status') == 'validated' and not issue_count else report.get('status', '확인 필요')
-            emit('log', f"[previs-registry] 검사 · {stage} · {status} · "
-                 f"문제 {issue_count}건 · 보정 {repair_count}건")
-            logging.getLogger('uvicorn.error').debug(
-                'job=%s [previs-registry] 검사 상세 · %s', job.get('id'),
-                json.dumps(report, ensure_ascii=False))
-            for detail in report.get('issueDetails',[]):
-                emit('log','[previs-registry] 불일치 · '+json.dumps({'stage':stage,**detail},ensure_ascii=False))
-            for candidate in report.get('candidates',[]):
-                if candidate['status']=='unresolved':
-                    emit('log','[previs-registry] 객체 등록 거부 · '+json.dumps({k:candidate.get(k)
-                        for k in ('id','label','kind','evidenceKind','validationChecks')},ensure_ascii=False))
-            trace=report.get('actionRecovery',{})
-            if trace.get('decisions') or trace.get('omitted'):
-                emit('log','[previs-registry] 행동 복구 판단 · '+json.dumps({'stage':stage,
-                    'decisions':trace.get('decisions',[])[:16],'storedDecisionCount':len(trace.get('decisions',[])),
-                    'consoleOmitted':max(0,len(trace.get('decisions',[]))-16),'omitted':trace.get('omitted',0),
-                    'details':'objectRegistryValidation.checks[].actionRecovery'},ensure_ascii=False))
+        _emit_validation_summary(emit,report,stage)
     try:
         result, report = bind_object_registry(value, registry, source, warning_only=warning_only)
     except (ValueError, TypeError) as error:
@@ -77,7 +79,7 @@ def _registered_direction(value, job, source, *, stage='registry',emit=None, war
             record(error.object_registry_report)
         raise
     record(report)
-    _record_validation_warning(job,report,stage,emit)
+    _record_validation_warning(job,report,stage)
     if report.get('normalizationChanges'):
         job.setdefault('directionAdjustments', []).extend(deepcopy(report['normalizationChanges']))
     for proposal in report['candidates']:
@@ -117,7 +119,6 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
     if not job.get('objectRegistry'):
         job['objectRegistry'] = build_object_registry(registry_source, baseline=payload.get('baseline'), assets=job.get('assets') or ())
     payload['objectRegistry'] = job['objectRegistry']
-    emit('log', f"[previs-registry] 객체 확정 {len(job['objectRegistry']['objects'])}개 · 추가 후보는 원문 근거 검증 후 등록")
     emit('checkpoint', None)
     from ..scene_intent import source_scene_sections
     cards=source_scene_sections(job.get('scenePrompt') or current_request) if not revising else []
@@ -221,11 +222,8 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                 continue
             finally:
                 recovery_audit['finishedAt']=time.time()
-                emit('log','[previs-registry] 복구 판단 · '+json.dumps({
-                    'stage':recovery_audit['stage'],'status':recovery_audit['status'],
-                    'decisions':recovery_audit['decisions'][:16],'storedDecisionCount':len(recovery_audit['decisions']),
-                    'consoleOmitted':max(0,len(recovery_audit['decisions'])-16),'omitted':recovery_audit['omitted'],
-                    'details':'objectRegistryValidation.recoveryAttempts'},ensure_ascii=False))
+                emit('log', f"[previs-registry] 복구 판단 · {recovery_audit['status']} · "
+                     f"검토 {len(recovery_audit['decisions']) + recovery_audit['omitted']}건")
             design, value = recovered['execution'], recovered['direction']
             job.setdefault('designValidation',[]).append({'stage':'local_recovery',
                 'status':'recovered','issues':deepcopy(recovered.get('errors') or issues)})

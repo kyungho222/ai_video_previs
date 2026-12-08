@@ -21,7 +21,8 @@ class ChatPollingAccessFilter(logging.Filter):
         r"/(?:AI_video/jutsu/)?api/(?:video/)?jobs/"
         r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
         r"|/AI_video/jobs/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
-        r"|/(?:AI_video/jutsu/)?api/usage-history",
+        r"|/(?:AI_video/jutsu/)?api/usage-history"
+        r"|/(?:(?:AI_video/jutsu|v1/previs)/)?api/video/jobs",
         re.IGNORECASE,
     )
 

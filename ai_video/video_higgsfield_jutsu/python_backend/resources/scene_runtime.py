@@ -471,6 +471,22 @@ def _scene_build_camera(scene, rigs, plan):
     direction_diagnostics = []
     camera_samples = []
     projection_warnings = []
+    prop_ids = {subject['id'] for subject in plan['subjects'] if subject['kind'] == 'prop'}
+
+    def hand_bounds(focus, time):
+        if not set(focus) <= prop_ids:
+            return []
+        points = []
+        for track in plan['tracks']:
+            if (track.get('target') not in focus or not track['start'] <= time < track['end']
+                    or track['action'] not in ('reach', 'hold', 'point')):
+                continue
+            hand = rigs[track['subject']]['parts'].get('L_Hand' if track.get('hand') == 'left' else 'R_Hand')
+            if hand:
+                center = hand.matrix_world.translation
+                points.extend(center + Vector((x, y, z)) for x in (-.09, .09) for y in (-.09, .09) for z in (-.09, .09))
+        return points
+
     for frame in range(scene.frame_start, scene.frame_end + 1):
         scene.frame_set(frame)
         time = (frame - 1) / 24
@@ -498,17 +514,10 @@ def _scene_build_camera(scene, rigs, plan):
         points = _scene_bounds(roots, scene, setup['framing'],precise=bool(setup.get('interior')) or focus_core)
         # A prop interaction shot includes the participating hands as framing
         # context without adding their owners to the authored camera focus.
-        if setup['focus'] and all(next(s for s in plan['subjects'] if s['id']==key)['kind']=='prop' for key in setup['focus']):
+        if set(setup['focus']) <= prop_ids:
             setup={**setup,'_interactionFraming':any(t.get('target') in setup['focus']
                 and t['action'] in ('reach','hold','point') and t['start']<beat['end'] and t['end']>beat['start'] for t in plan['tracks'])}
-            for track in plan['tracks']:
-                if (track.get('target') not in setup['focus'] or not track['start']<=time<track['end']
-                        or track['action'] not in ('reach','hold','point')):continue
-                rig=rigs[track['subject']]
-                hand=rig.get('parts',{}).get('L_Hand' if track.get('hand')=='left' else 'R_Hand')
-                if hand:
-                    center=hand.matrix_world.translation
-                    points.extend(center+Vector((x,y,z)) for x in (-.09,.09) for y in (-.09,.09) for z in (-.09,.09))
+            points.extend(hand_bounds(setup['focus'], time))
         actual_points = points
         # The region of interest itself must change continuously. Switching from
         # head-only to full-body bounds in one frame defeats every pose smoother
@@ -541,6 +550,7 @@ def _scene_build_camera(scene, rigs, plan):
                 for f in frames:
                     scene.frame_set(f)
                     envelope.extend(_scene_bounds(roots, scene, setup['framing'],precise=focus_core))
+                    envelope.extend(hand_bounds(setup['focus'], (f-1)/24))
                 scene.frame_set(frame)
                 bpy.context.view_layer.update()
                 setup,diagnostic=_scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames)
@@ -661,7 +671,7 @@ def _scene_build_camera(scene, rigs, plan):
         previous_rotation = camera.rotation_euler.copy()
         previous_position, previous_target = position.copy(), target.copy()
         camera_samples.append({'frame': frame, 'shot': index, 'movement': setup['movement'],
-                               'transitioning': blend < 1 or (setup.get('transition', 'continuous') != 'cut' and elapsed < .9), 'focus': setup['focus'], 'framing': setup['framing'],
+                               'transitioning': blend < 1, 'focus': setup['focus'], 'framing': setup['framing'],
                                'position': list(position), 'target': list(target), 'supportTop': support_floor})
         if setup.get('interior'):
             parent=rigs[setup['interior']['parent']]['root'];inverse=parent.matrix_world.inverted()

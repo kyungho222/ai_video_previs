@@ -140,6 +140,8 @@ appearanceDefaults contains sparse subject/attributes records (name/value string
 global appearance. Use character appearanceDefaults only in the opening beat; subsequent beats inherit.
 Use appearanceChanges only for explicit user changes; otherwise use [].
 Use stable object IDs, consistent attribute names, and only stated facts; assets define unspecified appearance.
+Use separate clothing and hair attributes for explicitly requested wardrobe and hairstyles, including descriptions in prose.
+For those defaults copy the user's exact attribute wording without translating or embellishing it. Omit unspecified styling.
 An appearanceChanges record additionally needs sourceQuote copied from the explicit change request.
 Python establishes opening appearance once, then applies persistent explicit changes; changes override defaults
 until explicitly changed again. Camera cuts, emotion and actions never authorize appearance changes.

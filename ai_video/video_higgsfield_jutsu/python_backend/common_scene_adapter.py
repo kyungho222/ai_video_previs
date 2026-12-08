@@ -62,7 +62,7 @@ def adapt_scene_response(response, *, request, duration, titles=()):
         from .scene_direction import DIRECTION_SCHEMA
         _nullable_defaults(named,DIRECTION_SCHEMA,changes)
         normalized, normalized_changes=normalize_scene(named,request=request)
-        direction, adjustments=prepare_authored_direction(normalized, request)
+        direction, adjustments=prepare_authored_direction(normalized, request, duration=duration)
         from .scene_relations import repair_authored_destinations
         direction,destination_changes=repair_authored_destinations(direction,request)
         adjustments.extend(destination_changes)

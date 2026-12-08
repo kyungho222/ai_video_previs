@@ -575,23 +575,43 @@ def camera_quality(samples, projection_warnings):
     """Aggregate measurable geometry failures; never compare fixed poses across cuts."""
     issues = []
     grouped = {}
+    transitions = {s['frame'] for s in samples if s.get('transitioning') and 'frame' in s}
     for warning in projection_warnings:
-        key = (tuple(warning.get('focus', [])), tuple(warning.get('issues', [])))
+        reasons = tuple(reason for reason in warning.get('issues', [])
+                        if reason != 'too_small' or warning['frame'] not in transitions)
+        if not reasons:
+            continue
+        key = (tuple(warning.get('focus', [])), reasons)
         group = grouped.setdefault(key, {'kind': 'framing', 'subjects': list(key[0]),
                                         'reasons': list(key[1]), 'frames': []})
         group['frames'].append(warning['frame'])
     issues.extend(grouped.values())
-    anchors, drift = {}, {}
+    anchors, drift, pans = {}, {}, {}
     for sample in samples:
-        if sample.get('movement') != 'locked' or sample.get('transitioning'):
+        if sample.get('transitioning'):
             continue
         shot = sample.get('shot', 0)
+        if sample.get('movement') == 'pan':
+            position, target = sample['position'], sample['target']
+            dx, dy = target[0] - position[0], target[1] - position[1]
+            if _scene_math.hypot(dx, dy) > 1e-6:
+                pans.setdefault(shot, []).append(_scene_math.degrees(_scene_math.atan2(dx, dy)))
+            continue
+        if sample.get('movement') != 'locked':
+            continue
         anchor = anchors.setdefault(shot, sample)
         keys=('relativePosition','relativeTarget') if sample.get('reference') and sample.get('reference')==anchor.get('reference') and all(k in sample and k in anchor for k in ('relativePosition','relativeTarget')) else ('position','target')
         displacement = max(sum((a-b)**2 for a,b in zip(sample[k], anchor[k])) ** .5 for k in keys)
         if displacement > .02:
             drift[shot] = max(drift.get(shot, 0), displacement)
     issues.extend({'kind': 'locked_drift', 'shot': shot, 'distance': distance} for shot, distance in drift.items())
+    for shot, headings in pans.items():
+        if len(headings) < 2:
+            continue
+        travel = sum(abs((current - previous + 180) % 360 - 180)
+                     for previous, current in zip(headings, headings[1:]))
+        if travel < .25:
+            issues.append({'kind': 'pan_motion_unobserved', 'shot': shot, 'degrees': round(travel, 3)})
     return {'status': 'mismatch' if issues else ('matched' if samples else 'unknown'), 'issues': issues,
             'frames': len(samples)}
 

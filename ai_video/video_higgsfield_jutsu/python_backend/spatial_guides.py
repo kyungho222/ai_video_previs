@@ -1398,15 +1398,27 @@ class SpatialGuideBuilder:
             execution_contract=execution_contract, save=save, check_owner=check_owner)
         from .character_direction import resolve_scene_appearance, recover_authored_appearance, guide_appearance_at
         from .previs_reference import derive_execution_object_links
+        design = appearance_contract or {}
+        subject_ids = {s['id'] for s in design.get('subjects', [])}
+        appearance_links = derive_execution_object_links(
+            sorted(subject_ids), scene_manifest) if scene_manifest else {}
+        asset_objects = set()
+        for entity in bundle['mapping']['entities']:
+            if entity.get('appearanceAuthority') != 'registered_asset':
+                continue
+            roots = set(entity.get('executionObjectIds') or
+                        [appearance_links.get(ident, ident) for ident in entity.get('sourceObjectIds', [])])
+            if not roots and entity['id'] in subject_ids:
+                roots.add(entity['id'])
+            if len(roots) == 1:
+                asset_objects.update(roots)
         appearance_design,appearance_recovery = recover_authored_appearance(
-            appearance_contract or {}, brief if user_request is None else user_request,
-            change_sources=(mapping_request,))
+            design, brief if user_request is None else user_request,
+            change_sources=(mapping_request,), asset_objects=asset_objects)
         bundle['appearanceRecovery']=appearance_recovery
         appearance_scenes = appearance_design.get('scenes', [])
         requested_timeline = (resolve_scene_appearance(appearance_design, [], appearance_scenes[-1]['end'])
                               if appearance_scenes else {'states': [], 'scenes': []})
-        appearance_links = derive_execution_object_links(
-            [s['id'] for s in appearance_design.get('subjects', [])], scene_manifest) if scene_manifest else {}
         from .character_profiles import guide_profile_mapping
         appearance_mapping = guide_profile_mapping(bundle['mapping'], bundle['assetParts'], original_assets)
 

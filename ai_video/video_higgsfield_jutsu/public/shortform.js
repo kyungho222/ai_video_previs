@@ -1,12 +1,21 @@
-const COMMON_SECTIONS = {settings:'기본 설정', voices:'캐릭터 및 보이스', camera:'카메라', conditions:'음성 및 연출 조건'};
+const COMMON_SECTIONS = {settings:'기본 설정', characters:'캐릭터', voices:'캐릭터 및 보이스', camera:'공통 카메라', music:'음악', conditions:'음성 및 연출 조건'};
 const SCENE_HEADING = /^(?:씬|장면|scene|shot)\s*\d+\b/i;
 const GUIDE_TITLE = '공통 연출 가이드';
 const GUIDE_HEADING = /^(?:씬|장면)\s*\d+[.：:]?\s+공통 연출 가이드$/;
 
 const commonBlocks = (common, keys) => keys.filter(key => common[key]?.trim())
   .map(key => '## '+COMMON_SECTIONS[key]+'\n'+common[key].trim()).join('\n\n');
-const scenarioBanner = (title, summary) => [title && '제목: '+title, summary && '개요: '+summary]
+const scenarioBanner = (title, summary) => [title && '# '+title, summary && '개요: '+summary]
   .filter(Boolean).join('\n\n');
+const commonKeys = Object.keys(COMMON_SECTIONS);
+
+function stripScenarioBanner(prompt, title, summary) {
+  const banner = scenarioBanner(title, summary);
+  for (const variant of [banner, banner.replace(/^# /, '제목: ')]) {
+    if (variant && prompt.startsWith(variant+'\n\n')) return prompt.slice(variant.length).trimStart();
+  }
+  return prompt;
+}
 
 // Only explicit level-two headings outside quoted dialogue own sections.
 function promptBlocks(text) {
@@ -24,68 +33,73 @@ function promptBlocks(text) {
 }
 
 export function splitScenarioCards(source) {
-  const common = Object.fromEntries(Object.keys(COMMON_SECTIONS).map(key => [key,'']));
+  const common = Object.fromEntries(commonKeys.map(key => [key,'']));
+  const allBlocks = source.map(card => promptBlocks(card.prompt));
+  const finalBlocks = allBlocks.at(-1) || [];
   const cards = source.map((card,index) => {
-    const blocks = promptBlocks(card.prompt);
+    const blocks = allBlocks[index];
     const sceneIndices = blocks.flatMap((block,i) => SCENE_HEADING.test(block.heading) && !GUIDE_HEADING.test(block.heading) ? [i] : []);
     // Without a unique explicit scene boundary, preserve the original content.
     if (sceneIndices.length !== 1) return {...card};
     const boundary = sceneIndices[0];
     const guide = blocks.findIndex((block,i) => i > boundary && GUIDE_HEADING.test(block.heading));
-    const sharedTail = blocks.some((block,i) => i > boundary && block.heading === COMMON_SECTIONS.conditions);
+    const conditions = blocks.findIndex((block,i) => i > boundary && block.heading === COMMON_SECTIONS.conditions);
+    const legacyCamera = index === source.length-1 && conditions >= 0 &&
+      !blocks.slice(boundary+1).some(block => commonKeys.slice(0,-1)
+        .some(key => COMMON_SECTIONS[key] === block.heading));
     const kept = [];
     blocks.forEach((block,i) => {
-      const key = Object.keys(COMMON_SECTIONS).find(key => COMMON_SECTIONS[key] === block.heading);
-      const shared = key && ((i < boundary && ['settings','voices'].includes(key)) ||
-        (index === source.length-1 && i > boundary &&
-          (guide >= 0 ? i > guide && ['camera','conditions'].includes(key)
-            : key === 'conditions' || (key === 'camera' && sharedTail))));
-      if (shared) common[key] = [common[key],block.body].filter(Boolean).join('\n\n');
-      else {
+      let key = commonKeys.find(key => COMMON_SECTIONS[key] === block.heading);
+      if (block.heading === '카메라' && ((guide >= 0 && i > guide) ||
+          (legacyCamera && Math.abs(i-conditions) === 1))) key = 'camera';
+      const repeated = finalBlocks.some(tail => tail.heading === block.heading && tail.body === block.body);
+      if (key && (i < boundary || index === source.length-1 || repeated)) {
+        const entries = [common[key],block.body].filter(Boolean);
+        common[key] = [...new Set(entries)].join('\n\n');
+      } else {
         const heading = i === boundary || i === guide ? '' : block.heading;
         kept.push([heading && '## '+heading,block.body].filter(Boolean).join('\n'));
       }
     });
-    return {...card,prompt:kept.filter(Boolean).join('\n\n')};
+    return {...card,prompt:kept.filter(Boolean).join('\n\n').replace(/\n[ \t]*---[ \t]*$/, '').trimEnd()};
   });
   return {cards,common};
 }
 
 export function assembleScenarioCards(cards, common = {}) {
   if (!cards.length) return [];
-  const guide = commonBlocks(common, ['camera','conditions']);
+  const footer = commonBlocks(common, commonKeys);
   return cards.map((card,index) => ({title:card.title, prompt:[
-    index === 0 && commonBlocks(common, ['settings','voices']),
     promptBlocks(card.prompt).some(block => SCENE_HEADING.test(block.heading))
       ? card.prompt.trim() : '## 씬 '+(index+1)+'. '+card.title+'\n'+card.prompt.trim(),
-    index === cards.length-1 && guide && '## 씬 '+(cards.length+1)+'. '+GUIDE_TITLE+'\n'+guide
+    index === cards.length-1 && footer && '---\n\n'+footer
   ].filter(Boolean).join('\n\n')}));
 }
 
+const SCENE_TIME_SUFFIX = /[ \t]*(?:\([ \t]*\d+(?:\.\d+)?[ \t]*(?:초|s(?:ec(?:onds?)?)?)?[ \t]*(?:[~～–—-]|to)[ \t]*\d+(?:\.\d+)?[ \t]*(?:초|s(?:ec(?:onds?)?)?)?[ \t]*\)|[ \t]+\d+(?:\.\d+)?[ \t]*(?:초|s(?:ec(?:onds?)?)?)?[ \t]*(?:[~～–—-]|to)[ \t]*\d+(?:\.\d+)?[ \t]*(?:초|s(?:ec(?:onds?)?)?))[ \t]*$/i;
+
 export function scenarioEditorCards(source, {title='',summary=''} = {}) {
-  const banner = scenarioBanner(title, summary);
-  const {cards,common}=splitScenarioCards(source.map((card,index) => {
-    if (index === 0 && banner && card.prompt.startsWith(banner+'\n\n')) {
-      return {...card,prompt:card.prompt.slice(banner.length).trimStart()};
-    }
-    return card;
-  }));
-  const preamble = commonBlocks(common, ['settings','voices']);
-  if (preamble && cards.length) {
-    cards[0].prompt = preamble+'\n\n## 씬 1. '+cards[0].title+'\n'+cards[0].prompt;
-  }
-  const prompt = commonBlocks(common, ['camera','conditions']);
-  return [...cards.map(card=>({...card,kind:'scene'})),
-    ...(prompt ? [{title:GUIDE_TITLE,prompt,kind:'context'}] : [])];
+  const {cards,common} = splitScenarioCards(source.map((card,index) =>
+    index === 0 ? {...card,prompt:stripScenarioBanner(card.prompt,title,summary)} : card));
+  const prompt = commonBlocks(common, commonKeys);
+  return [...cards.map(card => {
+    const time = card.title.match(SCENE_TIME_SUFFIX);
+    return {...card,kind:'scene', ...(time ? {
+      title:card.title.slice(0,time.index).trimEnd(), timeSuffix:time[0].trim()
+    } : {})};
+  }), ...(prompt ? [{title:GUIDE_TITLE,prompt,kind:'context'}] : [])];
 }
 
 export function assembleEditorCards(rows) {
-  const {cards,common}=splitScenarioCards(rows.filter(row=>row.kind!=='context'));
+  const sceneRows = rows.filter(row => row.kind !== 'context').map(row =>
+    row.timeSuffix && !SCENE_TIME_SUFFIX.test(row.title)
+      ? {...row,title:[row.title,row.timeSuffix].filter(Boolean).join(' ')} : row);
+  const {cards,common}=splitScenarioCards(sceneRows);
   const remaining=[];
   for(const row of rows.filter(row=>row.kind==='context')) {
     const unknown=[];
     for(const block of promptBlocks(row.prompt)) {
-      const key=Object.keys(COMMON_SECTIONS).find(key=>COMMON_SECTIONS[key]===block.heading);
+      const key=commonKeys.find(key=>COMMON_SECTIONS[key]===block.heading);
       if(key) common[key]=[common[key],block.body].filter(Boolean).join('\n\n');
       else if (!GUIDE_HEADING.test(block.heading)) unknown.push([block.heading && '## '+block.heading,block.body].filter(Boolean).join('\n'));
     }
@@ -104,8 +118,7 @@ export function scenarioPrompt({title, summary, cards}) {
     const prefix = /^(?:(?:장면|scene|shot|카드|card)\s*\d+\s*[.:：)\-]?\s*|\d+\s*[.)]\s+)/i;
     while (prefix.test(heading)) heading = heading.replace(prefix, '');
     if (promptBlocks(scene.prompt).some(block => SCENE_HEADING.test(block.heading))) {
-      return index === 0 && banner && scene.prompt.startsWith(banner+'\n\n')
-        ? scene.prompt.slice(banner.length).trimStart() : scene.prompt;
+      return index === 0 ? stripScenarioBanner(scene.prompt,title,summary) : scene.prompt;
     }
     return '장면 ' + (index + 1) + (heading ? '. ' + heading : '') + '\n' + scene.prompt;
   }).join('\n\n');
@@ -126,7 +139,7 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
     return [...scenes.children].map(row => {
       const title = row.querySelector('input').value.trim();
       const prompt = row.querySelector('textarea').value.trim();
-      return {title, prompt,kind:row.dataset.kind || 'scene'};
+      return {title, prompt,kind:row.dataset.kind || 'scene', timeSuffix:row.dataset.timeSuffix};
     }).filter(scene => scene.title || scene.prompt);
   }
 
@@ -153,10 +166,14 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
     renderExchange();
     [...scenes.children].forEach((row, index, rows) => {
       const number = index + 1;
-      row.querySelector('.sf-index').textContent = number;
-      row.querySelector('input').setAttribute('aria-label', '장면 ' + number + ' 제목');
-      row.querySelector('textarea').setAttribute('aria-label', '장면 ' + number + ' 내용');
-      row.querySelector('.sf-remove').setAttribute('aria-label', '장면 ' + number + ' 삭제');
+      const context = row.dataset.kind === 'context';
+      const label = context ? GUIDE_TITLE : '장면 ' + number;
+      const badge = row.querySelector('.sf-index');
+      badge.hidden = context;
+      badge.textContent = context ? '' : number;
+      row.querySelector('input').setAttribute('aria-label', label + ' 제목');
+      row.querySelector('textarea').setAttribute('aria-label', label + ' 내용');
+      row.querySelector('.sf-remove').setAttribute('aria-label', label + ' 삭제');
       const [up, down] = row.querySelectorAll('[data-move]');
       up.disabled = index === 0 || row.dataset.kind==='context';
       down.disabled = index === rows.length - 1 || row.dataset.kind==='context' || rows[index+1]?.dataset.kind==='context';
@@ -169,9 +186,10 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
     render();
   }
 
-  function addScene({title = '', prompt = '',kind = 'scene'} = {}) {
+  function addScene({title = '', prompt = '',kind = 'scene', timeSuffix = ''} = {}) {
     const row = find('scene').content.firstElementChild.cloneNode(true);
     row.dataset.kind=kind;
+    if (timeSuffix) row.dataset.timeSuffix = timeSuffix;
     row.querySelector('input').value = title;
     const promptField = row.querySelector('textarea');
     if(kind==='context')promptField.maxLength=8000;

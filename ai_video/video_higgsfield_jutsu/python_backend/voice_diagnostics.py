@@ -38,11 +38,93 @@ def build_voice_diagnostics(job_id, options, direction, final_prompt):
     }
 
 
+def _non_spoken_repetition(options, prompt, sections, assigned):
+    """Locate repeated direction literally present in the final prompt."""
+    from .scenario.contract import scene_directive
+
+    def directions(text):
+        for line in text.splitlines():
+            line = re.sub(r'^\s*[-*]\s+', '', line).strip()
+            if re.match(r'^(?:대사|dialogue)\s*[:：]', line, re.I):
+                continue
+            directive = scene_directive(line)
+            if directive and directive[0] in ('action', 'camera', 'sound', 'delivery'):
+                yield directive[1]
+
+    candidates = set(directions(options.get('prompt') or ''))
+    candidates.update(directions(options.get('scenePrompt') or ''))
+    scanned = [row for row in sections if row['present']]
+    context_sources = {
+        'LATEST USER REQUEST': 'latest_request',
+        'UNIQUE ORIGINAL CONTEXT': 'original_scenario',
+        'VISUAL COMPLETION DETAILS': 'previs_completion',
+    }
+    context_ranges = []
+    for row in scanned:
+        body = prompt[row['start']:row['end']].partition('\n')[2]
+        candidates.update(directions(body))
+        if row['name'] == 'user_context':
+            section_text = prompt[row['start']:row['end']]
+            headings = list(re.finditer(r'(?m)^(' + '|'.join(context_sources) + r')[ \t]*$', section_text))
+            starts = [row['start'] + heading.start() for heading in headings]
+            context_ranges = [(left, right, source) for left, right, source in zip(
+                [row['start'], *starts], [*starts, row['end']],
+                ['unattributed', *(context_sources[heading[1]] for heading in headings)],
+            )]
+        if row['name'] != 'state_continuity':
+            continue
+        try:
+            state = json.loads(body)
+        except ValueError:
+            continue
+        unresolved = state.get('unresolvedCore', []) if isinstance(state, dict) else []
+        if isinstance(unresolved, dict):
+            unresolved = unresolved.get('records', [])
+        for finding in unresolved or []:
+            detail = finding.get('detail') if isinstance(finding, dict) else None
+            if isinstance(detail, str):
+                if '\n' in detail:
+                    candidates.update(directions(detail))
+                else:
+                    candidates.add(detail.strip())
+
+    spoken = {row.get('text') for row in assigned if isinstance(row, dict) and isinstance(row.get('text'), str)}
+    repeated = []
+    for text in candidates - spoken:
+        if not text:
+            continue
+        # A JSON section can contain the same literal in escaped form.
+        variants = sorted({text, json.dumps(text, ensure_ascii=False)[1:-1]}, key=len, reverse=True)
+        pattern = re.compile('|'.join(re.escape(variant) for variant in variants))
+        locations = []
+        for row in scanned:
+            offsets = [match.start() for match in pattern.finditer(prompt, row['start'], row['end'])]
+            if offsets:
+                location = {'section': row['name'], 'count': len(offsets), 'offsets': offsets}
+                if row['name'] == 'user_context':
+                    sources = []
+                    for start, end, source in context_ranges:
+                        hits = [offset for offset in offsets if start <= offset < end]
+                        if hits:
+                            sources.append({'source': source, 'count': len(hits), 'offsets': hits})
+                    location['sources'] = sources
+                locations.append(location)
+        count = sum(location['count'] for location in locations)
+        if count > 1:
+            repeated.append({'text': text, 'totalOccurrences': count, 'locations': locations})
+    repeated.sort(key=lambda row: (-row['totalOccurrences'], row['text']))
+    return {'method': 'literal_prompt_match',
+            'sectionsScanned': [row['name'] for row in scanned],
+            'repeatedTextCount': len(repeated), 'repeated': repeated[:20],
+            'outputAudioAssessment': 'not_assessed'}
+
+
 def record_voice_trace(job_id, options, metadata, final_prompt, *, stage, media_types=None):
     """Observe existing facts only; never change the prompt or vocal contract."""
     logger=logging.getLogger('uvicorn.error')
     try:
         from .audio_policy import VOICE_CONTENT_RULES
+        from .character_voice import WAN_NATURAL_DIALOGUE, verified_spoken_cue_rows
         from .store import redact
         direction=metadata.get('characterDirection') or {}
         vocal=metadata.get('vocalOverlap') or {}
@@ -54,13 +136,19 @@ def record_voice_trace(job_id, options, metadata, final_prompt, *, stage, media_
             return {'characters':len(text),'utf8Bytes':len(text.encode('utf-8')),
                     'sha256':hashlib.sha256(text.encode('utf-8')).hexdigest()}
         assigned=[];parse_status='absent'
+        delivery = metadata.get('deliveryDirection') or {}
         marker='ASSIGNED CUES\n'
         if marker in final_prompt:
             try:
-                parsed,_=json.JSONDecoder().raw_decode(final_prompt.split(marker,1)[1])
+                if delivery.get('wanTimedDialogue'):
+                    parsed = verified_spoken_cue_rows(final_prompt, delivery)
+                else:
+                    parsed,_=json.JSONDecoder().raw_decode(final_prompt.split(marker,1)[1])
                 if isinstance(parsed,list):assigned=parsed;parse_status='parsed'
                 else:parse_status='invalid_shape'
-            except (ValueError,TypeError):parse_status='invalid_json'
+            except (ValueError,TypeError,KeyError):
+                parse_status='invalid_timed_dialogue' if delivery.get('wanTimedDialogue') else 'invalid_json'
+        natural_cue_verified = (delivery.get('wanTimedDialogue') == WAN_NATURAL_DIALOGUE and parse_status == 'parsed')
         sections=[]
         cues=vocal.get('cues') or []
         for section in (metadata.get('deliveryDirection') or {}).get('sections',[]):
@@ -119,17 +207,24 @@ def record_voice_trace(job_id, options, metadata, final_prompt, *, stage, media_
             'assignedCues':assigned,'assignedCueParseStatus':parse_status,
             'cueChecks':cue_checks,
             'nonSpokenSections':sections,
-            'policyPresence':{'nonSpokenScope':VOICE_CONTENT_RULES in final_prompt,
-                'assignedOnly':'Speak only assigned cue text verbatim' in final_prompt,
-                'noSituationReading':VOICE_CONTENT_RULES in final_prompt or 'Never vocalize actions, camera, situation' in final_prompt},
+            'policyPresence':{'nonSpokenScope':natural_cue_verified or VOICE_CONTENT_RULES in final_prompt,
+                'assignedOnly':natural_cue_verified or 'Speak only assigned cue text verbatim' in final_prompt,
+                'noSituationReading':natural_cue_verified or VOICE_CONTENT_RULES in final_prompt or 'Never vocalize actions, camera, situation' in final_prompt},
             'mediaTypes':list(media_types or []),'outputAudioAssessment':'not_assessed',
             'evidenceLimit':'input transfer only; not proof of generated audio compliance',
             'fullSubmittedPromptLocation':'metadata.submittedPrompt'}
+        repetition_count = 0
+        if stage == 'submission_boundary' and options.get('provider') == 'wan':
+            repetition = _non_spoken_repetition(options, final_prompt, sections, assigned)
+            trace['nonSpokenRepetition'] = repetition
+            repetition_count = repetition['repeatedTextCount']
         summary={'stage':stage,'promptSha256':trace['prompt']['sha256'],
             'promptCharacters':len(final_prompt),'cueCount':len(cues),'assignedCueCount':len(assigned),
             'vocalTrackCount':len(trace['vocalTracks']),'unresolvedCount':len(trace['unresolved']),
             'assignedCueParseStatus':parse_status,'policyPresence':trace['policyPresence'],
             'mediaTypes':trace['mediaTypes'],'detailLocation':'metadata.voiceDiagnostics.trace'}
+        if 'nonSpokenRepetition' in trace:
+            summary['repeatedNonSpokenTexts'] = repetition_count
         history=deepcopy(previous.get('traceHistory',[]))
         if summary not in history:history.append(summary)
         result.update(trace=trace,traceHistory=history[-8:])
@@ -147,8 +242,10 @@ def record_voice_trace(job_id, options, metadata, final_prompt, *, stage, media_
                                   and all(value == 'matched' for value in match['fieldMatches'].values())
                                   for match in check['assignmentCandidates']) for check in cue_checks)
             cue_summary = f'발화 전달 {transferred}/{len(cues)}' if cues else '발화 큐 없음'
-            logger.info('[voice-trace] job=%s stage=%s · 객체 연결 %d/%d · 보이스 %d/%d · %s · 미확정 %d',
-                        job_id, stage, linked, len(cast), profiles, len(cast), cue_summary, len(trace['unresolved']))
+            repetition_summary = f' · 비발화 반복 {repetition_count}건 · 출력 음성 미검증' if repetition_count else ''
+            logger.info('[voice-trace] job=%s stage=%s · 객체 연결 %d/%d · 보이스 %d/%d · %s · 미확정 %d%s',
+                        job_id, stage, linked, len(cast), profiles, len(cast), cue_summary, len(trace['unresolved']),
+                        repetition_summary)
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug('[voice-trace-details] job=%s %s', job_id, json.dumps(redact(trace), ensure_ascii=False))
         return result

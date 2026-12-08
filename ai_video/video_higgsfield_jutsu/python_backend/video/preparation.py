@@ -275,7 +275,11 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
             metadata=metadata,
             update=update,
         )
+        spatial = mode in ('spatial', 'spatial_motion')
+        sends_video = mode in ('video', 'spatial_motion')
         guide_context = spatial_prompt_context(bundle, spatial_input)
+        if metadata.get('previsConflictFallback'):
+            guide_context.pop('cameraSummary', None)
         if scene_flow == FIRST_SCENE_CONTINUITY:
             guide_context.update(sceneFlowPolicy=scene_flow, sceneFlowRules=SCENE_FLOW_RULES)
         if spatial_input != "references":
@@ -397,7 +401,13 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
                                                   'lossless_row_tables' if 'TABLE ENCODING:' in camera_transcript else 'json'),
                                       'characters':len(camera_transcript),
                                       'unpackedCharacters':len(execution_contract_prompt(confirmed, options['duration'], compact=False))}
-    character_contract = direction_prompt(direction["cast"], direction["plan"]) if cast else ""
+    prompt_direction = {key: direction[key] for key in ("status", "cast", "plan")}
+    if capabilities.provider == "wan":
+        prompt_direction["cast"] = [
+            {key: value for key, value in actor.items() if key != "defaultPersona"}
+            for actor in direction["cast"]
+        ]
+    character_contract = direction_prompt(prompt_direction["cast"], direction["plan"]) if cast else ""
     vocal_cues = vocal_overlap_contract(direction['cast'], options['prompt'],
                                         character_context, options['duration'],
                                         source_duration=metadata.get('previsTranscript', {}).get('sourceDuration'), execution_contract=confirmed)
@@ -411,8 +421,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         "bindings": binding_cost, "sceneAndRules": scene_budget,
         "sceneContent": scene_budget - shared_overhead,
     }
-    guide_context = {**(guide_context or {}), "characterDirection":
-                     {key: direction[key] for key in ("status", "cast", "plan")}}
+    guide_context = {**(guide_context or {}), "characterDirection": prompt_direction}
     update(metadata=metadata)
     if comparison:
         # Keep the scene and motion directions identical between A and B.
@@ -497,7 +506,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         prompt_limit=capabilities.prompt_limit,
         defer_length_check=True,
         guide_context=guide_context,
-        character_direction={key: direction[key] for key in ("status", "cast", "plan")},
+        character_direction=prompt_direction,
         cached=metadata.get("inputValidation"),
         progress=lambda message: update(message=message),
     )
@@ -542,7 +551,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
     fitted = await fit_video_prompt(
         prepared["prompt"], request=optimize_request if api_key else None, model=review_model,
         max_length=capabilities.prompt_limit, required_texts=required_texts,
-        context={"characterDirection": {key: direction[key] for key in ("status", "cast", "plan")},
+        context={"characterDirection": prompt_direction,
                  "generationRules": presentation},
         cached=metadata.get("promptConsolidation"), save=save_final_prompt,
         check_owner=direction_owner_check, progress=lambda message: update(message=message),
@@ -617,7 +626,8 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
         source_scene=source_scene_reference(self.service,job['source']) or {}
     vocal=vocal_overlap_contract(direction['cast'],options['prompt'],character_context,options['duration'],
         source_duration=metadata.get('previsTranscript',{}).get('sourceDuration'),execution_contract=contract,
-        source_prompt=source_scene.get('request') or source_scene.get('scenePrompt'))
+        source_prompt=source_scene.get('request') or source_scene.get('scenePrompt'),
+        dialogue_field_only=client.capabilities.provider == 'wan')
     audio_mode=options.get('audioMode')
     audio_rule=generated_audio_rule(audio_mode,options['prompt'])
     from ..character_voice import VoiceContractError
@@ -630,6 +640,8 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
             supports_reference_edit=getattr(client,'supports_reference_edit',False),
             requirements=(source_scene.get('intentQuality') or {}).get('requirements',[]),
             object_links=metadata.get('executionObjectLinks'),asset_bindings=metadata.get('executionAssetBindings'),
+            opening_conflicts=(metadata.get('previsConflictFallback') or {}).get('fields', ()),
+            wan_dialogue=client.capabilities.provider == 'wan',
             max_length=video_prompt_target(client.capabilities.prompt_limit))
     except VoiceContractError as error:
         metadata['voiceContractValidation']={'status':'blocked','stage':'video_preparation',
@@ -665,7 +677,15 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
         'actualMedia':{'payloadStatus':'not_prepared','referenceVideoSent':False}}
     metadata['deliveryDiagnostics']=diagnostics
     metadata['submittedPrompt']=delivery['prompt']
-    update(metadata=metadata,message='핵심 연출을 선별하고 중복된 전달 정보를 통합했습니다.')
+    timing_warnings = [row for row in diagnostics['audioDirectionStatus']['timing']
+                       if row.get('kind') in ('dialogue_scene_time_budget_exceeded',
+                                          'dialogue_scene_vocal_window_unresolved')]
+    message = '핵심 연출을 선별하고 중복된 전달 정보를 통합했습니다.'
+    if timing_warnings:
+        scenes = ', '.join(str(row['sourceScene'] + 1) for row in timing_warnings)
+        message = f'대사 시간 부족 또는 충돌 · 씬 {scenes} · 원문과 씬 시간 유지'
+        logging.getLogger('uvicorn.error').warning('[voice-timing] job=%s %s', job['id'], message)
+    update(metadata=metadata,message=message)
     protected=tuple(s['text'] for s in delivery['sections'] if s['protected'])
     if not spatial or spatial_input=='references':
         from ..character_direction import project_identity_references
@@ -683,6 +703,23 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
         defer_length_check=True,assembled_delivery=True,cached=metadata.get('inputValidation'),
         cache_lookup=(lambda fingerprint,version:review_lookup(job['source'],fingerprint,version)) if review_lookup else None,
         appearance_timeline=delivery.get('appearanceTimeline'), progress=lambda message:update(message=message))
+    if spatial and bundle and input_report.get('imageCorrections'):
+        from .guides import guide_appearance_repairs, opening_conflict_fallback, use_opening_conflict_fallback
+        findings = guide_appearance_repairs(input_report, review_images, bundle, delivery.get('appearanceTimeline'),
+                                            time_scale=options['duration']/contract['duration'])
+        if any(finding['index'] == 0 for finding in findings):
+            fallback = opening_conflict_fallback(contract, bundle, asset_files, client.capabilities,
+                                                 comparison=None, mode=mode, reviewed_appearance=True)
+            if fallback:
+                metadata['openingConflictReview'] = input_report
+                bundle, mode, spatial_input = use_opening_conflict_fallback(metadata, fallback, bundle, job['id'], update)
+                return await _prepare_selected_submission(
+                    self, job, owner, reference, folder, update, metadata=metadata, contract=contract,
+                    direction=direction, asset_files=asset_files, bundle=bundle, guide_directory=guide_directory,
+                    mode=mode, spatial=False, spatial_input=spatial_input, model_reference=model_reference,
+                    scene_prompt=scene_prompt, generation_prompt=generation_prompt, character_context=character_context,
+                    presentation=presentation, client=client, review_model=review_model, request=request,
+                    check_owner=check_owner, source_scene=source_scene)
     previous_appearance_repair = metadata.get('guideAppearanceRepair')
     if spatial and bundle and (input_report.get('imageCorrections') or
             (previous_appearance_repair or {}).get('status') in ('repairing', 'rechecking', 'failed', 'unresolved', 'budget_exhausted')):

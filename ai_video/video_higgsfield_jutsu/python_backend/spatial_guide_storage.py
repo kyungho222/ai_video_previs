@@ -91,7 +91,7 @@ async def prepare_guide_bundle(builder, *, source, assets, directory, brief, inp
     signature = {
         "characterLayoutPolicy": builder.character_layout+'-v1',
         "version": guide_version,
-        "appearancePolicy": "user-attributes-asset-identity-v1",
+        "appearancePolicy": "source-backed-asset-style-v2",
         "userAppearanceRequest": brief if user_request is None else user_request,
         "appearanceContract": hashlib.sha256(json.dumps(appearance_contract, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
         "castingPolicy": "compatible-order-v1" if casting_scope else None,
@@ -181,5 +181,6 @@ def guide_implementation_digest():
     # Include extracted code in the existing implementation-based cache invalidation.
     directory = Path(__file__).parent
     names = ('spatial_guides.py', 'spatial_guide_frames.py', 'spatial_guide_verification.py',
-             'spatial_guide_storage.py', 'spatial_guide_generation.py', 'character_direction.py')
+             'spatial_guide_storage.py', 'spatial_guide_generation.py', 'character_direction.py',
+             'character_profiles.py', 'asset_object_bindings.py')
     return hashlib.sha256(b''.join((directory/name).read_bytes() for name in names)).hexdigest()

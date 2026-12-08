@@ -191,8 +191,8 @@ def guide_scene_context(scene_brief, user_request, mapping, requested_appearance
         'storyContext': scene_brief,
         'appearanceAuthority': authority,
         'scope': 'Story supplies actions, location, props and camera. For the listed object IDs, '
-                 'the assigned character image determines apparent age, face and body. '
-                 'requestedAppearance carries the explicit wardrobe and styling overrides over the asset look.'},
+                 'use requestedAppearance for resolved attributes and the assigned image for identity '
+                 'and features without a resolved value.'},
         'userAppearanceRequest': {'scope': 'unassigned_roles_only',
                                   'source': 'sceneBrief.storyContext'}}
 
@@ -364,7 +364,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     ASSET_AUTHORITY_RULES + ' ' + ACTIVITY_SPACE_RULES +
                     "Edit Image 1 as an exact camera-layout reconstruction at this SINGLE instant. "
                     "Resolve input conflicts by these separate authorities, before considering scene descriptions: "
-                    "1. APPEARANCE: The assigned asset controls apparent age, face and body. Apply requestedAppearance wardrobe and styling over the image from the first frame. Otherwise preserve asset styling. Unbound subjects follow the prompt. "
+                    "1. APPEARANCE: Preserve each linked character's face from its assigned asset image. Apply the resolved wardrobe and hairstyle in requestedAppearance from this frame; use the asset for other features. Unbound subjects follow the prompt. "
                     "Rebuild each visible story entity from its assetReferences/editImageNumbers. "
                     "environmentAppearanceReferences are atmosphere references, never foreground bbox objects or full-frame image replacements. "
                     "A general request to use an asset does not require copying its photo composition; preserve explicit exact-place reproduction requests. "
@@ -486,7 +486,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                         "Use registered character references and requestedAppearance for assigned role appearance; use source layout for geometry/camera, not character identity. "
                         "For backgrounds judge atmosphere compatibility, not exact landmarks or source framing, unless exact reproduction is explicitly requested. "
                         "Check environmental perspective, human scale, support/contact and lighting together with actor staging; report observed contradictions in sceneStatePreserved and issues. "
-                        + "Use mapping appearance as a default where requestedAppearance has no resolved state. A difference from source clothing is expected when requestedAppearance replaces it. "
+                        + "Use mapping appearance as a default where requestedAppearance has no resolved state. Check facial identity against the asset and wardrobe and hairstyle against requestedAppearance when provided. "
                         +
                         "A textured proxy or extra mannequin is a failure. Do not require an off-screen entity to appear. For each issue specify the correction needed from the original layout, including perspective and overlap when relevant. "
                         "Check locationContinuityPreserved against the scene brief and source layout: retain the indoor/outdoor "

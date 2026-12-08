@@ -84,7 +84,7 @@ def recover_scene(raw, *, source, duration, titles=()):
     candidate = repair(candidate, DIRECTION_SCHEMA)
     if not candidate.get('beats'):
         raise ValueError('유효한 동작·장면 구간이 없어 장면 복구 불가')
-    candidate, adjustments = prepare_authored_direction(candidate, source)
+    candidate, adjustments = prepare_authored_direction(candidate, source, duration=duration)
     candidate,destination_changes=repair_authored_destinations(candidate,source)
     adjustments.extend(destination_changes)
     direction_executable=True;execution_issues=[]

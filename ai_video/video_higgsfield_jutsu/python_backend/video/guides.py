@@ -11,7 +11,7 @@ from ..work_settings import video_analysis_model
 from ..previs_timeline import endpoint_guides, timeline_prompt
 from ..prompt_filter import apply_presentation_rules
 from .results import LostLease
-from ..guide_gate import guide_decision, guide_gate_diagnostic, GATE_POLICY_VERSION
+from ..guide_gate import confirmed_guide_conflicts, guide_decision, guide_gate_diagnostic, GATE_POLICY_VERSION
 from ..asset_object_bindings import AssetObjectBindings, casting_role_order
 from ..previs_reference import opening_contract_prompt, derive_execution_object_links
 
@@ -27,6 +27,35 @@ def verified_guide_inputs(mode, spatial_input, guides, asset_count, image_limit)
     if not accepted:
         mode = "video" if mode == "spatial_motion" else "images"
     return mode, "references", accepted
+
+
+def opening_conflict_fallback(contract, bundle, assets, capabilities, *, comparison, mode='spatial',
+                              reviewed_appearance=False):
+    fallback_mode = 'video' if mode == 'spatial_motion' else 'images'
+    if (not contract or comparison or not assets or fallback_mode not in capabilities.reference_modes
+            or len(assets) > capabilities.reference_image_limit):
+        return None
+    opening = next((guide for guide in bundle['guides'] if guide.get('index') == 0 and guide.get('time') == 0), None)
+    fields = confirmed_guide_conflicts(opening) if opening else []
+    if opening and reviewed_appearance and 'APPEARANCE_CONFLICT' not in fields:
+        fields.append('APPEARANCE_CONFLICT')
+    if not fields:
+        return None
+    return {'status': 'delegated_to_video_model', 'fields': fields, 'excludedGuideIndices': [0],
+            'usedInput': fallback_mode, 'source': 'video_input_review' if reviewed_appearance else 'opening_guide_verification'}
+
+
+def use_opening_conflict_fallback(metadata, fallback, bundle, job_id, update):
+    metadata['previsConflictFallback'] = fallback
+    metadata.setdefault('guideGate', {})['status'] = fallback['status']
+    metadata.setdefault('guidePolicy', {})['usedInput'] = fallback['usedInput']
+    metadata.pop('characterReferenceDelivery', None)
+    logging.getLogger('uvicorn.error').warning(
+        '[guide-gate] job=%s 시작 프리비즈 충돌 · 영상 연출 위임 · %s',
+        job_id, ', '.join(fallback['fields']))
+    update(metadata=metadata, message='시작 참조의 불일치를 기록하고 해당 항목을 영상 모델에 위임합니다.')
+    return {**bundle, 'guides': []}, fallback['usedInput'], 'references'
+
 
 async def _prepare_spatial_guides(
     self,
@@ -201,10 +230,14 @@ async def _prepare_spatial_guides(
     if not bundle.get('guides'):
         raise GuideError('공간 가이드가 생성되지 않아 영상 생성을 중단했습니다.')
     force_guides = options.get('allowUnverifiedGuides') is True
+    fallback = opening_conflict_fallback(confirmed, bundle, asset_files, capabilities,
+                                         comparison=options.get('identityComparison'), mode=mode)
     decisions, gate_records = [], []
     for guide in bundle['guides']:
         image_available = bool(guide.get('name')) and (guide_directory / guide['name']).is_file()
         decision = guide_decision(guide, force=force_guides, image_available=image_available)
+        if fallback and guide.get('index') in fallback['excludedGuideIndices']:
+            decision = {'action': 'delegate', 'reason': ', '.join(fallback['fields'])}
         decisions.append((guide, decision))
         record = guide_gate_diagnostic(guide, decision, force=force_guides, image_available=image_available)
         gate_records.append(record)
@@ -214,6 +247,10 @@ async def _prepare_spatial_guides(
         logging.getLogger('uvicorn.error').debug('[guide-gate] job=%s 상세=%s', job_id,
                                                json.dumps(record, ensure_ascii=False))
     gate_context = {'policyVersion': GATE_POLICY_VERSION, 'decisions': gate_records}
+    if fallback:
+        metadata['guideGate'] = gate_context
+        return use_opening_conflict_fallback(metadata, fallback, bundle, job_id, update)
+    metadata.pop('previsConflictFallback', None)
     metadata['guideGate'] = {**gate_context, 'status': 'passed'}
     blocked = [{'index': guide.get('index'), 'reason': decision['reason'],
                 **({'diagnostic': guide['verificationDiagnostic']} if guide.get('verificationDiagnostic') else {})}

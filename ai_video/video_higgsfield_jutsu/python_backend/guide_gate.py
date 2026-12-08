@@ -1,9 +1,27 @@
 """Keep guide quality warnings advisory while protecting identity and required media."""
 
-GATE_POLICY_VERSION = 'guide-gate-v3-advisory-quality'
+GATE_POLICY_VERSION = 'guide-gate-v4-assets-on-conflict'
 _CHECKS = ('castCountPreserved', 'assetIdentityPreserved', 'cameraCompositionPreserved',
            'sceneStatePreserved', 'locationContinuityPreserved', 'proxyShapesRemoved')
 _USABLE = ('generated', 'invalid', 'excluded', 'verified', 'unverified')
+
+
+def confirmed_guide_conflicts(guide):
+    """A rejected check supplies evidence. Missing data alone does not."""
+    verification = guide.get('verification')
+    diagnostic = guide.get('verificationDiagnostic')
+    verification = verification if isinstance(verification, dict) else {}
+    diagnostic = diagnostic if isinstance(diagnostic, dict) else {}
+    evidence = diagnostic.get('checkValues')
+    evidence = evidence if isinstance(evidence, dict) else {}
+    reported = diagnostic.get('failedFields')
+    reported = reported if diagnostic.get('code') == 'verification_rejected' and isinstance(reported, list) else []
+    flags = [key for key in _CHECKS
+             if verification.get(key, evidence.get(key, False if key in reported else None)) is False]
+    issues = verification.get('issues') or diagnostic.get('issues')
+    if isinstance(issues, list) and any(isinstance(issue, str) and 'APPEARANCE_CONFLICT' in issue for issue in issues):
+        flags.append('APPEARANCE_CONFLICT')
+    return flags
 
 
 def guide_decision(guide, *, force=False, image_available=None):

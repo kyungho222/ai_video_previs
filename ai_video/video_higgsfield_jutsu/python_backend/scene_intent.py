@@ -38,12 +38,19 @@ def source_scene_sections(request):
     unquoted = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”',
                       lambda m: re.sub(r'[^\r\n]', ' ', m[0]), text)
     headings = list(re.finditer(r'(?im)^[ \t]*(?:#{1,6}[ \t]*)?(?:장면|씬|scene|shot)[ \t]*(\d+)[^\r\n]*', unquoted))
-    from .scenario.contract import COMMON_GUIDE_TITLE
-    guide = next((m for m in headings if re.fullmatch(r'[.：:]?[ \t]*' + COMMON_GUIDE_TITLE,
-                                                      m[0][m.end(1)-m.start():].strip())), None)
-    end = guide.start() if guide else len(text)
-    if guide:
-        headings = [m for m in headings if m.start() < end]
+    from .scenario.contract import COMMON_HEADINGS, GUIDE_HEADING
+    footer = re.compile(r'(?m)^##[ \t]+(?:' + '|'.join(COMMON_HEADINGS) + r')[ \t]*\r?$')
+    headings = [m for m in headings if not GUIDE_HEADING.fullmatch(re.sub(r'^\s*#+\s*', '', m[0]).strip())]
+    if not headings:
+        return []
+    guide = re.search(r'(?m)^##[ \t]+(?:씬|장면)\s*\d+[.：:]?[ \t]+공통 연출 가이드[ \t]*\r?$', unquoted)
+    end = guide.start() if guide and guide.start() > headings[-1].start() else len(text)
+    tail = footer.search(unquoted, headings[-1].end(), end)
+    if tail:
+        end = tail.start()
+        divider = re.search(r'(?m)^---[ \t]*\s*\Z', unquoted[headings[-1].end():end])
+        if divider:
+            end = headings[-1].end() + divider.start()
     if not headings or [int(m[1]) for m in headings] != list(range(1, len(headings)+1)):
         return []
     return [{'heading':text[m.start():m.end()].strip(), 'text':text[m.start():headings[i+1].start() if i+1<len(headings) else end],
@@ -55,6 +62,16 @@ def _source_time_range(text):
     if len(matches) != 1:return None
     a,b = map(float, matches[0].groups())
     return [a,b] if 0<=a<b else None
+
+
+def source_timing_windows(sections, duration=None):
+    """Preserve a complete contiguous source timeline at the selected length."""
+    ranges = [section.get('range') for section in sections]
+    if (not ranges or not all(ranges) or ranges[0][0] != 0
+            or any(abs(a[1] - b[0]) > 1e-6 for a, b in zip(ranges, ranges[1:]))):
+        return []
+    scale = duration / ranges[-1][1] if type(duration) in (int, float) and math.isfinite(duration) and duration > 0 else 1
+    return [{'sourceInterval': interval, 'interval': [time * scale for time in interval]} for interval in ranges]
 
 
 def _rows(value):
@@ -76,6 +93,12 @@ def resolve_scene_membership(direction, request, *, evidence=None):
         if not priority:continue
         index=indices[0]
         if type(index) is int:votes.setdefault(index,{}).setdefault(priority,set()).add(matches[0])
+    for index, beat in enumerate(_rows(result.get('beats'))):
+        intent = beat.get('intent') if isinstance(beat, dict) else None
+        if isinstance(intent, str) and len(intent.strip()) >= 8:
+            matches = [i for i, section in enumerate(sections) if source_quote_match(intent, section['text'])]
+            if len(matches) == 1:
+                votes.setdefault(index, {}).setdefault(2, set()).add(matches[0])
     for index,levels in votes.items():
         candidates=levels[max(levels)]
         if evidence is not None:evidence[index]=set(candidates)
@@ -130,50 +153,173 @@ def source_camera_transition(request,card):
             (not re.search(r'[:：]\s*["“]',line) and re.search(
                 r'컷\s*(?:전환|편집|없이)|교차\s*편집|연속\s*촬영|\b(?:camera|shot|continuous|seamless)\b|'
                 r'\b(?:no|without|use)\b[^.\n]*\bcut\b|\bcut\s+(?:at|to|between)\b',line,re.I)))
-    return _source_transition(camera_lines(local)) or _source_transition(camera_lines(prefix)) or 'continuous'
+    local_camera = _camera_source_lines(local)
+    if len(local_camera) == 1:
+        # A cut inside a camera instruction starts the next phase, not the
+        # preceding card's opening shot.
+        first_phase = _CAMERA_PHASE_BOUNDARY.split(local_camera[0], maxsplit=1)[0]
+        local_transition = _source_transition(first_phase)
+    else:
+        local_transition = _source_transition(camera_lines(local))
+    from .scenario.contract import scenario_sections
+    shared_camera = '\n'.join(body for heading, body in scenario_sections(str(request)) if heading == '공통 카메라')
+    return local_transition or _source_transition(shared_camera) or _source_transition(camera_lines(prefix)) or 'continuous'
 
 
-def _protect_source_opening_camera(result, request, changes):
-    """Keep a literal group opening ahead of a model's endpoint-only focus."""
-    sections=source_scene_sections(request);beats=_rows(result.get('beats'));seen=set()
+
+_CAMERA_FRAMINGS = (
+    (r'클로즈업|클로즈\s*샷|close[- ]?up', 'close'),
+    (r'미디엄|미들\s*샷|medium|바스트\s*샷', 'medium'),
+    (r'와이드|롱\s*샷|wide|long\s+shot', 'wide'),
+    (r'풀\s*샷|전신|full\s*shot', 'full'),
+)
+_CAMERA_PHASE_BOUNDARY = re.compile(
+    r'\s*(?:→|->|[,，]?\s*(?:그다음|그\s*후|이어서|이후|다음에|then\b))\s*'
+    r'|(?:에서|으로|로)\s*시작(?:하여|해서|한\s*뒤|해|하고)\s*'
+    r'|(?<=[샷업])(?:에서|부터)\s*', re.I)
+_CAMERA_VIEW = re.compile(r'정면|옆모습|측면|후면|뒷모습|front\s+view|side\s+view|rear\s+view|profile', re.I)
+_CAMERA_GROUP = re.compile(r'전체|(?:두|세|네|다섯|여섯|\d+)\s*(?:사람|명)|투샷|그룹|모두|\bboth\b|\bgroup\b|two[- ]shot', re.I)
+
+
+def _camera_source_lines(section):
+    from .scenario.contract import scene_directive
+    lines = []
+    headed = False
+    for line in section.splitlines():
+        if re.match(r'^\s*#{1,6}\s+카메라\s*$', line):
+            headed = True
+            continue
+        if line.lstrip().startswith('#'):
+            headed = False
+        clean = re.sub(r'^\s*[-*]\s+', '', line).strip()
+        directive = scene_directive(clean)
+        if directive and directive[0] == 'camera' and directive[1]:
+            lines.append(directive[1])
+        elif headed and clean:
+            if directive:
+                headed = False
+            else:
+                lines.append(clean)
+    return lines
+
+
+def _source_camera_framing(text):
+    values = {value for pattern, value in _CAMERA_FRAMINGS if re.search(pattern, text, re.I)}
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def _source_camera_focus(phase, section, subjects):
     from .scene_execution_links import _mentions_entity
-    for index,beat in enumerate(beats):
-        if not isinstance(beat,dict):continue
-        card=beat.get('card')
-        if not (type(card) is int and 0<=card<len(sections)):
-            card=index if len(sections)==len(beats) else None
-        if card is None or card in seen:continue
-        seen.add(card);section=sections[card]['text']
-        from .scenario.contract import scene_directive
-        lines=[line.strip() for line in section.splitlines() if (scene_directive(line) or (None,))[0]=='camera']
-        if len(lines)!=1:continue
-        quote=lines[0];opening=re.split(r'에서|부터|\bfrom\b',quote,maxsplit=1,flags=re.I)[0]
-        if not re.search(r'전체|두\s*사람|세\s*사람|투샷|그룹|\bboth\b|\bgroup\b|two[ -]shot',opening,re.I):continue
-        if re.search(r'제외|말고|아닌|않|\b(?:not|except|without)\b',opening,re.I):continue
-        if re.search(r'중에서|중\s|한\s*사람|단독|\bonly\b|\bone of\b',opening,re.I):continue
-        actors=[s for s in _rows(result.get('subjects')) if isinstance(s,dict)
-            and s.get('kind')=='human' and _mentions_entity(section,s)]
-        if len(actors)<2:continue
-        count=re.search(r'(두|세|\d+)\s*(?:사람|명)',opening)
-        if count and ({'두':2,'세':3}.get(count[1],int(count[1]) if count[1].isdigit() else None)!=len(actors)):continue
-        camera=beat.get('camera')
-        if not isinstance(camera,dict):continue
-        before={k:deepcopy(camera.get(k)) for k in ('focus','framing')}
-        props=[s['id'] for s in _rows(result.get('subjects')) if s.get('kind')!='human' and _mentions_entity(opening,s)]
-        camera['focus']=[s['id'] for s in actors]+props
-        framing=next((kind for pattern,kind in [(r'미디엄|medium','medium'),(r'풀\s*샷|full[ -]?shot','full'),(r'와이드|wide','wide')]
-            if re.search(pattern,opening,re.I)),None)
-        if framing:camera['framing']=framing
-        after={k:deepcopy(camera.get(k)) for k in ('focus','framing')}
-        if before!=after:changes.append({'beat':index,'reason':'source_opening_camera_priority','source':'user',
-            'sourceQuote':quote,'before':before,'after':after})
-        tail=quote[len(opening):]
-        end=[s['id'] for s in actors if _mentions_entity(tail,s)]
-        if len(end)==1 and re.search(r'얼굴|클로즈업|접근|줌|face|close|zoom',tail,re.I):
-            changes.append({'beat':index,'reason':'source_camera_transition_requires_execution_support',
-                'source':'user','sourceQuote':quote,'unresolved':{'kind':'camera_target_transition',
-                    'startSubjects':camera['focus'][:],'endSubjects':end,
-                    'status':'unverified','reason':'single_focus_execution_contract'}})
+    # Keep intentional exclusions separate from the remaining named targets.
+    matched = [s for s in subjects if _mentions_entity(phase, s)]
+    excluded = {s['id'] for s in matched
+                if re.search(re.escape(s['label']) + r'(?:을|를|은|는)?\s*(?:제외|빼고|말고)', phase)}
+    targets = [s['id'] for s in matched if s['id'] not in excluded]
+    if _CAMERA_GROUP.search(phase) and not re.search(r'중에서|단독|한\s*사람|\bonly\b', phase, re.I):
+        group = [s for s in subjects if s['kind'] == 'human' and s['id'] not in excluded]
+        local = [s for s in group if _mentions_entity(section, s)]
+        candidates = local or group
+        count = re.search(r'(두|세|네|다섯|여섯|\d+)\s*(?:사람|명)', phase)
+        number = {'두':2, '세':3, '네':4, '다섯':5, '여섯':6}.get(count[1], 0) if count else 0
+        if count and count[1].isdigit():
+            number = int(count[1])
+        if not number and re.search(r'투샷|two[- ]shot|\bboth\b', phase, re.I):
+            number = 2
+        if len(candidates) >= 2 and (not number or number == len(candidates)):
+            return list(dict.fromkeys([s['id'] for s in candidates] + targets))
+    return targets
+
+
+def _source_camera_movement(text):
+    if re.search(r'하지\s*(?:말|않)|금지|do\s+not|never', text, re.I) and not re.search(r'고정|움직이지\s*않|\blocked\b|\bstatic\b', text, re.I):
+        return None
+    for value, pattern in (
+        ('locked', r'고정|움직이지\s*않|\blocked\b|\bstatic\b'),
+        ('orbit', r'오빗|공전|\borbit\b|주위를?\s*돈'),
+        ('pull', r'멀어|뒤로\s*(?:이동|물러)|(?:줌|돌리)\s*아웃|pull[- ]?back|dolly[- ]?out'),
+        ('pan', r'\bpan\b|패닝|팬\s*(?:\(|하|을|으)'),
+        ('push', r'접근|다가|(?:줌|돌리)\s*인|push[- ]?in|dolly[- ]?in'),
+        ('track', r'추적|트래킹|따라가|따라\s*이동|tracking'),
+    ):
+        if re.search(pattern, text, re.I):
+            return value
+    return None
+
+
+def _apply_source_camera(result, request, changes):
+    """Compile explicit source camera phases without splitting performance tracks."""
+    sections = source_scene_sections(request)
+    beats = _rows(result.get('beats'))
+    if not sections and len(beats) == 1:
+        sections = [{'text': str(request or '')}]
+    subjects = [row for row in _rows(result.get('subjects')) if isinstance(row, dict)
+                and row.get('id') and row.get('label')]
+    by_card = {}
+    for index, beat in enumerate(beats):
+        if not isinstance(beat, dict) or not isinstance(beat.get('camera'), dict):
+            continue
+        card = beat.get('card')
+        if type(card) is not int or not 0 <= card < len(sections):
+            card = index if len(sections) == len(beats) else None
+        if card is not None:
+            by_card.setdefault(card, []).append(index)
+    for card, indices in by_card.items():
+        section = sections[card]['text']
+        lines = _camera_source_lines(section)
+        if len(lines) == 1:
+            line = lines[0]
+            phases = [phase.strip(' ,.') for phase in _CAMERA_PHASE_BOUNDARY.split(line) if phase.strip(' ,.')]
+            named_reframe = (len(phases) == 2
+                             and _source_camera_movement(phases[1]) in ('pan', 'track')
+                             and all(_source_camera_focus(phase, section, subjects) for phase in phases))
+            if not named_reframe and not (2 <= len(phases) <= 4 and all(_source_camera_framing(phase) for phase in phases)):
+                phases = [line]
+        elif 2 <= len(lines) <= 4 and all(
+                re.match(r'^(?:시작|초반|중간|중반|후반|마무리|종료|끝|start|end)[ \t]*[:：]', line, re.I)
+                and _source_camera_framing(line) for line in lines):
+            line, phases = '\n'.join(lines), lines
+        else:
+            continue
+        if len(phases) > 1 and len(indices) not in (1, len(phases)):
+            continue
+        setups = []
+        for phase_index, phase in enumerate(phases):
+            index = indices[min(phase_index, len(indices) - 1)]
+            setup = deepcopy(beats[index]['camera'])
+            framing = _source_camera_framing(phase)
+            focus = _source_camera_focus(phase, section, subjects)
+            movement = _source_camera_movement(phase)
+            if framing:
+                setup['framing'] = framing
+            if focus:
+                setup['focus'] = focus
+            if len(phases) > 1:
+                # Continuous target/framing changes already interpolate existing
+                # camera bounds between these shots. Avoid applying a second zoom.
+                setup['movement'] = movement if movement in ('orbit', 'pan', 'track') else 'locked'
+                if phase_index:
+                    setup['transition'] = _source_transition(phase) or 'continuous'
+            elif movement:
+                setup['movement'] = movement
+            if (len(phases) > 1 or framing or focus or movement or _CAMERA_VIEW.search(phase)):
+                evidence = phase if _CAMERA_VIEW.search(phase) or len(phases) == 1 else phases[0]
+                setup['directionEvidence'] = evidence
+            setups.append(setup)
+        if len(phases) > 1 and len(indices) == 1:
+            index = indices[0]
+            beat = beats[index]
+            if any(not setup.get('focus') for setup in setups):
+                continue
+            shots = [{'camera': setup, 'weight': 1} for setup in setups]
+            if beat.get('cameraShots') != shots:
+                beat['camera'] = setups[0]
+                beat['cameraShots'] = shots
+                changes.append({'beat':index,'reason':'source_camera_phases','sourceQuote':line,'count':len(shots)})
+            continue
+        for index, setup in zip(indices, setups):
+            if beats[index]['camera'] != setup:
+                beats[index]['camera'] = setup
+                changes.append({'beat':index,'reason':'source_camera_direction','sourceQuote':line})
 
 
 def normalize_initial_facing_references(subjects):
@@ -195,7 +341,7 @@ def normalize_initial_facing_references(subjects):
     return changes
 
 
-def prepare_authored_direction(value, request):
+def prepare_authored_direction(value, request, *, duration=None):
     result, changes = deepcopy(value), []
     if not isinstance(result, dict):
         return result, changes
@@ -321,8 +467,11 @@ def prepare_authored_direction(value, request):
         quote = beat.get('timingEvidence')
         seconds = beat.get('seconds')
         numbers = re.findall(r'(\d+(?:\.\d+)?)\s*(?:초|seconds?\b|secs?\b|s\b)', quote if isinstance(quote, str) else '', re.I)
+        interval = _source_time_range(quote)
+        supported_seconds = [interval[1] - interval[0]] if interval else [float(number) for number in numbers]
         verified = bool(source_quote_match(quote, request)) and any(
-            type(seconds) in (int, float) and math.isfinite(seconds) and math.isclose(float(n), seconds) for n in numbers)
+            type(seconds) in (int, float) and math.isfinite(seconds) and math.isclose(expected, seconds)
+            for expected in supported_seconds)
         source_backed = bool(source_quote_match(quote, request))
         if beat.get('purpose') == 'wait' and not source_backed:
             beat['purpose'] = 'introduction'
@@ -404,20 +553,22 @@ def prepare_authored_direction(value, request):
                 if action.get('bodyPart')!='head':
                     headings[action['subject']] = action.get('yaw', headings.get(action['subject'], 0))
     cards=[b.get('card') for b in beats]
-    ranges=[s['range'] for s in sections]
-    if (beats and ranges and all(ranges) and ranges[0][0]==0
-            and all(abs(a[1]-b[0])<1e-6 for a,b in zip(ranges,ranges[1:]))
+    windows = source_timing_windows(sections, duration)
+    if (beats and windows
             and all(type(c) is int for c in cards) and cards==sorted(cards)
             and set(cards)==set(range(len(sections)))
-            and all(section_evidence.get(i)=={card} for i,card in enumerate(cards))):
-        for card,interval in enumerate(ranges):
+            and all(section_evidence.get(i, {card})=={card} for i,card in enumerate(cards))):
+        # A complete ordered source card schedule remains authoritative even
+        # when the AI paraphrases scene evidence or omits its timing fields.
+        for card, window in enumerate(windows):
+            interval = window['interval']
             group=[b for b in beats if b['card']==card]
             weights=[b.get('weight',1) for b in group]
             if not all(type(w) in (int,float) and math.isfinite(w) and w>0 for w in weights):continue
             for beat,weight in zip(group,weights):
                 beat['seconds']=(interval[1]-interval[0])*weight/sum(weights)
                 beat['timingEvidence']=sections[card]['heading']
-            changes.append({'reason':'source_section_time_budget','card':card,'interval':interval,'beats':len(group)})
+            changes.append({'reason':'source_timing_constraint','card':card,**window,'beats':len(group)})
     # Source-linked constraints take precedence over generated defaults. Conflicting
     # explicit constraints remain visible in the later report rather than disappearing.
     beats = _rows(result.get('beats'))
@@ -443,7 +594,7 @@ def prepare_authored_direction(value, request):
                 camera[key] = value
                 changes.append({'beat': index, 'reason': 'source_camera_constraint', 'source': 'user',
                                 'sourceQuote': quote, 'field': key, 'before': before, 'after': value})
-    _protect_source_opening_camera(result,request,changes)
+    _apply_source_camera(result, request, changes)
     from .character_direction import recover_authored_appearance
     result,appearance_changes=recover_authored_appearance(result,request)
     changes.extend(appearance_changes)

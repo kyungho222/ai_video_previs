@@ -566,17 +566,32 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
                        'camera': camera, 'sourceBeat': source_index,'sourceCard':beat.get('card',0)})
         for key in ('appearanceDefaults', 'appearanceChanges', 'continuity'):
             if beat.get(key): scenes[-1][key] = deepcopy(beat[key])
-        if beat.get('cameraShots'):
-            parent=scenes.pop();total=sum(s['weight'] for s in beat['cameraShots']);at=shot_start
-            for shot_index,shot in enumerate(beat['cameraShots']):
-                finish=end if shot_index==len(beat['cameraShots'])-1 else at+(end-shot_start)*shot['weight']/total
-                if finish-at<1/24-1e-9:
-                    raise SceneValidationError([{'path':f'beats[{index}].cameraShots','message':'each camera segment needs one frame'}])
+        shots = beat.get('cameraShots') or []
+        total = sum(shot['weight'] for shot in shots)
+        if shots and min((end-shot_start)*shot['weight']/total for shot in shots) < 1/24-1e-9:
+            if adjustments is not None:
+                adjustments.append({'beat':source_index, 'reason':'camera_phase_shorter_than_a_frame',
+                    'status':'deferred', 'requestedShots':len(shots)})
+            shots = []
+        remaining_beats = len(beats) - index - 1
+        shot_limit = SCENE_SCHEMA['properties']['scenes']['maxItems']
+        if shots and len(scenes) - 1 + len(shots) + remaining_beats > shot_limit:
+            if adjustments is not None:
+                adjustments.append({'beat':source_index, 'reason':'camera_phase_execution_shot_limit',
+                    'status':'deferred', 'requestedShots':len(shots)})
+            shots = []
+        if shots:
+            parent=scenes.pop();at=shot_start
+            for shot_index,shot in enumerate(shots):
+                finish=end if shot_index==len(shots)-1 else at+(end-shot_start)*shot['weight']/total
                 setup=shot['camera'];compiled={k:deepcopy(v) for k,v in setup.items() if k in CAMERA['properties']}
                 compiled['directionPolicy']=camera_execution_policy(setup,compiled['focus'])
                 scenes.append({**deepcopy(parent),'start':at,'end':finish,'camera':compiled})
-                # End-state goals belong to the whole beat, not every camera cut.
-                if shot_index<len(beat['cameraShots'])-1:scenes[-1].pop('continuity',None)
+                # Entry styling and end-state goals belong to the beat boundaries.
+                if shot_index:
+                    scenes[-1].pop('appearanceDefaults', None)
+                    scenes[-1].pop('appearanceChanges', None)
+                if shot_index<len(shots)-1:scenes[-1].pop('continuity',None)
                 at=finish
         cursor = end
     return {'description': source.get('description'), 'subjects': deepcopy(subjects),

@@ -12,6 +12,11 @@ def _mentions_entity(text,subject):
     if key:terms+=list(CATALOG[key][0])
     if subject['kind']=='quadruped':terms+=['반려견','강아지','동물','dog','pet']
     if subject['kind']=='human':
+        from .asset_object_bindings import bilingual_person_names
+        for name in bilingual_person_names(subject['label']):
+            if re.search(r'(?<![A-Za-z0-9_가-힣])'+re.escape(name)
+                         +r'(?:의|은|는|이|가|을|를|과|와|에게)?(?![A-Za-z0-9_가-힣])',text,re.I):
+                return True
         label=subject['label'].lower()
         if re.search(r'(?<![a-z])(?:woman|female)(?![a-z])',label):terms+=['여자','여성']
         elif re.search(r'(?<![a-z])(?:man|male)(?![a-z])',label):terms+=['남자','남성']

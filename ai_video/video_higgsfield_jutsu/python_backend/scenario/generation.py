@@ -10,7 +10,23 @@ from ..pipeline_log import logger
 from ..prompt_filter import apply_presentation_rules, check_local_terms, filter_user_prompts, model_object
 from .policy import SCENARIO_INSTRUCTIONS
 from .contract import SCENARIO_FORMAT, OUTPUT_SETTING, clean_scene_output, format_scene_prompt, MIN_SCENES, MAX_SCENES
-from .contract import format_common_guide, resolve_scenario_duration, scenario_banner, scenario_time_issues
+from .contract import (GUIDE_HEADING, SCENE_HEADING, number_scenario_cast, order_scenario_sections,
+                       resolve_scenario_duration, scenario_banner, scenario_sections, scenario_time_issues,
+                       strip_generated_character_voices, use_demographic_cast_labels)
+
+def scene_output_error(request_id, index, field, reason, message, *, length=None):
+    logger.warning('[요청 %s] 시나리오 카드 검증 실패 · scene=%d · field=%s · reason=%s · length=%s',
+                   request_id, index, field, reason, length)
+    return RuntimeError(f'AI가 반환한 씬 {index} {message}')
+
+
+def title_from_scene_heading(prompt):
+    headings = [name[match.end():].lstrip(' .:：)-–—') for name, _ in scenario_sections(prompt)
+                if (match := SCENE_HEADING.match(name)) and not GUIDE_HEADING.fullmatch(name)]
+    if len(headings) == 1 and re.search(r'[가-힣A-Za-z]', re.sub(r'\([^)]*\)', '', headings[0])):
+        return clean_scene_output(headings[0], title=True)
+    return ''
+
 
 def random_character_defaults(title, summary):
     """Request-local defaults only; never replace explicit or constrained traits."""
@@ -91,22 +107,46 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         count=len(scenes) if isinstance(scenes,list) else None
         logger.warning("[요청 %s] 시나리오 씬 수 오류 · 반환 %s · 허용 %d~%d",request_id,count,MIN_SCENES,MAX_SCENES)
         raise RuntimeError(f"AI는 완성된 씬을 최소 {MIN_SCENES}개 반환해야 합니다. 반환 씬 수: {count if count is not None else '확인 불가'}.")
-    try:
-        normalized = []
-        for index, scene in enumerate(scenes):
-            scene_title = clean_scene_output(scene["title"], title=True)
-            prompt = format_scene_prompt(scene["prompt"], include_dialogue=True, plain_labels=True, sectioned=True)
-            if index == 0 and re.match(r'(?m)^##[ \t]+기본 설정\b', prompt):
-                headed = scenario_banner(title, summary) + '\n\n' + prompt
-                if len(headed) <= 4000:
-                    prompt = headed
-            if index == len(scenes) - 1:
-                prompt = format_common_guide(prompt, len(scenes))
-            if not 1 <= len(scene_title) <= 120 or not 1 <= len(prompt) <= 4000:
-                raise ValueError("Invalid scene length")
-            normalized.append({"title": scene_title, "prompt": prompt})
-    except (AttributeError, KeyError, TypeError, ValueError):
-        raise RuntimeError("AI가 반환한 씬의 제목 또는 내용이 누락되었거나 길이가 올바르지 않습니다. 다시 시도하세요.") from None
+    normalized = []
+    for index, scene in enumerate(scenes, 1):
+        if not isinstance(scene, dict):
+            raise scene_output_error(request_id, index, 'scene', 'invalid_type', '카드 형식이 올바르지 않습니다.')
+        raw_prompt = scene.get('prompt')
+        if not isinstance(raw_prompt, str):
+            raise scene_output_error(request_id, index, 'prompt', 'missing' if raw_prompt is None else 'invalid_type',
+                                     '본문이 누락되었거나 문자열이 아닙니다.')
+        if not raw_prompt.strip():
+            raise scene_output_error(request_id, index, 'prompt', 'empty', '본문이 비어 있습니다.', length=len(raw_prompt))
+        if len(raw_prompt) > 4000:
+            raise scene_output_error(request_id, index, 'prompt', 'too_long', '본문이 4000자를 초과했습니다.',
+                                     length=len(raw_prompt))
+        raw_title = scene.get('title')
+        if raw_title is not None and not isinstance(raw_title, str):
+            raise scene_output_error(request_id, index, 'title', 'invalid_type', '제목이 문자열이 아닙니다.')
+        scene_title = clean_scene_output(raw_title or '', title=True)
+        if not scene_title:
+            scene_title = title_from_scene_heading(raw_prompt)
+            if not scene_title:
+                raise scene_output_error(request_id, index, 'title', 'missing', '제목이 누락되었습니다.')
+            logger.info('[요청 %s] 시나리오 제목 복원 · scene=%d · source=scene_heading', request_id, index)
+        if len(scene_title) > 120:
+            raise scene_output_error(request_id, index, 'title', 'too_long', '제목이 120자를 초과했습니다.',
+                                     length=len(scene_title))
+        prompt = format_scene_prompt(raw_prompt, include_dialogue=True, plain_labels=True,
+                                     sectioned=True, speaker_labels=True)
+        prompt = strip_generated_character_voices(prompt)
+        if not prompt:
+            raise scene_output_error(request_id, index, 'prompt', 'empty_after_format', '본문이 정리 후 비어 있습니다.',
+                                     length=len(raw_prompt))
+        normalized.append({'title': scene_title, 'prompt': prompt})
+    normalized = number_scenario_cast(use_demographic_cast_labels(order_scenario_sections(normalized)))
+    for index, scene in enumerate(normalized, 1):
+        if len(scene['prompt']) > 4000:
+            raise scene_output_error(request_id, index, 'prompt', 'too_long_after_format',
+                                     '본문이 정리 후 4000자를 초과했습니다.', length=len(scene['prompt']))
+    banner = scenario_banner(title, summary)
+    if len(banner) + 2 + len(normalized[0]['prompt']) <= 4000:
+        normalized[0]['prompt'] = banner + '\n\n' + normalized[0]['prompt']
     timing_issues = scenario_time_issues(normalized, duration, source_text)
     if timing_issues:
         logger.warning('[요청 %s] 시나리오 시간 구성 오류 · duration=%s · %s',

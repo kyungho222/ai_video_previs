@@ -28,7 +28,7 @@ async def execute_job(self, job, history):
 
     def timing(label, seconds):
         line = f"[previs-timing] {label}: {seconds:.2f}초"
-        logger.info("job=%s %s", job["id"], line)
+        logger.debug("job=%s %s", job["id"], line)
         safe_event("log", line)
 
     async def heartbeat():
@@ -57,12 +57,11 @@ async def execute_job(self, job, history):
                             type(error).__name__,
                         )
                     return
-                if (
-                    kind == "log"
-                    and isinstance(value, str)
-                    and value.startswith(("[previs-timing]", "[previs-camera]", "[previs-adapter]", "[previs-registry]", "[previs-validation]", "[previs-fallback]"))
-                ):
-                    logger.info("job=%s %s", job["id"], value)
+                if kind == "log" and isinstance(value, str):
+                    if value.startswith("[previs-timing]"):
+                        logger.debug("job=%s %s", job["id"], value)
+                    elif value.startswith(("[previs-camera]", "[previs-adapter]", "[previs-registry]", "[previs-validation]", "[previs-fallback]")):
+                        logger.info("job=%s %s", job["id"], value)
                 safe_event(kind, value)
 
             agent_started = time.monotonic()

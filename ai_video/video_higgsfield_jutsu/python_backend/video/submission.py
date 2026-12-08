@@ -69,6 +69,10 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
                     raise ValueError('최종 입력의 확정 연출 정보가 누락·변경 또는 중복됐습니다.')
         except ValueError as error:
             raise VideoError(str(error)) from None
+    fallback = metadata.get('previsConflictFallback')
+    if fallback and (mode != fallback['usedInput'] or spatial or sends_video != (mode == 'video')
+                     or not asset_files or (bundle or {}).get('guides')):
+        raise VideoError('시작 구도 충돌로 제외한 가이드를 제출할 수 없습니다.')
     character_selection = metadata.get('characterReferenceDelivery') or {}
     if character_selection.get('action') == 'use_references':
         expected = character_selection.get('referenceImages', [])

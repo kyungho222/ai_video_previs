@@ -372,7 +372,7 @@ def bind_voice_cues(cast_rows, cast_ids, known_ids, voice_plan=None, vocal_cues=
     dedup = []
     seen = {}
     canonical = source.get('cues', [])
-    legacy = (voice_plan or {}).get('dialogues') or []
+    legacy = [] if source.get('dialogueFieldOnly') else (voice_plan or {}).get('dialogues') or []
     for origin, rows in (('source', canonical), ('legacy', legacy)):
         for index, row in enumerate(rows):
             item = {k: deepcopy(row[k]) for k in ('text', 'start', 'end', 'delivery', 'deliveryContext',
@@ -572,6 +572,72 @@ def authored_performance_notes(cues):
     return notes
 
 
+WAN_SYNCHRONIZED_DIALOGUE = 'on-screen-speech-v1'
+WAN_NATURAL_DIALOGUE = 'single-speaker-natural-v1'
+
+
+def render_wan_natural_dialogue(row, silence):
+    start, end = ((row['start'], row['end']) if 'start' in row and 'end' in row else row['sceneInterval'])
+    text = json.dumps(row['text'], ensure_ascii=False)
+    events = [(start, f'{start:g}~{end:g}초 사이에 인물이 한국어로 {text}라고 한 번 말한다.')]
+    events.extend((left, f'{left:g}~{right:g}초에는 말하지 않는다.') for left, right in silence)
+    return '\n'.join([
+        *(line for _, line in sorted(events, key=lambda event: event[0])),
+        '화면에 보이는 인물의 입 모양을 들리는 대사에 맞춘다. 인용된 대사만 발화한다. '
+        '제목, 이름, 시간 및 그 외 프롬프트는 음성으로 읽지 않는다. 임의 발화, 허밍 및 해설을 추가하지 않는다.',
+    ])
+
+
+def render_wan_timed_dialogue(rows, silence, *, synchronized=False):
+    def time_label(start, end):
+        return f'{str(start).removesuffix(".0")}–{str(end).removesuffix(".0")}s'
+
+    events = []
+    for index, row in enumerate(rows, 1):
+        exact = 'start' in row and 'end' in row
+        start, end = (row['start'], row['end']) if exact else row['sceneInterval']
+        window = time_label(start, end) + ('' if exact else ' window')
+        speakers = ' and '.join(row['speakers'])
+        verb = 'say together' if len(row['speakers']) > 1 else 'says'
+        language = row.get('language')
+        language = {'ko': 'Korean', 'en': 'English'}.get(language, language)
+        spoken = json.dumps(row['text'], ensure_ascii=False)
+        label = f'Cue {index}, synchronized on-screen speech' if synchronized else f'Cue {index}'
+        events.append((start, f'[{label}] {window}: {speakers} {verb} in {language}: {spoken}'))
+    events.extend((start, f'{time_label(start, end)}: No dialogue.') for start, end in silence)
+    rules = (
+        'Lip sync each assigned voice to the named character in the same shot. '
+        'Start and finish the audible words and mouth movement together inside that cue’s time range. '
+        'Never substitute voice-over for an on-screen line. Preserve the existing camera and any deliberate '
+        'off-screen speech. Outside assigned cues, characters can react naturally without mouthing words.'
+        if synchronized else
+        'Lip sync each speaker to their own assigned words as they are heard. '
+        'Silent characters do not mouth another speaker’s words.'
+    )
+    return '\n'.join([*(line for _, line in sorted(events, key=lambda event: event[0])), rules])
+
+
+def verified_spoken_cue_rows(voice, delivery):
+    rows, _ = spoken_cue_rows(delivery.get('vocalCueContract', []))
+    body = voice.split('ASSIGNED CUES\n', 1)[1]
+    format_version = delivery.get('wanTimedDialogue')
+    if format_version:
+        silence = delivery.get('noSpeechIntervals', [])
+        if format_version == WAN_NATURAL_DIALOGUE:
+            if len(rows) != 1:
+                raise ValueError('Natural dialogue requires one confirmed line')
+            expected = render_wan_natural_dialogue(rows[0], silence)
+        else:
+            expected = render_wan_timed_dialogue(rows, silence, synchronized=format_version == WAN_SYNCHRONIZED_DIALOGUE)
+        if body != expected and not body.startswith(expected + '\n'):
+            raise ValueError('Timed spoken cues differ')
+    else:
+        actual, _ = json.JSONDecoder().raw_decode(body)
+        if actual != rows:
+            raise ValueError('Spoken cues differ')
+    return rows
+
+
 def _explicit_expression_notes(cues):
     """Project explicit prosody, never send Korean stage sentences as speech candidates.
 
@@ -638,9 +704,10 @@ def character_delivery_defaults(cast, request, aliases=None):
         notes,_=_explicit_expression_notes([{'deliveryContext':actor.get('voice_description','')}]) if not actor.get('usesCharacterProfile') else ([], [])
         attrs={k:v for k,v in (notes[0] if notes else {}).items() if k not in ('cue','speakers','utteranceId')}
         defaults[actor['character_id']]={'prosody':'context-sensitive',**attrs}
-    # Only the common preamble owns defaults, never later scene-local blocks.
-    preamble=re.split(r'(?im)^\s*(?:#{1,6}\s*)?(?:씬|장면|scene|shot)\s*\d+\b',request or '',maxsplit=1)[0]
-    for block in re.findall(r'(?m)^##\s+캐릭터 및 보이스\s*\n([\s\S]*?)(?=^#{1,6}\s|\Z)',preamble):
+    from .scenario.contract import scenario_sections
+    for heading, block in scenario_sections(request or ''):
+        if heading != '캐릭터 및 보이스':
+            continue
         for line in block.splitlines():
             match=re.fullmatch(r'\s*[-*]?\s*([^:：]+)[:：]\s*([^"“”]+)',line)
             if not match:continue
@@ -713,9 +780,10 @@ def verify_vocal_submission(metadata, prompt, *, duration):
     if (contract['cues'] or contract['performances']) and (not voice or prompt.count(voice)!=1):
         raise VoiceContractError([{'kind':'missing_or_duplicated_final_voice_section'}])
     if contract['cues']:
-        actual,_=json.JSONDecoder().raw_decode(voice.split('ASSIGNED CUES\n',1)[1])
-        if actual != spoken_cue_rows(contract['cues'])[0]:
-            raise VoiceContractError([{'kind':'final_utterance_contract_changed'}])
+        try:
+            verified_spoken_cue_rows(voice, delivery)
+        except (ValueError, IndexError, KeyError) as error:
+            raise VoiceContractError([{'kind':'final_utterance_contract_changed'}]) from error
     if contract['performances']:
         actual,_=json.JSONDecoder().raw_decode(voice.split('VOCAL PERFORMANCES\n',1)[1])
         if actual != contract['performances']:

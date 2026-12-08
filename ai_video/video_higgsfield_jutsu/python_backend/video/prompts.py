@@ -8,10 +8,12 @@ from copy import deepcopy
 
 import httpx
 from ..creative_policy import KOREAN_ATMOSPHERE_RULE
+from ..audio_policy import schedule_scene_dialogue
 from ..scene_flow import SCENE_FLOW_RULES
 from ..character_voice import (bind_voice_cues, verify_voice_bindings, project_voice_profile,
                                timed_voice_overlaps, spoken_cue_rows, performance_expression_notes, authored_performance_notes,
-                               validate_vocal_contract)
+                               validate_vocal_contract, render_wan_timed_dialogue, verified_spoken_cue_rows,
+                               render_wan_natural_dialogue, WAN_NATURAL_DIALOGUE, WAN_SYNCHRONIZED_DIALOGUE)
 from .prompt_sections import normalize_sections, cast_reference_summary, project_direction_owners, compact_delivery_sections
 from .policy import delivery_common_policies, delivery_voice_rules
 
@@ -27,10 +29,11 @@ from .policy import (
     SPEECH_LANGUAGE_RULES,
 )
 
-PROMPT_POLICY_VERSION = "previs-compact-python-v29-asset-identity-prompt-style"
+PROMPT_POLICY_VERSION = "previs-compact-python-v40-source-backed-appearance"
 
 
-def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_duration, performances=()):
+def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_duration, performances=(),
+                          source_fragment=False):
     """Project only source-proven speech duplicates; keep original data untouched.
 
     No free-prose action interpretation: exact assigned words and an explicit
@@ -38,7 +41,7 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
     """
     from ..scene_intent import source_scene_sections
     from ..scenario.contract import DIALOGUE_SPEAKER_PREFIX, scene_directive
-    sections = source_scene_sections(text)
+    sections = [] if source_fragment else source_scene_sections(text)
     span = max(source_duration, max((s['range'][1] for s in sections if s.get('range')), default=0))
     aliases = {}
     for actor in cast:
@@ -50,13 +53,15 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
     if sections:
         projected.append(text[:text.find(sections[0]['text'])])
     else:
-        sections = [{'text': text, 'range': [0, span]}]
+        sections = [{'text': text, 'range': None if source_fragment else [0, span]}]
     for scene_index, section in enumerate(sections):
         window = [round(v * duration / span, 6) for v in section['range']] if section.get('range') else None
         last = None; pending = None; output = []
         delivery_block = False
         dialogue_cues = []
         def in_scope(cue):
+            if source_fragment:
+                return True
             if numbered_sections and cue.get('sourceScene') not in (None, scene_index):
                 return False
             if window:
@@ -82,12 +87,12 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
                     output.append(line)
                     continue
                 delivery_block = False
-            if any(in_scope(c) and c.get('deliveryContext') == line.strip() for c in cues):
+            if not source_fragment and any(in_scope(c) and c.get('deliveryContext') == line.strip() for c in cues):
                 continue
-            directive = scene_directive(line)
+            directive = scene_directive(named_line)
             if directive and directive[0] == 'delivery' and not re.search(r'["“”]', directive[1]):
                 body = directive[1]
-                if re.fullmatch(r'(?:없음|없다|대사\s*없음|발화\s*없음|무발화|none|no\s+(?:speech|dialogue))', body, re.I):
+                if re.fullmatch(r'(?:없음|없다|대사\s*없음|발화\s*없음|무발화|none|no\s+(?:speech|dialogue))[.。]?', body, re.I):
                     if window:
                         overlap = [c for c in cues if not (w := c.get('sceneInterval') or
                             ([c['start'], c['end']] if 'start' in c and 'end' in c else None))
@@ -104,17 +109,20 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
                     continue
                 if last is not None and in_scope(last):
                     old = last.get('deliveryContext')
-                    if not old or old == body:
-                        last['deliveryContext'] = body
+                    if old == body or (not source_fragment and not old):
+                        if not source_fragment:
+                            last['deliveryContext'] = body
                         diagnostics.append({'kind': 'source_expression_bound_to_cue', 'utteranceId': last.get('utteranceId')})
                         continue
-                pending = (body, len(output)); output.append(line)
+                if not source_fragment:
+                    pending = (body, len(output))
+                output.append(line)
                 continue
-            match = re.fullmatch(r'\s*(?:[-*]\s*)?'+DIALOGUE_SPEAKER_PREFIX+r'([^:：\n]+)[:：]\s*(?:"([\s\S]*)"|“([\s\S]*)”)\s*', line, re.I)
+            match = re.fullmatch(r'\s*(?:[-*]\s*)?(?:대사[ \t]*[:：][ \t]*)?'+DIALOGUE_SPEAKER_PREFIX+r'([^:：\n]+)[:：]\s*(?:"([\s\S]*)"|“([\s\S]*)”)\s*', line, re.I)
             if match:
                 label = match[1].strip(); words = match[2] if match[2] is not None else match[3]
                 candidates = [c for c in cues if c['text'] == words
-                    and (label.lower() in ('대사', '가사', 'dialogue', 'lyrics') or
+                    and ((not source_fragment and label.lower() in ('대사', '가사', 'dialogue', 'lyrics')) or
                          aliases.get(label) and aliases[label] == set(c.get('speakers', [])))
                     and (not window or not c.get('sceneInterval') or c['sceneInterval'] == window)]
                 if len(candidates) == 1:
@@ -127,8 +135,18 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
                     continue
             if line.strip(): last = None; pending = None
             output.append(line)
-        projected.append(re.sub(r'(?im)^[ \t]*(?:[-*][ \t]*)?(?:발성|말투|delivery)[ \t]*[:：][ \t]*$\n?(?![ \t]+[-*])',
-                                '', '\n'.join(output)))
+        if source_fragment:
+            # Remove only headings whose child rows were projected away.
+            # Keep ambiguous speaker rows and their headings together.
+            cleaned = '\n'.join(output)
+            if diagnostics:
+                cleaned = re.sub(r'(?im)^[ \t]*(?:[-*][ \t]*)?'
+                                 r'(?:대사|가사|dialogue|lyrics|발성|말투|delivery)[ \t]*[:：][ \t]*'
+                                 r'(?=\r?$)(?!\r?\n[ \t]+[-*])(?:\r?\n)?', '', cleaned)
+            projected.append(cleaned)
+        else:
+            projected.append(re.sub(r'(?im)^[ \t]*(?:[-*][ \t]*)?(?:발성|말투|delivery)[ \t]*[:：][ \t]*$\n?(?![ \t]+[-*])',
+                                    '', '\n'.join(output)))
     if sections[-1]['text'] and (end := text.rfind(sections[-1]['text'])) >= 0:
         projected.append(text[end + len(sections[-1]['text']):])
     return '\n'.join(projected), silence, diagnostics
@@ -544,7 +562,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                           voice_plan=None, asset_files=(), bundle=None, reference_mode='video',
                           spatial_input='references', presentation='', audio_rule='', vocal_cues=None,
                           supports_reference_edit=False, requirements=(), object_links=None, asset_bindings=None,
-                          max_length=None):
+                          max_length=None, opening_conflicts=(), wan_dialogue=False):
     """Assemble selected direction once; all integrity/provenance stays internal."""
     from ..previs_reference import select_video_direction, _contract_json, continuous_shot_groups
     from ..character_direction import resolve_scene_appearance
@@ -569,6 +587,26 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     common_direction=deepcopy(data)
     data,direction_ownership=project_direction_owners(common_direction)
     direction_ownership['sourceContractSha256']=contract['sha256']
+    opening_window = data['camera'][0]['time'] if opening_conflicts and data['camera'] else None
+    opening_visibility_conflict = 'castCountPreserved' in opening_conflicts
+    affected_visibility = {row['id'] for row in data['opening']
+                           if row['kind'] == 'human' and row.get('presence') == 'offscreen'} if opening_visibility_conflict else set()
+    opening_camera_conflict = 'cameraCompositionPreserved' in opening_conflicts or bool(affected_visibility)
+    if opening_window:
+        if opening_camera_conflict:
+            data['camera'][0] = {'time': opening_window, 'directionSource': 'user_scenario'}
+        if affected_visibility:
+            for row in data['opening']:
+                if row['id'] in affected_visibility:
+                    row.pop('presence', None)
+            for change in data['changes']:
+                if (change['object'] in affected_visibility and change['time'] < opening_window[1]
+                        and 'state' in change):
+                    change['state'].pop('presence', None)
+            data['changes'] = [row for row in data['changes'] if 'state' not in row or row['state']]
+        dedup.append({'kind': 'opening_conflict_delegated', 'fields': list(opening_conflicts),
+                      'time': opening_window, 'visibilityObjects': sorted(affected_visibility),
+                      'cameraDelegated': opening_camera_conflict})
     if direction_ownership['changes']:
         dedup.append({'kind':'single_owner_direction_projection','source':'selectedDirection',
                       'movedFindings':len(direction_ownership['changes'])})
@@ -590,7 +628,27 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     if sends_video:references.append('Video 1 is the confirmed executed staging, paths, action order and camera reference. Preserve its actual structure; improve appearance and fine performance. It is not a new storyboard prompt.')
     else:references.append('Structure is defined below; no motion-reference video is supplied.')
     asset_images=not reference_mode.startswith('spatial') or spatial_input=='references'
-    if bundle:
+    if opening_window:
+        opening_attributes = []
+        if opening_visibility_conflict:
+            people = ', '.join(sorted(affected_visibility))
+            opening_attributes.append('cast visibility' + (f' for {people}' if people else ''))
+        if opening_camera_conflict:
+            opening_attributes.append('camera framing and movement')
+        if 'assetIdentityPreserved' in opening_conflicts or 'APPEARANCE_CONFLICT' in opening_conflicts:
+            opening_attributes.append('the conflicting character appearance')
+        if 'sceneStatePreserved' in opening_conflicts and not opening_visibility_conflict:
+            opening_attributes.append('the conflicting pose or action state')
+        if 'locationContinuityPreserved' in opening_conflicts:
+            opening_attributes.append('the conflicting location or background')
+        if 'proxyShapesRemoved' in opening_conflicts:
+            opening_attributes.append('the affected asset appearance')
+        references.insert(0,
+            f'OPENING OVERRIDE {opening_window[0]}–{opening_window[1]}s: Use the authored scene and original asset '
+            f'images to direct {", ".join(opening_attributes)}. This takes priority over any conflicting proxy reference '
+            'only for those attributes in this interval. Preserve all other confirmed positions, poses, props, actions, '
+            'camera, assigned speech and timing.')
+    if bundle and (bundle.get('guides') or not opening_window):
         guide_count=len(bundle.get('guides',[]))
         if guide_count!=1 or (bundle.get('guides') or [{}])[0].get('time')!=0:
             conflicts.append({'kind':'opening_guide_not_single_time_zero'})
@@ -618,7 +676,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         ident=objects[0] if len(objects)==1 else 'unresolved_cast_'+str(index)
         cast_ids[actor['character_id']]=ident
         row={'id':ident,'label':actor.get('label',''),'appearance':actor.get('appearance','')}
-        if actor.get('defaultPersona'):
+        if not wan_dialogue and actor.get('defaultPersona'):
             row['defaultPersona']=actor['defaultPersona']
         if len(objects)!=1:
             row['executionLink']='unresolved existing slot; this is not an additional actor'
@@ -661,10 +719,6 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         if asset_images:row['image']=index
         cast_rows.append(row)
     from ..character_direction import project_cast_appearance, recover_authored_appearance
-    profiled_cast_ids = {cast_ids[actor['character_id']] for actor in cast if actor.get('usesCharacterProfile')}
-    for row in cast_rows:
-        if row.get('id') in profiled_cast_ids:
-            row['usesCharacterProfile'] = True
     identity_references = {}
     opening_ids = {item['id'] for item in data['opening'] if item.get('presence') == 'in_frame'
                    and (item.get('kind') != 'human' or item.get('facingCamera') in ('front', 'left profile', 'right profile'))}
@@ -675,16 +729,15 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             identity_references[row['id']] = 'supplied Image ' + ', '.join(str(i) for i in row['images']) + '; preserve facial identity and unmodified features'
         elif starting_guide and row.get('id') in opening_ids:
             identity_references[row['id']] = 'the same person/object in the supplied starting image; preserve facial identity and unmodified features'
+    asset_objects = {objects[0] for actor in cast if actor.get('asset_refs')
+                     for objects in [bindings.get(actor['character_id'], {}).get('objectIds', [])]
+                     if len(objects) == 1 and any(a.get('role') == 'character' and
+                         any(ref.get('asset_id') == a.get('id') for ref in actor['asset_refs']) for a in asset_files)}
     appearance_design,appearance_recovery=recover_authored_appearance(
-        contract['execution'], user_prompt, change_sources=(scene_prompt,))
+        contract['execution'], user_prompt, change_sources=(scene_prompt,), asset_objects=asset_objects)
     cast_rows, appearance_timeline, appearance_projection = project_cast_appearance(
         appearance_design, cast_rows, output_duration, identity_references=identity_references,
-        asset_objects={objects[0] for actor in cast if actor.get('asset_refs')
-                       for objects in [bindings.get(actor['character_id'], {}).get('objectIds', [])]
-                       if len(objects) == 1 and any(a.get('role') == 'character' and
-                           any(ref.get('asset_id') == a.get('id') for ref in actor['asset_refs']) for a in asset_files)})
-    for row in cast_rows:
-        row.pop('usesCharacterProfile', None)
+        asset_objects=asset_objects)
     conflicts.extend({'kind': item['reason'], 'object': item['object'], 'status': 'unverified'}
                      for item in appearance_projection if item['status'] == 'unresolved')
     from ..character_voice import character_delivery_defaults
@@ -731,6 +784,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             camera_delivery.append(deepcopy(data['camera'][indices[0]]))
             continue
         group_rows=[data['camera'][i] for i in indices]
+        if opening_camera_conflict and opening_window and indices[0] == 0:
+            camera_delivery.extend(deepcopy(group_rows))
+            continue
         # Intent alone is insufficient: the selected record must confirm stillness too.
         if not group.get('requestedContinuous') and not all(row.get('measuredMotion')=='stationary in measured samples' for row in group_rows):
             camera_delivery.extend(deepcopy(group_rows));continue
@@ -832,9 +888,10 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                         round(s['end']*output_duration/contract['duration'],6)]
                        for s in contract['execution']['scenes']])
     cues=voice_links['cues'];cue_voices=voice_links['bindings']
+    from ..character_profiles import strip_applied_common_voice
     projected_sources=[];no_speech=[]
     for source_name,text in (('latest',user_prompt),('original',scene_prompt)):
-        projected,intervals,changes=project_spoken_source(text or '',cues,cast,cast_ids,
+        projected,intervals,changes=project_spoken_source(strip_applied_common_voice(text or '',cast),cues,cast,cast_ids,
             duration=output_duration,source_duration=contract['duration'],performances=voice_links['performances'])
         # Original context cannot introduce a new silence constraint after a
         # latest request. Its text still uses the existing conservative dedup.
@@ -876,9 +933,22 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                 literals.extend(next(group for group in match.groups() if group is not None) for match in quote.finditer(block))
                 if not quote.search(block) and re.search(r'(?im)^\s*(?:가사|lyrics|대사|dialogue|script)\s*[:：]',block):literals.append(block)
             else:retained.append((source_name,block))
+    scene_dialogue_timing = schedule_scene_dialogue(voice_links['cues'], vocal_cues or {}, no_speech)
     voice_validation=validate_vocal_contract(cast_rows,voice_links,duration=output_duration)
     cues=voice_links['cues'];cue_voices=voice_links['bindings']
-    conflicts.extend(voice_links['conflicts'])
+    speech_modes = {cue.get('mode', 'speech') for cue in cues}
+    speech_only = speech_modes == {'speech'} and not voice_links['performances']
+    wan_timed_dialogue = wan_dialogue and speech_only and all(
+        cue.get('language') and (('start' in cue and 'end' in cue) or cue.get('sceneInterval'))
+        for cue in cues
+    )
+    def confirmed_line_without_proxy_track(finding):
+        return (wan_timed_dialogue and finding.get('kind') == 'source_dialogue_missing_vocal_track'
+                and any(cast_ids.get(finding.get('speaker')) in cue['speakers']
+                        and finding.get('sceneInterval') == cue.get('sceneInterval')
+                        and finding.get('order') == cue.get('order') for cue in cues))
+
+    conflicts.extend(issue for issue in voice_links['conflicts'] if not confirmed_line_without_proxy_track(issue))
     literals.extend(voice_links['literals'])
     resolved_vocal_requirements=set()
     for requirement in list(data['unresolvedCore']):
@@ -897,15 +967,48 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             resolved_vocal_requirements.add(original.get('id'))
             dedup.append({'kind':'vocal_requirement_represented_by_assigned_cues','id':original.get('id'),
                 'status':'represented_not_output_verified'})
-    if resolved_vocal_requirements:
+    projected_findings = 0
+    for finding in continuity.get('unresolvedCore', []):
+        detail = finding.get('detail')
+        if finding.get('kind') != 'unresolved_execution_input' or not isinstance(detail, str):
+            continue
+        visual, _, changes = project_spoken_source(detail, cues, cast, cast_ids, duration=output_duration,
+            source_duration=contract['duration'], source_fragment=True)
+        if any(change['kind'] == 'assigned_source_line_removed' for change in changes):
+            if visual.strip():
+                finding['detail'] = visual.strip()
+            else:
+                finding.pop('detail')
+            projected_findings += 1
+    if projected_findings:
+        dedup.append({'kind':'deferred_spoken_source_projected','findings':projected_findings,
+                      'originalRetained':'selectedDirection'})
+    if resolved_vocal_requirements or projected_findings:
         next(s for s in sections if s['name']=='state_continuity')['text']='STATE CONTINUITY\n'+json.dumps(continuity,ensure_ascii=False,separators=(',',':'))
-    voice = delivery_voice_rules(has_speech=any(c.get('mode','speech')=='speech' for c in cues)) + '\n'
+    dialogue_field_only = (vocal_cues or {}).get('dialogueFieldOnly')
+    natural_single_speech = (
+        wan_timed_dialogue and dialogue_field_only and spatial_input == 'first_frame' and len(cues) == 1
+        and cues[0].get('language') == 'ko' and cues[0].get('delivery') == 'sequential'
+        and not cues[0].get('overlapGroup')
+        and [item['id'] for item in contract['execution']['subjects'] if item.get('kind') == 'human']
+        == cues[0]['speakers']
+    )
+    voice = '' if natural_single_speech else (
+        delivery_voice_rules(has_speech='speech' in speech_modes, speech_only=speech_only,
+                             assigned_only=bool(dialogue_field_only and cues)) + '\n'
+    )
+    if dialogue_field_only and not cues:
+        voice += (f'0–{output_duration:g}s: No dialogue. Do not voice any prompt text. '
+                  'Keep requested non-speech audio.\n')
     if 'narrator' in cue_voices:
         voice+='NARRATOR VOICE (offscreen only)\n'+json.dumps(cue_voices['narrator'],ensure_ascii=False,separators=(',',':'))+'\n'
     shared_cues = any(len(cue['voiceRefs']) > 1 for cue in cues)
     grouped_cues = any(cue.get('overlapGroup') for cue in cues)
     if cues:
-        voice+='sceneInterval is availability only. Follow assigned order and explicit times.\n'
+        if wan_timed_dialogue and not natural_single_speech:
+            voice+='Use each time range for its assigned line. Within a shared window, follow cue order unless marked simultaneous.\n'
+        elif not wan_timed_dialogue:
+            voice+='Use cue start/end when provided; otherwise keep order within sceneInterval.\n'
         if shared_cues or grouped_cues:
             voice+='Layer separate CAST voices for shared cues and overlapGroup; retain each voice in solo and joint lines.\n'
         wordings=list(dict.fromkeys(c['text'] for c in cues))
@@ -939,7 +1042,13 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         # The generator is not a JSON reference resolver. Give every prescribed
         # utterance its literal words, including intentional repeats and overlap.
         cue_rows,_=spoken_cue_rows(cues)
-        voice+='ASSIGNED CUES\n'+json.dumps(cue_rows,ensure_ascii=False,separators=(',',':'))+'\n'
+        if natural_single_speech:
+            cue_text = render_wan_natural_dialogue(cue_rows[0], no_speech)
+        elif wan_timed_dialogue:
+            cue_text = render_wan_timed_dialogue(cue_rows, no_speech, synchronized=True)
+        else:
+            cue_text = json.dumps(cue_rows, ensure_ascii=False, separators=(',', ':'))
+        voice += 'ASSIGNED CUES\n' + cue_text + '\n'
         notes=authored_performance_notes(cues)
         if notes:add('performance_notes','NON-SPOKEN PERFORMANCE DIRECTION\n'
             'Act each direction on its assigned cue in scene context; coordinate expression, action and voice. Speak only the assigned words.\n'
@@ -971,15 +1080,17 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         retained.append((script_sources[block],block))
         dedup.append({'kind':'unassigned_script_preserved_nonspoken',
             'source':script_sources[block],'characters':len(block)})
-    conflicts.extend(deepcopy((vocal_cues or {}).get('unresolved',[])))
+    conflicts.extend(deepcopy([issue for issue in (vocal_cues or {}).get('unresolved', [])
+                               if not confirmed_line_without_proxy_track(issue)]))
     for conflict in conflicts:
         conflict.setdefault('completionTarget','final_video_model')
         conflict.setdefault('implementation','unverified')
     if voice_links['performances']:
         voice+='VOCAL PERFORMANCES\n'+json.dumps(voice_links['performances'],ensure_ascii=False,separators=(',',':'))+'\n'
-    if no_speech:
+    if no_speech and not wan_timed_dialogue:
+        voice += 'Keep all characters silent during these intervals; preserve requested ambience and effects.\n'
         voice+='NO SPEECH INTERVALS\n'+json.dumps(no_speech,separators=(',',':'))+'\n'
-    if cues or ensembles or voice_links['performances'] or no_speech:add('voice_dialogue',voice)
+    if cues or ensembles or voice_links['performances'] or no_speech or dialogue_field_only:add('voice_dialogue',voice)
     if data['delegatedDetails']:add('delegated_details',data['delegatedDetails'])
     # Structured source provenance may certify exact duplicate text, not vague
     # semantic similarity. Unprovable prose stays available to the existing AI.
@@ -1089,9 +1200,40 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             via='unverified'
         requirement_trace.append({'id':requirement.get('id'),'via':via})
     completion_requested=bool(common_direction['unresolvedCore'] or conflicts)
+    visual_completion_texts = []
+    if wan_dialogue and continuity.get('unresolvedCore'):
+        visual_kinds = {'action', 'camera', 'camera_movement', 'setting', 'staging', 'position',
+                        'orientation', 'pose', 'movement', 'relationship', 'prop', 'ownership'}
+        model_tasks = deepcopy(continuity['unresolvedCore'])
+        for task in model_tasks:
+            visual_task = (task.get('kind') in visual_kinds or
+                           (task.get('kind') == 'unresolved_execution_input'
+                            and task.get('reason') == 'source_scenes_unrepresented'))
+            detail = task.get('detail')
+            if not visual_task or not isinstance(detail, str) or not detail.strip():
+                continue
+            visual_completion_texts.append(compact_context_blank_lines(detail.strip(), literals))
+            task.pop('detail')
+            task['detailSource'] = 'USER CONTEXT'
+        if visual_completion_texts:
+            continuity['unresolvedCore'] = model_tasks
+            context_body = compact_context_blank_lines('\n\n'.join(remaining), literals)
+            added = []
+            for detail in sorted(dict.fromkeys(visual_completion_texts), key=len, reverse=True):
+                if detail not in context_body:
+                    added.append(detail)
+                    context_body += '\n\n' + detail
+            if added:
+                remaining.append('VISUAL COMPLETION DETAILS\n' + '\n\n'.join(added))
+            dedup.append({'kind': 'wan_visual_completion_prose_relocated',
+                          'count': len(visual_completion_texts), 'addedToContext': len(added)})
     if remaining:
-        context_rule=('NON-SPOKEN CONTEXT: source intent for listed unresolvedCore tasks only; preserve other confirmed direction.' if completion_requested else
-            'NON-SPOKEN CONTEXT: latest visual intent. Review conflicts with confirmed structure; never silently redesign.')
+        if opening_window:
+            context_rule = ('NON-SPOKEN CONTEXT: implement the authored directions for the attributes delegated by '
+                            'OPENING OVERRIDE, plus any listed unresolved tasks. Preserve other confirmed direction.')
+        else:
+            context_rule=('NON-SPOKEN CONTEXT: source intent for listed unresolvedCore tasks only; preserve other confirmed direction.' if completion_requested else
+                'NON-SPOKEN CONTEXT: latest visual intent. Review conflicts with confirmed structure; never silently redesign.')
         context=context_rule+'\n'+'\n\n'.join(remaining)
         compact_context=compact_context_blank_lines(context,literals)
         if compact_context!=context:
@@ -1178,7 +1320,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                               else 'unresolved' if scripts or vocal_ids else 'not_requested'),
         'simultaneousVocalConditions':'provided' if ensembles or shared_cues or grouped_cues
             or any(c.get('delivery') in ('simultaneous', 'overlap') for c in cues) else 'not_established',
-        'timing':deepcopy((vocal_cues or {}).get('timingDiagnostics',[])),
+        'timing':deepcopy((vocal_cues or {}).get('timingDiagnostics',[])) + scene_dialogue_timing,
         'ageConditions':[{'cast':row['id'],
                           'status':('provided' if row['voice'].get('age',{}).get('status')=='explicit' else
                                     'unresolved' if row['voice'].get('age') else 'not_specified')}
@@ -1192,7 +1334,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         'selectedDirection':common_direction,
         'directionOwnership':direction_ownership,
         'requiredLiterals':list(dict.fromkeys(literals)),
-        'requiredSourceTexts':list(dict.fromkeys(compact_context_blank_lines(block,literals) for _,block in retained)),
+        'requiredSourceTexts':list(dict.fromkeys(
+            [compact_context_blank_lines(block,literals) for _,block in retained] + visual_completion_texts)),
         'vocalCueContract':deepcopy(cues),
         'vocalDeliveryDefaults':deepcopy(object_delivery_defaults),
         'vocalVoiceBindings':deepcopy(cue_voices),
@@ -1202,6 +1345,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             'internalVoiceProfileId':a.get('voice_profile_id'),'modelCastReference':cast_ids[a['character_id']],
             'providerVoiceId':None,'method':'text_conditioning'} for a in cast],
         'coverage':selected['coverage'],'diagnostics':diagnostics}
+    if wan_timed_dialogue:
+        record['wanTimedDialogue'] = WAN_NATURAL_DIALOGUE if natural_single_speech else WAN_SYNCHRONIZED_DIALOGUE
     record['sha256']=hashlib.sha256(_contract_json(record).encode()).hexdigest()
     # Keep source facts in selectedDirection; compact only model-facing sections.
     # Small per-section hashes let the final guard independently restore facts.
@@ -1397,10 +1542,10 @@ def verify_delivery_prompt(contract, delivery, prompt):
     decoded_spoken=[]
     try:
         voice=next(s['text'] for s in delivery['sections'] if s['name']=='voice_dialogue')
-        spoken,_=json.JSONDecoder().raw_decode(voice.split('ASSIGNED CUES\n',1)[1])
+        spoken=verified_spoken_cue_rows(voice, delivery)
         decoded_spoken=[row.get('text') for row in spoken]
     except (ValueError,IndexError,StopIteration,TypeError,AttributeError):pass
-    if any(text not in prompt and not ('\n' in text and text in decoded_spoken)
+    if any(text not in prompt and text not in decoded_spoken
            for text in delivery.get('requiredLiterals',[])):
         raise ValueError('사용자 대사·가사 또는 지정 문구의 원문이 변경됐습니다.')
     wording_refs=(delivery.get('projectionProof') or {}).get('wordingReferences',{})
@@ -1425,10 +1570,7 @@ def verify_delivery_prompt(contract, delivery, prompt):
     if cues:
         try:
             voice=next(s['text'] for s in delivery['sections'] if s['name']=='voice_dialogue')
-            actual,_=json.JSONDecoder().raw_decode(voice.split('ASSIGNED CUES\n',1)[1])
-            expected,_=spoken_cue_rows(cues)
-            if actual!=expected:
-                raise ValueError('Vocal cue facts differ')
+            actual=verified_spoken_cue_rows(voice, delivery)
             bindings=delivery.get('vocalVoiceBindings')
             if bindings is not None:
                 cast_rows=json.loads(next(s['text'] for s in delivery['sections'] if s['name']=='cast_assets').split('\n',1)[1])

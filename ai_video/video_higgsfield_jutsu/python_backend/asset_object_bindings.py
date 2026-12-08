@@ -281,6 +281,22 @@ def apply_execution_geometry(mapping, contract, frames, *, assets=(), request=''
     return result,report
 
 
+def bilingual_person_names(label):
+    """Read explicitly paired Korean and romanized names from an identity label."""
+    base = label.partition(' / ')[0].strip() if isinstance(label, str) else ''
+    match = re.fullmatch(r'([^()（）]+?)\s*(?:\(([^()]+)\)|（([^（）]+)）)', base)
+    if not match:
+        return ()
+    first, second = match[1].strip(), (match[2] or match[3]).strip()
+    korean = r'[가-힣]{2,}(?:\s+[가-힣]+)*'
+    latin = r"[A-Za-z]{2,}(?:[ '\-][A-Za-z]+)*"
+    if (re.fullmatch(korean, first) and re.fullmatch(latin, second)
+            or re.fullmatch(latin, first) and re.fullmatch(korean, second)):
+        if not (character_role_terms(first) or character_role_terms(second)):
+            return first, second
+    return ()
+
+
 def resolve_character_links(cast, subjects, object_links=None, *, request='', auto_assign=False, role_order=None):
     """Resolve existing role links; optionally cast remaining compatible registrations."""
     from .object_union import _known_person
@@ -288,6 +304,7 @@ def resolve_character_links(cast, subjects, object_links=None, *, request='', au
     categories=character_role_terms
     def key(text):return ' '.join(re.sub(r'[_-]',' ',str(text)).casefold().split())
     known={s['id']:s for s in subjects};result=deepcopy(cast);report=[];proposals={}
+    person_aliases = {s['id']: bilingual_person_names(s.get('label')) for s in subjects if s.get('kind') == 'human'}
     for actor in result:
         ident=actor['character_id'];given=actor.get('source_object_ids',[])
         roots=list(dict.fromkeys((object_links or {}).get(i,i) for i in given))
@@ -303,6 +320,12 @@ def resolve_character_links(cast, subjects, object_links=None, *, request='', au
         candidates=[s['id'] for s in subjects if s.get('kind') in ('human','bird','quadruped')
                     and any(key(v) and key(v) in (key(s['id']),key(s.get('label',''))) for v in labels)]
         reason='exact_role_label'
+        if not candidates:
+            actor_names = {key(name) for value in labels for name in (value, *bilingual_person_names(value)) if name}
+            candidates = [object_id for object_id, names in person_aliases.items()
+                          if actor_names.intersection(key(name) for name in names)]
+            if candidates:
+                reason = 'bilingual_person_alias'
         confidence=actor.get('analysis_confidence',1)
         if not candidates and type(confidence) in (int,float) and math.isfinite(confidence) and confidence>=.65:
             role=categories(text);number=_known_person({'label':label})
@@ -340,7 +363,7 @@ def resolve_character_links(cast, subjects, object_links=None, *, request='', au
     assignments={}
     while True:
         available={ident:[i for i in values[0] if i not in occupied] for ident,values in proposals.items()
-                   if ident not in assignments}
+                   if ident not in assignments and (values[1] != 'bilingual_person_alias' or len(values[0]) == 1)}
         singles={ident:ids[0] for ident,ids in available.items() if len(ids)==1}
         safe={ident:target for ident,target in singles.items() if list(singles.values()).count(target)==1}
         if not safe:break
@@ -363,7 +386,14 @@ def resolve_character_links(cast, subjects, object_links=None, *, request='', au
             label=subject.get('label','')
             # Source-language labels preserve named dialogue ownership after
             # role matching. Ambiguous aliases remain sets in the vocal resolver.
-            names=[label,*re.split(r'[\s/·,():：]+',label)]
+            # Scene labels can pair a registry role with a multiword source name.
+            # Keep both complete phrases so the original dialogue speaker can match.
+            names = [label, *person_aliases.get(object_id, ()),
+                     *re.split(r'\s*[–—]\s*|[ \t]+-[ \t]+', label),
+                     *re.split(r'[\s/·,():：]+', label)]
+            if numbered := _known_person(subject):
+                gender, index = numbered
+                names.append(f'{"여성" if gender == "female" else "남성"}{index}')
             actor['aliases']=list(dict.fromkeys([*actor.get('aliases',[]),
                 *[name for name in names if isinstance(name,str) and len(name.strip())>=2]]))
     for row in report:
@@ -399,7 +429,7 @@ def _assign_unclaimed_cast(cast, subjects, report, role_order):
         row = next(r for r in report if r['characterId'] == actor['character_id'])
         if (row['status'] == 'linked' or actor.get('casting_eligible') is False
                 or row.get('reason') in ('invalid_existing_reference', 'conflicting_existing_references')
-                or (row.get('source') == 'exact_role_label' and row.get('candidates'))):
+                or (row.get('source') in ('exact_role_label', 'bilingual_person_alias') and row.get('candidates'))):
             continue
         terms = set(actor.get('casting_roles') or character_role_terms(
             actor.get('label', '') + ' ' + actor.get('identity_description', '')))
