@@ -134,6 +134,9 @@ def wan_common_policies(*, human_count, asset_roles, presentation, audio_rule, o
         + SCREEN_TEXT_RULE + ' Keep dialogue audio-only; omit imitation subtitle glyphs unless captions are requested.',
         'Preserve positions, supports, contact, ownership and appearance across cuts until explicitly changed. '
         'Keep natural motion, weight transfer and continuity; honor deliberate cuts, stillness and time jumps.',
+        'For requested background people without assigned assets, vary top colors and styles, bottoms, outerwear, '
+        'and hairstyles (length, parting, and tied or loose). Avoid repeated outfit combinations and keep each '
+        'person visually distinct in wide shots. Honor any explicitly requested uniform or matching look.',
     ]
     if human_count:
         rules.append('Keep consistent anatomy, proportions and connected limbs through turns and occlusion.')
