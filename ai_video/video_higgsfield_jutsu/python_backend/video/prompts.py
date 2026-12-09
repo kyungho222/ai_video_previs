@@ -34,7 +34,7 @@ PROMPT_POLICY_VERSION = "previs-compact-python-v43-user-directed-reference"
 
 
 def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_duration, performances=(),
-                          source_fragment=False):
+                          source_fragment=False, visual_only_silence=False):
     """Project only source-proven speech duplicates; keep original data untouched.
 
     No free-prose action interpretation: exact assigned words and an explicit
@@ -122,7 +122,14 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
             match = re.fullmatch(r'\s*(?:[-*]\s*)?(?:대사[ \t]*[:：][ \t]*)?'+DIALOGUE_SPEAKER_PREFIX+r'([^:：\n]+)[:：]\s*(?:"([\s\S]*)"|“([\s\S]*)”)\s*', line, re.I)
             if match:
                 label = match[1].strip(); words = match[2] if match[2] is not None else match[3]
+                from ..scene_intent import _source_time_range
+                timed = re.fullmatch(r'(.+?)\s*\(([^()]+)\)', label)
+                authored = _source_time_range(timed[2]) if timed else None
+                if authored:
+                    label = timed[1].strip()
                 candidates = [c for c in cues if c['text'] == words
+                    and (not authored or [c.get('start'), c.get('end')] ==
+                         [round(t * duration / span, 6) for t in authored])
                     and ((not source_fragment and label.lower() in ('대사', '가사', 'dialogue', 'lyrics')) or
                          aliases.get(label) and aliases[label] == set(c.get('speakers', [])))
                     and (not window or not c.get('sceneInterval') or c['sceneInterval'] == window)]
@@ -136,6 +143,17 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
                     continue
             if line.strip(): last = None; pending = None
             output.append(line)
+        if visual_only_silence and window in silence:
+            # Keep gesture and reaction words in explicitly silent action descriptions.
+            for index, line in enumerate(output):
+                directive = scene_directive(re.sub(r'^\s*[-*]\s+', '', line))
+                if not directive or directive[0] != 'action' or re.search('[“”"]', line):
+                    continue
+                visual = re.sub(r'(?:이야기|대화)를 시작하며\s*', '', line)
+                visual = re.sub(r'손짓을 섞어 (?:자연스럽게 )?말하', '손짓하', visual)
+                if visual != line:
+                    output[index] = visual
+                    diagnostics.append({'kind': 'silent_scene_action_projected', 'time': window})
         if source_fragment:
             # Remove only headings whose child rows were projected away.
             # Keep ambiguous speaker rows and their headings together.
@@ -1012,7 +1030,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         projected,intervals,changes=project_spoken_source(strip_applied_common_voice(text or '',cast),cues,cast,cast_ids,
             duration=output_duration,
             source_duration=(vocal_cues or {}).get('confirmedAuthoredDuration', contract['duration']),
-            performances=voice_links['performances'])
+            performances=voice_links['performances'], visual_only_silence=scoped_wan_mp4)
         # Original context cannot introduce a new silence constraint after a
         # latest request. Its text still uses the existing conservative dedup.
         if source_name=='latest' or not user_prompt.strip():

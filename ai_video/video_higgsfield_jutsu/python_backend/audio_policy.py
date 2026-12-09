@@ -364,7 +364,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                         unresolved.append({'kind': 'delivery_context_unresolved', 'sourceScene': section_index,
                                            'reason': 'named_delivery_utterance_not_unique'})
                     continue
-                if previs_script and re.fullmatch(r'[^:：\n]+[:：]\s*[“"].*[”"]', directive_line, re.S):
+                if (previs_script or (wan_language and dialogue_field_only)) and re.fullmatch(r'[^:：\n]+[:：]\s*[“"].*[”"]', directive_line, re.S):
                     continue
                 delivery_block = False
             # Sectioned scenarios place delivery AFTER quoted words. Bind only
@@ -399,11 +399,11 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 if kind=='delivery' and not dialogue_field_only:
                     line='대사: '+body
                     pending_delivery=body
-                elif not (dialogue_field_only and re.match(r'^대사\s*[:：]', directive_line)):
+                elif not (dialogue_field_only and re.match(r'^(?:대사|dialogue)\s*[:：]', directive_line, re.I)):
                     active=None;in_dialogue=False;joint_members=set();joint_group=None
                     delivery_context=None;context_speakers=set();pending_delivery=None
                     continue
-            marker = (re.fullmatch(r'(대사)\s*[:：]\s*(.*)', directive_line, re.S) if dialogue_field_only
+            marker = (re.fullmatch(r'(대사|dialogue)\s*[:：]\s*(.*)', directive_line, re.S | re.I) if dialogue_field_only
                       else re.match(r'^(대사|가사|dialogue|lyrics)\s*[:：]\s*(.*)', line, re.I))
             if marker:
                 if not in_dialogue:
@@ -434,13 +434,16 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                         cue_interval = _source_time_range(timed[1] or timed[4])
                         speaker_label = bare_speaker
                         timed_label = True
-            standalone_timed = (dialogue_field_only and wan_language and timed_label
-                                and bool(re.match(r'^[-*]\s+', line)))
+            # A qualified speaker row is explicit even without Markdown bullets.
+            standalone_timed = bool(dialogue_field_only and wan_language and timed_label)
+            standalone_named = bool(dialogue_field_only and wan_language and inline
+                                    and speaker_label in aliases and section.get('range')
+                                    and re.match(r'^[-*]\s+', line))
             legacy_named_line = (legacy_allowed and inline and re.match(r'^[-*]\s+', line)
                                  and (line_index in legacy_delivery_rows or (
                                      len(members := aliases.get(inline[1].strip(), ())) == 1
                                      and set(members) <= legacy_speakers)))
-            if dialogue_field_only and ((not in_dialogue and not legacy_named_line and not standalone_timed) or re.match(r'^\s*#{1,6}\s', line)):
+            if dialogue_field_only and ((not in_dialogue and not legacy_named_line and not standalone_timed and not standalone_named) or re.match(r'^\s*#{1,6}\s', line)):
                 in_dialogue = False
                 active = None
                 continue
@@ -773,6 +776,21 @@ def schedule_scene_dialogue(cues, source, silence_intervals):
         detail = {'sourceScene': scene, 'sceneInterval': list(window), 'koreanSyllables': sum(syllables),
                   'requiredSeconds': round(minimum, 3), 'availableSeconds': round(end - start, 3),
                   'assessment': 'text_estimate_not_audio_measurement'}
+        previous = None
+        for cue, count in zip(rows, syllables):
+            if 'start' not in cue or 'end' not in cue:
+                previous = None
+                continue
+            available = round(cue['end'] - cue['start'], 6)
+            if count / 7 > available:
+                diagnostics.append({'kind': 'dialogue_cue_time_budget_exceeded', 'order': cue['order'],
+                                    'availableSeconds': available, 'koreanSyllables': count})
+            if previous and previous['speakers'] != cue['speakers']:
+                gap = round(cue['start'] - previous['end'], 6)
+                if gap < pause:
+                    diagnostics.append({'kind': 'dialogue_speaker_gap_short', 'order': cue['order'],
+                                        'availableSeconds': gap})
+            previous = cue
         if minimum > end - start + 1e-6:
             diagnostics.append({'kind': 'dialogue_scene_time_budget_exceeded', **detail})
             continue

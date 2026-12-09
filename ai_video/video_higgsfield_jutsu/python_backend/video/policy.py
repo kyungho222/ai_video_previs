@@ -103,7 +103,7 @@ def wan_spoken_language(languages):
 def wan_voice_rules(modes, *, multiple=False, overlap=False, languages=None):
     rules = [
         'Only assigned words and vocal performances. Keep exact dialogue and lyrics, speaker, language, '
-        'time, order and repetitions. Never read instructions or labels aloud.',
+        'time, order and repetitions. Only quoted cue words are spoken; acting notes and speaker labels stay silent.',
         WAN_AUDIO_SCOPE,
     ]
     if not modes:
@@ -131,7 +131,7 @@ def wan_common_policies(*, human_count, asset_roles, presentation, audio_rule, o
 
     rules = [
         'Honor the latest explicit directions, event order and timing. Add no unrequested people, objects or events. '
-        + SCREEN_TEXT_RULE,
+        + SCREEN_TEXT_RULE + ' Keep dialogue audio-only; omit imitation subtitle glyphs unless captions are requested.',
         'Preserve positions, supports, contact, ownership and appearance across cuts until explicitly changed. '
         'Keep natural motion, weight transfer and continuity; honor deliberate cuts, stillness and time jumps.',
     ]

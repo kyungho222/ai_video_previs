@@ -818,6 +818,22 @@ def voice_only_direction(source, speaker_names):
     return not re.sub(r'목소리|어조|음역|톤|속도|발성|표현|하면서도|하면서|하게|한|하고|으로|로|고|[\s,.;·]','',text)
 
 
+def _verify_source_dialogue(source_cues, final_cues, delivery):
+    """Compare authored fields after cast binding and scheduling, before paid submission."""
+    if len(source_cues) != len(final_cues):
+        raise VoiceContractError([{'kind': 'source_dialogue_count_changed',
+                                   'expected': len(source_cues), 'actual': len(final_cues)}])
+    identities = {row['characterId']: row['executionId'] for row in delivery.get('voiceIdentityBindings', [])}
+    for index, (source, final) in enumerate(zip(source_cues, final_cues), 1):
+        expected = {key: source[key] for key in ('text', 'language', 'start', 'end', 'sourceScene', 'order')
+                    if key in source}
+        expected['speakers'] = (['narrator'] if source.get('authorizedNarration') else
+                                [identities.get(who, who) for who in source.get('speaker_ids', [])])
+        changed = [key for key, value in expected.items() if final.get(key) != value]
+        if changed:
+            raise VoiceContractError([{'kind': 'source_dialogue_changed', 'cue': index, 'fields': changed}])
+
+
 def verify_vocal_submission(metadata, prompt, *, duration):
     """Final admission before uploads/paid submission; reuses the same contract rules."""
     delivery = metadata.get('deliveryDirection')
@@ -856,6 +872,8 @@ def verify_vocal_submission(metadata, prompt, *, duration):
                 'performances':delivery.get('vocalPerformances',[]), 'conflicts':source.get('unresolved',[])}
     if source.get('cues') and not contract['cues']:
         raise VoiceContractError([{'kind': 'missing_final_vocal_contract'}])
+    if source.get('dialogueFieldOnly') and delivery.get('wanSpokenLanguageVersion'):
+        _verify_source_dialogue(source.get('cues', []), contract['cues'], delivery)
     result = validate_vocal_contract(rows,contract,duration=duration)
     voice = next((s['text'] for s in sections if s['name']=='voice_dialogue'), '')
     submitted_voice = next((s['text'] for s in delivery['sections'] if s['name']=='voice_dialogue'), '')
