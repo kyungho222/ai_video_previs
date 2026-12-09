@@ -253,6 +253,9 @@ def number_scenario_cast(scenes):
     return [{**scene, 'title': rewrite(scene['title']), 'prompt': rewrite_prompt(scene['prompt'])} for scene in scenes]
 
 
+DEFAULT_SCENARIO_DURATION = 15
+
+
 def _scenario_seconds(raw):
     if isinstance(raw, str):
         match = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*(?:초|s|sec|seconds)?\s*', raw, re.I)
@@ -263,7 +266,7 @@ def _scenario_seconds(raw):
 
 
 def resolve_scenario_duration(body, text):
-    """Read explicit total length only; do not turn an action duration into a total."""
+    """Honor explicit total length and otherwise use the scenario default."""
     unquoted = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”', '', text or '')
     patterns = (
         r'(?:전체\s*(?:영상\s*)?|영상\s*)(?:길이|시간|분량)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*초',
@@ -275,7 +278,7 @@ def resolve_scenario_duration(body, text):
     selected = _scenario_seconds(body['duration']) if body.get('duration') is not None else None
     if len(declared) > 1 or (selected is not None and declared and selected not in declared):
         raise ValueError('duration과 요청문의 전체 영상 길이가 다릅니다. 동일한 시간으로 지정하세요.')
-    return selected if selected is not None else next(iter(declared), None)
+    return selected if selected is not None else next(iter(declared), DEFAULT_SCENARIO_DURATION)
 
 
 def scenario_time_issues(scenes, duration, source):
@@ -533,7 +536,8 @@ SCENARIO_REQUEST = {
                     "summary": {"type": "string", "minLength": 1, "maxLength": 4000},
                     "model": {"type": "string", "description": "Defaults to the configured chat model."},
                     "duration": {"type": "number", "exclusiveMinimum": 0,
-                                 "description": "Optional total video duration in seconds."},
+                                 "description": ("Total video duration in seconds. Defaults to "
+                                                 f"{DEFAULT_SCENARIO_DURATION} when the request gives no total.")},
                     "db_name": {"type": "string"},
                     "chatbotid": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
                 },

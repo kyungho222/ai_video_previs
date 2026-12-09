@@ -1,4 +1,4 @@
-"""Render a camera/staging reference while removing articulated character poses."""
+"""Render camera and layout with position markers and static surroundings."""
 
 
 def _camera_reference_animated(obj):
@@ -42,8 +42,6 @@ def render_camera_staging_reference():
     original_objects = list(scene.objects)
     roots = [obj for obj in original_objects
              if obj.get("previs_character") or obj.get("previs_motion_version")]
-    if not roots:
-        raise RuntimeError("Camera reference requires registered character roots")
     old_frame = scene.frame_current
     old_active = bpy.context.view_layer.objects.active
     selected = [obj for obj in original_objects if obj.select_get()]
@@ -91,8 +89,8 @@ def render_camera_staging_reference():
                 (obj for obj in anchors if re.search(r"pelvis|hips|shorts", obj.name, re.I)),
                 anchors[0] if anchors else None,
             )
-            initial = (anchor.evaluated_get(graph).matrix_world.translation.copy()
-                       if anchor else (minimum + maximum) / 2)
+            initial = root.evaluated_get(graph).matrix_world.translation.copy()
+            center = (minimum + maximum) / 2
             material = bpy.data.materials.new("CameraStaging_Material")
             materials.append(material)
             source_material = anchor.active_material if anchor else None
@@ -100,21 +98,21 @@ def render_camera_staging_reference():
                                       if source_material else (0.45, 0.55, 0.65, 1))
             body = sphere("CameraStaging_Body", (0.14 * height, 0.11 * height, 0.44 * height), material)
             head = sphere("CameraStaging_Head", (0.10 * height,) * 3, material)
-            characters.append({"root": root, "anchor": anchor, "members": members,
-                               "initial": initial, "floor": minimum.z, "height": height,
+            characters.append({"root": root, "members": members, "initial": initial,
+                               "center": center, "floor": minimum.z, "height": height,
                                "body": body, "head": head})
         moving = {obj for obj in original_objects
                   if obj not in character_members and obj is not scene.camera and _camera_reference_animated(obj)}
+        excluded = set(character_members)
         for obj in original_objects:
             if obj in character_members:
-                obj.hide_render = True
                 continue
             if obj.type not in {"MESH", "CURVE", "FONT", "META", "SURFACE"}:
                 continue
             parent = obj
             while parent is not None and parent is not scene.camera:
                 if parent in moving or parent in character_members:
-                    obj.hide_render = True
+                    excluded.add(obj)
                     break
                 parent = parent.parent
         camera_hash = hashlib.sha256()
@@ -127,16 +125,27 @@ def render_camera_staging_reference():
                 separators=(",", ":"),
             ).encode())
             for item in characters:
-                if item["anchor"]:
-                    position = item["anchor"].evaluated_get(graph).matrix_world.translation
-                else:
-                    minimum, maximum = geometry_bounds(item["members"], graph)
-                    position = (minimum + maximum) / 2
+                position = item["root"].evaluated_get(graph).matrix_world.translation
                 delta = position - item["initial"]
+                visible = any(obj.type == "MESH" and not obj.hide_render for obj in item["members"])
                 for obj, fraction in ((item["body"], 0.44), (item["head"], 0.90)):
-                    obj.location = (item["initial"].x + delta.x, item["initial"].y + delta.y,
-                                    item["floor"] + delta.z + fraction * item["height"])
+                    obj.location = (item["center"].x + delta.x, item["center"].y + delta.y,
+                                    item["floor"] + fraction * item["height"])
                     obj.keyframe_insert(data_path="location", frame=frame)
+                    obj.hide_render = not visible
+                    obj.keyframe_insert(data_path="hide_render", frame=frame)
+        for obj in excluded:
+            animation = obj.animation_data
+            if animation:
+                actions = [animation.action]
+                actions.extend(strip.action for track in animation.nla_tracks for strip in track.strips
+                               if strip.type == "CLIP")
+                curves = [curve for action in actions for curve in _jutsu_action_curves(action)]
+                curves.extend(animation.drivers)
+                for curve in curves:
+                    if curve.data_path == "hide_render" and not curve.mute:
+                        change(curve, "mute", True)
+            obj.hide_render = True
         for obj in created:
             for curve in _jutsu_action_curves(obj.animation_data.action):
                 for key in curve.keyframe_points:
@@ -161,8 +170,7 @@ def render_camera_staging_reference():
         return {"name": "camera-staging.mp4", "mediaType": "video/mp4",
                 "referenceKind": "camera_staging", "characters": len(characters),
                 "cameraMatrixSha256": camera_hash.hexdigest(),
-                "trajectorySources": ["body_anchor" if item["anchor"] else "bounds_estimate"
-                                      for item in characters],
+                "trajectorySources": ["actor_root_xy"] * len(characters),
                 "fps": scene.render.fps / scene.render.fps_base,
                 "frames": scene.frame_end - scene.frame_start + 1}
     finally:

@@ -1,4 +1,4 @@
-"""Optional camera and staging MP4 delivery policy."""
+"""Camera and staging MP4 delivery policy and clip preparation."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,9 +17,10 @@ CAMERA_MP4_RULE = (
 )
 
 
-def uses_camera_staging(options, *, sends_video, confirmed):
+def uses_camera_staging(options, *, sends_video, confirmed, provider=None):
     return sends_video and (
-        bool(options.get("cameraMp4Reference"))
+        provider == "wan"
+        or bool(options.get("cameraMp4Reference"))
         or (options.get("characterMotion") == "independent" and not confirmed)
     )
 

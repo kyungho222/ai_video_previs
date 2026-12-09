@@ -31,8 +31,7 @@ def create_shortform_router(service):
         try:
             request_work_metadata(body)
             duration = resolve_scenario_duration(body, title + '\n' + summary)
-            if duration is not None:
-                body = {**body, 'duration': duration}
+            body = {**body, 'duration': duration}
         except ValueError as error:
             raise HTTPException(400, detail=str(error)) from None
         try:

@@ -58,9 +58,7 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         admission_cache.put(title, summary, model, review)
     if cached_review is not None and review is cached_review:
         logger.info("[요청 %s] 동일 입력의 사전검사 재사용 · 유효기간 연장 없음", request_id)
-    source = {'title': title, 'summary': summary}
-    if duration is not None:
-        source['duration'] = duration
+    source = {'title': title, 'summary': summary, 'duration': duration}
     defaults = random_character_defaults(title, summary)
     if defaults:
         source['unspecifiedCharacterDefaults'] = defaults

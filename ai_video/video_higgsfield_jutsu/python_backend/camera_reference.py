@@ -10,6 +10,8 @@ from .cloud_python import prepare_cloud_python
 from .video_errors import VideoError, MAX_REFERENCE_BYTES
 from .video_media import download_video, inspect_video
 
+CAMERA_REFERENCE_VERSION = 2
+
 
 def source_scene_reference(service, descriptor):
     if descriptor.get("jobId"):
@@ -68,7 +70,7 @@ async def prepare_camera_reference(client, project_id, target, record, save, pro
 
     if record and record.get("projectId") != project_id:
         raise VideoError("재개할 카메라 참조 작업의 프로젝트가 일치하지 않습니다.")
-    if record and record.get("operationId"):
+    if record and record.get("version") == CAMERA_REFERENCE_VERSION and record.get("operationId"):
         response, _ = await invoke("get_operation", {
             "projectId": project_id, "operationId": record["operationId"],
         })
@@ -78,7 +80,7 @@ async def prepare_camera_reference(client, project_id, target, record, save, pro
         revision, sequence = project.get("revision"), project.get("sceneSequence")
         if type(revision) is not int or type(sequence) is not int or revision < 1:
             raise VideoError("카메라 참조를 렌더링할 확정 3D 장면이 없습니다.")
-        record = {"version": 1, "projectId": project_id,
+        record = {"version": CAMERA_REFERENCE_VERSION, "projectId": project_id,
                   "operationId": "camera-reference-" + uuid4().hex[:16], "state": "submitted"}
         save(dict(record))
         response, _ = await invoke("run_python", {

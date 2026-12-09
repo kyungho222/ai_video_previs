@@ -15,7 +15,9 @@ from ..spatial_guides import (
 from .errors import MAX_REFERENCE_BYTES, VideoError, PromptLengthError
 from .policy import (PREVIS_VIDEO_EDIT_RULES, MOTION_RULES, INDEPENDENT_REACTION_RULES,
                      CONTINUITY_RULES, SPEECH_LANGUAGE_RULES)
-from .camera_mp4 import CAMERA_MP4_RULE, inspect_camera_mp4, supports_video_edit, uses_camera_staging
+from .camera_mp4 import (
+    CAMERA_MP4_RULE, REFERENCE_CLIP_SECONDS, inspect_camera_mp4, supports_video_edit, uses_camera_staging,
+)
 from .media import inspect_video
 from ..bgm import VOICE_ONLY
 from ..character_voice import vocal_overlap_contract, generated_audio_rule
@@ -209,7 +211,9 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         metadata["scenarioSnapshotWarning"] = "프리비즈에서 씬별 스냅샷을 준비하지 못했습니다."
     update(metadata=metadata)
     model_reference = reference
-    separated = uses_camera_staging(options, sends_video=sends_video, confirmed=bool(confirmed))
+    separated = uses_camera_staging(
+        options, sends_video=sends_video, confirmed=bool(confirmed), provider=capabilities.provider,
+    )
     if separated:
         project_id = scene_project_id(self.service, job["source"], options.get("sceneProjectId"))
         def save_camera_reference(record):
@@ -227,7 +231,9 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         except BaseException:
             model_reference.unlink(missing_ok=True)
             raise
-    if options.get("cameraMp4Reference"):
+    if separated and (options.get("cameraMp4Reference") or (
+        capabilities.provider == "wan" and max(options["duration"], metadata.get("duration") or 0) <= REFERENCE_CLIP_SECONDS
+    )):
         metadata["cameraMp4Input"] = await asyncio.to_thread(inspect_camera_mp4, model_reference, capabilities.provider)
     metadata["inputPolicy"] = "camera-staging-separated-v1" if separated else "original-files-v1"
 
@@ -318,7 +324,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         bundle, mode, spatial_input = await self._prepare_spatial_guides(
             job=job,
             owner=owner,
-            reference=reference if options.get("cameraMp4Reference") else model_reference,
+            reference=reference,
             asset_files=asset_files,
             guide_directory=guide_directory,
             scene_prompt=scene_prompt,

@@ -61,6 +61,8 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         WAN_LEGACY_MP4_STAGING_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CAMERA_ACTION_MP4_USE,
         WAN_CONTEXTUAL_MP4_USE, WAN_MP4_STAGING_USE,
     )
+    if capabilities.provider == 'wan' and sends_video and (not separated or model_reference == reference):
+        raise VideoError('Wan에 전달할 카메라·배치 전용 MP4가 준비되지 않았습니다.')
     if scoped_wan:
         allowed_mode = mode == 'video' or (
             requested_reference_use == WAN_MP4_STAGING_USE
@@ -151,6 +153,7 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         await asyncio.to_thread(bind_source_identity, job["source"], reference, metadata["sourceIdentity"])
         metadata["referenceDelivery"] = client.reference_delivery(
             mode, spatial_input, has_video=True, guide_count=0)
+        metadata["referenceDelivery"]["segmentSourceKind"] = "camera_staging"
         if requested_reference_use:
             metadata["referenceDelivery"]["requestedUse"] = requested_reference_use
         if requested_reference_use == WAN_MP4_STAGING_USE:
