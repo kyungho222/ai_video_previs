@@ -10,7 +10,8 @@ import subprocess
 import time
 
 from ..ai_usage import report_usage, usage_row
-from ..bgm import mix_background_music
+from ..bgm import upload_music_reference
+from .audio_controls import music_drives_lip_sync
 from ..character_voice import (authored_performance_notes, render_wan_timed_dialogue,
                                spoken_cue_rows, timed_voice_overlaps)
 from ..reference_audio import upload_reference_audio
@@ -19,7 +20,7 @@ from .errors import PromptLengthError, VideoError
 from .media import inspect_video
 from .policy import (WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CONTEXTUAL_MP4_USE,
                      WAN_MP4_STAGING_USE, wan_mp4_reference_rule, wan_silent_audio, wan_voice_rules)
-from .results import LostLease
+from .results import LostLease, finish_video_audio
 from .segment_direction import segment_visual_sections
 
 
@@ -151,31 +152,37 @@ async def prepare_segments(self, job, update, inputs, ratio):
 
 def join_segments(paths, parts, output):
     """Trim a provider result to each logical interval and concatenate picture and sound."""
-    args, filters, streams = [], [], []
-    for index, (path, part) in enumerate(zip(paths, parts, strict=True)):
-        length = part["end"] - part["start"]
+    audio_streams = []
+    for path in paths:
         try:
-            audio = subprocess.check_output([
+            audio_streams.append(bool(subprocess.check_output([
                 "ffprobe", "-v", "error", "-select_streams", "a:0",
                 "-show_entries", "stream=index", "-of", "csv=p=0", str(path),
-            ], timeout=30).strip()
+            ], timeout=30).strip()))
         except (OSError, subprocess.SubprocessError) as error:
             raise VideoError("생성된 구간의 오디오를 확인할 수 없습니다.") from error
+    include_audio = any(audio_streams)
+    args, filters, streams = [], [], []
+    for index, (path, part, audio) in enumerate(zip(paths, parts, audio_streams, strict=True)):
+        length = part["end"] - part["start"]
         args += ["-i", str(path)]
         filters.append(f"[{index}:v]fps=30,trim=duration={length},setpts=PTS-STARTPTS,setsar=1[v{index}]")
-        if audio:
-            filters.append(f"[{index}:a]aresample=48000,aformat=channel_layouts=stereo,"
-                           f"apad,atrim=duration={length},asetpts=PTS-STARTPTS[a{index}]")
-        else:
-            filters.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={length}[a{index}]")
-        streams.append(f"[v{index}][a{index}]")
-    filters.append("".join(streams) + f"concat=n={len(parts)}:v=1:a=1[v][a]")
+        if include_audio:
+            if audio:
+                filters.append(f"[{index}:a]aresample=48000,aformat=channel_layouts=stereo,"
+                               f"apad,atrim=duration={length},asetpts=PTS-STARTPTS[a{index}]")
+            else:
+                filters.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={length}[a{index}]")
+        streams.append(f"[v{index}]" + (f"[a{index}]" if include_audio else ""))
+    filters.append("".join(streams) + f"concat=n={len(parts)}:v=1:a={int(include_audio)}[v]"
+                   + ("[a]" if include_audio else ""))
+    audio_options = ["-map", "[a]", "-c:a", "aac"] if include_audio else []
     try:
         subprocess.run([
             "ffmpeg", "-nostdin", "-v", "error", "-y", *args,
             "-filter_complex_threads", "1", "-filter_complex", ";".join(filters),
-            "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-movflags", "+faststart", str(output),
+            "-map", "[v]", *audio_options, "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart", str(output),
         ], check=True, capture_output=True, timeout=180)
     except (OSError, subprocess.SubprocessError) as error:
         raise VideoError("생성된 15초 구간을 하나의 MP4로 연결하지 못했습니다.") from error
@@ -271,12 +278,19 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
             if part.get("sha256") and await asyncio.to_thread(file_sha256, path) != part["sha256"]:
                 raise VideoError("보관된 참조 영상 구간이 제출 준비 시점과 다릅니다.")
             url = await client.upload(path, options["region"])
+            audio_args = {}
+            if "voiceEnabled" in options:
+                audio_args["generate_audio"] = options["voiceEnabled"]
+            segment_audio = audio
+            if music_drives_lip_sync(options):
+                segment_audio = await upload_music_reference(
+                    client, self.assets, options, start=part["start"], end=part["end"])
             part["state"] = "submitting"
             checkpoint(provider_id=None, state="submitting", message=f"영상 구간 {index}/{len(parts)} 제출 중")
             task = await client.submit(url, "", max(2, part["end"]-part["start"]),
                                        options["resolution"], options["region"],
-                                       reference_images=segment_images, reference_audio=audio, reference_mode="video",
-                                       ratio=metadata["outputRatio"], final_prompt=part["prompt"])
+                                       reference_images=segment_images, reference_audio=segment_audio, reference_mode="video",
+                                       ratio=metadata["outputRatio"], final_prompt=part["prompt"], **audio_args)
             part.update(taskId=task, state="accepted")
             current = self.store.get(job_id)["metadata"]
             status = "accepted" if all(row.get("taskId") for row in parts) else "partially_accepted"
@@ -327,9 +341,12 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
 
     checkpoint(state="downloading", message="영상 구간을 순서대로 연결합니다.")
     await asyncio.to_thread(join_segments, paths, parts, candidate)
-    if options.get("audioMode") == "bgm":
-        await mix_background_music(candidate, self.assets, options["audioAssets"],
-                                   mix_mode=options.get("audioMixMode", "sequential"))
+    voice = metadata.get("voiceContractValidation") or {}
+    audio_delivery = await finish_video_audio(
+        candidate, self.assets, options, voice_expected=bool(voice.get("utterances") or voice.get("performances")))
+    if audio_delivery:
+        current = self.store.get(job_id)["metadata"]
+        update(metadata={**current, "audioDelivery": audio_delivery})
     await self._review_completed_video(job, owner, reference, candidate, folder, update)
     if not self.store.publish_result(job_id, owner, candidate, folder / "wan.mp4"):
         raise LostLease()

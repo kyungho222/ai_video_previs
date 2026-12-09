@@ -235,6 +235,7 @@ class WanClient:
         final_prompt=None,
         guide_frames=None,
         spatial_input="references",
+        generate_audio=True,
     ):
         base = self.base(region)
         if reference_mode not in ("video", "images", "spatial", "spatial_motion") or (
@@ -284,7 +285,7 @@ class WanClient:
                 "duration": duration,
                 "resolution": resolution,
                 "ratio": ratio,
-                "audio": True,
+                "audio": generate_audio,
                 "prompt_extend": PROMPT_EXTEND,
             },
         }

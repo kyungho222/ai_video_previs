@@ -1002,7 +1002,14 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     }
     const settings = document.createElement('div');
     settings.className = 'wan-settings';
-    settings.append(field('영상모델', providerSelect), field('생성 방식', referenceMode), field('생성 길이(초)', duration), field('해상도', resolution));
+    const voiceEnabled = document.createElement('input');
+    voiceEnabled.type = 'checkbox';
+    voiceEnabled.checked = true;
+    const musicEnabled = document.createElement('input');
+    musicEnabled.type = 'checkbox';
+    const voiceField = field('Voice · 캐릭터 보이스', voiceEnabled);
+    const musicField = field('Music · 첨부 음원', musicEnabled);
+    settings.append(field('영상모델', providerSelect), field('생성 방식', referenceMode), field('생성 길이(초)', duration), field('해상도', resolution), voiceField, musicField);
     const note = document.createElement('p');
     note.className = 'wan-help';
     const guideOverride = document.createElement('input');
@@ -1208,9 +1215,23 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
           + '초씩 전달하고 생성된 영상은 순서대로 연결합니다.';
       }
       audioPicker.disabled = locked || !config.referenceAudioLimit;
+      const wanAudio = config.provider === 'wan';
+      voiceField.style.display = musicField.style.display = wanAudio ? '' : 'none';
       if (audioCount > (config.referenceAudioLimit ?? 0)) {
         submit.disabled = true;
         note.textContent += ' 선택한 모델의 배경음악 지원 범위를 확인하세요.';
+      } else if (wanAudio) {
+        if (musicEnabled.checked && !audioCount) {
+          submit.disabled = true;
+          note.textContent += ' Music을 켜려면 음원을 첨부하세요.';
+        } else if (musicEnabled.checked && !voiceEnabled.checked) {
+          if (spatial && spatialInput.value !== 'references') {
+            submit.disabled = true;
+            note.textContent += ' 음원 립싱크에는 MP4 + 에셋 또는 참고 이미지 방식을 선택하세요.';
+          } else {
+            note.textContent += ' 첨부 음원으로 립싱크를 지시하고 최종 영상에 음원을 합성합니다.';
+          }
+        }
       } else if (audioCount) {
         note.textContent += ' 생성된 보이스와 첨부 배경음악을 최종 영상에 합성합니다.';
       } else {
@@ -1268,6 +1289,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       if (spatialInput.value === 'references') guideCount.value = 'auto';
       updatePanel();
     };
+    voiceEnabled.onchange = musicEnabled.onchange = updatePanel;
     prompt.addEventListener('input', updatePanel);
     wanPanels.set(panel, updatePanel);
     updatePanel();
@@ -1316,6 +1338,10 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
           spatialInput: spatialInput.value,
           spatialGuideCount: guideCount.value === 'auto' ? 'auto' : Number(guideCount.value)
         };
+        if (target.provider === 'wan') {
+          body.voiceEnabled = voiceEnabled.checked;
+          body.musicEnabled = musicEnabled.checked;
+        }
         for (const [index, asset] of selection.entries()) {
           if (!asset.id && !asset.stylesheet) {
             feedback.textContent = '참고 에셋 ' + (index + 1) + '/' + selection.length + '개를 준비합니다…';

@@ -391,9 +391,20 @@ def create_video_router(service):
         audio_mode = "bgm" if audio_assets else "generated"
         if previous_job and "audioMode" not in previous_job["options"]:
             audio_mode = None
+        audio_options = {}
+        saved_options = (previous_job or {}).get("options", {})
+        if provider == "wan" and (not previous_job or "voiceEnabled" in saved_options
+                                  or "voiceEnabled" in body or "musicEnabled" in body):
+            from .audio_controls import wan_audio_options
+            try:
+                audio_options = wan_audio_options(body, saved_options, has_music=bool(audio_assets))
+            except ValueError as error:
+                raise HTTPException(400, detail=str(error)) from None
+            audio_mode = "bgm" if audio_options["musicEnabled"] else "generated"
         if len(audio_assets) > capabilities.reference_audio_limit:
             raise HTTPException(400, detail="선택한 영상모델의 참고 음원 지원 범위를 확인하세요.")
         options = {
+            **audio_options,
             "contentFilterEnabled": body.get("contentFilterEnabled", True),
             "prompt": prompt.strip(),
             "duration": duration,
@@ -540,7 +551,8 @@ def create_video_router(service):
                 if options.get("identityComparison") == "B"
                 else body.get("spatialInput", "references")
             )
-            if audio_assets and audio_mode != "bgm" and spatial_input != "references":
+            music_reference = audio_options.get("musicEnabled") and not audio_options.get("voiceEnabled")
+            if audio_assets and (music_reference or provider != "wan" and audio_mode != "bgm") and spatial_input != "references":
                 raise HTTPException(400, detail="참고 음원을 쓰려면 시작·종료 이미지 대신 참조 방식으로 바꾸세요.")
             count = body.get("spatialGuideCount", "auto")
             if spatial_input not in capabilities.spatial_inputs or not (
@@ -605,7 +617,7 @@ def create_video_router(service):
             options['stylesheetSelection'] = sheet_request
             options['stylesheetAssetIds'] = [a['id'] for a in sheet_assets]
         options['assetGroups']={role:[asset['id'] for asset in items] for role,items in asset_groups.items()}
-        if audio_assets:
+        if audio_assets and audio_options.get("musicEnabled", True):
             options["audioAssets"] = audio_assets
         if audio_mode:
             options["audioMode"] = audio_mode

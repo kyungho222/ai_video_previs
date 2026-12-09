@@ -1,9 +1,11 @@
 """Mix attached background music into the completed video."""
 
 import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .reference_audio import audio_clips
-from .video_errors import VideoError
+from .video_errors import MAX_AUDIO_SECONDS, VideoError
 
 
 VOICE_ONLY = (
@@ -32,29 +34,69 @@ async def _run_audio_tool(*args):
     return stdout
 
 
-async def mix_background_music(candidate, assets, selected, *, mix_mode='sequential'):
+def _music_filters(assets, selected, mix_mode, *, start_index=0):
     if mix_mode not in ('sequential', 'simultaneous'):
         raise VideoError('첨부 음원 재생 방식을 확인하세요.')
     clips, limits = audio_clips(assets, selected)
-    streams = await _run_audio_tool(
-        "ffprobe", "-v", "error", "-select_streams", "a:0",
-        "-show_entries", "stream=index", "-of", "csv=p=0", str(candidate),
-    )
     inputs = []
     filters = []
-    for index, ((_, path), seconds) in enumerate(zip(clips, limits), start=1):
+    for index, ((_, path), seconds) in enumerate(zip(clips, limits)):
         inputs.extend(("-i", str(path)))
         filters.append(
-            f"[{index}:a:0]aresample=48000,aformat=channel_layouts=stereo,"
+            f"[{index + start_index}:a:0]aresample=48000,aformat=channel_layouts=stereo,"
             f"atrim=end_sample={int(seconds * 48000)},asetpts=PTS-STARTPTS[m{index}]"
         )
-    tracks = "".join(f"[m{index}]" for index in range(1, len(clips) + 1))
+    tracks = "".join(f"[m{index}]" for index in range(len(clips)))
     if mix_mode == 'simultaneous':
         filters.append(f"{tracks}amix=inputs={len(clips)}:duration=longest:normalize=0,"
                        "alimiter=limit=0.95:level=0,apad[bgm]")
     else:
         filters.append(f"{tracks}concat=n={len(clips)}:v=0:a=1,apad[bgm]")
-    if streams.strip():
+    return inputs, filters, (max(limits) if mix_mode == "simultaneous" else sum(limits))
+
+
+async def upload_music_reference(client, assets, options, *, start=0, end):
+    inputs, filters, length = _music_filters(
+        assets, options["audioAssets"], options.get("audioMixMode", "sequential"))
+    end = min(end, length, start + MAX_AUDIO_SECONDS)
+    if end <= start:
+        return []
+    filters.append(f"[bgm]atrim=start={start}:end={end},asetpts=PTS-STARTPTS[reference]")
+    with TemporaryDirectory(prefix="wan-music-") as folder:
+        path = Path(folder) / "music.wav"
+        # Bound the WAV payload while retaining the final mix's exact timing.
+        await _run_audio_tool(
+            "ffmpeg", "-nostdin", "-v", "error", *inputs,
+            "-filter_complex", ";".join(filters), "-map", "[reference]",
+            "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", str(path),
+        )
+        return [await client.upload(path, options["region"], media_type="audio/wav")]
+
+
+async def inspect_native_audio(candidate):
+    streams = await _run_audio_tool(
+        "ffprobe", "-v", "error", "-select_streams", "a:0",
+        "-show_entries", "stream=index", "-of", "csv=p=0", str(candidate),
+    )
+    return bool(streams.strip())
+
+
+async def remove_native_audio(candidate):
+    output = candidate.with_suffix(".muted.mp4")
+    try:
+        await _run_audio_tool(
+            "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(candidate),
+            "-map", "0:v:0", "-c:v", "copy", "-an", "-movflags", "+faststart", str(output),
+        )
+        output.replace(candidate)
+    finally:
+        output.unlink(missing_ok=True)
+
+
+async def mix_background_music(candidate, assets, selected, *, mix_mode='sequential'):
+    inputs, filters, _ = _music_filters(assets, selected, mix_mode, start_index=1)
+    has_audio = await inspect_native_audio(candidate)
+    if has_audio:
         filters.extend((
             "[0:a:0]aresample=48000,aformat=channel_layouts=stereo,volume=0.8,apad[voice]",
             "[voice][bgm]amix=inputs=2:normalize=0,alimiter=limit=0.95:level=0[mixed]",
@@ -64,7 +106,7 @@ async def mix_background_music(candidate, assets, selected, *, mix_mode='sequent
         await _run_audio_tool(
             "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(candidate), *inputs,
             "-filter_complex", ";".join(filters), "-map", "0:v:0",
-            "-map", "[mixed]" if streams.strip() else "[bgm]",
+            "-map", "[mixed]" if has_audio else "[bgm]",
             "-c:v", "copy", "-c:a", "aac", "-shortest", "-movflags", "+faststart",
             str(output),
         )

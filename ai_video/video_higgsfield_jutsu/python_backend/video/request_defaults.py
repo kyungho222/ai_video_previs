@@ -46,7 +46,10 @@ def inherit_video_request(body, manager, service, *, read_reference):
 
     inherited = []
     if 'assets' not in body and 'category' not in body:
-        inherited_assets = saved.get('assets', []) if previous else reference.get('previsCharacterAssets', [])
+        inherited_assets = (
+            [*saved.get('assets', []), *saved.get('audioAssets', [])]
+            if previous else reference.get('previsCharacterAssets', [])
+        )
         asset_ids = [asset['id'] for asset in inherited_assets or []]
         if asset_ids:
             body['assets'] = asset_ids

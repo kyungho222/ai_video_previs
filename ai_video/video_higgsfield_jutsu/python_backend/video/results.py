@@ -12,7 +12,7 @@ from .validation import validate_video_result
 from ..ai_usage import TERMINAL_VIDEO_STATES, report_usage, usage_row
 from ..usage_registration import record_video_usage
 from ..work_settings import video_analysis_model
-from ..bgm import mix_background_music
+from ..bgm import inspect_native_audio, mix_background_music, remove_native_audio
 from ..camera_reference import source_scene_reference
 from ..previs_timeline import bind_source_identity
 
@@ -27,6 +27,37 @@ class LostLease(Exception):
 def finalize_video_usage(self, job_id):
     """Publish one receipt per model only after the local video job is terminal."""
     record_video_usage(self, job_id)
+
+
+async def finish_video_audio(candidate, assets, options, *, voice_expected=False):
+    voice_enabled = options.get("voiceEnabled")
+    native_audio = await inspect_native_audio(candidate) if voice_enabled is not None else None
+    if voice_enabled is False and native_audio:
+        await remove_native_audio(candidate)
+    if options.get("audioMode") == "bgm":
+        await mix_background_music(candidate, assets, options["audioAssets"],
+                                   mix_mode=options.get("audioMixMode", "sequential"))
+    if voice_enabled is None:
+        return None
+    music_enabled = options.get("musicEnabled", False)
+    final_audio = await inspect_native_audio(candidate)
+    issues = []
+    if music_enabled and not final_audio:
+        issues.append("soundtrack_missing")
+    if voice_enabled and voice_expected and not native_audio:
+        issues.append("voice_track_missing")
+    if not voice_enabled and not music_enabled and final_audio:
+        issues.append("unexpected_audio_track")
+    return {
+        "status": "issues_found" if issues else "track_checked",
+        "voiceEnabled": voice_enabled, "musicEnabled": music_enabled,
+        "nativeAudioTrack": native_audio, "finalAudioTrack": final_audio,
+        "nativeAudioRemoved": voice_enabled is False and native_audio,
+        "voiceContent": "not_assessed" if voice_enabled else "disabled",
+        "generatedMusic": "not_assessed" if voice_enabled else "disabled",
+        "lipSync": "not_assessed", "issues": issues,
+    }
+
 
 async def _review_completed_video(self, job, owner, reference, candidate, folder, update):
     job_id = job["id"]
@@ -85,6 +116,9 @@ async def _review_completed_video(self, job, owner, reference, candidate, folder
         output_duration=options['duration'],
         appearance_timeline=(current['metadata'].get('deliveryDirection') or {}).get('appearanceTimeline'),
     )
+    audio_delivery = current["metadata"].get("audioDelivery")
+    if audio_delivery:
+        output_report["audioVerification"] = audio_delivery
     if missing_assets:
         output_report["missingAssetIds"] = missing_assets
         if output_report["status"] == "passed":
@@ -183,9 +217,13 @@ async def _wait_for_result(self, job, owner, reference, candidate, folder, updat
                 raise VideoError("영상 결과 영상 주소가 비어 있습니다.")
             await client.download(url, candidate, max_bytes=500 * 1024 * 1024)
             if options.get("audioMode") == "bgm":
-                update(message="첨부 음원과 생성된 보이스를 합성합니다.")
-                await mix_background_music(candidate, self.assets, options["audioAssets"],
-                                           mix_mode=options.get('audioMixMode', 'sequential'))
+                update(message="첨부 음원을 영상에 합성합니다.")
+            metadata = self.store.get(job_id)["metadata"]
+            voice = metadata.get("voiceContractValidation") or {}
+            audio_delivery = await finish_video_audio(
+                candidate, self.assets, options, voice_expected=bool(voice.get("utterances") or voice.get("performances")))
+            if audio_delivery:
+                update(metadata={**metadata, "audioDelivery": audio_delivery})
             await self._review_completed_video(job, owner, reference, candidate, folder, update)
             if not self.store.publish_result(job_id, owner, candidate, folder / "wan.mp4"):
                 raise LostLease()

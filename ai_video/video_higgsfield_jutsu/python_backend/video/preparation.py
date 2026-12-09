@@ -20,7 +20,8 @@ from .camera_mp4 import (
 )
 from .media import inspect_video
 from ..bgm import VOICE_ONLY
-from ..character_voice import vocal_overlap_contract, generated_audio_rule
+from ..character_voice import vocal_overlap_contract
+from .audio_controls import video_audio_rule
 from ..voice_diagnostics import build_voice_diagnostics
 from ..scene_flow import FIRST_SCENE_CONTINUITY, SCENE_FLOW_RULES
 from ..creative_policy import KOREAN_ATMOSPHERE_RULE
@@ -72,7 +73,7 @@ def selected_delivery_preflight(contract, options, source_scene, presentation, c
         supports_reference_edit=supports_video_edit(client, options),
         camera_staging=bool(options.get('cameraMp4Reference')),
         max_length=video_prompt_target(capabilities.prompt_limit, capabilities.prompt_target),
-        compact_profile=capabilities.prompt_profile)
+        compact_profile=capabilities.prompt_profile, audio_rule=video_audio_rule(capabilities.provider, options))
     if capabilities.provider == 'wan':
         args.update(scoped_wan_mp4=True, asset_files=options.get('assets') or ())
     if capabilities.prompt_profile != 'seedance-v2':
@@ -89,7 +90,6 @@ def selected_delivery_preflight(contract, options, source_scene, presentation, c
         execution_contract=contract, source_prompt=source_scene.get('request') or source_scene.get('scenePrompt'),
         preserve_source_overlap=True)
     args.update(
-        audio_rule=generated_audio_rule(options.get('audioMode'), options['prompt']),
         requirements=(source_scene.get('intentQuality') or {}).get('requirements', []))
     if vocal.get('cues') or vocal.get('performances'):
         bindings = [{'characterId': actor['character_id'], 'objectIds': actor['source_object_ids']}
@@ -592,9 +592,8 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         required_texts += re.findall(r"\d+\.\d{3}–\d+\.\d{3}s", camera_transcript)
         required_texts += re.findall(r"Critical action \d+\.\d{3}s", camera_transcript)
     prepared["prompt"] = KOREAN_ATMOSPHERE_RULE + "\n\n" + prepared["prompt"]
-    audio_mode = options.get("audioMode")
-    if audio_mode:
-        audio_rule = generated_audio_rule(audio_mode, options['prompt'])
+    audio_rule = video_audio_rule(capabilities.provider, options)
+    if audio_rule:
         prepared["prompt"] = audio_rule + "\n\n" + prepared["prompt"]
         required_texts.append(audio_rule)
     edit_rule = ''
@@ -694,8 +693,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
         source_prompt=source_scene.get('request') or source_scene.get('scenePrompt'),
         dialogue_field_only=client.capabilities.provider == 'wan',
         preserve_source_overlap=client.capabilities.prompt_profile == 'seedance-v2')
-    audio_mode=options.get('audioMode')
-    audio_rule=generated_audio_rule(audio_mode,options['prompt'])
+    audio_rule=video_audio_rule(client.capabilities.provider, options)
     from ..character_voice import VoiceContractError
     metadata['vocalOverlap']=vocal
     try:

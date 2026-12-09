@@ -4,6 +4,8 @@ import json
 import logging
 from .errors import PromptLengthError
 from ..reference_audio import upload_reference_audio
+from ..bgm import upload_music_reference
+from .audio_controls import music_drives_lip_sync
 from .prompts import PROMPT_POLICY_VERSION, verify_delivery_prompt
 from ..previs_timeline import bind_source_identity
 from .results import LostLease
@@ -175,7 +177,10 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
             )
             guide_frames.append({"url": url, "time": guide["time"]})
     reference_audio = []
-    if options.get("audioMode") != "bgm":
+    if capabilities.provider == "wan" and music_drives_lip_sync(options):
+        reference_audio = await upload_music_reference(
+            client, self.assets, options, end=options["duration"])
+    elif options.get("audioMode") != "bgm":
         reference_audio = await upload_reference_audio(
             client, self.assets, options.get("audioAssets", []), options["region"]
         )
@@ -255,6 +260,8 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     )
     if reference_audio:
         extra["reference_audio"] = reference_audio
+    if capabilities.provider == "wan" and "voiceEnabled" in options:
+        extra["generate_audio"] = options["voiceEnabled"]
     task_id = await client.submit(
         reference_url,
         generation_prompt,
