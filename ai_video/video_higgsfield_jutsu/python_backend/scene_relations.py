@@ -78,6 +78,38 @@ def repair_manipulation_roles(direction, source, *, diagnostics=None):
                     'sourceCard':card,'status':status,'reason':reason,'actorCandidates':sorted(actors),
                     'sourceSpan':[start,start+len(quote)] if start>=0 else None,**details})
         actions=beat.get('actions',[]);removed=set()
+        # A placement needs one manipulated item and a different destination.
+        speakers = {row['subject'] for row in actions if row.get('action') == 'speak'
+                    and isinstance(row.get('subject'), str) and objects.get(row['subject'], {}).get('kind') == 'human'}
+        for slot, command in enumerate(actions):
+            actor, item, surface = (command.get(key) for key in ('subject', 'interactionTarget', 'releaseTarget'))
+            if not isinstance(actor, str) or objects.get(actor, {}).get('kind') != 'human':
+                continue
+            if command.get('target') is None and command.get('action') == 'listen':
+                partners = speakers - {actor}
+                if len(partners) == 1:
+                    speaker = next(iter(partners))
+                    command['target'] = speaker
+                    changes.append({'beat': index, 'subject': actor, 'target': speaker,
+                                    'reason': 'unique_beat_speaker_for_listener'})
+            if (command.get('target') is not None or command.get('action') != 'hold'
+                    or command.get('ownership') != 'release' or item == surface
+                    or not isinstance(item, str) or not isinstance(surface, str)
+                    or objects.get(item, {}).get('kind') != 'prop'
+                    or objects.get(surface, {}).get('kind') != 'prop'):
+                continue
+            links = [link for link in result.get('initialOwnership', []) or [] if link.get('prop') == item]
+            if any(link.get('owner') != actor or command.get('hand') not in (None, link.get('hand')) for link in links):
+                continue
+            # An ownership transition cannot overwrite another actor's established grip.
+            if any(row.get('target') == item and row.get('action') == 'hold'
+                   and row.get('subject') != actor and row.get('ownership') != 'release'
+                   for row in [*prior, *actions[:slot]]):
+                continue
+            before = deepcopy(command)
+            command.update(target=item, interactionTarget=None)
+            changes.append({'beat': index, 'subject': actor, 'prop': item, 'before': before,
+                            'after': deepcopy(command), 'reason': 'placement_uses_manipulated_prop'})
         transfer_lines=[line for line in lines if re.search(
             r'건네|건넨|건넬|전달|\b(?:hands?|handed|handling)\b.*\b(?:to|over)\b|\bpasses?\b.*\bto\b',
             line,re.I) and not re.search(r'않|금지|\b(?:not|never)\b',line,re.I)]
@@ -444,7 +476,9 @@ def repair_authored_destinations(direction, source):
                 'sourceQuote':evidence,'reason':'unique_source_destination_replaces_noop'})
         for action in beat.get('actions',[]):
             if action_channel(action.get('action'),action.get('bodyPart')) in ('movement','posture'):
-                origins[action['subject']]=action['position'][:]
+                position = action.get('position')
+                if isinstance(position, list):
+                    origins[action['subject']] = position[:]
                 yaws[action['subject']]=action.get('yaw',yaws.get(action['subject'],0))
     from .scene_intent import source_scene_sections
     sections=source_scene_sections(source)

@@ -7,7 +7,7 @@ from traceback import extract_tb
 import httpx
 from copy import deepcopy
 from uuid import uuid4
-from ..cloud_python import prepare_cloud_python
+from ..cloud_python import HIGGSFIELD_PYTHON_BYTES, check_cloud_python_size, prepare_cloud_python
 from .rendering import finalize_current_previs
 from .compiler import compile_scene
 from ..remote_tools import operation_recovery_needed
@@ -76,11 +76,20 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     code = compile_scene(design, job['duration'], job['aspect'], job_id=job['id'])
     # Parse/compile locally before any project mutation; model strings are literals only.
     compile(code, '<server-owned-scene>', 'exec')
-    prepared_code=prepare_cloud_python(code)
+    prepared_code = prepare_cloud_python(code)
+    original_bytes = len(prepared_code.encode('utf-8'))
+    if original_bytes > HIGGSFIELD_PYTHON_BYTES:
+        compact_code = compile_scene(design, job['duration'], job['aspect'], job_id=job['id'], compact_data=True)
+        compact_prepared = prepare_cloud_python(compact_code)
+        if len(compact_prepared.encode('utf-8')) < original_bytes:
+            prepared_code = compact_prepared
+        emit('log', f'[previs-scene] 장면 데이터 압축 · {original_bytes} → '
+                    f'{len(prepared_code.encode("utf-8"))}바이트')
     job['sceneAdapter']['executionBytes'] = len(prepared_code.encode('utf-8'))
     job.setdefault('pipelineTiming',{})['python_execution_preparation']=time.monotonic()-prepared_started
     job['sceneDesign'] = design
     emit('checkpoint', None)
+    check_cloud_python_size(prepared_code)
     project_id = await ensure_project(client, job, emit)
     content = await invoke(client, 'get_project', {'projectId': project_id}, emit)
     project = content.get('project') or {}

@@ -14,7 +14,7 @@ from ..previs_reference import verify_execution_contract, verify_execution_sourc
 from ..camera_reference import source_scene_reference
 from .errors import VideoError
 from .policy import (PREVIS_VIDEO_EDIT_RULES, WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE,
-                     WAN_LEGACY_MP4_STAGING_USE, WAN_MP4_STAGING_USE)
+                     WAN_CONTEXTUAL_MP4_USE, WAN_LEGACY_MP4_STAGING_USE, WAN_MP4_STAGING_USE)
 from .camera_mp4 import REFERENCE_CLIP_SECONDS
 from .segments import prepare_segments
 
@@ -58,12 +58,17 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     contract = metadata.get('executionContract')
     requested_reference_use = (metadata.get('deliveryDirection') or {}).get('requestedReferenceUse')
     scoped_wan = requested_reference_use in (
-        WAN_LEGACY_MP4_STAGING_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CAMERA_ACTION_MP4_USE, WAN_MP4_STAGING_USE,
+        WAN_LEGACY_MP4_STAGING_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CAMERA_ACTION_MP4_USE,
+        WAN_CONTEXTUAL_MP4_USE, WAN_MP4_STAGING_USE,
     )
-    if scoped_wan and not (
-        contract and capabilities.provider == 'wan' and mode == 'video' and sends_video and asset_files
-    ):
-        raise VideoError('카메라·공간 참조 정책에는 WAN 참조 영상과 에셋 이미지가 필요합니다.')
+    if scoped_wan:
+        allowed_mode = mode == 'video' or (
+            requested_reference_use == WAN_MP4_STAGING_USE
+            and mode == 'spatial_motion' and spatial_input == 'references'
+        )
+        if (not contract or capabilities.provider != 'wan' or not allowed_mode or not sends_video
+                or (requested_reference_use != WAN_MP4_STAGING_USE and not asset_files)):
+            raise VideoError('카메라·공간 참조 정책에 필요한 WAN 참조 영상 또는 에셋을 확인하세요.')
     if contract:
         try:
             verify_execution_contract(contract)
@@ -148,6 +153,8 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
             mode, spatial_input, has_video=True, guide_count=0)
         if requested_reference_use:
             metadata["referenceDelivery"]["requestedUse"] = requested_reference_use
+        if requested_reference_use == WAN_MP4_STAGING_USE:
+            metadata["referenceDelivery"]["referencePolicyVersion"] = metadata["deliveryDirection"].get("referencePolicyVersion", 1)
         return await prepare_segments(self, job, update, inputs, ratio)
     reference_url = await client.upload(model_reference, options["region"]) if sends_video else None
     reference_images = []
@@ -188,6 +195,8 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
                     startingImageCount=media_types.count('first_frame'))
     if scoped_wan:
         delivery['requestedUse'] = requested_reference_use
+        if requested_reference_use == WAN_MP4_STAGING_USE:
+            delivery['referencePolicyVersion'] = metadata['deliveryDirection'].get('referencePolicyVersion', 1)
     else:
         delivery['requestedUse'] = ('structure_preserving_video_edit' if contract and delivery['referenceVideoSent']
                                     and getattr(client,'supports_reference_edit',False)

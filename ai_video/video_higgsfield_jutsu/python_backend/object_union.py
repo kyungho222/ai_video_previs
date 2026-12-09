@@ -669,7 +669,8 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
                         'issues':deepcopy(action_issues),'status':'delegated_to_video'})
                     if action.get('subject') not in kinds:
                         continue
-                    action.update(action='idle',target=None,hand=None,ownership=None,releaseTarget=None)
+                    action.update(action='idle', target=None, hand=None, ownership=None,
+                                  releaseTarget=None, interactionTarget=None, motion=None)
                 kept.append(action)
             beat['actions']=kept
         if any(issue['path']=='initialOwnership' for issue in issues):
@@ -826,8 +827,14 @@ def extract_prompt_hints(text):
     }
     hints = {'people': [{'type': kind, 'number': number} for kind, number in extract_requested_people(text)],
              'objects': [{'type': key, 'text': word} for key, word in _mentions(text)]}
+    from .scenario.contract import scene_directive
+
+    directives = [(sentence, scene_directive(re.sub(r'^[-*]\s+', '', sentence))) for sentence in sentences]
     for key, pattern in groups.items():
-        hints[key] = list(dict.fromkeys(sentence[:500] for sentence in sentences if pattern.search(sentence)))[:20]
+        hints[key] = list(dict.fromkeys(
+            sentence[:500] for sentence, directive in directives if pattern.search(sentence)
+            and (key not in ('relativePositions', 'actionTargets') or not directive or directive[0] != 'camera')
+        ))[:20]
     return hints
 
 

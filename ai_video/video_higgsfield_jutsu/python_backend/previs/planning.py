@@ -163,6 +163,9 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             payload['request'] = registry_source
         payload['baseline'] = job.get('rawSceneDirection') or payload['baseline']
         payload['executionFeedback'] = feedback
+    for key in ('history', 'baseline', 'scenarioTitles', 'pythonExtractedHints'):
+        if key in payload and not payload[key]:
+            del payload[key]
     messages = [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}]
     budget_key='runtimeRepairDesignBudget' if feedback else 'designBudget'
     budget = job.setdefault(budget_key, {'used': 0, 'limit': DESIGN_ATTEMPT_LIMIT})
@@ -303,8 +306,11 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             {**change, 'message': message}
             for change in job.get('normalizationChanges', [])
             if (message := {
+                'expression_unresolved': '표정을 확정하지 못해 사용자 장면 지시를 최종 영상에 유지합니다.',
+                'unverified_track_reference': '대상 참조가 확정되지 않은 동작만 최종 영상에 위임합니다.',
                 'unverified_locomotion_prop': '이동은 유지했지만 함께 사용하는 소품과 손 연결은 미확정입니다.',
                 'unverified_continuity_deferred': '충돌하는 연속성 값은 미확정으로 남겼습니다.',
+                'unverified_movement_destination': '이동 목적지를 확정할 수 없어 프리비즈에서는 제자리를 유지하고 원래 동작을 최종 영상에 위임합니다.',
             }.get(change.get('reason')))
         ]
         _record_validation_warning(job, {'issues': recovery_issues}, 'partial_direction_recovery')

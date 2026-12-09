@@ -1,7 +1,12 @@
 """Contact-driven blocking for registered props, packaged with the shared scene compiler."""
 
+try:
+    SWING_TOOL_KEYS
+except NameError:
+    from .scene_props import SWING_TOOL_KEYS
+
 _OPERATION_KINDS = {
-    'swing_equipment': ('sports_racket','baseball_bat','golf_club','billiard_cue','oar','fishing_rod'),
+    'swing_equipment': SWING_TOOL_KEYS,
     'open_slide': ('sliding_door','subway_door'), 'close_slide': ('sliding_door','subway_door'),
     'wash_hands': ('sink',), 'brush_teeth': ('toothbrush',), 'brush_hair': ('hairbrush',), 'wipe_face': ('towel',),
     'remove_blanket': ('blanket',), 'remove_bag': ('bag',),

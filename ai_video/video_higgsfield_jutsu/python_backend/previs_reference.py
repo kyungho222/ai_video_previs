@@ -316,6 +316,14 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
                 'originalOwnership':deepcopy(ownership),
                 'completionTarget':'Preserve the requested prop ownership; realize the grip naturally in the final video.'})
         for issue in warning.get('issues',[]):
+            if issue.get('reason') in ('unverified_movement_destination', 'unverified_track_reference'):
+                original = issue['originalAction']
+                kind = 'movement' if issue['reason'] == 'unverified_movement_destination' else 'action'
+                deferred.append({'kind': kind, 'stage': 'previs', 'purpose': 'structure',
+                                 'validationStatus': 'unverified', 'reason': issue['reason'],
+                                 'subjects': [original['subject']], 'sourceCards': issue.get('sourceCards', []),
+                                 'value': original['action'], 'originalAction': deepcopy(original)})
+                continue
             deferred.append({'kind':'unresolved_execution_input','stage':'previs','purpose':'structure',
                 'validationStatus':'unverified','reason':'python_validation_unmet',
                 'detail':deepcopy(issue)})

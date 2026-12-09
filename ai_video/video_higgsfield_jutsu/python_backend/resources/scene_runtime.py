@@ -1373,9 +1373,14 @@ def _scene_measure_object_contacts(scene,rigs,plan,scopes):
             ball=route['subject']
             events=[(row,route['start'],'release') for row in plan['tracks']
                     if row['action'] in impulses and ball in (row.get('target'),row.get('interactionTarget'))
-                    and row['start']<=route['start']<=row['end']]
-            events.extend((row,route['end'],'receive') for row in plan['tracks']
-                          if row['action']=='hold' and row.get('target')==ball and abs(row['start']-route['end'])<=1/24)
+                    and row['subject'] != route.get('target')
+                    and row['start']<=route['start']<row['end']]
+            events.extend((row,route['end'],'receive') for row in plan['tracks'] if (
+                row['action']=='hold' and row.get('target')==ball and abs(row['start']-route['end'])<=1/24
+                or row['action'] in impulses and row['subject']==route.get('target')
+                and ball in (row.get('target'),row.get('interactionTarget'))
+                and (row['start'] <= route['end'] < row['end']
+                     or route['end'] == row['end'] == plan['scenes'][-1]['end'])))
             for row,when,phase in events:
                 actor=row['subject']
                 if not interaction_track_enabled(scopes,row,min(when,row['end']-1.e-8)):
@@ -1389,8 +1394,10 @@ def _scene_measure_object_contacts(scene,rigs,plan,scopes):
                 high=[max(point[i] for point in points) for i in range(3)]
                 action=row['action']
                 if action=='swing_equipment':
-                    tool=rigs.get(row.get('target'))
+                    tool=rigs.get(row.get('target')) if row.get('interactionTarget')==ball else None
                     if not tool:
+                        reports.append({'subject':actor,'target':ball,'type':phase,'action':action,'frame':frame,
+                                        'status':'unverified','reason':'swing_tool_not_bound'})
                         continue
                     assembly=_scene_bounds([tool['root']],scene,'full')
                     if not assembly:

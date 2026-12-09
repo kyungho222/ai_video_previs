@@ -11,6 +11,14 @@ RESOURCES = Path(__file__).parent / "resources"
 MARKER = "# JUTSU_GENERATED_CODE_START\n"
 HIGGSFIELD_PYTHON_BYTES = 256 * 1024
 
+
+def check_cloud_python_size(code):
+    size = len(code.encode('utf-8'))
+    if size > HIGGSFIELD_PYTHON_BYTES:
+        raise RuntimeError(f'프리비즈 Python 코드가 Higgsfield 제출 한도를 초과합니다 '
+                           f'({size}바이트 / {HIGGSFIELD_PYTHON_BYTES}바이트).')
+    return size
+
 CAMERA_FOUR_ELEMENT_POLICY = """CAMERA FOUR-ELEMENT PLAN
 Always consider all four camera elements when generating or revising a previs:
 MOVEMENT (무브먼트): what the camera does and how it moves or rotates.

@@ -15,7 +15,8 @@ from ..character_voice import (bind_voice_cues, verify_voice_bindings, project_v
                                validate_vocal_contract, render_wan_timed_dialogue, verified_spoken_cue_rows,
                                mark_offscreen_dialogue, render_wan_natural_dialogue, WAN_NATURAL_DIALOGUE, WAN_SYNCHRONIZED_DIALOGUE)
 from .prompt_sections import normalize_sections, cast_reference_summary, project_direction_owners, compact_delivery_sections
-from .policy import delivery_common_policies, delivery_voice_rules
+from .policy import (WAN_ASSET_RULE, delivery_common_policies, delivery_voice_rules,
+                     wan_common_policies, wan_silent_audio, wan_voice_rules)
 
 from .errors import PromptLengthError
 from .policy import (
@@ -29,7 +30,7 @@ from .policy import (
     SPEECH_LANGUAGE_RULES,
 )
 
-PROMPT_POLICY_VERSION = "previs-compact-python-v42-scoped-direction"
+PROMPT_POLICY_VERSION = "previs-compact-python-v43-user-directed-reference"
 
 
 def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_duration, performances=(),
@@ -576,7 +577,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     from .policy import WAN_MP4_STAGING_RULE, WAN_MP4_STAGING_USE
     started=time.monotonic()
     sends_video=reference_mode in ('video','spatial_motion')
-    scoped_wan_mp4 = scoped_wan_mp4 and reference_mode == 'video' and bool(asset_files)
+    scoped_wan_mp4 = scoped_wan_mp4 and (reference_mode == 'video' or
+        (reference_mode == 'spatial_motion' and spatial_input == 'references'))
     full_mp4 = (compact_profile == 'seedance-v2' and reference_mode == 'video'
                 and not camera_staging and not opening_conflicts
                 and output_duration == contract['duration'] and bool(contract['samples']))
@@ -672,9 +674,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             references.append(f'Image {len(asset_files)+1} is the opening composition only; retain its visibility, pose and framing. Do not repeat it as a later reset.')
         else:references.append('The starting image fixes the opening and connected setting: continue its actors and architecture, never fade it into a rebuilt duplicate scene. Weather alone does not relocate it; explicit moves/location changes remain allowed.')
     references.append(f'Output {output_duration}s; times are output seconds, already scaled.')
-    if asset_images and asset_files:
+    if asset_images and asset_files and not scoped_wan_mp4:
         references.append('No asset sheets, split panels or headless bodies on screen. Render each linked actor complete.')
-    if (vocal_cues or {}).get('suppressedPerformances'):
+    if not scoped_wan_mp4 and (vocal_cues or {}).get('suppressedPerformances'):
         references.append('audioIntent=silent_listener is a faulty vocal proxy, not speech. '
             'Follow ASSIGNED CUES for speakers/order; silent listeners stay silent even if a proxy says speak.')
     cast_summary, cast_diagnostics = cast_reference_summary(
@@ -713,7 +715,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         row['voice'],voice_conflicts=project_voice_profile(actor,profiles,ident)
         conflicts.extend(voice_conflicts)
         cast_rows.append(row)
-    if sends_video and bound_character_images:
+    if scoped_wan_mp4 and asset_images and any(a.get('role') == 'character' for a in asset_files):
+        references.append(WAN_ASSET_RULE)
+    if sends_video and bound_character_images and not scoped_wan_mp4:
         references.append(
             'Where they conflict, bound CAST ASSETS images take priority for appearance over Video 1 and story descriptions. '
             'Keep resolved wardrobe and hairstyle changes.')
@@ -780,6 +784,26 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             'Use its listed state for that object throughout the interval; a camera or action change does not '
             'change appearance. Explicit changes describe intended transitions; do not treat this as an instant cut '
             'or invent a transformation. Unlisted appearance details retain the assigned asset identity.')
+    if scoped_wan_mp4:
+        from ..character_direction import authored_wardrobe_events
+        wardrobe = authored_wardrobe_events(contract['execution'], user_prompt, scene_prompt, output_duration)
+        if wardrobe:
+            appearance_timeline['wardrobeEvents'] = wardrobe
+        state_by_id = {row['id']: row for row in appearance_timeline['states']}
+        cast_ids_with_style = {row['id'] for row in cast_rows if row.get('appearance') and row.get('id')}
+        uncatalogued = [
+            {'time': scene['time'], 'subject': entry['object'], 'appearance': state_by_id[entry['state']]['appearance']}
+            for scene in appearance_timeline['scenes'] for entry in scene['objects']
+            if entry['object'] not in cast_ids_with_style
+        ]
+        if appearance_timeline['changes'] or wardrobe or uncatalogued:
+            add('appearance_timeline', {
+                'rule': 'Apply changes in their stated windows and preserve the resulting styling until changed. '
+                        'Use CAST ASSETS for other appearance. Do not invent garment details or an exact change frame.',
+                'changes': appearance_timeline['changes'], 'wardrobeEvents': wardrobe,
+                **({'sceneStyles': uncatalogued} if uncatalogued else {}),
+            })
+    elif appearance_timeline['states']:
         appearance_delivery = deepcopy(appearance_timeline)
         merged=[]
         for scene in appearance_delivery['scenes']:
@@ -932,10 +956,23 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         dedup.extend(c for c in changes if c['kind']!='explicit_silence_vocal_conflict')
         projected_sources.append((source_name,projected))
     no_speech=sorted([list(w) for w in {tuple(w) for w in no_speech}])
+    if scoped_wan_mp4:
+        merged = []
+        for left, right in no_speech:
+            if merged and left <= merged[-1][1]:
+                merged[-1][1] = max(right, merged[-1][1])
+            else:
+                merged.append([left, right])
+        no_speech = merged
     for source_name,text in projected_sources:
         if source_name == 'original' and scene_prompt == user_prompt:
             dedup.append({'kind':'original_request_duplicate','characters':len(text)})
             continue
+        if scoped_wan_mp4:
+            text = re.sub(r'\A\s*아래 장면 순서대로 숏폼 프리비즈를 만들어 주세요[.]\s*', '', text or '')
+            text = re.sub(r'(?i)\A(?:#[ \t]+|제목[:：][ \t]*)test[ \t]*\r?\n\s*', '', text)
+            text = re.sub(r'(?i)\A개요[:：][ \t]*test[.]?(?:[ \t]+\d+(?:\.\d+)?[ \t]*(?:sec|s|초))?'
+                          r'[ \t]*(?:\r?\n|$)\s*', '', text)
         for block in re.split(r'\n[ \t]*\n',text or ''):
             if not block.strip():continue
             if not quote.search(block) and not re.search(r'(?im)^\s*(?:가사|lyrics|대사|dialogue|script)\s*[:：]',block):
@@ -969,6 +1006,24 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     voice_validation=validate_vocal_contract(cast_rows,voice_links,duration=output_duration)
     cues=voice_links['cues'];cue_voices=voice_links['bindings']
     speech_modes = {cue.get('mode', 'speech') for cue in cues}
+    vocal_events = cues + voice_links['performances']
+    unresolved_voice = bool((vocal_cues or {}).get('unresolved') or voice_links['conflicts'])
+    vocal_tracks = any(track.get('channel') == 'vocal' for track in contract['execution'].get('tracks', []))
+    full_silence = (scoped_wan_mp4 and bool(vocal_cues) and not vocal_events and not scripts
+                    and not unresolved_voice and not vocal_tracks and not (vocal_cues or {}).get('ensembles')
+                    and no_speech == [[0, output_duration]])
+    if scoped_wan_mp4:
+        active_voices = {speaker for event in vocal_events for speaker in event.get('speakers', [])}
+        # The original character plan still owns inactive profiles. Limit this
+        # delivery copy and its restoration proof to participating voices.
+        cue_voices = {who: profile for who, profile in cue_voices.items() if who in active_voices}
+        object_delivery_defaults = {who: values for who, values in object_delivery_defaults.items()
+                                    if who in active_voices}
+        for actor in cast_rows:
+            if actor.get('id') not in active_voices:
+                actor.pop('voice', None)
+        next(row for row in sections if row['name'] == 'cast_assets')['text'] = (
+            'CAST ASSETS\n' + json.dumps(cast_rows, ensure_ascii=False, separators=(',', ':')))
     speech_only = speech_modes == {'speech'} and not voice_links['performances']
     wan_timed_dialogue = wan_dialogue and speech_only and all(
         cue.get('language') and (('start' in cue and 'end' in cue) or cue.get('sceneInterval'))
@@ -1039,12 +1094,20 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         delivery_voice_rules(has_speech='speech' in speech_modes, speech_only=speech_only,
                              assigned_only=bool(dialogue_field_only and cues)) + '\n'
     )
+    if scoped_wan_mp4:
+        modes = {row.get('mode', 'speech') for row in vocal_events}
+        voices = {speaker for row in vocal_events for speaker in row.get('speakers', [])}
+        overlap = bool(timed_voice_overlaps(cues) or any(
+            row.get('overlapGroup') or row.get('explicitJoint') or len(row.get('speakers', [])) > 1
+            for row in vocal_events))
+        voice = (wan_silent_audio(output_duration) if full_silence else
+                 wan_voice_rules(modes, multiple=len(voices) > 1, overlap=overlap)) + '\n'
     if any(cue.get('offscreen') for cue in cues):
         voice = voice.replace('Use each assigned CAST voice with matching lip sync.',
                               'Use each assigned CAST voice; match lip sync only when the speaker is visible.')
         voice += ('Off-screen cues are audible only. Keep the assigned speaker outside the shot, '
                   'hold the requested listener framing, and lip sync only visible speakers.\n')
-    if dialogue_field_only and not cues:
+    if dialogue_field_only and not cues and not scoped_wan_mp4:
         voice += (f'0–{output_duration:g}s: No dialogue. Do not voice any prompt text. '
                   'Keep requested non-speech audio.\n')
     if 'narrator' in cue_voices:
@@ -1134,10 +1197,10 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         conflict.setdefault('implementation','unverified')
     if voice_links['performances']:
         voice+='VOCAL PERFORMANCES\n'+json.dumps(voice_links['performances'],ensure_ascii=False,separators=(',',':'))+'\n'
-    if no_speech and not wan_timed_dialogue:
+    if no_speech and not wan_timed_dialogue and not full_silence:
         voice += 'Keep all characters silent during these intervals; preserve requested ambience and effects.\n'
         voice+='NO SPEECH INTERVALS\n'+json.dumps(no_speech,separators=(',',':'))+'\n'
-    if cues or ensembles or voice_links['performances'] or no_speech or dialogue_field_only:add('voice_dialogue',voice)
+    if cues or ensembles or voice_links['performances'] or no_speech or dialogue_field_only or scoped_wan_mp4:add('voice_dialogue',voice)
     if data['delegatedDetails']:add('delegated_details',data['delegatedDetails'])
     supplied='\n'.join(s['text'] for s in sections if not scoped_wan_mp4 or s['name'] not in _WAN_CONTEXTUAL_PROXY_SECTIONS)
     remaining=[]
@@ -1230,8 +1293,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                           'count': len(visual_completion_texts), 'addedToContext': len(added)})
     if remaining:
         if scoped_wan_mp4:
-            context_rule = ('NON-SPOKEN CONTEXT: Follow explicit user direction. '
-                            'Direct the scene from this brief and its continuity, using compatible previs details as visual guidance.')
+            context_rule = ('NON-SPOKEN CONTEXT: Execute the latest user request. Use unique original context '
+                            'for compatible details, and direct anything missing or conflicting in the reference.')
         elif opening_window:
             context_rule = ('NON-SPOKEN CONTEXT: implement the authored directions for the attributes delegated by '
                             'OPENING OVERRIDE, plus any listed unresolved tasks. Preserve other confirmed direction.')
@@ -1276,8 +1339,14 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     if reference_mode in ('spatial', 'spatial_motion') and spatial_input in ('first_frame', 'first_last'):
         from .policy import ASSET_REBUILD_BASE_RULES
         asset_rules = ASSET_REBUILD_BASE_RULES + ' ' + ASSET_AUTHORITY_RULES
-    policies = delivery_common_policies(asset_rules=asset_rules, presentation=presentation,
-        audio_rule=audio_rule, reference_edit=sends_video and supports_reference_edit and not scoped_wan_mp4)
+    if scoped_wan_mp4:
+        policies = wan_common_policies(
+            human_count=sum(item.get('kind') == 'human' for item in contract['execution']['subjects']),
+            asset_roles={item.get('role', 'other') for item in asset_files}, presentation=presentation,
+            audio_rule=audio_rule, owns_audio=True)
+    else:
+        policies = delivery_common_policies(asset_rules=asset_rules, presentation=presentation,
+            audio_rule=audio_rule, reference_edit=sends_video and supports_reference_edit)
     add('common_policies', '\n'.join(policies))
     sections[:] = normalize_sections(sections)
     prompt='\n\n'.join(s['text'] for s in sections)
@@ -1350,7 +1419,10 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             'providerVoiceId':None,'method':'text_conditioning'} for a in cast],
         'coverage':selected['coverage'],'diagnostics':diagnostics}
     if scoped_wan_mp4:
+        from .policy import WAN_MP4_REFERENCE_POLICY_VERSION
         record['requestedReferenceUse'] = WAN_MP4_STAGING_USE
+        record['referencePolicyVersion'] = WAN_MP4_REFERENCE_POLICY_VERSION
+        record['confirmedNoVocal'] = full_silence
     if wan_timed_dialogue:
         record['wanTimedDialogue'] = WAN_NATURAL_DIALOGUE if natural_single_speech else WAN_SYNCHRONIZED_DIALOGUE
     record['sha256']=hashlib.sha256(_contract_json(record).encode()).hexdigest()
@@ -1511,21 +1583,73 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     return record
 
 
+_WAN_VISUAL_COMPLETION_GROUPS = {
+    'Compose the shot using the requested camera direction.': (
+        'camera', 'camera_movement', 'required_camera_framing', 'framing'),
+    'Stage the requested action and movement naturally.': (
+        'action', 'movement', 'pose', 'action_intent_execution_conflict', 'unresolved_execution_input'),
+    'Show the requested object, contact or transfer as part of the action.': (
+        'contact', 'prop', 'ownership', 'hold_contact', 'prop_interaction', 'object_contact'),
+    'Restore the requested setting, placement and continuity.': (
+        'setting', 'staging', 'position', 'orientation', 'relationship', 'scene_flow_endpoint_unconfirmed'),
+}
+_WAN_VISUAL_COMPLETION_BY_KIND = {
+    kind: instruction for instruction, kinds in _WAN_VISUAL_COMPLETION_GROUPS.items() for kind in kinds
+}
+
+
+def _wan_visual_completion(direction):
+    tasks = []
+    for finding in direction.get('unresolvedCore', []):
+        instruction = _WAN_VISUAL_COMPLETION_BY_KIND.get(finding.get('kind'))
+        if instruction is None or finding.get('implementation') in ('matched', 'implemented'):
+            continue
+        task = {'instruction': instruction}
+        subjects = finding.get('subjects') or [finding.get('object')]
+        if subjects := sorted({subject for subject in subjects if isinstance(subject, str) and subject}):
+            task['subjects'] = subjects
+        interval = finding.get('time')
+        if (isinstance(interval, list) and len(interval) == 2
+                and all(type(t) in (int, float) for t in interval) and 0 <= interval[0] < interval[1]):
+            task['time'] = interval
+        cards = finding.get('sourceCards') or []
+        if cards := sorted({card for card in cards if type(card) is int and card >= 0}):
+            task['sourceCards'] = cards
+        if task not in tasks:
+            tasks.append(task)
+    return tasks
+
+
 def _delegate_wan_performance(delivery, *, include_camera_checkpoints=False):
     from ..previs_reference import _contract_json
-    from .policy import WAN_MP4_STAGING_USE
+    from .policy import WAN_CONTEXTUAL_MP4_USE, WAN_MP4_STAGING_USE
 
     original = delivery['sections']
     internal_sections = _WAN_PROXY_SECTIONS if include_camera_checkpoints else _WAN_CONTEXTUAL_PROXY_SECTIONS
     sections = [section for section in original if section['name'] not in internal_sections]
+    text_led = (delivery.get('requestedReferenceUse') == WAN_MP4_STAGING_USE
+                and delivery.get('referencePolicyVersion') == 3)
+    if text_led:
+        visual_tasks = _wan_visual_completion(delivery['selectedDirection'])
+        if visual_tasks:
+            completion = {'name': 'visual_completion', 'protected': True,
+                          'text': 'VISUAL COMPLETION FROM THE USER REQUEST\n'
+                                  + json.dumps(visual_tasks, ensure_ascii=False, separators=(',', ':'))}
+            index = next((i for i, row in enumerate(sections) if row['name'] == 'user_context'), len(sections)-1)
+            sections.insert(index+1, completion)
     prompt = '\n\n'.join(section['text'] for section in sections)
     diagnostics = {**delivery['diagnostics'], 'finalCharacters': len(prompt),
                    'sectionCharacters': {row['name']: len(row['text']) for row in sections},
-                   'characterMotionAuthority': ('video_model_with_optional_previs_reference'
-                       if delivery.get('requestedReferenceUse') == WAN_MP4_STAGING_USE
+                   'characterMotionAuthority': ('text_direction'
+                        if delivery.get('requestedReferenceUse') == WAN_MP4_STAGING_USE else
+                        'video_model_with_optional_previs_reference'
+                       if delivery.get('requestedReferenceUse') == WAN_CONTEXTUAL_MP4_USE
                        else 'reference_mp4_subject_to_user_direction'),
                    'videoModelDirectsFinePerformance': True,
                    'internalProxySections': [row['name'] for row in original if row not in sections]}
+    if text_led:
+        diagnostics.update(visualDirectionAuthority='latest_user_request', mp4Authority='optional_visual_reference',
+                           visualCompletionCount=len(visual_tasks))
     result = {**delivery, 'sections': sections, 'prompt': prompt, 'diagnostics': diagnostics,
               'wanPerformanceProjection': {'sourceSections': original, 'sourceHash': delivery['sha256'],
                                            'cameraCheckpointsInternal': not include_camera_checkpoints,
@@ -1632,7 +1756,7 @@ def compact_delivery_for_budget(delivery, target, *, profile="", mp4_samples=())
 
 def verify_delivery_prompt(contract, delivery, prompt):
     from ..previs_reference import verify_execution_contract, _contract_json
-    from .policy import WAN_MP4_STAGING_RULE, WAN_MP4_STAGING_USE
+    from .policy import WAN_MP4_STAGING_USE, wan_mp4_reference_rule
     verify_execution_contract(contract)
     if delivery.get('sourceContractSha256')!=contract['sha256']:
         raise ValueError('전달용 연출과 확정 프리비즈 원본이 다릅니다.')
@@ -1646,7 +1770,8 @@ def verify_delivery_prompt(contract, delivery, prompt):
         raise ValueError('선별된 전달 연출 정보가 변경됐습니다.')
     if delivery.get('requestedReferenceUse') == WAN_MP4_STAGING_USE:
         refs = next((row['text'] for row in delivery['sections'] if row['name'] == 'references'), '')
-        if WAN_MP4_STAGING_RULE not in refs or prompt.count(WAN_MP4_STAGING_RULE) != 1:
+        rule = wan_mp4_reference_rule(delivery)
+        if rule not in refs or prompt.count(rule) != 1:
             raise ValueError('WAN 카메라·공간 참조 정책이 누락되거나 중복됐습니다.')
     if timed := delivery.get('timedDirectionProjection'):
         original = {k:v for k,v in delivery.items() if k!='timedDirectionProjection'}

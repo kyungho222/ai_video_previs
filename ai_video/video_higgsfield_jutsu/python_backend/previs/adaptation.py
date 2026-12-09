@@ -359,7 +359,7 @@ def correction_has_environment(correction):
 
 _REVIEW_FIELDS = re.compile(
     r'(?:subjects\[\d+\]\.(?:size|position)|'
-    r'beats\[\d+\]\.actions\[\d+\]\.(?:position|target|releaseTarget|hand|ownership)|'
+    r'beats\[\d+\]\.actions\[\d+\]\.(?:action|position|target|interactionTarget|releaseTarget|hand|ownership)|'
     r'relations\[\d+\]\.(?:target|kind|scope)|initialOwnership\[\d+\]\.(?:owner|hand|prop))'
 )
 
@@ -466,10 +466,15 @@ async def review_prepared_execution(request, job, design, emit):
             candidate_job['sceneDirection'] = recovered['direction']
             candidate_design = prepare_execution(recovered['execution'], candidate_job, lambda *_: None)
 
-            def track_keys(plan):
-                return sorted((t['subject'], t['action'], t['start'], t['end']) for t in plan['tracks'])
+            from ..scene_contract import action_channel
 
-            if (track_keys(candidate_design) != track_keys(design)
+            def track_keys(plan, *, compare_action=True):
+                return sorted((t['subject'], t.get('channel') or action_channel(t['action'], t.get('bodyPart')),
+                               t['start'], t['end'], t['action'] if compare_action else '') for t in plan['tracks'])
+
+            allow_action_patch = any(path.endswith('.action') for path in patches)
+            if (track_keys(candidate_design, compare_action=not allow_action_patch)
+                    != track_keys(design, compare_action=not allow_action_patch)
                     or candidate_design['scenes'] != design['scenes']
                     or candidate_job['sceneState'].get('supportValidation', {}).get('issues')):
                 raise ValueError('prepared_execution_revalidation_failed')

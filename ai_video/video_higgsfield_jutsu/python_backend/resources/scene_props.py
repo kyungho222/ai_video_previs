@@ -40,6 +40,8 @@ def _wheels():
     return [_sphere((x, y, .20), (.12, .28, .28), .35) for x in (-.38, .38) for y in (-.36, .36)]
 
 
+SWING_TOOL_KEYS = ('sports_racket', 'baseball_bat', 'golf_club', 'billiard_cue', 'oar', 'fishing_rod')
+
 CATALOG = {
     'blackboard': (('칠판','화이트보드','blackboard','whiteboard','chalkboard'), [
         _box((0,0,.5),(1,.12,1)), _box((0,.08,.5),(.94,.04,.9),.8),

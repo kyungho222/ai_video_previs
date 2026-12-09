@@ -1,9 +1,11 @@
 """Compile validated scene data with packaged, reviewed Blender code only."""
 import ast
+import base64
 import io
 import json
 import re
 import tokenize
+import zlib
 from functools import lru_cache
 from pathlib import Path
 from ..resources.scene_interaction import _BODY_CONTROLLED, _HELD_TASKS
@@ -169,7 +171,7 @@ def _interaction_source(path, actions):
     }, {'ENVIRONMENT_PROP_ACTIONS': ENVIRONMENT_PROP_ACTIONS, '_BODY_CONTROLLED': _BODY_CONTROLLED})
 
 
-def compile_scene(plan, duration, aspect, *, job_id=None, _expression_preview=False):
+def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _expression_preview=False):
     plan = validate_scene(plan, duration)
     resources = Path(__file__).resolve().parents[1] / 'resources'
     actions = {track['action'] for track in plan['tracks']}
@@ -193,9 +195,18 @@ def compile_scene(plan, duration, aspect, *, job_id=None, _expression_preview=Fa
         sources.append(_runtime_source(resources / 'scene_expression.py'))
     sources.append(_runtime_source(resources / 'scene_runtime.py'))
     source = '\n'.join(sources)
-    # repr(JSON) is a Python literal: labels and descriptions can never become source.
-    return ('import json\n' + source + '\n_scene_plan=json.loads('
-            + repr(json.dumps(plan, ensure_ascii=False, allow_nan=False, separators=(',', ':'))) + ')\n'
+    # Scene data is always parsed as JSON; the remote tool receives reviewed Python source.
+    payload = json.dumps(plan, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+    imports = 'import json\n'
+    argument = repr(payload)
+    if compact_data:
+        encoded = base64.b64encode(zlib.compress(payload.encode('utf-8'))).decode('ascii')
+        decoder = f'_scene_zlib.decompress(_scene_base64.b64decode({encoded!r}))'
+        codec_imports = 'import base64 as _scene_base64\nimport zlib as _scene_zlib\n'
+        if len(decoder) + len(codec_imports) < len(argument.encode('utf-8')):
+            imports += codec_imports
+            argument = decoder
+    return (imports + source + '\n_scene_plan=json.loads(' + argument + ')\n'
             + 'result=_jutsu_export_scene_diagnostics(build_declarative_scene(_scene_plan,'
             + repr(duration) + ',' + repr(aspect)
             + (',expression_preview=True' if expression_preview else '')

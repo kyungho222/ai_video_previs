@@ -49,8 +49,14 @@ async def request_missing_fields(request, job, items, audit):
         removed = sum(map(len, original_sources)) - sum(map(len, sources))
         return text, schema, characters, removed
 
-    priority = sorted((item for item in items if item.get('repairable', True)),
-                      key=lambda item: item['path'] != 'beats')
+    def repair_priority(item):
+        path = item['path']
+        if path == 'beats' or item['context'].get('operation') == 'resolve_movement_target' or path.endswith(
+                ('.target', '.subject', '.releaseTarget', '.interactionTarget', '.ownership')):
+            return 0
+        return 2 if path.endswith('.expression') else 1
+
+    priority = sorted((item for item in items if item.get('repairable', True)), key=repair_priority)
     if not priority:
         return {}
     for item in priority:
@@ -239,6 +245,9 @@ def missing_field_items(error, raw, source, schema):
         if issue.get('message') not in ('required field missing', 'continuity field conflict'):
             continue
         path=issue.get('path','')
+        # Provider completion cannot decide server-owned root transforms.
+        if re.fullmatch(r'(?:subjects\[\d+\]|beats\[\d+\]\.actions\[\d+\])\.(?:position|yaw)', path):
+            continue
         tokens=re.findall(r'([A-Za-z_][A-Za-z_0-9]*)|\[([0-9]+)\]',path)
         node,spec=raw,schema
         try:
@@ -301,7 +310,7 @@ async def _adapt_structural_fields(request, response, job, *, source, duration, 
             job.setdefault('designValidation',[]).append({'stage':'python_structural_recovery',
                 'error':str(error),'issues':deepcopy(getattr(error,'issues',[])),'recovered':True})
             return recovered
-        raw=trace.get('normalized') or trace['raw']
+        raw=trace.get('direction') or trace.get('normalized') or trace['raw']
         items=missing_field_items(error,raw,source,DIRECTION_SCHEMA)
         patches=await request_missing_fields(request,job,items,{})
         if not patches:
@@ -662,6 +671,17 @@ async def adapt_with_completion(request, response, job, *, source, duration, tit
     sections = sections or source_scene_sections(source)
     adapted=await _adapt_structural_fields(request,response,job,source=source,duration=duration,titles=titles)
     items=semantic_field_items(adapted['direction'],source,sections=sections)
+    from .resources.scene_motion import EXPRESSION_ACTIONS
+    for change in adapted['changes']:
+        if change.get('reason') != 'expression_unresolved' or not isinstance(change.get('before'), str):
+            continue
+        cards = change.get('sourceCards', [])
+        excerpt = sections[cards[0]]['text'] if cards and 0 <= cards[0] < len(sections) else ''
+        if excerpt:
+            items.append({'path': change['path'], 'schema': {'type': 'string', 'enum': list(EXPRESSION_ACTIONS)},
+                          'context': {'source': excerpt[:1800], 'subjectId': change.get('subject'),
+                                      'issue': 'unmapped_expression', 'originalExpression': change['before'],
+                                      'instruction': 'Map only a supported expression backed by this source.'}})
     if not items:
         job['semanticFinalization'] = {'status': 'no_semantic_issues',
                                        'aiCalls': job.get('sceneAdapterCompletion', {}).get('used', 0),

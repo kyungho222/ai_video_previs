@@ -6,7 +6,7 @@ import re
 import time
 from uuid import uuid4
 
-from ..cloud_python import prepare_cloud_python, motion_requirements
+from ..cloud_python import check_cloud_python_size, prepare_cloud_python, motion_requirements
 
 
 from ..remote_tools import tool_kind, result_data, call_tool, settle_operation, operation_recovery_needed
@@ -436,6 +436,7 @@ async def finalize_current_previs(client, job, history, emit, *, settled_operati
             ),
         ),
     }
+    python_bytes = check_cloud_python_size(arguments['code'])
     record = {
         "projectId": project_id,
         "operationId": operation_id,
@@ -446,7 +447,7 @@ async def finalize_current_previs(client, job, history, emit, *, settled_operati
     job["finalization"].update(state="rendering", operationId=operation_id)
     emit("checkpoint", None)
     emit("log", f"[previs-render] 제출 · operationId={operation_id} · revision={revision} · "
-        f"sceneSequence={sequence} · pythonBytes={len(arguments['code'].encode('utf-8'))}")
+        f"sceneSequence={sequence} · pythonBytes={python_bytes}")
     render_started=time.monotonic()
     try:
         content, _ = await invoke("run_python", arguments)

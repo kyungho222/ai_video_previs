@@ -71,7 +71,7 @@ def selected_delivery_preflight(contract, options, source_scene, presentation, c
         camera_staging=bool(options.get('cameraMp4Reference')),
         max_length=video_prompt_target(capabilities.prompt_limit, capabilities.prompt_target),
         compact_profile=capabilities.prompt_profile)
-    if capabilities.provider == 'wan' and args['reference_mode'] == 'video':
+    if capabilities.provider == 'wan':
         args.update(scoped_wan_mp4=True, asset_files=options.get('assets') or ())
     if capabilities.prompt_profile != 'seedance-v2':
         return build_delivery_prompt(contract, **args)

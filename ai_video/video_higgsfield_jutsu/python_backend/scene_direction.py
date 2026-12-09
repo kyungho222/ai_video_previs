@@ -5,8 +5,8 @@ import re
 from .contract_validation import contract_issues
 
 from .scene_contract import SCENE_SCHEMA, CAMERA, SceneValidationError, obj, array, validate_scene, action_channel
-from .resources.scene_props import is_display_prop
-from .resources.scene_motion import independent_gesture_pair
+from .resources.scene_motion import OBJECT_FLIGHT_MODES, independent_gesture_pair, linked_root_sample
+from .resources.scene_props import SWING_TOOL_KEYS, is_display_prop, scene_prop_key
 
 
 _action = deepcopy(SCENE_SCHEMA['properties']['tracks']['items'])
@@ -106,6 +106,12 @@ def direction_wire_schema(*,source=None,object_registry=None,sections=None):
             execution_ranges(child)
         if isinstance(schema.get('items'),dict):execution_ranges(schema['items'])
     execution_ranges(result)
+    # Null delegates execution values to Python while keeping strict wire shape.
+    subjects = result['properties']['subjects']['items']['properties']
+    actions = result['properties']['beats']['items']['properties']['actions']['items']['properties']
+    subjects['yaw']['type'] = ['number', 'null']
+    actions['yaw']['type'] = ['number', 'null']
+    actions['position']['type'] = ['array', 'null']
     from .scene_intent import source_scene_sections
     if sections is None:
         sections = source_scene_sections(source)
@@ -208,7 +214,9 @@ def sequential_root_actors(beat):
     # Distinct structured root commands preserve list order even when free text
     # uses separate sentences. Identical duplicates remain validation conflicts.
     return {actor for actor,rows in roots.items() if len(rows)>1 and len({
-        (r.get('action'),repr(r.get('position')),r.get('yaw')) for r in rows})>1}
+        (r.get('action'),repr(r.get('position')),r.get('yaw'),
+         r.get('target') if isinstance(r.get('motion'), dict)
+         and r['motion'].get('mode') in OBJECT_FLIGHT_MODES else None) for r in rows})>1}
 
 
 def ordered_mixed_phases(beat):
@@ -628,11 +636,98 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
             parent = scenes.pop()
             scenes.extend(compile_camera_phases(parent, shots))
         cursor = end
+    _resolve_object_actions(tracks, subjects, source.get('initialOwnership') or [], adjustments,
+                            source_text=source_text)
     return {'description': source.get('description'), 'subjects': deepcopy(subjects),
             **({'flow':deepcopy(source['flow'])} if source.get('flow') else {}),
             **({'appearanceDefaults':deepcopy(source['appearanceDefaults'])} if source.get('appearanceDefaults') else {}),
             **({'initialOwnership':deepcopy(source['initialOwnership'])} if source.get('initialOwnership') else {}),
             'background': deepcopy(source.get('background')), 'tracks': tracks, 'scenes': scenes}
+
+
+def _resolve_object_actions(tracks, subjects, ownership, adjustments, *, source_text=None):
+    """Compile object paths and leave controlled placement to the confirmed grip."""
+    from .scene_relations import source_has_coordinates
+    from .scene_state import _support_contains
+    from .resources.scene_props import scene_support_is_planar
+
+    by_id = {row['id']: row for row in subjects}
+    redundant = set()
+    for index, row in enumerate(tracks):
+        if row.get('motion') is not None and not isinstance(row['motion'], dict):
+            continue
+        motion = row.get('motion') or {}
+        if (row.get('action') != 'move' or by_id.get(row['subject'], {}).get('kind') != 'prop'
+                or row.get('target') or motion.get('reference') not in (None, 'absolute')
+                or motion.get('mode') not in (None, 'slow', 'linear') or motion.get('evidence')
+                or source_has_coordinates(source_text, row['position'], source_text)):
+            continue
+        releases = [track for track in tracks if track.get('target') == row['subject']
+                    and track.get('ownership') == 'release' and track.get('releaseTarget') in by_id
+                    and track['start'] == row['start'] and abs(track['end'] - row['end']) <= 2 / 24 + 1e-8]
+        if len(releases) != 1:
+            continue
+        release = releases[0]
+        support = by_id[release['releaseTarget']]
+        holders = {(link.get('owner'), link.get('hand')) for link in ownership if link.get('prop') == row['subject']}
+        if (not holders or any(owner != release['subject'] or release.get('hand') not in (None, hand)
+                               for owner, hand in holders)
+                or not scene_support_is_planar(support) or not _support_contains(support, row['position'])):
+            continue
+        redundant.add(index)
+        if adjustments is not None:
+            adjustments.append({'beat': row.get('sourceBeat'), 'subject': row['subject'],
+                                'reason': 'placement_owns_prop_path', 'before': deepcopy(row),
+                                'representedBy': deepcopy(release)})
+    tracks[:] = [row for index, row in enumerate(tracks) if index not in redundant]
+    relative = [row for row in tracks if isinstance(row.get('motion'), dict)
+                and row['motion'].get('mode') in OBJECT_FLIGHT_MODES
+                and row['motion'].get('reference') == 'target'
+                and by_id.get(row['subject'], {}).get('kind') == 'prop'
+                and row['action'] in ('move', 'fly')]
+    unresolved = {id(row) for row in relative}
+    motion_plan = {'subjects': subjects, 'tracks': sorted(tracks, key=lambda row: row['start'])}
+    referenced_props = {row['subject'] for row in tracks if isinstance(row.get('motion'), dict)
+                        and row['motion'].get('mode') in OBJECT_FLIGHT_MODES}
+    for row in sorted(relative, key=lambda row: row['start']):
+        target = row.get('target')
+        if (not isinstance(target, str) or target not in by_id or target == row['subject']
+                or target in referenced_props):
+            continue
+        available = {**motion_plan, 'tracks': [track for track in motion_plan['tracks']
+                                               if id(track) not in unresolved]}
+        origin = linked_root_sample(available, row['subject'], row['start'])['position']
+        destination = linked_root_sample(available, target, row['end'])['position'][:]
+        if row['motion']['mode'] in ('bounce', 'roll'):
+            destination[2] = origin[2]
+        before = deepcopy(row['motion'])
+        stationary = math.dist(origin, destination) <= 1e-6
+        row['position'] = destination
+        row['motion'] = {**before, 'reference': 'absolute', 'distance': None}
+        if stationary:
+            row['motion']['mode'] = None
+        unresolved.remove(id(row))
+        if adjustments is not None:
+            adjustments.append({'beat': row.get('sourceBeat'), 'subject': row['subject'], 'target': target,
+                                'reason': ('object_motion_destination_unchanged' if stationary
+                                           else 'object_motion_resolved_to_target'),
+                                'status': 'deferred' if stationary else 'resolved', 'before': before,
+                                'after': row['motion'], 'endpoint': destination})
+    for row in tracks:
+        target = row.get('target')
+        if row['action'] != 'swing_equipment' or target not in referenced_props or row.get('interactionTarget'):
+            continue
+        tools = [link for link in ownership if link.get('owner') == row['subject']
+                 and link.get('prop') in by_id and link['prop'] != target
+                 and scene_prop_key(by_id[link['prop']].get('label')) in SWING_TOOL_KEYS
+                 and row.get('hand') in (None, link.get('hand'))]
+        if len(tools) != 1:
+            continue
+        tool = tools[0]
+        row.update(target=tool['prop'], interactionTarget=target, hand=tool['hand'])
+        if adjustments is not None:
+            adjustments.append({'beat':row.get('sourceBeat'), 'subject':row['subject'], 'target':target,
+                                'tool':tool['prop'], 'reason':'registered_swing_tool_bound'})
 
 
 def compile_camera_phases(scene, shots):

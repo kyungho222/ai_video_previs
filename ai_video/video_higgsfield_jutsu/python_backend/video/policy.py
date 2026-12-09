@@ -37,18 +37,107 @@ PREVIS_VIDEO_EDIT_RULES = (
 WAN_LEGACY_MP4_STAGING_USE = 'spatial_camera_video_edit'
 WAN_CAMERA_ONLY_MP4_USE = 'camera_reference_with_loose_staging'
 WAN_CAMERA_ACTION_MP4_USE = 'camera_and_action_reference_with_loose_staging'
-WAN_MP4_STAGING_USE = 'contextual_previs_reference'
-WAN_MP4_STAGING_RULE = (
-    'Use Video 1 for optional visual guidance. Refer to camera angle, framing, movement, cuts and their timing, '
-    'character actions, posture changes, gestures and interactions, and actor and prop positions, layout and travel paths '
-    'only where they fit the user brief and surrounding scene. CAMERA checkpoints are optional reference cues. '
-    'Invent a coherent alternative for any reference detail that conflicts with the brief or the scene continuity. '
-    'Keep the same seat or support, physical contact and prop ownership across camera changes until the story changes them. '
-    'Show how a character changes seats or supports when the story calls for it. '
-    'Continue actions and natural idle motion independently of camera movement, while honoring requested stillness. '
-    'Honor explicit user direction, action order, timing, assigned speech and sound. '
-    'Use linked assets and resolved styling for appearance. Avoid copying proxy joint motion or mannequin appearance.'
+WAN_CONTEXTUAL_MP4_USE = 'contextual_previs_reference'
+WAN_MP4_STAGING_USE = 'camera_layout_paths_reference'
+_WAN_MP4_STAGING_RULE_V1 = (
+    'Use Video 1 only for camera angles, framing, movement, cuts and cut timing, spatial layout, actor and prop '
+    'positions, and travel paths. Follow the text for actions, posture, gestures, interactions, expressions and '
+    'action timing. Explicit user directions override conflicting reference details and supply camera direction '
+    'missing from the video. Never copy proxy joint motion or mannequin appearance.'
 )
+WAN_MP4_REFERENCE_POLICY_VERSION = 3
+_WAN_MP4_STAGING_RULE_V2 = (
+    'Use Video 1 as the primary reference for camera angles, framing, camera distance, moves, zooms, cuts and '
+    'cut timing; relative positions, directions and distances; and actor and object routes, including start and '
+    'end points. Use it as secondary evidence for basic posture, posture transitions and physical relationships '
+    'such as support, contact and possession. Follow the text for acting, intended transitions, interactions, '
+    'gestures, expression, gaze, vocal performance, action timing, effects and style. Use linked visual assets '
+    'for appearance, wardrobe, environment, object design and materials. Explicit user directions override '
+    'conflicting reference details and supply camera direction missing from the video. Do not copy proxy joint '
+    'motion, voices or appearance.'
+)
+
+
+WAN_MP4_STAGING_RULE = (
+    'Follow the latest user request as the primary direction for the entire video, including camera, staging, '
+    'actions and timing. Use Video 1 only as an optional visual reference for rough framing, spatial layout '
+    'and travel direction where consistent with the request. Reconstruct missing or conflicting shots, '
+    'movement, poses, contacts and props from the text with natural continuity. Use linked assets for '
+    'appearance and style. Respect assigned dialogue and audio rules. Do not copy proxy motion, voices or appearance.'
+)
+
+
+def wan_mp4_reference_rule(delivery):
+    version = delivery.get('referencePolicyVersion', 1)
+    if version == 1:
+        return _WAN_MP4_STAGING_RULE_V1
+    if version == 2:
+        return _WAN_MP4_STAGING_RULE_V2
+    if version == WAN_MP4_REFERENCE_POLICY_VERSION:
+        return WAN_MP4_STAGING_RULE
+    raise ValueError('지원하지 않는 WAN 참조 정책 버전입니다.')
+
+
+WAN_ASSET_RULE = (
+    'Each character image shows views of one person for appearance only. Use its face, apparent age and body; '
+    'keep its styling unless explicitly changed. Never reproduce reference images, layouts, split panels, '
+    'headless bodies or mannequins.'
+)
+WAN_AUDIO_SCOPE = 'Preserve requested or supplied music, ambience and effects. Add no unrequested audio.'
+
+
+def wan_silent_audio(duration):
+    return (f'0–{duration:g}s: No character voices, speech, narration or singing. '
+            'Never read prompt text aloud. ' + WAN_AUDIO_SCOPE)
+
+
+def wan_voice_rules(modes, *, multiple=False, overlap=False):
+    rules = [
+        'Only assigned words and vocal performances. Keep exact dialogue and lyrics, speaker, language, '
+        'time, order and repetitions. Never read instructions or labels aloud.',
+        WAN_AUDIO_SCOPE,
+    ]
+    if not modes:
+        return '\n'.join(rules)
+    rules.append(DELIVERY_LANGUAGE_DEFAULTS)
+    if modes - {'narration'}:
+        rules.append('Match visible lip movements to the assigned voice.')
+    if multiple:
+        rules.append('Keep each speaker’s distinct CAST voice throughout.')
+    if overlap:
+        rules.append('Layer the assigned voices during explicit overlaps; keep solo lines separate.')
+    if 'speech' in modes:
+        rules.append(CONVERSATIONAL_VOICE_RULES)
+    if modes & {'sing', 'singing', 'song', 'chorus', 'chant', 'humming', 'hum'}:
+        rules.append('Follow the specified melody, musical phrasing and rhythm. Singing alone adds no accompaniment.')
+    if modes & {'rap', 'rapping'}:
+        rules.append('Follow the specified beat, cadence and lyrical phrasing for rap.')
+    if 'narration' in modes:
+        rules.append('Use only assigned narration, off-screen. Never replace character dialogue with a narrator.')
+    return '\n'.join(rules)
+
+
+def wan_common_policies(*, human_count, asset_roles, presentation, audio_rule, owns_audio):
+    from ..creative_policy import KOREAN_ATMOSPHERE_RULE
+
+    rules = [
+        'Honor the latest explicit directions, event order and timing. Add no unrequested people, objects or events. '
+        + SCREEN_TEXT_RULE,
+        'Preserve positions, supports, contact, ownership and appearance across cuts until explicitly changed. '
+        'Keep natural motion, weight transfer and continuity; honor deliberate cuts, stillness and time jumps.',
+    ]
+    if human_count:
+        rules.append('Keep consistent anatomy, proportions and connected limbs through turns and occlusion.')
+    if human_count > 1:
+        rules.append(INDEPENDENT_REACTION_RULES)
+    if asset_roles & {'background', 'environment'}:
+        rules.append(BACKGROUND_REFERENCE_RULES)
+    if asset_roles - {'background', 'environment', 'character'}:
+        rules.append('Use linked prop assets for their appearance and preserve object count.')
+    rules.extend((KOREAN_ATMOSPHERE_RULE, presentation))
+    if audio_rule and (not owns_audio or not audio_rule.startswith('Audio: generate only the requested voices,')):
+        rules.append(audio_rule)
+    return [rule for rule in rules if rule]
 
 
 # Compact delivery-only policy; legacy prompt exports keep their original wording.

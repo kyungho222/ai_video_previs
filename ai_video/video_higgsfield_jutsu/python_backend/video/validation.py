@@ -920,6 +920,10 @@ async def validate_video_result(
             "Do not merge defaults or reinterpret appearance. Only listed changes permit appearance transitions for other states; "
             "camera cuts, emotion or viewpoint alone do not. Report an unsupported appearance change as identity issue "
             "with timestamps and the differing attribute, even when clothing or face otherwise matches. "
+            + ("wardrobeEvents describe putting on or removing a garment within a time window. Verify the transition "
+               "within that window and the resulting wardrobe afterward; do not require an exact start frame or "
+               "unrequested garment details. "
+               if (appearance_timeline or {}).get('wardrobeEvents') else '') +
             "Reference character IDs in observed findings. Audio speaker count, timbre and audible dialogue require "
             "audio analysis; report only visual evidence from these images. Return one check for each "
             "category: cast count/duplication, identity/wardrobe/proxy residue, complete anatomy, "

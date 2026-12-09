@@ -11,12 +11,14 @@ import time
 
 from ..ai_usage import report_usage, usage_row
 from ..bgm import mix_background_music
-from ..character_voice import authored_performance_notes, render_wan_timed_dialogue, spoken_cue_rows
+from ..character_voice import (authored_performance_notes, render_wan_timed_dialogue,
+                               spoken_cue_rows, timed_voice_overlaps)
 from ..reference_audio import upload_reference_audio
 from .camera_mp4 import REFERENCE_CLIP_SECONDS, reference_windows, split_reference_mp4
 from .errors import PromptLengthError, VideoError
 from .media import inspect_video
-from .policy import WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_MP4_STAGING_USE
+from .policy import (WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CONTEXTUAL_MP4_USE,
+                     WAN_MP4_STAGING_USE, wan_mp4_reference_rule, wan_silent_audio, wan_voice_rules)
 from .results import LostLease
 from .segment_direction import segment_visual_sections
 
@@ -52,6 +54,9 @@ def segment_prompt(delivery, full_prompt, start, end, duration, *, execution=Non
     for name in ("voice_dialogue", "performance_notes"):
         if name in sections:
             prompt = prompt.replace(sections[name], "", 1)
+    scoped = delivery.get("requestedReferenceUse") == WAN_MP4_STAGING_USE
+    if scoped and full_prompt.count(wan_mp4_reference_rule(delivery)) != 1:
+        raise VideoError("WAN 참조 정책이 다른 저장 작업입니다. 최신 제출 정보로 준비해 주세요.")
     if references := sections.get("references"):
         local_references, replacements = re.subn(
             r"(?m)^Output \d+(?:\.\d+)?s; times (?:are output seconds, already scaled|in seconds)\.$",
@@ -64,26 +69,47 @@ def segment_prompt(delivery, full_prompt, start, end, duration, *, execution=Non
     spoken, _ = spoken_cue_rows(cues)
     voice = (
         render_wan_timed_dialogue(spoken, silence, synchronized=True) if spoken
-        else "No dialogue in this clip. Keep only requested non-speech audio."
+        else (wan_silent_audio(end-start) if scoped and delivery.get("confirmedNoVocal") else "")
     )
     performances = [
         {**row, "start": max(row["start"], start)-start, "end": min(row["end"], end)-start}
         for row in delivery.get("vocalPerformances", [])
         if row["start"] < end and row["end"] > start
     ]
-    if spoken:
+    if scoped and not delivery.get("confirmedNoVocal"):
+        modes = {row.get("mode", "speech") for row in cues + performances}
+        speakers = {speaker for row in cues + performances for speaker in row.get("speakers", [])}
+        overlap = bool(timed_voice_overlaps(cues) or any(
+            row.get("overlapGroup") or row.get("explicitJoint") or len(row.get("speakers", [])) > 1
+            for row in cues + performances))
+        voice = wan_voice_rules(modes, multiple=len(speakers) > 1, overlap=overlap) + ("\n" + voice if voice else "")
+    elif spoken:
         voice += ("\nSpeak only the assigned words. Within a shared scene window, follow cue order. "
                   "Layer distinct voices only for explicitly simultaneous cues or overlapping exact cue times.")
     elif performances:
         voice = "Perform only the specified non-dialogue vocal parts below. Invent no words."
+    elif not scoped:
+        voice = "No dialogue in this clip. Keep only requested non-speech audio."
+    if scoped and "cast_assets" in sections:
+        header, rows = sections["cast_assets"].split("\n", 1)
+        cast = json.loads(rows)
+        if isinstance(cast, list):
+            active = {speaker for event in cues + performances for speaker in event.get("speakers", [])}
+            for actor in cast:
+                if actor.get("id") not in active:
+                    actor.pop("voice", None)
+            prompt = prompt.replace(sections["cast_assets"], header + "\n" +
+                                    json.dumps(cast, ensure_ascii=False, separators=(",", ":")), 1)
     if performances:
         voice += "\nVOCAL PERFORMANCES (clip time)\n" + json.dumps(performances, ensure_ascii=False)
     notes = authored_performance_notes(cues)
     if notes:
         voice += "\nNON-SPOKEN PERFORMANCE NOTES\n" + json.dumps(notes, ensure_ascii=False)
     reference_use = delivery.get("requestedReferenceUse")
-    if reference_use == WAN_MP4_STAGING_USE:
-        opening = f"Generate {end-start}s for this part of the brief. Use the clip as optional visual guidance. "
+    if scoped:
+        opening = ""
+    elif reference_use == WAN_CONTEXTUAL_MP4_USE:
+        opening = f"Generate {end-start}s following the authored brief and the reference role above. "
     elif reference_use == WAN_CAMERA_ACTION_MP4_USE:
         opening = f"Generate {end-start}s following the clip's camera and character actions from frame one. "
     elif reference_use == WAN_CAMERA_ONLY_MP4_USE:
@@ -210,7 +236,7 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                 image_number = len(images) + 1
                 next_direction = (
                     "Direct subsequent action and cuts from the user brief. Carry over the seat, contact and props only where consistent with it. "
-                    if reference_use == WAN_MP4_STAGING_USE
+                    if reference_use in (WAN_CONTEXTUAL_MP4_USE, WAN_MP4_STAGING_USE)
                     else "Follow Video 1 and the timeline for subsequent action and any prescribed cut or change. "
                 )
                 hint = (

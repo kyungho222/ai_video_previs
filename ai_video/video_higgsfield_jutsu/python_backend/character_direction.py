@@ -242,6 +242,55 @@ def recover_authored_appearance(design, request, *, change_sources=None, asset_o
     return result,notes
 
 
+def authored_wardrobe_events(design, latest, original, output_duration):
+    """Project explicit garment actions as windows, without inventing a change frame."""
+    from .scene_intent import source_scene_sections
+    from .scene_relations import object_reference_candidates
+
+    humans = [s for s in design.get('subjects', []) if s.get('kind') == 'human']
+    scenes = design.get('scenes', [])
+    if not humans or not scenes:
+        return []
+    sources = {}
+    for request in (original, latest):
+        for source in source_scene_sections(request):
+            ordinal = re.search(r'(?:씬|장면|scene|shot)\s*(\d+)', source['heading'], re.I)
+            if ordinal:
+                sources[int(ordinal[1])-1] = source
+    scale = output_duration / scenes[-1]['end']
+    events = []
+    action = re.compile(
+        r'(?P<actor>[^\s:：,.!?]+?)(?:은|는|이|가)\s+'
+        r'(?P<garment>[^\s:：,.!?]+?)(?:을|를)\s+'
+        r'(?P<operation>걸치|입고|입는|입는다|입으며|착용(?:하고|한다|하는)|벗고|벗는|벗는다|벗으며|벗어|탈의(?:하고|한다))')
+    for index, source in sorted(sources.items()):
+        matching = [scene for i, scene in enumerate(scenes) if scene.get('sourceCard', i) == index]
+        if source['range'] and source['range'][1] <= scenes[-1]['end']:
+            left, right = source['range']
+        elif matching:
+            left, right = matching[0]['start'], matching[-1]['end']
+        else:
+            continue
+        text = '\n'.join(source['text'].splitlines()[1:])
+        text = re.sub(r'“[^”]*”|"[^"]*"|‘[^’]*’', '', text)
+        for match in action.finditer(text):
+            # Negated, conditional or acting-as-if clauses need an explicit state.
+            tail = text[match.end():].split('\n', 1)[0].split('.', 1)[0]
+            if re.search(r'않|말아|말고|않을|척|듯|하면|하려|시도', tail):
+                continue
+            ids = object_reference_candidates(humans, match['actor'], kind='human')
+            if not ids:
+                name = re.sub(r'\s+', '', match['actor'])
+                ids = {person['id'] for person in humans
+                       if re.sub(r'\s+', '', person.get('label', '')) == name}
+            if len(ids) != 1:
+                continue
+            events.append({'subject': next(iter(ids)), 'time': [round(left*scale,6), round(right*scale,6)],
+                           'operation': 'remove' if match['operation'].startswith(('벗','탈의')) else 'put_on',
+                           'garment': match['garment']})
+    return events
+
+
 def resolve_scene_appearance(design, objects, output_duration):
     """Resolve presentation defaults and explicit persistent changes by stable ID.
 

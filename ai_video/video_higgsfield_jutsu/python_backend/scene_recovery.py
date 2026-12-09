@@ -4,7 +4,7 @@ from .contract_validation import contract_issues
 from .scene_direction import DIRECTION_SCHEMA, direction_candidate, compile_direction
 from .scene_contract import execution_scene, SceneValidationError
 from .scene_intent import prepare_authored_direction
-from .common_scene_adapter import CONVENTIONS, _named_axes
+from .common_scene_adapter import CONVENTIONS, _named_axes, complete_authored_execution_values
 from .canonical_scene import normalize_scene
 
 
@@ -30,7 +30,8 @@ def recover_scene(raw, *, source, duration, titles=()):
 
     def repair(value, schema, path='', key=''):
         kind = schema.get('type')
-        if kind == 'object':
+        if kind == 'object' or (key == 'motion' and isinstance(value, dict)
+                                and value.get('reference') in ('absolute', 'target')):
             row = value if isinstance(value, dict) else {}
             props = schema['properties']
             result = {k:(deepcopy(row[k]) if not path and k=='initialOwnership' and k in row else
@@ -81,6 +82,7 @@ def recover_scene(raw, *, source, duration, titles=()):
         errors.append({'path':'normalization', 'message':str(error)})
     # Ownership-backed relation aliases must reach the existing semantic
     # repair before generic schema defaults can erase their meaning.
+    changes.extend(complete_authored_execution_values(candidate, source=source, recover_invalid=True))
     from .scene_relations import repair_authored_destinations
     try:
         candidate,semantic_changes=repair_authored_destinations(candidate,source)
@@ -99,7 +101,29 @@ def recover_scene(raw, *, source, duration, titles=()):
     except SceneValidationError as error:
         direction_executable=False;execution_issues=deepcopy(error.issues)
         errors.extend(error.issues)
-        design, repairs = execution_scene(direction_candidate(candidate,duration,adjustments=adjustments,source_text=source),duration,request=source)
+        execution = direction_candidate(candidate, duration, adjustments=adjustments, source_text=source)
+        try:
+            design, repairs = execution_scene(execution, duration, request=source)
+        except SceneValidationError as track_error:
+            import re
+            reference_fields = {'target', 'interactionTarget', 'releaseTarget'}
+            affected = {}
+            for issue in track_error.issues:
+                match = re.fullmatch(r'tracks\[(\d+)\]\.([A-Za-z]+)', issue.get('path', ''))
+                if not match or match[2] not in reference_fields:
+                    raise
+                affected.setdefault(int(match[1]), []).append(issue)
+            if not affected or len(affected) >= len(execution['tracks']):
+                raise
+            # Validate the remaining scene under the same strict execution contract.
+            preserved = {**execution, 'tracks': [row for slot, row in enumerate(execution['tracks'])
+                                                if slot not in affected]}
+            design, repairs = execution_scene(preserved, duration, request=source)
+            for slot, issues in affected.items():
+                original = execution['tracks'][slot]
+                changes.append({'path': f'tracks[{slot}]', 'reason': 'unverified_track_reference',
+                                'sourceCards': [original['sourceCard']], 'originalAction': deepcopy(original),
+                                'issues': deepcopy(issues), 'status': 'deferred'})
         changes.extend({'path':'execution','reason':r} for r in repairs)
     return {'version':1, 'raw':deepcopy(raw), 'normalized':candidate, 'direction':candidate,
             'execution':design, 'changes':changes, 'adjustments':adjustments,

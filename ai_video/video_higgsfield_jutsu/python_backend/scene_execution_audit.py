@@ -268,6 +268,11 @@ def _audit_interactions(plan, runtime, frames, record):
                   else 'unverified')
         record('hold_contact', status, **facts, hand=hand, acquiredAt=acquired,
                measuredSamples=len(remaining), coverage='sampled_frames_only')
+    for contact in runtime.get('objectContacts') or []:
+        distance = contact.get('distance')
+        status = contact.get('status') if _measurement_number(distance) else 'unverified'
+        record('object_contact', status if status in ('matched', 'mismatch') else 'unverified',
+               **{key: contact.get(key) for key in ('subject','target','action','type','frame','distance','reason')})
     for interaction in runtime.get('characterInteractions') or []:
         status = interaction.get('status')
         if status == 'matched' and not interaction.get('measuredFrames'):

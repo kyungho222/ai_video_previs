@@ -1,9 +1,11 @@
 """The model-independent boundary between authored responses and executable scenes."""
 from copy import deepcopy
+import math
 from .canonical_scene import normalize_scene, CanonicalSceneError
 from .scene_response_adapter import extract_scene_object
 from .scene_direction import compile_direction
-from .scene_contract import validate_scene
+from .scene_contract import VECTOR, action_channel, validate_scene
+from .contract_validation import contract_issues
 from .scene_intent import prepare_authored_direction
 from .scene_correction import correct_scene
 from .scene_relations import (prepare_initial_contacts, reconcile_relations, derive_movement_limits, RelationError,
@@ -53,6 +55,169 @@ def _named_axes(value):
     return result, changes
 
 
+def complete_authored_execution_values(direction, *, source='', recover_invalid=False):
+    """Resolve absent execution values and recognizable semantic aliases in Python."""
+    changes = inherit_action_positions(direction, recover_invalid=recover_invalid)
+    subjects, beats = direction.get('subjects'), direction.get('beats')
+    if not isinstance(subjects, list) or not isinstance(beats, list):
+        return changes
+    from .resources.scene_motion import EXPRESSION_ACTIONS, face_camera_yaw
+    from .scene_relations import object_reference_candidates
+    from .scene_intent import source_quote_match
+
+    objects = {row['id']: row for row in subjects if isinstance(row, dict) and isinstance(row.get('id'), str)}
+    positions = {ident: row['position'] for ident, row in objects.items()
+                 if not contract_issues(row.get('position'), VECTOR)}
+
+    def heading_between(actor, target, fallback):
+        if isinstance(actor, str) and actor in positions and isinstance(target, str) and target in positions:
+            return face_camera_yaw(positions[actor], positions[target], fallback)
+        return fallback
+
+    for index, row in enumerate(subjects):
+        if not isinstance(row, dict) or row.get('yaw') is not None:
+            continue
+        state = row.get('initialState') if isinstance(row.get('initialState'), dict) else {}
+        ident = row.get('id')
+        target = state.get('facingTarget')
+        candidates = object_reference_candidates(subjects, target) if isinstance(target, str) else set()
+        resolved = next(iter(candidates)) if len(candidates) == 1 and state.get('facingPart') != 'head' else None
+        yaw = heading_between(ident, resolved, 0)
+        row['yaw'] = yaw
+        changes.append({'path': f'subjects[{index}].yaw', 'after': yaw,
+                        'reason': 'initial_facing_heading' if resolved else 'initial_forward_axis'})
+    headings = {ident: row['yaw'] for ident, row in objects.items()
+                if type(row.get('yaw')) in (int, float) and math.isfinite(row['yaw'])}
+    for index, beat in enumerate(beats):
+        actions = beat.get('actions') if isinstance(beat, dict) else None
+        if not isinstance(actions, list):
+            continue
+        beat_heading = headings.copy()
+        roots = {}
+        for slot, action in enumerate(actions):
+            if not isinstance(action, dict):
+                continue
+            actor = action.get('subject')
+            channel = action_channel(action.get('action'), action.get('bodyPart'))
+            if not isinstance(actor, str) or actor not in headings or channel not in ('movement', 'posture'):
+                continue
+            if action.get('yaw') is None:
+                yaw = headings[actor]
+                if action.get('action') in ('turn', 'walk', 'run', 'fly', 'move'):
+                    motion = action.get('motion') if isinstance(action.get('motion'), dict) else {}
+                    if motion.get('mode') not in ('backward', 'sideways', 'retreat'):
+                        yaw = heading_between(actor, action.get('target'), yaw)
+                        position = action.get('position')
+                        if (action.get('target') is None and actor in positions and
+                                not contract_issues(position, VECTOR) and action.get('action') != 'turn'):
+                            yaw = face_camera_yaw(positions[actor], position, yaw)
+                action['yaw'] = yaw
+                changes.append({'path': f'beats[{index}].actions[{slot}].yaw',
+                                'subject': actor, 'after': yaw, 'reason': 'root_heading_resolved'})
+            if type(action['yaw']) in (int, float) and math.isfinite(action['yaw']):
+                headings[actor] = action['yaw']
+                roots.setdefault(actor, []).append(action)
+            if not contract_issues(action.get('position'), VECTOR):
+                positions[actor] = action['position']
+        expressions = {(a.get('subject'), a.get('action')) for a in actions if isinstance(a, dict)
+                       and isinstance(a.get('subject'), str) and a.get('action') in EXPRESSION_ACTIONS}
+        overlays = []
+        intent_candidates = {action['intent'].strip() for action in actions if isinstance(action, dict)
+                             and action.get('action') != 'speak' and isinstance(action.get('intent'), str)}
+        if not beat.get('intent') and len(intent_candidates) == 1:
+            intent = next(iter(intent_candidates))
+            if source_quote_match(intent, source):
+                beat['intent'] = intent
+        for slot, action in enumerate(actions):
+            if not isinstance(action, dict):
+                continue
+            actor = action.get('subject')
+            path = f'beats[{index}].actions[{slot}]'
+            if isinstance(actor, str) and actor in beat_heading and action.get('yaw') is None:
+                choices = roots.get(actor, [])
+                yaw = choices[0]['yaw'] if len(choices) == 1 else beat_heading[actor]
+                action['yaw'] = yaw
+                changes.append({'path': path + '.yaw', 'subject': actor, 'after': yaw,
+                                'reason': 'action_heading_inherited'})
+            if 'intent' in action:
+                intent = action.pop('intent')
+                # Vocal text is bound from the original script by prepare_source_dialogue.
+                changes.append({'path': path + '.intent', 'before': intent, 'subject': actor,
+                                'sourceCards': [beat['card']] if type(beat.get('card')) is int else [],
+                                'reason': 'action_intent_preserved_in_source_contract'})
+            if 'expression' not in action:
+                continue
+            authored = action.pop('expression')
+            expression = authored.strip().casefold() if isinstance(authored, str) else None
+            can_overlay = (expression in EXPRESSION_ACTIONS and isinstance(actor, str)
+                           and objects.get(actor, {}).get('kind') == 'human'
+                           and action.get('yaw') is not None and not contract_issues(action.get('position'), VECTOR))
+            if can_overlay and (actor, expression) not in expressions:
+                expressions.add((actor, expression))
+                overlays.append({'subject': actor, 'action': expression, 'target': None,
+                                 'position': action['position'][:], 'yaw': action['yaw'], 'role': 'performer'})
+            changes.append({'path': path + '.expression', 'before': authored, 'subject': actor,
+                            'sourceCards': [beat['card']] if type(beat.get('card')) is int else [],
+                            'reason': 'expression_channel_mapped' if can_overlay else 'expression_unresolved'})
+        actions.extend(overlays)
+    return changes
+
+
+def inherit_action_positions(direction, *, recover_invalid=False):
+    """Supply root coordinates before relationship code reads action positions."""
+    subjects = direction.get('subjects')
+    beats = direction.get('beats')
+    if not isinstance(subjects, list) or not isinstance(beats, list):
+        return []
+    positions = {row['id']: row['position'] for row in subjects
+                 if isinstance(row, dict) and isinstance(row.get('id'), str)
+                 and not contract_issues(row.get('position'), VECTOR)}
+    travel_actions = {'walk', 'run', 'move', 'fly'}
+    changes = []
+    for index, beat in enumerate(beats):
+        actions = beat.get('actions') if isinstance(beat, dict) else None
+        if not isinstance(actions, list):
+            continue
+        beat_start = positions.copy()
+        for slot, action in enumerate(actions):
+            actor = action.get('subject') if isinstance(action, dict) else None
+            if not isinstance(actor, str) or actor not in beat_start:
+                continue
+            name = action.get('action')
+            channel = action_channel(name, action.get('bodyPart'))
+            motion = action.get('motion') if isinstance(action.get('motion'), dict) else {}
+            position = action.get('position')
+            missing = position is None or recover_invalid and bool(contract_issues(position, VECTOR))
+            if not missing:
+                if (channel in ('movement', 'posture') and motion.get('reference') != 'target'
+                        and not contract_issues(position, VECTOR)):
+                    positions[actor] = position
+                continue
+            target = action.get('target')
+            registered_target = isinstance(target, str) and target in beat_start and target != actor
+            distance = motion.get('distance')
+            directed_motion = (motion.get('mode') in ('backward', 'sideways', 'stairs_up', 'stairs_down', 'ramp')
+                               and type(distance) in (int, float) and distance > 0)
+            can_resolve = (registered_target and motion.get('reference') != 'absolute') or directed_motion
+            if name in ('walk', 'run') and registered_target and not motion:
+                action['motion'] = {'reference': 'target', 'mode': 'approach', 'distance': None, 'evidence': None}
+            fallback = positions[actor] if channel in ('movement', 'posture') else beat_start[actor]
+            path = f'beats[{index}].actions[{slot}]'
+            if isinstance(name, str) and name in travel_actions and not can_resolve:
+                original = deepcopy(action)
+                replacement = {key: action[key] for key in ('subject', 'yaw', 'role') if key in action}
+                action.clear()
+                action.update(replacement, action='idle', target=None, position=fallback[:])
+                changes.append({'path': path, 'reason': 'unverified_movement_destination',
+                                'sourceCards': [beat['card']] if type(beat.get('card')) is int else [],
+                                'originalAction': original, 'status': 'deferred'})
+            else:
+                action['position'] = fallback[:]
+                changes.append({'path': path + '.position', 'before': position, 'after': fallback[:],
+                                'reason': 'missing_destination_preserved_position'})
+    return changes
+
+
 def adapt_scene_response(response, *, request, duration, titles=()):
     raw=deepcopy(extract_scene_object(response))
     changes, normalized_changes, adjustments = [], [], []
@@ -70,6 +235,7 @@ def adapt_scene_response(response, *, request, duration, titles=()):
                 for change in conflicts
             ])
         direction, adjustments=prepare_authored_direction(normalized, request, duration=duration)
+        changes.extend(complete_authored_execution_values(direction, source=request))
         from .scene_relations import repair_authored_destinations
         direction,destination_changes=repair_authored_destinations(direction,request)
         adjustments.extend(destination_changes)

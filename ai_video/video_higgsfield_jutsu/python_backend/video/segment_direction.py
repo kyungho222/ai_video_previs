@@ -3,12 +3,13 @@
 import json
 import re
 from ..scenario.contract import COMMON_HEADINGS, GUIDE_HEADING, SCENE_TIME_SUFFIX
-from .policy import WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_MP4_STAGING_USE
+from .policy import (WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CONTEXTUAL_MP4_USE,
+                     WAN_MP4_STAGING_USE)
 
 
 WINDOWED_SECTIONS = {
     "opening", "key_actions", "camera", "scene_flow", "state_continuity",
-    "appearance_timeline", "delegated_details", "unresolved_conflicts",
+    "appearance_timeline", "delegated_details", "unresolved_conflicts", "visual_completion",
 }
 
 
@@ -74,7 +75,7 @@ def clip_direction(value, start, end, cards):
     return row
 
 
-def scoped_context(text, cards, windows=None):
+def scoped_context(text, cards, windows=None, *, keep_unassigned=False):
     headings = list(re.finditer(
         r"(?im)^[ \t]*(?:#{1,6}[ \t]*)?(?:씬|장면|연속 행동 구간|scene|shot)[ \t]*(\d+)[^\r\n]*", text))
     if not headings:
@@ -101,8 +102,12 @@ def scoped_context(text, cards, windows=None):
         if window:
             title += f" ({window[0]:g}–{window[1]:g}s local)"
         block = title + text[heading.end():stop]
-        block = re.sub(r"(?m)^[ \t]*(?:[-*][ \t]+)?(?:시간|발성|대사|가사)[ \t]*[:：].*\n?", "", block)
-        block = re.sub(r'(?m)^[ \t]*(?:[-*][ \t]+)?[^:：\n]{1,60}[:：][ \t]*[“"][^\n]+[”"][ \t]*$', '', block)
+        if keep_unassigned:
+            if window:
+                block = re.sub(r"(?m)^[ \t]*(?:[-*][ \t]+)?(?:시간|time)[ \t]*[:：].*\n?", "", block)
+        else:
+            block = re.sub(r"(?m)^[ \t]*(?:[-*][ \t]+)?(?:시간|발성|대사|가사)[ \t]*[:：].*\n?", "", block)
+            block = re.sub(r'(?m)^[ \t]*(?:[-*][ \t]+)?[^:：\n]{1,60}[:：][ \t]*[“"][^\n]+[”"][ \t]*$', '', block)
         sources.append(block.rstrip())
     if guide_start < len(text):
         sources.append(text[guide_start:].rstrip())
@@ -141,10 +146,33 @@ def segment_visual_sections(delivery, execution, start, end, duration):
         name, text = section["name"], section["text"]
         if name in sections:
             local = clip_direction(sections[name], start, end, cards)
+            if name == "appearance_timeline" and delivery.get("requestedReferenceUse") == WAN_MP4_STAGING_USE:
+                for original, clipped_event in zip(
+                        (row for row in sections[name].get("wardrobeEvents", [])
+                         if row["time"][0] < end and row["time"][1] > start),
+                        local.get("wardrobeEvents", [])):
+                    if original["time"][0] < start:
+                        clipped_event["continueInProgress"] = True
+                prior = {}
+                for row in sections[name].get("wardrobeEvents", []):
+                    if row["time"][1] <= start:
+                        prior[(row["subject"], row["garment"])] = row["operation"]
+                attributes = {}
+                for row in sections[name].get("changes", []):
+                    if row["time"] < start:
+                        values = attributes.setdefault(row["subject"], {})
+                        values.update((item["name"], item["value"]) for item in row["attributes"])
+                if attributes or prior:
+                    local["openingStyle"] = {
+                        "attributes": attributes,
+                        "garments": [{"subject": who, "garment": garment, "worn": action == "put_on"}
+                                     for (who, garment), action in prior.items()],
+                    }
             clipped[name] = text.split("\n", 1)[0] + "\n" + json.dumps(local, ensure_ascii=False, separators=(",", ":"))
         elif name == "user_context" and cards:
             windows = card_windows if delivery.get("requestedReferenceUse") in (
-                WAN_CAMERA_ONLY_MP4_USE, WAN_CAMERA_ACTION_MP4_USE, WAN_MP4_STAGING_USE,
+                WAN_CAMERA_ONLY_MP4_USE, WAN_CAMERA_ACTION_MP4_USE, WAN_CONTEXTUAL_MP4_USE, WAN_MP4_STAGING_USE,
             ) else None
-            clipped[name] = scoped_context(text, cards, windows)
+            clipped[name] = scoped_context(text, cards, windows,
+                keep_unassigned=delivery.get("requestedReferenceUse") == WAN_MP4_STAGING_USE)
     return clipped

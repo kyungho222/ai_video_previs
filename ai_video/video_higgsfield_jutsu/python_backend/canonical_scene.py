@@ -288,7 +288,8 @@ def normalize_scene(value, *, request=''):
                     changes.append({'path':path+'.target', 'before':target, 'after':target_id, 'reason':'explicit_object_reference'})
                 else:
                     raise CanonicalSceneError(f'{path}.target: 지원하지 않는 참조 {target_id}')
-            position(action,path)
+            if action.get('position') is not None:
+                position(action,path)
             name = action.get('action')
             if isinstance(name, str):
                 normalized = _ACTIONS.get(name.casefold(),name.casefold())

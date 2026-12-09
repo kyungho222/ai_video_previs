@@ -1,16 +1,31 @@
 """Translate Responses message/tool/schema data to Chat Completions and back."""
+from collections import Counter
 import json
 
 
-def json_value_contract(schema):
+_PREVIS_OPTIONAL_FIELDS = {
+    "$.subjects[]": {"signalSwitchAt", "doorOpenAt", "doorOpenDuration", "doorCloseAt",
+                     "doorCloseDuration", "doorInitialOpen"},
+    "$.beats[]": {"appearanceDefaults"},
+    "$.beats[].actions[]": {"bodyPart", "tracking", "headAngle", "handPosition", "hand", "motion",
+                            "ownership", "releaseTarget", "interactionTarget", "faceCamera", "fixturePose"},
+}
+
+
+def json_value_contract(schema, *, compact_previs=False):
     """Describe result fields without presenting a JSON schema to be copied."""
     lines = []
+    enum_lines = {}
+
     def visit(node, path, required):
         kind = node.get('type', 'any')
         kinds = kind if isinstance(kind, list) else [kind]
         details = [' or '.join(kinds), 'required' if required else 'optional']
         if 'enum' in node:
-            details.append('allowed values=' + json.dumps(node['enum'], ensure_ascii=False))
+            values = json.dumps(node['enum'], ensure_ascii=False, separators=(',', ':')) if compact_previs else json.dumps(node['enum'], ensure_ascii=False)
+            if compact_previs and len(values) >= 80:
+                enum_lines[len(lines)] = values
+            details.append('allowed values=' + values)
         for key, label in (('minimum', 'minimum'), ('maximum', 'maximum'),
                            ('minItems', 'minimum entries'), ('maxItems', 'maximum entries'),
                            ('minLength', 'minimum length'), ('maxLength', 'maximum length')):
@@ -20,11 +35,21 @@ def json_value_contract(schema):
             details.append('no extra fields')
         lines.append(path + ': ' + '; '.join(details))
         if 'object' in kinds:
+            optional = _PREVIS_OPTIONAL_FIELDS.get(path, ()) if compact_previs else ()
             for key, child in node.get('properties', {}).items():
-                visit(child, path + '.' + key, key in node.get('required', []))
+                visit(child, path + '.' + key, key in node.get('required', []) and key not in optional)
         if 'array' in kinds and isinstance(node.get('items'), dict):
             visit(node['items'], path + '[]', True)
     visit(schema, '$', True)
+    counts = Counter(enum_lines.values())
+    shared = {values: f'list_{index}' for index, values in enumerate(
+        (values for values, count in counts.items() if count > 1), start=1)}
+    for index, values in enum_lines.items():
+        if values in shared:
+            lines[index] = lines[index].replace('allowed values=' + values, 'allowed values from ' + shared[values], 1)
+    if shared:
+        lines = ['Allowed-value lists (use a member value, never the list name):',
+                 *(f'{name} = {values}' for values, name in shared.items()), *lines]
     return '\n'.join(lines)
 
 
@@ -103,7 +128,11 @@ def chat_payload(body, route):
                         'Boolean fields must contain true or false, not descriptions of boolean types. '
                         'For a required array with no findings, return an empty array. '
                         'Result field requirements (paths describe structure, not literal output keys):\n'
-                        + json_value_contract(fmt['schema']))
+                        + json_value_contract(fmt['schema'], compact_previs=fmt.get('name') == 'previs_scene_design'))
+            if fmt.get('name') == 'previs_scene_design':
+                contract += ('\nOmit optional fields that do not apply. If a scene needs door/signal timing, '
+                             'an action modifier, or a fixture transform, provide the applicable fields. '
+                             'Put shared starting appearance in the top-level appearanceDefaults.')
             if route.options.get('schema_mode') == 'json_object' and messages and messages[0]['role'] == 'system':
                 # Some local chat templates discard or confuse consecutive system messages.
                 messages[0] = {**messages[0], 'content': messages[0]['content'] + contract}
