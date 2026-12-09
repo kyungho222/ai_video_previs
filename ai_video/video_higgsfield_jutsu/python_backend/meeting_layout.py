@@ -17,6 +17,10 @@ POINTING = re.compile(r'가리키|가리켜|짚어\s*설명|\bpoints?\s+(?:to|at
 EXPLICIT_CAMERA = re.compile(r'단독|클로즈업|원테이크|한\s*쇼트|카메라.{0,15}고정|\b(?:close.up|single take|locked camera)\b', re.I)
 TABLE_ITEMS = {'laptop':(-.21,.18), 'document':(.10,.17), 'pen':(.22,.17),
                'bottle':(.34,.03), 'projector':(0,-.27)}
+SEATED_AT_TABLE = re.compile(r'(?:테이블|탁자|책상)\s*(?:에\s*둘러|(?:앞|옆|주변)에\s*)앉|'
+                            r'\b(?:sit(?:s|ting)?|seated)\s+(?:at|around|beside)\b', re.I)
+OPPOSITE_AT_TABLE = re.compile(r'(?:테이블|탁자|책상)\s*(?:에|(?:을|를)?\s*사이에\s*두고)'
+                              r'[^.!?。\n]{0,55}마주\s*앉', re.I)
 
 
 def meeting_seat_count(request):
@@ -37,9 +41,11 @@ def _xy(obj, x, y):
     return [obj['position'][0]+c*x-s*y, obj['position'][1]+s*x+c*y]
 
 
-def prepare_meeting_layout(design, relations, request, generated=(), *, allow_camera_split=True):
+def prepare_meeting_layout(design, relations, request, generated=(), *, allow_camera_split=True,
+                           authored_seating_only=False, registered_chair=None):
     report = {'changes': [], 'issues': [], 'aiCalls': 0}
-    count = meeting_seat_count(request)
+    count = (sum(row['kind'] == 'human' for row in design['subjects'])
+             if authored_seating_only else meeting_seat_count(request))
     if not count:
         return design, relations, report
     from .scene_relations import source_has_coordinates
@@ -55,8 +61,45 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
     if any(source_has_coordinates(request, row['position'], request) for row in subjects):
         return result, links, report
     table = tables[0]
+    authored_supports = {}
+    if authored_seating_only:
+        from .scene_intent import source_scene_sections
+        sections = source_scene_sections(request)
+        initial_source = sections[0]['text'] if sections else request
+        clauses = tuple(dict.fromkeys(
+            clause.strip() for clause in re.split(r'(?<=[.!?。])\s+|[\r\n]+', initial_source)
+            if SEATED_AT_TABLE.search(clause) or OPPOSITE_AT_TABLE.search(clause)
+        ))
+        for row in links:
+            evidence = row.get('evidence')
+            if (row.get('kind') != 'supported_by' or row.get('target') != table['id']
+                    or row.get('scope') not in ('initial', 'entire') or not isinstance(evidence, str)
+                    or not evidence.strip() or evidence not in initial_source):
+                continue
+            if not (SEATED_AT_TABLE.search(evidence) or OPPOSITE_AT_TABLE.search(evidence)):
+                enclosing = [clause for clause in clauses if evidence in clause]
+                if len(enclosing) != 1:
+                    continue
+                row['evidence'] = enclosing[0]
+            if row['scope'] == 'entire' and not OPPOSITE_AT_TABLE.search(row['evidence']):
+                continue
+            authored_supports[row['subject']] = row
+        if not authored_supports:
+            return design, relations, report
     tx, ty, tz = table['position']
     width, depth, _ = table['size']
+    opposite_positions = {}
+    if (len(actors) == 2 and all(actor['id'] in authored_supports and
+            OPPOSITE_AT_TABLE.search(authored_supports[actor['id']]['evidence']) for actor in actors)):
+        angle = math.radians(table['yaw'])
+        dx, dy = [actors[1]['position'][i] - actors[0]['position'][i] for i in (0, 1)]
+        local = (dx * math.cos(angle) + dy * math.sin(angle), -dx * math.sin(angle) + dy * math.cos(angle))
+        axis = max(range(2), key=lambda i: abs(local[i]))
+        if abs(local[axis]) > 0:
+            distance = math.copysign((width, depth)[axis] / 2 + .46, local[axis])
+            offsets = (distance, 0) if axis == 0 else (0, distance)
+            opposite_positions = {actors[0]['id']: _xy(table, -offsets[0], -offsets[1]),
+                                  actors[1]['id']: _xy(table, *offsets)}
     ids = {row['id'] for row in subjects}
     generated = set(generated)
     labels = {row['id']: scene_prop_key(row['label']) for row in subjects if row['kind']=='prop'}
@@ -77,8 +120,11 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
         while f'meeting_{role}_{index}' in ids:
             index += 1
         ident = f'meeting_{role}_{index}'
+        label = f'{CATALOG[role][0][0]} {index}'
+        if role == 'chair' and registered_chair and registered_chair['id'] not in ids:
+            ident, label = registered_chair['id'], registered_chair['label']
         dims,color = default_prop_spec(role)
-        row={'id':ident,'label':f'{CATALOG[role][0][0]} {index}','kind':'prop','shape':'box',
+        row={'id':ident,'label':label,'kind':'prop','shape':'box',
              'position':position,'yaw':yaw,'size':size or dims,'color':color}
         subjects.append(row)
         ids.add(ident)
@@ -90,7 +136,8 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
         screen['position']=[tx-basis['depth'][0]*(depth/2+2.3),
                             ty-basis['depth'][1]*(depth/2+2.3),max(tz, .9)]
         screen['yaw']=basis['yaw']
-    if re.search(r'밀폐형|닫힌\s*회의실|enclosed', request, re.I) and sum(k=='wall' for k in labels.values())<2:
+    if (not authored_seating_only and re.search(r'밀폐형|닫힌\s*회의실|enclosed', request, re.I)
+            and sum(k=='wall' for k in labels.values())<2):
         basis=placement_basis(result)
         # Leave the camera-facing side open and put a lateral wall outside circulation.
         right, forward = basis['right'], basis['depth']
@@ -107,6 +154,9 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
     occupied_seats=[]
     for index,actor in enumerate(ordered):
         ident=actor['id']
+        if authored_seating_only and (ident not in authored_supports or actor.get('geometryLocked')
+                or (actor.get('initialState') or {}).get('posture') != 'sitting'):
+            continue
         if (actor.get('initialState') or {}).get('posture') not in (None,'sitting'):
             continue
         original_links=[r for r in links if r.get('subject')==ident and r.get('kind')=='supported_by']
@@ -114,6 +164,8 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
         if valid:
             seat=next(c for c in chairs if c['id']==valid['target'])
             occupied_seats.append(seat['position'][:2])
+            if authored_seating_only:
+                links.remove(authored_supports[ident])
         else:
             rear=actor is presenter
             row=index-(1 if presenter else 0)
@@ -121,6 +173,11 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
             front_count=max(1,min(3,len(listeners)))
             lateral=(-(width/2+.6) if rear else (row%3-(front_count-1)/2)*min(.78,width/max(front_count,2)))
             seat_xy=_xy(table,lateral,side*(depth/2+.46))
+            if (authored_seating_only and not _support_contains(table, actor['position'])
+                    and not any(math.dist(actor['position'][:2],xy)<.55 for xy in occupied_seats)):
+                seat_xy=actor['position'][:2]
+            if _support_contains(table, actor['position']):
+                seat_xy = opposite_positions.get(ident, seat_xy)
             candidates=[c for c in chairs if c['id'] not in used and c['id'] not in generated
                         and not _support_contains(table,c['position'])
                         and math.dist(c['position'][:2],seat_xy)<=.6
@@ -140,7 +197,17 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
             # A table is not the seat when the source says attendees sit around it.
             links=[r for r in links if r not in original_links or r.get('target') not in chair_ids|{table['id']}]
             links.append({'subject':ident,'target':seat['id'],'kind':'supported_by','scope':'initial',
-                          'referenceFrame':'world','evidence':request})
+                          'referenceFrame':'world',
+                          'evidence':authored_supports[ident]['evidence'] if authored_seating_only else request})
+        if authored_seating_only:
+            for track in tracks:
+                if (track['subject'] == ident and track['action'] == 'sit' and track['start'] == 0
+                        and track.get('target') in (None, table['id'])):
+                    before = deepcopy(track)
+                    track['target'] = seat['id']
+                    report['changes'].append({'subject':ident,'field':'target','before':before,
+                        'after':deepcopy(track),'sourceQuote':authored_supports[ident]['evidence'],
+                        'reason':'table_seating_uses_chair_support'})
         actor['initialState']={'facingTarget':None, **(actor.get('initialState') or {}), 'posture':'sitting'}
         actor['position']=[*seat['position'][:2],actor['position'][2]]
         if not actor['initialState'].get('facingTarget'):
@@ -151,6 +218,10 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
     active_props.update(r['prop'] for r in result.get('initialOwnership',[]))
     for item in subjects:
         role=labels.get(item['id'])
+        if authored_seating_only and (role != 'document'
+                or not any(t.get('target') == item['id'] and t['action'] == 'turn_page' for t in tracks)
+                or not _support_contains(table,item['position'])):
+            continue
         if (role not in TABLE_ITEMS or item.get('geometryLocked') or item['id'] in active_props
                 or any(r.get('subject')==item['id'] for r in links)):
             continue
@@ -159,7 +230,7 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
             item['position']=[*_xy(table,x*width,y*depth),support_top(table)]
         links.append({'subject':item['id'],'target':table['id'],'kind':'supported_by','scope':'initial',
                       'referenceFrame':'world','evidence':request})
-    if presenter and screen:
+    if not authored_seating_only and presenter and screen:
         _presentation(result,presenter,screen,actors,request,report,allow_camera_split=allow_camera_split)
     return result,links,report
 

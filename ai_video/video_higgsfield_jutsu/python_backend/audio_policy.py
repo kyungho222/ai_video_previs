@@ -423,11 +423,24 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 active=None;in_dialogue=False;joint_members=set();joint_group=None
                 delivery_context=None;context_speakers=set();continue
             inline = inline_pattern.fullmatch(line)
+            cue_interval = None
+            speaker_label = inline[1].strip() if inline else ''
+            timed_label = False
+            if inline and (previs_script or wan_language):
+                timed = re.fullmatch(r'\s*\(([^()]+)\)\s*(.+)|\s*(.+?)\s*\(([^()]+)\)\s*', speaker_label)
+                if timed and re.match(r'\s*\d', timed[1] or timed[4]):
+                    bare_speaker = (timed[2] or timed[3]).strip()
+                    if previs_script or dialogue_field_only or bare_speaker in aliases:
+                        cue_interval = _source_time_range(timed[1] or timed[4])
+                        speaker_label = bare_speaker
+                        timed_label = True
+            standalone_timed = (dialogue_field_only and wan_language and timed_label
+                                and bool(re.match(r'^[-*]\s+', line)))
             legacy_named_line = (legacy_allowed and inline and re.match(r'^[-*]\s+', line)
                                  and (line_index in legacy_delivery_rows or (
                                      len(members := aliases.get(inline[1].strip(), ())) == 1
                                      and set(members) <= legacy_speakers)))
-            if dialogue_field_only and ((not in_dialogue and not legacy_named_line) or re.match(r'^\s*#{1,6}\s', line)):
+            if dialogue_field_only and ((not in_dialogue and not legacy_named_line and not standalone_timed) or re.match(r'^\s*#{1,6}\s', line)):
                 in_dialogue = False
                 active = None
                 continue
@@ -439,9 +452,14 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 delivery_context=None;context_speakers=set();continue
             inline_context=None
             line_language=None
-            cue_interval=None
             if inline:
-                label,words=inline.groups()
+                label, words = speaker_label, inline[2]
+                if timed_label and not cue_interval:
+                    unresolved.append({'kind': 'vocal_timing_unresolved', 'sourceScene': section_index})
+                    continue
+                if standalone_timed and len(aliases.get(label, ())) != 1:
+                    unresolved.append({'kind': 'speaker_unresolved', 'speaker_ids': [label], 'text': words})
+                    continue
                 if wan_language:
                     tagged = re.fullmatch(r'(.+?)\s*[(（]([^()（）]+)[)）]\s*', label)
                     if tagged and tagged[1].strip() in aliases:
@@ -449,16 +467,6 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                         line_language = languages.get(qualifier.lower())
                         if line_language:
                             label = tagged[1]
-                if previs_script:
-                    timed=re.fullmatch(r'\s*\(([^()]+)\)\s*(.+)|\s*(.+?)\s*\(([^()]+)\)\s*', label)
-                    if timed:
-                        time_label=timed[1] or timed[4]
-                        if re.match(r'\s*\d',time_label):
-                            cue_interval=_source_time_range(time_label)
-                            if not cue_interval:
-                                unresolved.append({'kind':'vocal_timing_unresolved','sourceScene':section_index})
-                                continue
-                            label=timed[2] or timed[3]
                 if previs_script and label.strip() not in aliases:
                     names = re.split(r'\s*(?:,|및\s+|과\s+|와\s+|\band\b)\s*', label.strip(), flags=re.I)
                     if len(names) >= 2 and all(len(aliases.get(name, ())) == 1 for name in names):

@@ -29,7 +29,7 @@ def _camera_reference_animated(obj):
     return False
 
 
-def render_camera_staging_reference():
+def render_camera_staging_reference(excluded_object_ids=()):
     import bpy
     import hashlib
     import json
@@ -40,8 +40,13 @@ def render_camera_staging_reference():
     if scene.camera is None:
         raise RuntimeError("Camera reference requires an existing scene camera")
     original_objects = list(scene.objects)
-    roots = [obj for obj in original_objects
-             if obj.get("previs_character") or obj.get("previs_motion_version")]
+    excluded_ids = set(excluded_object_ids)
+    excluded_objects = set()
+    for obj in original_objects:
+        if obj.get("previs_entity_id", obj.name) in excluded_ids:
+            excluded_objects.update((obj, *obj.children_recursive))
+    roots = [obj for obj in original_objects if obj not in excluded_objects
+             and (obj.get("previs_character") or obj.get("previs_motion_version"))]
     old_frame = scene.frame_current
     old_active = bpy.context.view_layer.objects.active
     selected = [obj for obj in original_objects if obj.select_get()]
@@ -103,7 +108,7 @@ def render_camera_staging_reference():
                                "body": body, "head": head})
         moving = {obj for obj in original_objects
                   if obj not in character_members and obj is not scene.camera and _camera_reference_animated(obj)}
-        excluded = set(character_members)
+        excluded = character_members | excluded_objects
         for obj in original_objects:
             if obj in character_members:
                 continue

@@ -172,7 +172,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       }
       renderQueueStatus();
     }
-    setTimeout(refreshQueueStatus, 5000);
+    setTimeout(refreshQueueStatus, 30000);
   }
 
   function updateBusy() {
@@ -766,7 +766,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
           };
           result.append(revise);
         }
-        if (source && output.previsFallbackMode !== 'minimal')
+        if (source && (output.previsFallbackMode !== 'minimal' || output.previsModelHandoff))
           void attachWan(result, source, media.scenePrompt ?? '', media.sourceDuration, media.workSettings);
       }
       const link = document.createElement('a');
@@ -872,7 +872,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         scenePrompt:item.scenePrompt || item.request || '',workSettings:item.workSettings}));
       if (media.length) renderOutput({message:'불러온 프리비즈 · ' + item.jobId,media,version:item.version,
         completionStatus:item.previsFallback?.mode === 'minimal' ? 'incomplete' : item.completionStatus,
-        requestCompliance:item.requestCompliance, previsFallbackMode:item.previsFallback?.mode});
+        requestCompliance:item.requestCompliance, previsFallbackMode:item.previsFallback?.mode,
+        previsModelHandoff:item.previsModelHandoff});
       else message('작업 ' + item.jobId + ' · ' + (item.state === 'failed' ? '생성 실패 · History의 응답 JSON을 확인하세요.' : '보관된 프리비즈 파일이 없습니다.'));
       if (item.kind === 'job' && media.length) {
         revisionSourceJobId = item.jobId;

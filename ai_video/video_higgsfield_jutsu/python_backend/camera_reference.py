@@ -10,7 +10,22 @@ from .cloud_python import prepare_cloud_python
 from .video_errors import VideoError, MAX_REFERENCE_BYTES
 from .video_media import download_video, inspect_video
 
-CAMERA_REFERENCE_VERSION = 2
+CAMERA_REFERENCE_VERSION = 3
+
+
+def unbound_camera_reference_ids(subjects, assets, character_bindings, object_links=None, *, mapped_object_ids=()):
+    """Find native scene objects without a matching visual asset in this submission."""
+    object_links = object_links or {}
+    character_assets = {asset["id"] for asset in assets if asset["role"] == "character"}
+    bound = {
+        object_id for binding in character_bindings
+        if character_assets.intersection(binding["assetIds"])
+        for object_id in binding["objectIds"]
+    }
+    bound.update(object_links.get(object_id, object_id) for object_id in mapped_object_ids)
+    bound.update(object_links.get(source_id, source_id) for asset in assets
+                 if (source_id := asset.get("sourceObjectId")))
+    return sorted(subject["id"] for subject in subjects if subject["id"] not in bound)
 
 
 def source_scene_reference(service, descriptor):
@@ -50,7 +65,8 @@ def scene_project_id(service, descriptor, explicit=None):
         ) from None
 
 
-async def prepare_camera_reference(client, project_id, target, record, save, progress, *, authentication=None):
+async def prepare_camera_reference(client, project_id, target, record, save, progress, *,
+                                   authentication=None, excluded_object_ids=()):
     """Persist a render operation before submission and resume it by operation ID."""
     await require_connection(client, authentication=authentication)
 
@@ -70,7 +86,9 @@ async def prepare_camera_reference(client, project_id, target, record, save, pro
 
     if record and record.get("projectId") != project_id:
         raise VideoError("재개할 카메라 참조 작업의 프로젝트가 일치하지 않습니다.")
-    if record and record.get("version") == CAMERA_REFERENCE_VERSION and record.get("operationId"):
+    excluded_object_ids = sorted(set(excluded_object_ids))
+    if (record and record.get("version") == CAMERA_REFERENCE_VERSION and record.get("operationId")
+            and record.get("excludedObjectIds") == excluded_object_ids):
         response, _ = await invoke("get_operation", {
             "projectId": project_id, "operationId": record["operationId"],
         })
@@ -81,12 +99,13 @@ async def prepare_camera_reference(client, project_id, target, record, save, pro
         if type(revision) is not int or type(sequence) is not int or revision < 1:
             raise VideoError("카메라 참조를 렌더링할 확정 3D 장면이 없습니다.")
         record = {"version": CAMERA_REFERENCE_VERSION, "projectId": project_id,
-                  "operationId": "camera-reference-" + uuid4().hex[:16], "state": "submitted"}
+                  "operationId": "camera-reference-" + uuid4().hex[:16], "state": "submitted",
+                  "excludedObjectIds": excluded_object_ids}
         save(dict(record))
         response, _ = await invoke("run_python", {
             "projectId": project_id, "operationId": record["operationId"],
             "revision": revision, "expectedSceneSequence": sequence, "waitSeconds": 8,
-            "code": prepare_cloud_python("result=render_camera_staging_reference()"),
+            "code": prepare_cloud_python(f"result=render_camera_staging_reference({excluded_object_ids!r})"),
         })
     response = await settle_operation(client, response, emit)
     data = result_data(response) or {}

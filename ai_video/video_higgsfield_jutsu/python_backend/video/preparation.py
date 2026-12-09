@@ -35,8 +35,11 @@ from .prompts import (
     build_delivery_prompt,
     verify_delivery_prompt,
     build_reference_prompt,
+    mapped_asset_image_matches,
 )
-from ..camera_reference import scene_project_id, prepare_camera_reference, source_scene_reference
+from ..camera_reference import (
+    prepare_camera_reference, scene_project_id, source_scene_reference, unbound_camera_reference_ids,
+)
 from ..media_archive import ArchiveError
 from ..scenario_snapshots import scenario_frames, capture_scenario_snapshots
 from ..scenario.sessions import deduplicate_scenario_echo
@@ -160,11 +163,15 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         bind_source_identity, job["source"], reference, metadata.get("sourceIdentity"),
     )
     scene_reference = source_scene_reference(self.service, job['source']) or {}
-    confirmed = metadata.get('executionContract')
+    excluded = options.get('previsMp4Excluded')
+    if excluded:
+        metadata['previsReferenceDecision'] = {'mode': 'images', 'reason': excluded}
+        logging.getLogger('uvicorn.error').info('[video-reference] job=%s MP4 제외 · %s', job_id, excluded)
+    confirmed = None if excluded else metadata.get('executionContract')
     try:
         if confirmed:
             verify_execution_source(confirmed, scene_reference, metadata['sourceIdentity'])
-        else:
+        elif not excluded:
             confirmed = build_execution_contract(scene_reference, metadata['sourceIdentity'])
     except ValueError as error:
         raise VideoError(str(error)) from None
@@ -211,30 +218,10 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         metadata["scenarioSnapshotWarning"] = "프리비즈에서 씬별 스냅샷을 준비하지 못했습니다."
     update(metadata=metadata)
     model_reference = reference
-    separated = uses_camera_staging(
+    original_upload = bool(mode == 'video' and job['source'].get('uploadedId') and not options.get('sceneProjectId'))
+    separated = not original_upload and uses_camera_staging(
         options, sends_video=sends_video, confirmed=bool(confirmed), provider=capabilities.provider,
     )
-    if separated:
-        project_id = scene_project_id(self.service, job["source"], options.get("sceneProjectId"))
-        def save_camera_reference(record):
-            metadata["cameraReference"] = record
-            update(metadata=metadata)
-        model_reference = await prepare_camera_reference(
-            self.service.client, project_id, folder / (owner + "-camera-staging.mp4"),
-            metadata.get("cameraReference"), save_camera_reference,
-            lambda message: update(message=message),
-            authentication=getattr(self.service, 'auth', None),
-        )
-        try:
-            self.service.archive.track("camera-guide-" + job_id + "-" + owner,
-                                       model_reference, created=job["created"])
-        except BaseException:
-            model_reference.unlink(missing_ok=True)
-            raise
-    if separated and (options.get("cameraMp4Reference") or (
-        capabilities.provider == "wan" and max(options["duration"], metadata.get("duration") or 0) <= REFERENCE_CLIP_SECONDS
-    )):
-        metadata["cameraMp4Input"] = await asyncio.to_thread(inspect_camera_mp4, model_reference, capabilities.provider)
     metadata["inputPolicy"] = "camera-staging-separated-v1" if separated else "original-files-v1"
 
     update(metadata=metadata, message="영상 프롬프트를 통합·최적화합니다.")
@@ -441,6 +428,47 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
                 raise ValueError('확정된 캐릭터·에셋 연결이 변경됐습니다.')
         except ValueError as error:
             raise VideoError(str(error)) from None
+    metadata.pop("excludedCameraReferenceObjects", None)
+    if separated and sends_video:
+        excluded_object_ids = []
+        if confirmed and capabilities.provider == "wan":
+            reference_assets = asset_files if not spatial or spatial_input == "references" else []
+            mapping = bundle or {}
+            mapped_object_ids = {
+                entity["sourceObjectIds"][0]
+                for entity in mapping.get("mapping", {}).get("entities", [])
+                if len(entity.get("sourceObjectIds", [])) == 1
+                and any(len(matches) == 1 for matches in mapped_asset_image_matches(
+                    entity, mapping.get("assetParts", []), reference_assets,
+                ))
+            }
+            excluded_object_ids = unbound_camera_reference_ids(
+                confirmed["execution"]["subjects"], reference_assets, bindings,
+                metadata.get("executionObjectLinks"), mapped_object_ids=mapped_object_ids,
+            )
+        metadata["excludedCameraReferenceObjects"] = excluded_object_ids
+        project_id = scene_project_id(self.service, job["source"], options.get("sceneProjectId"))
+        def save_camera_reference(record):
+            metadata["cameraReference"] = record
+            update(metadata=metadata)
+        model_reference = await prepare_camera_reference(
+            self.service.client, project_id, folder / (owner + "-camera-staging.mp4"),
+            metadata.get("cameraReference"), save_camera_reference,
+            lambda message: update(message=message),
+            authentication=getattr(self.service, 'auth', None),
+            excluded_object_ids=excluded_object_ids,
+        )
+        try:
+            self.service.archive.track("camera-guide-" + job_id + "-" + owner,
+                                       model_reference, created=job["created"])
+        except BaseException:
+            model_reference.unlink(missing_ok=True)
+            raise
+    if separated and sends_video and (options.get("cameraMp4Reference") or (
+        capabilities.provider == "wan" and max(options["duration"], metadata.get("duration") or 0) <= REFERENCE_CLIP_SECONDS
+    )):
+        metadata["cameraMp4Input"] = await asyncio.to_thread(inspect_camera_mp4, model_reference, capabilities.provider)
+    if confirmed:
         if not comparison:
             metadata['executionAssetBindings'] = bindings
             return await _prepare_selected_submission(self,job,owner,reference,folder,update,
@@ -710,6 +738,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
             opening_conflicts=(metadata.get('previsConflictFallback') or {}).get('fields', ()),
             wan_dialogue=client.capabilities.provider == 'wan',
             scoped_wan_mp4=client.capabilities.provider == 'wan',
+            excluded_camera_objects=metadata.get('excludedCameraReferenceObjects', ()),
             max_length=video_prompt_target(client.capabilities.prompt_limit, client.capabilities.prompt_target),
             compact_profile=client.capabilities.prompt_profile)
     except VoiceContractError as error:

@@ -4,18 +4,18 @@ import httpx
 from ai_video.model_gateway import available_models
 from ..model_client import request_openai
 from ..prompt_filter import apply_presentation_rules, filter_user_prompts, guard_model_request
-from .policy import DEFAULT_REPAIR_MODEL, DESIGN_ATTEMPT_LIMIT, DESIGN_REPAIR_STAGE, PARTIAL_REPAIR_STAGE, PLAN_INSTRUCTIONS, DEFAULT_INITIAL_DESIGN_MODEL, INITIAL_DESIGN_STAGE
+from .policy import DEFAULT_REPAIR_MODEL, DESIGN_ATTEMPT_LIMIT, DESIGN_REPAIR_STAGE, PARTIAL_REPAIR_STAGE, PLAN_INSTRUCTIONS, DEFAULT_INITIAL_DESIGN_MODEL, INITIAL_DESIGN_STAGE, PREFLIGHT_REPAIR_STAGE, RUNTIME_CORRECTION_LIMIT
 from .planning import plan_scene, _record_validation_warning
-from .rendering import finalize_current_previs
+from .rendering import RENDERABLE_SCENE_GATE_STATES, finalize_current_previs
 from ..scene_recovery import fallback_previs_scene
 from ..remote_tools import operation_recovery_needed
-from .execution import run_scene, SceneDesignError, execution_validation_issues
+from .execution import run_scene, SceneDesignError, SceneQualityGateError, execution_validation_issues
 from .projects import invoke, ensure_project
 from .jobs import execute_job
 
 async def build_scene(request, client, job, history, emit):
-    budget=job.setdefault('runtimeCorrectionBudget', {'used': 0, 'limit': 1})
-    budget['limit']=1  # Preserve used count across resume; never grant another repair.
+    budget = job.setdefault('runtimeCorrectionBudget', {'used': 0, 'limit': RUNTIME_CORRECTION_LIMIT})
+    budget['limit'] = RUNTIME_CORRECTION_LIMIT
     recoverable=(ValueError,TypeError,KeyError,AttributeError,RuntimeError,TimeoutError,ConnectionError,httpx.HTTPError)
     def record(error,stage):
         _record_validation_warning(job,{'issues':[{'path':stage,'message':str(error),
@@ -36,9 +36,11 @@ async def build_scene(request, client, job, history, emit):
     while True:
         before=len(job.get('codeOperations',[]))
         try:
-            return await run_scene(client, job, design, history, emit, correction_request=None,
+            return await run_scene(client, job, design, history, emit, correction_request=request,
                                    **({'review_request': request} if request is not None else {}),
                                    **({'prepared': True} if prepared else {}))
+        except SceneQualityGateError:
+            raise
         except recoverable as error:
             operations=job.get('codeOperations',[])[before:]
             if not operations and operation_recovery_needed(error):
@@ -55,7 +57,10 @@ async def build_scene(request, client, job, history, emit):
                 # The operation may still be mutating/rendering remotely.
                 raise
             if operations and operations[-1].get('status')=='succeeded':
-                emit('log','[previs-fallback] 검사·진단 오류 기록 · 확정된 원격 장면으로 렌더링 계속')
+                if (job.get('sceneRenderGate') or {}).get('status') not in RENDERABLE_SCENE_GATE_STATES:
+                    emit('log','[previs-quality] 핵심 검증 결과 미확정 · MP4 렌더링 보류')
+                    raise
+                emit('log','[previs-fallback] 구성 완료 장면의 렌더링 상태 재확인')
                 try:
                     return await finalize_current_previs(client,job,history,emit)
                 except recoverable as final_error:
@@ -85,6 +90,7 @@ async def run(agent, job, history, emit):
             repair_record = {
                 PARTIAL_REPAIR_STAGE: 'sceneAdapterCompletion',
                 DESIGN_REPAIR_STAGE: 'runtimeRepairDesignBudget',
+                PREFLIGHT_REPAIR_STAGE: 'executionPreflight',
             }.get(stage_label)
             if path == 'responses':
                 if not repair_record and not execution_review and stage_label != INITIAL_DESIGN_STAGE:
@@ -95,6 +101,8 @@ async def run(agent, job, history, emit):
                     stage_label = '프리비즈 요청·영상 일치 검증'
             body = apply_presentation_rules(path, body, job.get('promptFilter', {}).get('generationRules', ''))
             record = job.get(repair_record) if repair_record else None
+            if stage_label == PREFLIGHT_REPAIR_STAGE:
+                record = (record or {}).get('repair')
             if record is not None:
                 record['request'] = guard_model_request(path, body)
 

@@ -15,6 +15,11 @@ from ..scene_contract import legacy_plan
 from ..scene_intent import assess_intent, request_sources
 from .adaptation import prepare_execution, review_prepared_execution
 from .projects import invoke, ensure_project
+from .policy import RUNTIME_CORRECTION_LIMIT
+
+class SceneQualityGateError(RuntimeError):
+    """The accepted remote scene cannot be rendered under the required quality policy."""
+
 
 class SceneDesignError(RuntimeError):
     """Confirmed scene-data/ROI failure that the original model may revise."""
@@ -22,6 +27,43 @@ class SceneDesignError(RuntimeError):
     def __init__(self, message, issues=None):
         self.issues = issues or [{'path': 'execution', 'message': message}]
         super().__init__(message)
+
+
+def _log_projection_warnings(warnings, job_id, emit):
+    labels = {'too_small': '화면 점유 부족', 'too_large': '화면 점유 과다',
+              'outside_frame': '화면 이탈', 'behind_camera': '카메라 뒤 대상'}
+    groups = {}
+    for row in warnings:
+        if not isinstance(row, dict) or type(row.get('frame')) is not int or row['frame'] < 1:
+            continue
+        for issue in row.get('issues', []):
+            key = (row.get('framing', '?'), tuple(row.get('focus') or ()), issue, row.get('phase'))
+            groups.setdefault(key, {})[row['frame']] = row
+
+    # The Blender scene contract starts at frame 1 and runs at 24 fps.
+    for (framing, focus, issue, phase), by_frame in sorted(groups.items(), key=lambda group: min(group[1])):
+        ranges = []
+        for frame in sorted(by_frame):
+            if ranges and frame == ranges[-1][1] + 1:
+                ranges[-1][1] = frame
+            else:
+                ranges.append([frame, frame])
+        spans = []
+        for start, end in ranges[:3]:
+            start_seconds, end_seconds = (start - 1) / 24, (end - 1) / 24
+            if start == end:
+                spans.append(f'{start} ({start_seconds:.2f}초)')
+            else:
+                spans.append(f'{start}~{end} ({start_seconds:.2f}~{end_seconds:.2f}초)')
+        if len(ranges) > 3:
+            spans.append(f'외 {len(ranges) - 3}구간')
+        phase_label = {'transition': ' · 전환 중', 'target': ' · 목표 구도'}.get(phase, '')
+        emit('log', f"[previs-camera] 구도 검사 · {framing} · {labels.get(issue, issue)}{phase_label}"
+             f" · 대상 {', '.join(focus) or '?'} · 프레임 {', '.join(spans)} · 총 {len(by_frame)}프레임")
+        logging.getLogger('uvicorn.error').debug(
+            'job=%s [previs-camera] 구도 검사 측정 · %s', job_id,
+            json.dumps(by_frame[ranges[0][0]], ensure_ascii=False))
+
 
 def execution_validation_issues(validation):
     """Keep every failed runtime check and subject in one model feedback batch."""
@@ -43,7 +85,41 @@ def execution_validation_issues(validation):
             issues.append({'path': check, 'message': 'Runtime validation failed', 'status': status, 'details': details})
     return issues or [{'path': 'execution', 'message': 'Runtime validation failed', 'details': validation}]
 
+def critical_execution_issues(job, validation, quality, *, measurement_failed=False):
+    """Use measured failures and explicit requirements, not advisory AI findings."""
+    required = validation.get('requiredMeasurements') or {}
+    critical = [
+        {'path': 'requiredMeasurements', **row}
+        for row in required.get('issues', [])
+        if row.get('status') in ('missing', 'mismatch', 'unmet', 'failed')
+    ]
+    for key in ('contacts', 'visibility', 'camera'):
+        check = validation.get(key) or {}
+        if check.get('passed') is False and check.get('status') != 'unverified':
+            evidence = check.get('issues') or check.get('checks') or []
+            if any(row.get('status') != 'unverified' for row in evidence) or not evidence:
+                critical.extend(execution_validation_issues({key: check}))
+    support = (job.get('sceneState') or {}).get('supportValidation') or {}
+    support_issues = {}
+    for row in support.get('issues', []):
+        key = (row.get('subject'), row.get('target'), row.get('reason'))
+        if key not in support_issues:
+            support_issues[key] = {'path': 'supportValidation', **row, 'samples': 0}
+        support_issues[key]['samples'] += 1
+    critical.extend(support_issues.values())
+    critical.extend(row for row in quality.get('issues', []) if row.get('status') != 'unverified' and (
+        row.get('kind') in ('required_execution_violation', 'subject_missing', 'prohibited_action_present')
+        or row.get('reason') == 'source_scenes_unrepresented'
+    ))
+    if (job.get('previsFallback') or {}).get('mode') == 'minimal':
+        critical.append({'path': 'sceneDesign', 'reason': 'minimal_scene_missing_requested_execution'})
+    if measurement_failed:
+        critical.append({'path': 'requiredMeasurements', 'reason': 'measurement_audit_failed', 'status': 'unverified'})
+    return critical
+
+
 async def run_scene(client, job, design, history, emit,*,correction_request=None, prepared=False, review_request=None):
+    job['sceneRenderGate'] = {'status': 'pending'}
     prepared_started=time.monotonic()
     if not prepared and job.get('previsFallback',{}).get('used') and job['previsFallback'].get('mode')!='recovered':
         from ..scene_contract import validate_scene
@@ -164,7 +240,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         validation['requiredMeasurements'] = {'passed': False, 'checks': [], 'issues': [issue]}
         from .planning import _record_validation_warning
         _record_validation_warning(job, {'issues': [issue]}, 'server_measurement_validation')
-        emit('log', '[previs-runtime-validation] 측정 검사 미완료 · 완료된 원격 장면으로 렌더링 계속')
+        emit('log', '[previs-runtime-validation] 측정 검사 미완료 · 렌더링 보류')
         emit('checkpoint', None)
     job['pipelineTiming']['server_measurement_validation']=time.monotonic()-measured_started
     if not integrity['passed'] or not validation['requiredMeasurements']['passed']:validation['passed']=False
@@ -181,22 +257,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         emit('log', '[previs-composition] 실제 화면 배치 기록 · 표본 '
              + str(len(runtime['screenComposition'].get('samples', []))) + '개 · 좌우 순서 변경 '
              + str(len(runtime['screenComposition']['orderChanges'])) + '건')
-    projection_warnings = job['serverSceneCorrection']['runtime'].get('projectionWarnings') or []
-    seen_projection_issues = set()
-    for row in projection_warnings:
-        if not isinstance(row, dict):
-            continue
-        fresh = [issue for issue in row.get('issues', []) if issue not in seen_projection_issues]
-        if fresh:
-            seen_projection_issues.update(fresh)
-            labels = {'too_small': '화면 점유 부족', 'too_large': '화면 점유 과다',
-                      'outside_frame': '화면 이탈', 'behind_camera': '카메라 뒤 대상'}
-            summary = ', '.join(labels.get(issue, issue) for issue in fresh)
-            emit('log', f"[previs-camera] 구도 검사 · 프레임 {row.get('frame', '?')} · "
-                 f"{row.get('framing', '?')} · {summary}")
-            logging.getLogger('uvicorn.error').debug(
-                'job=%s [previs-camera] 구도 검사 측정 · %s', job.get('id'),
-                json.dumps(row, ensure_ascii=False))
+    _log_projection_warnings(runtime.get('projectionWarnings') or [], job.get('id'), emit)
     motion_warnings = job['serverSceneCorrection']['runtime'].get('cameraMotionWarnings', [])
     if motion_warnings:
         emit('log', f'[previs-correction] 화면 맞춤 추가 이동 {len(motion_warnings)}프레임 · 보정 기록 저장 · 추가 AI 호출 없음')
@@ -208,7 +269,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         emit('log', '[previs-design] 검증 오류 기록 · 보정 가능 여부 확인: ' + json.dumps(issues, ensure_ascii=False))
     job['sceneDesign'], job['plan'] = design, legacy_plan(design)
     job['mutated'] = True
-    job['composition']['state'] = 'completed'
+    job['composition']['state'] = 'executed'
     runtime = job['serverSceneCorrection']['runtime']
     verification_started=time.monotonic()
     quality = assess_intent(job.get('sceneDirection'), design, runtime, request_sources(job.get('request', ''), history),
@@ -238,7 +299,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     if not validation['sourceEvidence']['passed']:validation['passed']=False
     if not validation.get('passed'):
         quality['issues'].extend(i for i in execution_validation_issues(validation)
-                                 if i.get('path') != 'requiredMeasurements'
+                                 if i.get('path') not in ('requiredMeasurements', 'sourceEvidence')
                                  and (i.get('path') != 'camera' or not runtime.get('cameraQuality')))
         if quality['issues']:
             quality['status'] = ('mismatch' if any(i.get('status')!='unverified' for i in quality['issues'])
@@ -254,30 +315,30 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     emit('log', '[previs-intent] 실행 불일치 ' + str(len(quality['issues'])) + '건 · 의미 일치 확인 불가 · 추가 AI 호출 없음')
     if quality['issues']:
         emit('log', '[previs-intent-details] ' + json.dumps(quality['issues'], ensure_ascii=False))
-    budget=job.setdefault('runtimeCorrectionBudget',{'used':0,'limit':1})
-    budget['limit']=1
-    failed=not validation.get('passed') or quality.get('status')=='mismatch'
+    budget = job.setdefault('runtimeCorrectionBudget', {'used': 0, 'limit': RUNTIME_CORRECTION_LIMIT})
+    budget['limit'] = RUNTIME_CORRECTION_LIMIT
+    critical = critical_execution_issues(job, validation, quality, measurement_failed=measurement_failed)
+    failed = bool(critical)
     attempts=job.setdefault('runtimeCorrectionAttempts',[])
     active=attempts[-1] if attempts and attempts[-1].get('status')=='reexecuting' else None
     if active:
         active.update(status='remaining_issues' if failed else 'corrected',
             validationAfter=deepcopy(validation),issuesAfter=deepcopy(quality['issues']),
             executionOperationId=operation_id)
-        emit('log','[previs-runtime-repair] 재검증 '+('불일치 남음 · 추가 보정 없이 계속' if failed else '통과'))
+        emit('log','[previs-runtime-repair] 재검증 '+('핵심 불일치 남음' if failed else '핵심 검증 통과'))
         emit('checkpoint',None)
-    if failed and not measurement_failed and correction_request is not None and budget.get('used',0)<1:
-        # All confirmed failures share one correction request. Never retry a
-        # command with an unknown remote outcome: this branch is reached only
-        # after a successful operation and complete diagnostic collection.
-        feedback=execution_validation_issues(validation) if not validation.get('passed') else []
-        feedback.extend(i for i in quality['issues'] if i not in feedback)
-        budget['used']=1
-        attempt={'attempt':1,'status':'requested','projectId':project_id,
+    while (failed and not measurement_failed and correction_request is not None
+           and budget.get('used', 0) < RUNTIME_CORRECTION_LIMIT):
+        # Retry only from a settled scene with measured or source-backed failures.
+        feedback = critical
+        budget['used'] += 1
+        attempt={'attempt':budget['used'],'status':'requested','projectId':project_id,
             'sourceOperationId':operation_id,'issuesBefore':deepcopy(feedback),
             'validationBefore':deepcopy(validation),'sceneDesignBefore':deepcopy(design),
             'sceneDirectionBefore':deepcopy(job.get('sceneDirection'))}
         attempts.append(attempt)
-        emit('log','[previs-runtime-repair] 실행 오류 묶음 보정 1/1 · '+str(len(feedback))+'건')
+        emit('log', f"[previs-runtime-repair] 핵심 오류 보정 {attempt['attempt']}/{RUNTIME_CORRECTION_LIMIT}"
+                    f" · {len(feedback)}건")
         emit('checkpoint',None)
         # Preserve the last executed scene if the model cannot provide a valid
         # revision. This snapshot is local only, never part of the AI payload.
@@ -289,18 +350,30 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             # A fallback to the unchanged design is not a successful repair.
             from ..scene_contract import validate_scene
             validate_scene(repaired,job['duration'])
+            if repaired == design and job.get('sceneDirection') == snapshot.get('sceneDirection'):
+                raise ValueError('runtime_repair_no_effective_change')
         except (ValueError,TypeError,KeyError,AttributeError,RuntimeError,OSError,httpx.HTTPError) as error:
             rejected={k:deepcopy(job.get(k)) for k in ('rawSceneModelResponse','rawSceneDirection','designValidation','runtimeRepairDesignBudget')}
             job.clear();job.update(snapshot)
+            if rejected.get('runtimeRepairDesignBudget'):
+                job['runtimeRepairDesignBudget'] = rejected['runtimeRepairDesignBudget']
+            budget = job['runtimeCorrectionBudget']
             attempt=job['runtimeCorrectionAttempts'][-1]
             attempt.update(status='correction_failed',errorType=type(error).__name__,
                 error=str(error),rejectedCorrection=rejected)
-            emit('log','[previs-runtime-repair] 보정 실패 · 마지막 실행 장면으로 계속: '+str(error))
+            emit('log','[previs-runtime-repair] 보정안 미적용 · 이전 장면 보존')
             emit('checkpoint',None)
         else:
+            if (fallback := job.pop('previsFallback', None)) is not None:
+                attempt['previousFallback'] = deepcopy(fallback)
             attempt.update(status='reexecuting')
             emit('checkpoint',None)
             return await run_scene(client,job,repaired,history,emit,correction_request=correction_request)
+    job['sceneRenderGate'] = {'status': 'ready_with_warnings' if critical else 'ready',
+                              'issues': deepcopy(critical), 'correctionsUsed': budget['used']}
+    if critical:
+        emit('log', f'[previs-quality] 핵심 실행 검증 미충족 · {len(critical)}건 · 기록 후 렌더링 계속 · 미충족 연출 영상 모델 위임')
+    job['composition']['state'] = 'completed'
     if quality.get('status') == 'mismatch':
         job.setdefault('qualityWarnings', []).append({'stage': 'previs_execution', 'issues': quality.get('issues', [])})
         emit('log', '[previs-quality] 장면 실행 조건 미달 · 경고 기록 후 렌더링 계속')

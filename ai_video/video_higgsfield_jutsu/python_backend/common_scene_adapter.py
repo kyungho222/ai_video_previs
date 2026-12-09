@@ -1,6 +1,7 @@
 """The model-independent boundary between authored responses and executable scenes."""
 from copy import deepcopy
 import math
+import re
 from .canonical_scene import normalize_scene, CanonicalSceneError
 from .scene_response_adapter import extract_scene_object
 from .scene_direction import compile_direction
@@ -62,6 +63,7 @@ def complete_authored_execution_values(direction, *, source='', recover_invalid=
     if not isinstance(subjects, list) or not isinstance(beats, list):
         return changes
     from .resources.scene_motion import EXPRESSION_ACTIONS, face_camera_yaw
+    from .resources.scene_props import scene_prop_key
     from .scene_relations import object_reference_candidates
     from .scene_intent import source_quote_match
 
@@ -133,6 +135,15 @@ def complete_authored_execution_values(direction, *, source='', recover_invalid=
                 continue
             actor = action.get('subject')
             path = f'beats[{index}].actions[{slot}]'
+            interaction_target = action.get('interactionTarget')
+            if (action.get('action') == 'turn_page' and isinstance(interaction_target, str)
+                    and action.get('target') in (None, interaction_target)):
+                prop = objects.get(interaction_target, {})
+                if prop.get('kind') == 'prop' and scene_prop_key(prop.get('label')) in ('book', 'document'):
+                    before = {key: action.get(key) for key in ('target', 'interactionTarget')}
+                    action.update(target=interaction_target, interactionTarget=None)
+                    changes.append({'path': path, 'before': before, 'after': {'target': interaction_target},
+                                    'reason': 'single_prop_operation_target_resolved'})
             if isinstance(actor, str) and actor in beat_heading and action.get('yaw') is None:
                 choices = roots.get(actor, [])
                 yaw = choices[0]['yaw'] if len(choices) == 1 else beat_heading[actor]
@@ -218,6 +229,81 @@ def inherit_action_positions(direction, *, recover_invalid=False):
     return changes
 
 
+def _restore_named_prop_operations(direction, source):
+    """Bind explicit one-prop operations to their actor and a proven prop ID."""
+    from .scene_intent import source_scene_sections
+    from .scene_execution_links import _is_clause_subject
+    from .resources.scene_props import scene_prop_key
+    from .scenario.contract import scene_directive
+    from .object_union import _mentions
+
+    sections = source_scene_sections(source)
+    beats = direction.get('beats', [])
+    objects = {obj['id']: obj for obj in direction.get('subjects', [])}
+    people = [obj for obj in objects.values() if obj.get('kind') == 'human']
+    # The operation grammar is based on object affordances, independent of place.
+    operations = {
+        'turn_page': (r'\b(?:turn|flip)(?:s|ed|ping|ing)?\s+(?:a\s+|the\s+)?pages?\b|(?:책장|페이지|쪽|자료|서류|문서)(?:을|를)\s*(?:한\s*장\s*)?넘(?:기|겨|긴)', {'book', 'document'}),
+    }
+    changes = []
+    for index, beat in enumerate(beats):
+        card = beat.get('card')
+        if sections and (type(card) is not int or not 0 <= card < len(sections)):
+            continue
+        excerpt = sections[card]['text'] if sections else source if len(beats) == 1 else ''
+        actions = beat.get('actions', [])
+        for line in excerpt.splitlines():
+            directive = scene_directive(re.sub(r'^[-*+]\s+', '', line.strip()))
+            if (directive and directive[0] != 'action') or re.search(r'["“”]', line):
+                continue
+            for clause in re.split(r'[.!?;]', line):
+                if re.search(r'않|금지|말아|\b(?:never|not|without)\b', clause, re.I):
+                    continue
+                for operation, (pattern, roles) in operations.items():
+                    match = re.search(pattern, clause, re.I)
+                    if not match:
+                        continue
+                    actors = [actor for actor in people if _is_clause_subject(clause[:match.start()], actor)]
+                    if len(actors) != 1:
+                        continue
+                    actor = actors[0]
+                    action_rows = [a for a in actions if a.get('subject') == actor['id']]
+                    candidates = {o['id'] for o in objects.values() if o['kind'] == 'prop' and scene_prop_key(o.get('label')) in roles}
+                    named = {role for role, _ in _mentions(match[0], include_unmodeled=True)} & roles
+                    if named:
+                        candidates = {i for i in candidates if scene_prop_key(objects[i]['label']) in named}
+                    valid = [a for a in action_rows if a.get('action') == operation and a.get('target') in candidates
+                             and a.get('interactionTarget') in (None, a.get('target'))]
+                    if valid:
+                        continue
+                    relevant = [a for a in action_rows if a.get('action') in (operation, 'hold', 'turn')
+                                and a.get('ownership') in (None, 'keep') and not a.get('releaseTarget')
+                                and (a.get('target') in candidates or a.get('interactionTarget') in candidates)]
+                    targets = {a[key] for a in relevant for key in ('target', 'interactionTarget') if a.get(key) in candidates}
+                    held = {r['prop'] for r in direction.get('initialOwnership') or []
+                            if r.get('owner') == actor['id'] and r.get('prop') in candidates}
+                    choices = targets or held or candidates
+                    if len(choices) != 1 or len(relevant) > 1:
+                        continue
+                    target = next(iter(choices))
+                    if relevant:
+                        action = relevant[0]
+                        # Preserve turns with independent evidence of physical orientation.
+                        if action.get('action') == 'turn' and re.search(r'몸을|고개를|방향을|\bturns?\s+(?:towards?|to face)\b', clause, re.I):
+                            continue
+                    else:
+                        action = {'subject': actor['id'], 'position': actor.get('position'), 'yaw': actor.get('yaw'),
+                                  'role': 'performer'}
+                        actions.append(action)
+                    for key in ('bodyPart', 'tracking'):
+                        action.pop(key, None)
+                    action.update(action=operation, target=target, interactionTarget=None, ownership=None,
+                                  releaseTarget=None, motion=None)
+                    changes.append({'beat': index, 'subject': actor['id'], 'target': target,
+                                    'sourceQuote': clause.strip(), 'reason': 'source_single_prop_operation_restored'})
+    return changes
+
+
 def adapt_scene_response(response, *, request, duration, titles=()):
     raw=deepcopy(extract_scene_object(response))
     changes, normalized_changes, adjustments = [], [], []
@@ -235,6 +321,7 @@ def adapt_scene_response(response, *, request, duration, titles=()):
                 for change in conflicts
             ])
         direction, adjustments=prepare_authored_direction(normalized, request, duration=duration)
+        changes.extend(_restore_named_prop_operations(direction, request))
         changes.extend(complete_authored_execution_values(direction, source=request))
         from .scene_relations import repair_authored_destinations
         direction,destination_changes=repair_authored_destinations(direction,request)
@@ -265,7 +352,8 @@ def retain_spatial_context(design, relations, *, diagnostics=None):
     return result
 
 
-def prepare_scene_execution(design, *, relations, request, limits=None, revision_request=None, allow_camera_split=True, authored_direction=False):
+def prepare_scene_execution(design, *, relations, request, limits=None, revision_request=None,
+                            allow_camera_split=True, authored_direction=False, object_registry=None):
     # The AI returns a complete revised scene. Do not resurrect its removals
     # from historical nouns or reapply superseded source constraints.
     effective_request=request if revision_request is None else revision_request
@@ -285,6 +373,13 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     office_layout = meeting_layout = cafe_layout = kitchen_layout = store_layout = {'issues': []}
     park_layout = intersection_layout = event_layout = subway_layout = space_layout = {'issues': []}
     backpack_motion = None
+    if authored_direction and any(row.get('kind') == 'supported_by' for row in relations):
+        from .meeting_layout import prepare_meeting_layout
+        required_chairs = [row for row in (object_registry or {}).get('objects', []) if row.get('required')
+                           and row.get('kind') == 'prop' and row.get('role') == 'chair' and row.get('source') == 'prompt']
+        execution, relations, meeting_layout = prepare_meeting_layout(
+            execution, relations, effective_request, authored_seating_only=True,
+            registered_chair=required_chairs[0] if len(required_chairs) == 1 else None)
     if not authored_direction:
         from .office_layout import prepare_office_layout
         generated_objects = {row['id'] for row in objects['added']}

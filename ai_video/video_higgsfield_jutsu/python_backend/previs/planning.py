@@ -9,7 +9,7 @@ from ..scene_contract import legacy_plan
 from ..scene_response_adapter import extract_scene_object
 from ..scene_direction import direction_wire_schema
 from ..scene_intent import request_sources
-from .policy import DEFAULT_REPAIR_MODEL, DESIGN_ATTEMPT_LIMIT, DESIGN_REPAIR_STAGE, PLAN_INSTRUCTIONS, REPAIR_INSTRUCTIONS, INITIAL_DESIGN_STAGE
+from .policy import DEFAULT_REPAIR_MODEL, DESIGN_ATTEMPT_LIMIT, DESIGN_REPAIR_STAGE, PLAN_INSTRUCTIONS, REPAIR_INSTRUCTIONS, INITIAL_DESIGN_STAGE, RUNTIME_CORRECTION_LIMIT
 from .adaptation import adapt_with_completion
 from copy import deepcopy
 from ..previs_diagnostics import validation_issue_details
@@ -168,13 +168,16 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             del payload[key]
     messages = [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}]
     budget_key='runtimeRepairDesignBudget' if feedback else 'designBudget'
-    budget = job.setdefault(budget_key, {'used': 0, 'limit': DESIGN_ATTEMPT_LIMIT})
-    budget['limit'] = DESIGN_ATTEMPT_LIMIT
-    while budget['used'] < DESIGN_ATTEMPT_LIMIT:
+    limit = RUNTIME_CORRECTION_LIMIT if repairing else DESIGN_ATTEMPT_LIMIT
+    budget = job.setdefault(budget_key, {'used': 0, 'limit': limit})
+    budget['limit'] = limit
+    # One correction proposal per measured execution round.
+    attempt_limit = min(limit, budget['used'] + 1) if repairing else limit
+    while budget['used'] < attempt_limit:
         budget['used'] += 1
         attempt = budget['used']
         stage_label=DESIGN_REPAIR_STAGE if repairing else INITIAL_DESIGN_STAGE
-        emit('log', f'[previs-design] AI {stage_label} {attempt}/{DESIGN_ATTEMPT_LIMIT} · 모델 {model}')
+        emit('log', f'[previs-design] AI {stage_label} {attempt}/{limit} · 모델 {model}')
         design_started=time.monotonic()
         body={
             'model': model, 'instructions': REPAIR_INSTRUCTIONS if repairing else PLAN_INSTRUCTIONS + '\n' + KOREAN_ATMOSPHERE_RULE + '\n' + FRONT_CAMERA_RULE,

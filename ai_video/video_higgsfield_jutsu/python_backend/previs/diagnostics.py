@@ -52,7 +52,7 @@ def validate_payload(raw, info):
     return value
 
 
-async def read_text_diagnostics(client, operation, job, emit, info, invoke, directory):
+async def read_text_diagnostics(client, operation, job, emit, info, invoke, directory, *, inline=None):
     started = time.monotonic()
     chars = info.get('chars')
     if type(chars) is not int or not 0 < chars <= info['bytes']:
@@ -88,32 +88,43 @@ async def read_text_diagnostics(client, operation, job, emit, info, invoke, dire
             job['sceneDiagnosticsRef']['transfer'] = {'cacheHit': True, 'queryCount': 0,
                 'seconds': time.monotonic() - started}
             return value
-    chunks = []
-    query_seconds = []
     transfer_chars = info['encodedChars'] if encoding else chars
-    chunk_chars = ENCODED_CHUNK_CHARS if encoding else CHUNK_CHARS
-    for offset in range(0, transfer_chars, chunk_chars):
-        end = min(transfer_chars, offset + chunk_chars)
-        code = (f"_text=bpy.data.texts.get({info['name']!r})\n"
-                "if _text is None:\n    raise RuntimeError('Diagnostic text missing')\n"
-                "_value=_text.as_string()\n"
-                f"result={{'offset':{offset},'chars':len(_value),'text':_value[{offset}:{end}]}}")
-        query_started = time.monotonic()
-        query_id = 'diagnostics-read-' + uuid4().hex[:20]
-        data = await invoke(client, 'query_python', {'projectId': operation['projectId'],
-            'operationId': query_id, 'waitSeconds': 8, 'code': code}, emit)
-        query_seconds.append(time.monotonic() - query_started)
-        query = data.get('operation') or {}
-        if (query.get('status') != 'succeeded' or query.get('id', query_id) != query_id
-                or query.get('projectId', operation['projectId']) != operation['projectId']
-                or operation.get('revisionAfter') is not None and query.get('revisionBefore') != operation['revisionAfter']):
-            raise RuntimeError('진단 조회 중 장면 리비전이 변경되었거나 조회가 실패했습니다. 장면을 재실행하지 않았습니다.')
-        part = query.get('result')
-        if (not isinstance(part, dict) or part.get('offset') != offset or part.get('chars') != transfer_chars
-                or not isinstance(part.get('text'), str) or len(part['text']) != end - offset):
-            raise RuntimeError('진단 텍스트 조각의 순서 또는 길이가 일치하지 않습니다.')
-        chunks.append(part['text'])
-    raw, value = restore_text_payload(''.join(chunks), info)
+    restored = None
+    if (encoding == 'zlib-base64' and isinstance(inline, str)
+            and len(inline) == transfer_chars <= 32 * 1024):
+        try:
+            restored = restore_text_payload(inline, info)
+        except ValueError:
+            pass  # Re-read from the committed scene if the operation response was corrupted.
+    if restored is None:
+        chunks = []
+        query_seconds = []
+        chunk_chars = ENCODED_CHUNK_CHARS if encoding else CHUNK_CHARS
+        for offset in range(0, transfer_chars, chunk_chars):
+            end = min(transfer_chars, offset + chunk_chars)
+            code = (f"_text=bpy.data.texts.get({info['name']!r})\n"
+                    "if _text is None:\n    raise RuntimeError('Diagnostic text missing')\n"
+                    "_value=_text.as_string()\n"
+                    f"result={{'offset':{offset},'chars':len(_value),'text':_value[{offset}:{end}]}}")
+            query_started = time.monotonic()
+            query_id = 'diagnostics-read-' + uuid4().hex[:20]
+            data = await invoke(client, 'query_python', {'projectId': operation['projectId'],
+                'operationId': query_id, 'waitSeconds': 8, 'code': code}, emit)
+            query_seconds.append(time.monotonic() - query_started)
+            query = data.get('operation') or {}
+            if (query.get('status') != 'succeeded' or query.get('id', query_id) != query_id
+                    or query.get('projectId', operation['projectId']) != operation['projectId']
+                    or operation.get('revisionAfter') is not None and query.get('revisionBefore') != operation['revisionAfter']):
+                raise RuntimeError('진단 조회 중 장면 리비전이 변경되었거나 조회가 실패했습니다. 장면을 재실행하지 않았습니다.')
+            part = query.get('result')
+            if (not isinstance(part, dict) or part.get('offset') != offset or part.get('chars') != transfer_chars
+                    or not isinstance(part.get('text'), str) or len(part['text']) != end - offset):
+                raise RuntimeError('진단 텍스트 조각의 순서 또는 길이가 일치하지 않습니다.')
+            chunks.append(part['text'])
+        raw, value = restore_text_payload(''.join(chunks), info)
+    else:
+        raw, value = restored
+        chunks, query_seconds = [], []
     folder.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(path.name + '.' + uuid4().hex + '.part')
     try:
@@ -124,7 +135,7 @@ async def read_text_diagnostics(client, operation, job, emit, info, invoke, dire
     job['sceneDiagnosticsRef']['localPath'] = str(path)
     job['sceneDiagnosticsRef']['transfer'] = {'cacheHit': False, 'encoding': encoding or 'plain',
         'originalBytes': len(raw), 'transferredChars': transfer_chars,
-        'queryCount': len(chunks), 'querySeconds': query_seconds,
+        'queryCount': len(chunks), 'querySeconds': query_seconds, 'inline': restored is not None,
         'seconds': time.monotonic() - started}
     emit('checkpoint', None)
     emit('log', '[previs-diagnostics] JSON 저장 완료 · ' + info['name'] + ' · '
@@ -166,7 +177,8 @@ async def load_scene_diagnostics(client, operation, job, emit, *, invoke, downlo
             or not re.fullmatch(r'[a-f0-9]{64}', info['sha256'])):
         raise RuntimeError('장면 진단 파일 참조 형식이 올바르지 않습니다.')
     if info.get('transport') == 'blender_text_chunks':
-        return await read_text_diagnostics(client, operation, job, emit, info, invoke, directory)
+        return await read_text_diagnostics(client, operation, job, emit, info, invoke, directory,
+                                           inline=summary.get('sceneDiagnosticsInline'))
     if info.get('transport') is not None:
         raise RuntimeError('지원하지 않는 진단 전달 방식입니다.')
     artifacts = [a for a in operation.get('generatedArtifacts', []) if isinstance(a, dict)

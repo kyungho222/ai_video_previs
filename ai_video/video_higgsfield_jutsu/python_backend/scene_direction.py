@@ -122,6 +122,9 @@ def direction_wire_schema(*,source=None,object_registry=None,sections=None):
         result['properties']['beats']['items']['properties']['card']['enum']=list(range(len(sections)))
     result.get('properties',{}).get('beats',{}).get('items',{}).get('properties',{}).pop('cameraShots',None)
     if object_registry is not None:
+        subjects_schema = result['properties']['subjects']
+        subjects_schema['minItems'] = max(subjects_schema.get('minItems', 1),
+                                          sum(bool(row.get('required')) for row in object_registry['objects']))
         ids = [row['id'] for row in object_registry['objects']] + object_registry['candidateIds']
         props = [row['id'] for row in object_registry['objects'] if row['kind']=='prop'] + object_registry['candidateIds']
         people = [row['id'] for row in object_registry['objects'] if row['kind']=='human'] + object_registry['candidateIds']
@@ -775,7 +778,10 @@ def camera_execution_policy(camera, focus):
         return {'reference':'subject','view':'any','allowOcclusion':False,'offset':camera['azimuth']}
     if numeric or occlusion or camera.get('movement')=='orbit':
         return {'reference':'world','view':'any','allowOcclusion':occlusion}
-    return {'reference':'subject' if len(focus)==1 else 'group', 'view':view, 'allowOcclusion':False}
+    policy = {'reference':'subject' if len(focus)==1 else 'group', 'view':view, 'allowOcclusion':False}
+    if not views:
+        policy['requireFacing'] = False
+    return policy
 
 
 def camera_target_diagnostics(direction, design, adjustments=()):

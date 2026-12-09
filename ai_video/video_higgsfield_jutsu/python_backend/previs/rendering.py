@@ -14,6 +14,7 @@ from ..remote_tools import tool_kind, result_data, call_tool, settle_operation, 
 
 SCENE_REVIEW_LIMIT = 5
 INITIAL_BUILD_LIMIT = 3
+RENDERABLE_SCENE_GATE_STATES = frozenset(('ready', 'ready_with_warnings'))
 
 _RENDER_MARKER = re.compile(
     r"^JUTSU_RENDER (prepare_start|validation_start|check_start|check_end|validation_complete|"
@@ -163,15 +164,36 @@ def completion_result(job, message="프리비즈 MP4 생성이 완료되었습�
         issues.append({'kind': 'previs_fallback', 'status': 'mismatch', 'mode': fallback_mode,
                        'message': '요청 장면을 복구하지 못해 최소 프리비즈를 저장했습니다.'})
     issues.extend(deepcopy((job.get('executionPreflight') or {}).get('issues', [])))
+    gate_issues = (job.get('sceneRenderGate') or {}).get('issues', [])
+    for row in gate_issues:
+        issue = {**deepcopy(row), 'stage': 'previs_runtime_validation',
+                 'completionTarget': 'final_video_model'}
+        match = next((existing for existing in issues if all(
+            existing.get(key) == value for key, value in row.items() if key != 'path'
+        ) and existing.get('path', row.get('path')) == row.get('path')), None)
+        if match is not None:
+            match.update(issue)
+        else:
+            issues.append(issue)
     for warning in job.get('pythonValidationWarnings',[]):
-        issues.append({'kind':'python_validation_unmet',**deepcopy(warning)})
+        # Keep the complete stage records in diagnostics; present the actionable
+        # detail once in the completion summary.
+        for row in warning.get('issues') or [warning]:
+            detail = deepcopy(row)
+            detail.setdefault('kind', detail.get('reason') or 'python_validation_unmet')
+            detail.setdefault('status', warning.get('status', 'warning'))
+            if not any(all(existing.get(key) == detail.get(key) for key in (
+                    'kind', 'path', 'subject', 'target', 'sourceQuote', 'message'
+            )) for existing in issues):
+                issues.append(detail)
     remaining=semantic_completion_handoff(job['sceneDirection'],job.get('request','')) if job.get('sceneDirection') else []
     for issue in remaining:
         if issue not in issues:issues.append(issue)
-    incomplete=bool(any(issue.get('status')!='unverified' for issue in issues)
-                    or (quality or {}).get('status')=='mismatch')
+    violated=bool(any(issue.get('status')!='unverified' for issue in issues)
+                  or (quality or {}).get('status')=='mismatch')
+    incomplete=bool(gate_issues or violated)
     verified=bool(quality and quality.get('semanticStatus') in ('matched','verified') and not incomplete and not issues)
-    compliance={'status':'violated' if incomplete else 'matched_samples' if verified else 'unverified',
+    compliance={'status':'violated' if violated else 'matched_samples' if verified else 'unverified',
                 'issues':issues,'scope':'previs_execution_and_available_measurements'}
     status='incomplete' if incomplete else 'completed' if verified else 'unverified'
     if incomplete:
@@ -180,11 +202,14 @@ def completion_result(job, message="프리비즈 MP4 생성이 완료되었습�
     outcome={'generationOutcome':'succeeded','completionStatus':status,'requestCompliance':compliance}
     job.update(deepcopy(outcome))
     return {"message": message, "media": job["media"], "intentQuality": quality,
+            "previsModelHandoff": bool(gate_issues),
             "previsFallbackMode": fallback_mode, **outcome}
 
 
 async def finalize_current_previs(client, job, history, emit, *, settled_operation=None):
     """Retrieve a published video, or render the last settled scene, without another AI turn."""
+    if (gate := job.get('sceneRenderGate')) and gate.get('status') not in RENDERABLE_SCENE_GATE_STATES:
+        raise RuntimeError('핵심 실행 검증 결과가 확정되지 않아 MP4 렌더링을 시작할 수 없습니다.')
     if job.get("unresolvedValidation"):
         from .planning import _record_validation_warning
         _record_validation_warning(job,{'issues':[{'path':'unresolvedValidation',

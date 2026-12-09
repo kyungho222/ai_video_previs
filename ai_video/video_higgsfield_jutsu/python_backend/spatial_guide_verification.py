@@ -78,6 +78,34 @@ VERIFY_SCHEMA = {
 }
 
 
+def geometry_warning_summary(issues):
+    """Keep production warnings short while naming the measurements that were uncertain."""
+    from .pipeline_log import log_message
+
+    details = []
+    for issue in issues[:5]:
+        kind = issue.get('kind')
+        if kind == 'estimated_geometry_disagreement' and all(key in issue for key in (
+                'id', 'centerDelta', 'allowedCenterDelta', 'heightRatio', 'allowedHeightRatio')):
+            lower, upper = issue['allowedHeightRatio']
+            label = log_message(issue['id'])[:48]
+            details.append(f"{label}: 중심차이={issue['centerDelta']}/{issue['allowedCenterDelta']}, "
+                           f"높이비={issue['heightRatio']}/{lower}~{upper}")
+        elif kind == 'observation_identity_mismatch':
+            details.append(f"객체 ID 불일치: 기대 {len(issue['expectedIds'])}/관측 {len(issue['receivedIds'])}")
+        elif kind == 'coordinate_unconfirmed':
+            index = issue.get('index')
+            path = f'observations[{index}].bbox' if type(index) is int else 'observations.bbox'
+            details.append(f"{path}: {log_message(issue.get('reason', kind))[:80]}")
+        else:
+            path = log_message(issue.get('path', 'observations'))[:80]
+            message = log_message(issue.get('message', kind or 'unknown'))[:80]
+            details.append(f'{path}: {message}')
+    if len(issues) > 5:
+        details.append(f'+{len(issues) - 5}건')
+    return '; '.join(details) or '-'
+
+
 def guide_measurement_format_only(verification):
     """A malformed measurement alone is not evidence that pixels need regenerating."""
     return (isinstance(verification, dict)

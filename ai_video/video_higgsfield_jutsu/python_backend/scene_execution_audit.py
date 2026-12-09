@@ -144,25 +144,35 @@ def audit_source_evidence(source, design):
         checks.append(row)
         if row['status'] == 'mismatch':
             issues.append(row)
-    mentioned=_mentions(str(source),include_unmodeled=True)
-    for key,quote in mentioned:
-        found=[s for s in objects.values() if s.get('kind')=='prop' and _object_type(s)==key]
-        if not found:issues.append({'kind':'required_object_missing','objectType':key,'sourceQuote':quote})
-        elif key in REFERENCE_NOUNS and re.search(r'각자|each|respective',source,re.I):
-            count=sum(s.get('kind')=='human' for s in objects.values())
-            if key=='document' and len(found)<count:
-                issues.append({'kind':'required_object_missing','objectType':key,'expectedCount':count,'actualCount':len(found),'sourceQuote':'각자'})
-    initial=re.split(r'(?:장면|scene)\s*2\b',source,maxsplit=1,flags=re.I)[0]
+    from .object_union import scoped_personal_props
+    from .scene_execution_links import _is_clause_subject
+    people = [obj for obj in objects.values() if obj.get('kind') == 'human']
+    personal = scoped_personal_props(source, people)
+    for key, quote in _mentions(source, include_unmodeled=True):
+        found = [s for s in objects.values() if s.get('kind') == 'prop' and _object_type(s) == key]
+        scoped = personal.get(key) or {}
+        count = max(1, len(scoped.get('owners', [])))
+        if len(found) < count:
+            issues.append({'kind': 'required_object_missing', 'objectType': key, 'expectedCount': count,
+                           'actualCount': len(found), 'sourceQuote': scoped.get('sourceQuote', quote)})
+    sections = source_scene_sections(source)
+    initial = sections[0]['text'] if sections else source
     for line in initial.splitlines():
-        for fragment in re.findall(r'([^\n.]{1,120}?)(?:을|를)\s*(?:함께\s*)?(?:바라|응시)',line):
-            nouns=_mentions(fragment,include_unmodeled=True)
-            if not nouns:continue
-            expected=nouns[-1][0]
-            for actor in objects.values():
-                if actor.get('kind')!='human':continue
-                target=(actor.get('initialState') or {}).get('facingTarget')
-                if target and _object_type(objects.get(target))!=expected:
-                    issues.append({'kind':'initial_gaze_conflicts_source','subject':actor['id'],'target':target,'expectedObjectType':expected,'sourceQuote':line.strip()})
+        # Use only the noun immediately governed by the gaze verb. An
+        # unresolved pronoun must never inherit an earlier action's object.
+        for clause in re.split(r'[.!?;]', line):
+            for match in re.finditer(r'([가-힣A-Za-z0-9_]+?)(?:을|를)\s*(?:함께\s*)?(?:바라|응시)', clause):
+                nouns = _mentions(match[1], include_unmodeled=True)
+                if not nouns:
+                    continue
+                expected = nouns[-1][0]
+                for actor in people:
+                    if not _is_clause_subject(clause[:match.start()], actor):
+                        continue
+                    target = (actor.get('initialState') or {}).get('facingTarget')
+                    if target and _object_type(objects.get(target)) != expected:
+                        issues.append({'kind': 'initial_gaze_conflicts_source', 'subject': actor['id'],
+                                       'target': target, 'expectedObjectType': expected, 'sourceQuote': clause.strip()})
         spatial=re.search(r'(.+?)(뒤|앞)(?:에|에서).*(?:앉|서\s|배치|위치)',line)
         if spatial:
             nouns=_mentions(spatial[1],include_unmodeled=True)
@@ -321,11 +331,16 @@ def audit_execution_measurements(plan, runtime):
             record('previs_mouth_motion','mismatch' if mismatches else 'unverified' if missing or not measured else 'matched',
                    subject=ident,measuredSamples=measured,mismatchSamples=mismatches,missingSamples=missing,
                    offscreenSpeakingSamples=offscreen, evidence='evaluated_blender_mouth_aperture')
-    for shot in plan.get('scenes',[]):
-        policy=shot['camera'].get('directionPolicy') or {}
-        if policy.get('reference')!='subject' or policy.get('view')!='front':continue
+    from .resources.scene_motion import camera_transition
+    for index, shot in enumerate(plan.get('scenes', [])):
+        policy = shot['camera'].get('directionPolicy') or {}
+        if policy.get('reference') != 'subject' or policy.get('view') != 'front' or not policy.get('requireFacing', True):
+            continue
+        settled = [row for row in frames if shot['start'] <= row['time'] < shot['end'] and
+                   camera_transition(index, row['time'] - shot['start'], shot['end'] - shot['start'],
+                                     shot['camera'].get('transition', 'continuous'))[1] >= 1]
         for ident in shot['camera']['focus']:
-            values=[s for row in frames if shot['start']<=row['time']<shot['end'] for s in row['subjects'] if s['id']==ident]
+            values = [s for row in settled for s in row['subjects'] if s['id'] == ident]
             angles=[s['faceAngle'] for s in values if type(s.get('faceAngle')) in (int,float)]
             record('face_direction' if angles else 'required_measurement_missing',
                    'unverified' if len(angles)!=len(values) or not angles else 'matched' if max(angles)<=70 else 'mismatch',

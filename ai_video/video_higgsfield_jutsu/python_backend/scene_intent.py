@@ -810,7 +810,8 @@ def assess_intent(direction, design, runtime, request, *, corrections=(), measur
     issues.extend(measurement_audit['issues'])
     measured = runtime.get('cameraQuality') or {}
     issues.extend(measured.get('issues', []))
-    projection = runtime.get('projectionWarnings') or []
+    projection = [row for row in runtime.get('projectionWarnings') or []
+                  if row.get('phase') != 'transition' or any(issue != 'too_small' for issue in row.get('issues', []))]
     if projection and not measured.get('issues'):
         issues.append({'kind': 'framing', 'frames': len(projection), 'details': projection})
     if not requirements:

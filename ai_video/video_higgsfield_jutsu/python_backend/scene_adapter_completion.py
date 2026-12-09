@@ -6,18 +6,26 @@ import httpx
 from copy import deepcopy
 from .contract_validation import contract_issues
 from .scene_response_adapter import extract_scene_object
-from .previs.policy import DEFAULT_REPAIR_MODEL, PARTIAL_REPAIR_STAGE
+from .previs.policy import (DEFAULT_REPAIR_MODEL, PARTIAL_AI_CORRECTION_ENABLED,
+                            PARTIAL_REPAIR_STAGE, PREFLIGHT_REPAIR_STAGE)
 
 MAX_FIELDS, MAX_INPUT_CHARS, MAX_OUTPUT_TOKENS = 6, 6000, 1200
 
 
-async def request_missing_fields(request, job, items, audit):
+async def request_missing_fields(request, job, items, audit, *, preflight=False):
+    records = job['executionPreflight'] if preflight else job
+    record_key = 'repair' if preflight else 'sceneAdapterCompletion'
+    stage_label = PREFLIGHT_REPAIR_STAGE if preflight else PARTIAL_REPAIR_STAGE
     if job.get('runtimeRepairDesignBudget',{}).get('used',0):
         # The one runtime correction request already contains every failure.
         # Do not silently add another partial-completion AI call inside it.
         job['runtimeRepairDesignBudget']['partialCompletion']='skipped_runtime_repair_limit'
         return {}
-    if not items or job.get('sceneAdapterCompletion',{}).get('used',0):
+    if not items or records.get(record_key, {}).get('used', 0):
+        return {}
+    if not PARTIAL_AI_CORRECTION_ENABLED:
+        record = records.setdefault(record_key, {'used': 0, 'status': 'disabled', 'paths': [], 'applied': []})
+        record['paths'] = list(dict.fromkeys([*record['paths'], *(item['path'] for item in items)]))
         return {}
     rejected = []
     selected = []
@@ -40,6 +48,8 @@ async def request_missing_fields(request, job, items, audit):
                 'evidence': {'type': 'string', 'maxLength': 240}},
                 'required': ['confirmed', 'value', 'evidence'], 'additionalProperties': False}
             context = deepcopy(item['context'])
+            if item.get('repairGroup'):
+                context['repairGroup'] = item['repairGroup']
             source = context.pop('source')
             source_index = next(n for n, value in enumerate(sources) if source in value)
             payload.append({'field': field, 'path': item['path'], 'context': context, 'sourceIndex': source_index})
@@ -51,6 +61,8 @@ async def request_missing_fields(request, job, items, audit):
 
     def repair_priority(item):
         path = item['path']
+        if item['context'].get('operation') == 'resolve_physical_support':
+            return -1
         if path == 'beats' or item['context'].get('operation') == 'resolve_movement_target' or path.endswith(
                 ('.target', '.subject', '.releaseTarget', '.interactionTarget', '.ownership')):
             return 0
@@ -59,21 +71,24 @@ async def request_missing_fields(request, job, items, audit):
     priority = sorted((item for item in items if item.get('repairable', True)), key=repair_priority)
     if not priority:
         return {}
-    for item in priority:
-        if not item.get('context', {}).get('source', '').strip():
+    batches = {}
+    for index, item in enumerate(priority):
+        batches.setdefault(item.get('repairGroup') or index, []).append(item)
+    for group in batches.values():
+        if not all(item.get('context', {}).get('source', '').strip() for item in group):
             reason = 'missing_source'
-        elif len(selected) == MAX_FIELDS:
+        elif len(selected) + len(group) > MAX_FIELDS:
             reason = 'field_limit'
         else:
-            candidate = encode([*selected, item])
+            candidate = encode([*selected, *group])
             if candidate[2] <= MAX_INPUT_CHARS:
-                selected.append(item)
+                selected.extend(group)
                 encoded = candidate
                 continue
             reason = 'input_limit'
-        rejected.append({'path': item['path'], 'reason': reason})
+        rejected.extend({'path': item['path'], 'reason': reason} for item in group)
     if not selected:
-        job['sceneAdapterCompletion'] = {'used': 0, 'status': 'skipped_' + rejected[0]['reason'],
+        records[record_key] = {'used': 0, 'status': 'skipped_' + rejected[0]['reason'],
                                          'skippedFields': rejected}
         return {}
     items = selected
@@ -85,10 +100,12 @@ async def request_missing_fields(request, job, items, audit):
             'status':'requested','paths':[i['path'] for i in items],
             'inputChars':input_chars,'maxOutputTokens':output_limit,'applied':[],
             'sourceCharactersRemoved': removed, 'skippedFields': rejected}
-    job['sceneAdapterCompletion']=record
+    records[record_key]=record
     body={'model':model,'max_output_tokens':output_limit,
             'instructions':'Repair ONLY the listed fields from supplied source evidence; preserve surrounding design. '
             'Do not invent values or redesign the scene. Fields may be missing or semantically unresolved. '
+            + ('Confirm fields sharing a repairGroup together only when all values are justified. '
+               if any(item.get('repairGroup') for item in items) else '') +
             'If evidence is insufficient, confirmed=false and value=null. '
             'For confirmed values, evidence must be a verbatim excerpt of sources[field.sourceIndex]. '
             'For missing beats, put camera on each beat beside actions, never inside an action. '
@@ -99,7 +116,7 @@ async def request_missing_fields(request, job, items, audit):
     record['request']=body
     started=time.monotonic()
     try:
-        response=await request('responses',body,stage_label=PARTIAL_REPAIR_STAGE)
+        response=await request('responses',body,stage_label=stage_label)
         record.update(actualModel=response.get('model'),responseStatus=response.get('status'),
                       responseId=response.get('id'),usage=response.get('usage'))
         value=extract_scene_object(response)
@@ -182,6 +199,15 @@ async def request_missing_fields(request, job, items, audit):
             if (answer['confirmed'] is True and evidence.strip() and evidence in item['context'].get('source','')
                     and not contract_issues(answer['value'],item['schema'])):
                 patches[item['path']]=deepcopy(answer['value'])
+        for group in batches.values():
+            if len(group) < 2:
+                continue
+            paths = [item['path'] for item in group]
+            if any(path in patches for path in paths) and not all(path in patches for path in paths):
+                for path in paths:
+                    patches.pop(path, None)
+                record.setdefault('fieldRejections', []).extend(
+                    {'path': path, 'reason': 'incomplete_repair_group'} for path in paths)
         record.update(status=('partial' if rejected or field_issues or record.get('fieldRejections')
                               or len(patches)<len(items) else 'completed') if patches else
                       'invalid_partial_response' if field_issues else 'unconfirmed',applied=list(patches))

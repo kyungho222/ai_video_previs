@@ -9,7 +9,7 @@ from .policy import (WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CON
 
 WINDOWED_SECTIONS = {
     "opening", "key_actions", "camera", "scene_flow", "state_continuity",
-    "appearance_timeline", "delegated_details", "unresolved_conflicts", "visual_completion",
+    "appearance_timeline", "delegated_details", "unresolved_conflicts", "visual_completion", "previs_corrections",
 }
 
 
@@ -197,6 +197,9 @@ def segment_visual_sections(delivery, execution, start, end, duration):
         name, text = section["name"], section["text"]
         if name in sections:
             local = clip_direction(sections[name], start, end, cards)
+            if name == "previs_corrections" and not local:
+                clipped[name] = ""
+                continue
             if name == "appearance_timeline" and delivery.get("requestedReferenceUse") == WAN_MP4_STAGING_USE:
                 for original, clipped_event in zip(
                         (row for row in sections[name].get("wardrobeEvents", [])

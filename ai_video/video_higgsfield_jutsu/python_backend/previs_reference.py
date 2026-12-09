@@ -98,7 +98,9 @@ def verify_execution_source(contract, source, source_identity):
     verify_execution_contract(contract)
     current = build_execution_contract(source, source_identity)
     if not current or any(current[key] != contract[key] for key in
-                          ('sourceIdentity', 'sourceRevision', 'execution', 'duration', 'samples', 'deferred', 'contactValidation')):
+                          ('sourceIdentity', 'sourceRevision', 'execution', 'duration', 'samples', 'deferred', 'contactValidation')) or (
+        'previsCorrections' in contract and current.get('previsCorrections') != contract['previsCorrections']
+    ):
         raise ValueError('선택한 프리비즈의 실행 데이터가 확정 이후 변경됐습니다.')
     return contract
 
@@ -135,9 +137,87 @@ def execution_asset_bindings(subjects, cast, object_links=None):
     return bindings
 
 
+def unreliable_mp4_reason(source):
+    """Select only evidence that compromises the staging reference itself."""
+    if (source.get('previsFallback') or {}).get('mode') == 'minimal':
+        return 'minimal_scene'
+    registry = (source.get('objectRegistry') or {}).get('objects') or []
+    required_cast = {r['id'] for r in registry if r.get('required') and r.get('kind') == 'human'}
+    subjects = (source.get('sceneDesign') or {}).get('subjects')
+    if subjects is not None and required_cast - {r.get('id') for r in subjects if r.get('kind') == 'human'}:
+        return 'required_cast_missing'
+    quality = source.get('intentQuality') or {}
+    measured = (quality.get('measurementAudit') or {}).get('checks') or []
+    for row in measured:
+        if row.get('status') != 'mismatch' or row.get('subject') not in required_cast:
+            continue
+        if row.get('kind') == 'collision_free' and row.get('target') in required_cast:
+            return 'cast_collision'
+        if row.get('kind') == 'root_execution' and (row.get('maximumPositionError') or 0) >= 0.5:
+            return 'cast_path_mismatch'
+    return None
+
+
 def ensure_video_reference(source):
-    if ((source or {}).get('previsFallback') or {}).get('mode') == 'minimal':
+    source = source or {}
+    if ((source.get('previsFallback') or {}).get('mode') == 'minimal'
+            and (source.get('sceneRenderGate') or {}).get('status') != 'ready_with_warnings'):
         raise ValueError('설계 복구에 실패한 최소 프리비즈입니다. 프리비즈를 다시 생성한 후 영상을 요청하세요.')
+
+
+def _previs_corrections(source, runtime, design, duration):
+    """Select actionable measured findings and coalesce per-frame warnings by shot."""
+    from .resources.scene_motion import camera_transition, execution_shot_index
+
+    ids = {row['id'] for row in design['subjects']}
+    shots = design['scenes']
+    projection_kinds = {'too_small', 'too_large', 'outside_frame', 'behind_camera'}
+    groups = {}
+    for row in runtime.get('projectionWarnings') or []:
+        if not isinstance(row, dict):
+            continue
+        frame = row.get('frame')
+        if type(frame) is not int or not 1 <= frame <= math.ceil(duration * 24):
+            continue
+        time = (frame - 1) / 24
+        index = execution_shot_index(design, time)
+        shot = shots[index]
+        camera = shot['camera']
+        subjects = tuple(sorted(set(row.get('focus') or camera['focus']) & ids))
+        phase = row.get('phase')
+        if phase not in ('transition', 'target'):
+            _, blend = camera_transition(index, time - shot['start'], shot['end'] - shot['start'],
+                                        camera.get('transition', 'continuous'))
+            phase = 'transition' if blend < 1 else 'target'
+        framing = row.get('framing') or camera['framing']
+        for kind in row.get('issues', []):
+            if subjects and kind in projection_kinds:
+                groups.setdefault((index, kind, subjects, framing, phase), set()).add(frame)
+    corrections = []
+    for (_, kind, subjects, framing, phase), frames in groups.items():
+        # One observed range per shot, target and condition keeps frame stacks out of the prompt.
+        first, last = min(frames), max(frames)
+        stop = last if first == last else last - 1
+        corrections.append({'kind': kind, 'subjects': list(subjects), 'framing': framing, 'phase': phase,
+                            'time': [(first - 1) / 24, min(duration, stop / 24)]})
+    gate_kinds = {'face_direction', 'hold_contact', 'character_contact', 'prop_interaction', 'prop_final_state',
+                  'ownership_transfer', 'transfer_contact', 'subject_missing', 'prohibited_action_present'}
+    for row in (source.get('sceneRenderGate') or {}).get('issues', []):
+        kind = row.get('kind')
+        if kind not in gate_kinds or row.get('status') == 'unverified':
+            continue
+        listed = row.get('subjects') or [row.get('subject') or row.get('owner')]
+        subjects = sorted({ident for ident in listed if isinstance(ident, str) and ident in ids})
+        start, end = row.get('start'), row.get('end')
+        if not subjects or not (type(start) in (int, float) and type(end) in (int, float)
+                                and 0 <= start < end <= duration):
+            continue
+        finding = {'kind': kind, 'subjects': subjects, 'time': [start, end]}
+        if row.get('target') in ids:
+            finding['target'] = row['target']
+        if finding not in corrections:
+            corrections.append(finding)
+    return sorted(corrections, key=lambda row: (row['time'], row['kind'], row['subjects']))
 
 
 def build_execution_contract(source, source_identity, *, cast=(), object_links=None):
@@ -303,6 +383,28 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
             'validationStatus':'unverified','reason':'previs_fallback',
             'completionTarget':fallback.get('delegatedIntent') or scene_source,
             'implementation':'The proxy is an incomplete skeleton. Reconstruct omitted requested action, relationships and camera intent in the final video.'})
+    for issue in (source.get('sceneRenderGate') or {}).get('issues', []):
+        kind, path = issue.get('kind'), issue.get('path')
+        if path == 'camera' or kind in ('face_direction', 'framing'):
+            category = 'camera'
+        elif path == 'contacts' or kind in ('character_contact', 'hold_contact', 'prop_interaction', 'prop_final_state'):
+            category = 'contact'
+        elif path == 'supportValidation':
+            category = 'staging'
+        else:
+            category = 'unresolved_execution_input'
+        entry = {'kind': category, 'stage': 'previs', 'purpose': 'structure',
+                 'validationStatus': issue.get('status', 'mismatch'),
+                 'reason': 'previs_runtime_validation_failed', 'completionTarget': 'final_video_model'}
+        if isinstance(issue.get('subject'), str):
+            entry['subjects'] = [issue['subject']]
+        if isinstance(issue.get('target'), str):
+            entry['target'] = issue['target']
+        start, end = issue.get('start'), issue.get('end')
+        if type(start) in (int, float) and type(end) in (int, float) and 0 <= start < end <= duration:
+            entry['time'] = [start, end]
+        if entry not in deferred:
+            deferred.append(entry)
     for warning in source.get('pythonValidationWarnings',[]):
         for item in warning.get('deferredActions',[]):
             deferred.append({'kind':'unresolved_execution_input','stage':'previs','purpose':'structure',
@@ -311,10 +413,13 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
                 'completionTarget':'Implement the original action using the user request and asset identities; the proxy used idle because actor/target binding was unresolved.'})
         ownership=warning.get('deferredOwnership')
         if ownership:
+            ambiguous=any(issue.get('reason')=='ambiguous_repeated_prop_reference' and issue.get('path','').startswith('initialOwnership[')
+                          for issue in warning.get('issues',[]))
             deferred.append({'kind':'unresolved_execution_input','stage':'previs','purpose':'structure',
                 'validationStatus':'unverified','reason':'python_validation_unmet',
                 'originalOwnership':deepcopy(ownership),
-                'completionTarget':'Preserve the requested prop ownership; realize the grip naturally in the final video.'})
+                'completionTarget':('Use the user request to place and handle repeated props; inferred initial ownership is unconfirmed.'
+                    if ambiguous else 'Preserve the requested prop ownership; realize the grip naturally in the final video.')})
         for issue in warning.get('issues',[]):
             if issue.get('reason') in ('unverified_movement_destination', 'unverified_track_reference'):
                 original = issue['originalAction']
@@ -346,6 +451,9 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
                 'deferred': deferred, 'status': 'measured' if measured else 'unverified',
                 'limitations': ['Projection is not proof of visibility or contact.',
                                'Joint/physical state is measured only where present; absent evidence is unknown.']}
+    corrections = _previs_corrections(source, runtime, design, duration)
+    if corrections:
+        contract['previsCorrections'] = corrections
     contacts = deepcopy((runtime.get('screenComposition') or {}).get('contactValidation') or {})
     contract['contactValidation'] = contacts
     audited_tracks = {row['track'] for row in deferred if row.get('reason')=='previs_measurement_unconfirmed'}
@@ -817,6 +925,11 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
     def requirement(row):
         value={k:deepcopy(row[k]) for k in ('kind','value','subjects','target') if row.get(k) is not None}
         if row.get('subject') and not value.get('subjects'):value['subjects']=[row['subject']]
+        interval = row.get('time')
+        if (row.get('reason') == 'previs_runtime_validation_failed' and isinstance(interval, list)
+                and len(interval) == 2 and all(type(t) in (int,float) for t in interval)
+                and 0 <= interval[0] < interval[1] <= contract['duration']):
+            value['time'] = [seconds(t) for t in interval]
         track=row.get('track')
         if type(track) is int and 0<=track<len(design.get('tracks',[])):
             action=design['tracks'][track]

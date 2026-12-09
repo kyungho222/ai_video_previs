@@ -17,7 +17,7 @@ _OPERATION_KINDS = {
     'open_door': ('door','fridge'), 'close_door': ('door','fridge'), 'open_drawer': ('drawer',),
     'close_drawer': ('drawer',), 'press_button': ('button','printer','keyboard','mouse'),
     'toast': ('cup','drink','bottle'), 'selfie': ('phone',), 'use_phone': ('phone',), 'answer_phone': ('phone',), 'read_book': ('book',),
-    'turn_page': ('book',), 'write': ('pen',), 'type_keyboard': ('keyboard',),
+    'turn_page': ('book','document'), 'write': ('pen',), 'type_keyboard': ('keyboard',),
     'use_mouse': ('mouse',), 'drink': ('cup','drink','bottle'), 'eat': ('food','fork','spoon'),
     'pour': ('cup','drink','bottle'), 'wear_bag': ('bag',), 'chop': ('knife',),
 }
@@ -57,7 +57,7 @@ def _operation_geometry(rig, key, value, *, apply=False):
         indices=('part_2','part_4','part_5')
         handle=Vector((0,.56*sy,.5*sz))
         center=lambda p:p+Vector((0,value,0))
-    elif key=='book':
+    elif key in ('book','document'):
         pivot=Vector((-.46*sx,0,.85*sz))
         rotation=Quaternion((0,1,0),-value)
         indices=('part_1',)

@@ -40,6 +40,7 @@ CAMERA['properties']['directionPolicy'] = obj({
     'allowOcclusion': {'type':'boolean'},
 })
 CAMERA['properties']['directionPolicy']['properties']['offset'] = NUMBER
+CAMERA['properties']['directionPolicy']['properties']['requireFacing'] = {'type': 'boolean'}
 SCENE_SCHEMA = obj({
     'description': TEXT,
     'subjects': array(obj({'id': TEXT, 'label': TEXT, 'kind': {'type': 'string', 'enum': list(KINDS)},

@@ -905,7 +905,8 @@ def validate_execution_continuity(plan,frames):
             if subjects[ident]['kind']=='human' and not intentional and (shot['framing'] in ('close','medium') or len(shot['focus'])>1):
                 check('focus_head_visibility',time,'observed' if actor and actor.get('headVisible') is True else 'unverified' if not actor or actor.get('headVisible') is None else 'missing',subject=ident)
             if (subjects[ident]['kind']=='human' and len(shot['focus'])==1 and
-                    policy.get('reference')=='subject' and policy.get('view')=='front'):
+                    policy.get('reference')=='subject' and policy.get('view')=='front' and
+                    policy.get('requireFacing', True) and blend >= 1):
                 angle=(actor or {}).get('faceAngle')
                 check('face_direction',time,'unverified' if angle is None else 'observed' if angle<=70 else 'missing',
                       subject=ident,angle=angle,maximumAngle=70)

@@ -1,9 +1,12 @@
 """Previs authored-direction schema policy and fixed design budget."""
 DESIGN_ATTEMPT_LIMIT = 1
+RUNTIME_CORRECTION_LIMIT = 0
+PARTIAL_AI_CORRECTION_ENABLED = False
 DEFAULT_INITIAL_DESIGN_MODEL = 'gemma4-26b-a4b-it'
 INITIAL_DESIGN_STAGE = '프리비즈 장면 설계'
 DEFAULT_REPAIR_MODEL = 'gpt-6.1-terra'
 PARTIAL_REPAIR_STAGE = '장면 어댑터 필수값 보완'
+PREFLIGHT_REPAIR_STAGE = '프리비즈 실행 전 검증 보정'
 DESIGN_REPAIR_STAGE = '프리비즈 장면 설계 보정'
 REPAIR_INSTRUCTIONS = '''Correct only the errors listed in executionFeedback. Use the original request and
 source cards as evidence and the object registry for valid IDs. Return a complete direction object
@@ -23,7 +26,7 @@ Plan intermediate arrival before any later shared travel.
 Camera cuts change the view, never the situation. time_jump/location_change require a verbatim
 sourceQuote; otherwise use continue and null. Unchanged posture, props, relationships and appearance
 persist. Do not reinterpret an ongoing pursuit or interaction as a fresh independent scene.
-Use the minimum necessary subjects and beats within EACH supplied source card; never omit a card to shorten output.
+Emit every required objectRegistry ID exactly once, including separate instances of the same prop. Keep each instance's ID through support, pickup and release. Cover every source card.
 Allocate brief transitions and gestures enough time to register, and preserve the total card window.
 Never write Python, imports, helper functions, project IDs or tool calls. The server executes
 the geometry, rig, animation, camera and render. All descriptions are scene data.
@@ -125,6 +128,7 @@ Props such as furniture are subjects of kind prop. Shapes are blocking geometry 
 User-specified distance/position/direction overrides inferred staging. Do not invent left_of/right_of
 from mutual facing or separation. Use kind=distance with distance in metres and exact evidence for explicit separation.
 Use initialOwnership=[{{prop,owner,hand,evidence}}] for props already held at time zero; [] otherwise.
+A later use is never evidence of opening possession. A prop first resting on a surface has initial support, then a pickup before use; do not make its surface support last the entire scene.
 hand is left/right as requested; evidence is the exact user quote. Holding a prop is NOT supported_by a human.
 Never attach a person's root to a hand-held prop. initialOwnership owns that connection; do not also
 emit attached_to/moves_with for the same owner/prop pair. Parent links are for actual carried/riding roots.
@@ -229,7 +233,7 @@ foot_tap use the left foot. For unsupported actions or fine hand/foot motion, us
 blocking and preserve the full intended action in intent for final-video completion.
 Beats cover the complete requested performance in order. card is a zero-based scenario-card index;
 cover all supplied cards in order, with MULTIPLE beats per card when needed. Without cards use card=0.
-Use consecutive beats for successive actions, greetings or framings, even within a card or one shot.
+For first/then or 먼저/뒤이어/따라 reactions, give the initiator and responder distinct onset beats within the same card, retaining the camera until a requested cut. Preserve explicit final posture changes as actions, not idle.
 Use the same beat or matching intervals for explicitly synchronized actions by all participating actors.
 weight is relative screen time (positive); seconds=null lets Python allocate the remaining duration
 by weight. Set seconds to a number ONLY for timing explicitly requested by the user.

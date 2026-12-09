@@ -119,6 +119,7 @@ def build_previs_diagnostics(job):
             'pythonValidationWarnings':deepcopy(job.get('pythonValidationWarnings')),
             'previsFallback':deepcopy(job.get('previsFallback')),
             'executionPreflight':deepcopy(job.get('executionPreflight')),
+            'sceneRenderGate':deepcopy(job.get('sceneRenderGate')),
             'canonicalNormalization': {'status': job.get('canonicalSceneStatus', 'not_started'),
                                        'changes': deepcopy(job.get('normalizationChanges')),
                                        'errors': deepcopy(job.get('designValidation'))},

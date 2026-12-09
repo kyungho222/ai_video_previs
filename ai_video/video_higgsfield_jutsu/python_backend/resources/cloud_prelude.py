@@ -153,7 +153,7 @@ def _jutsu_export_scene_diagnostics(value, *, name='previs-diagnostics.json'):
     target.clear()
     target.write(payload)
     validation = value.get('declarativeValidation') or {}
-    return {
+    result = {
         'subjectCount': value.get('subjectCount'),
         'declarativeValidation': {key: validation[key] for key in
                                   ('passed', 'frames', 'framingChecked') if key in validation},
@@ -162,6 +162,10 @@ def _jutsu_export_scene_diagnostics(value, *, name='previs-diagnostics.json'):
                              'chars': len(serialized), 'bytes': len(raw),
                              'sha256': hashlib.sha256(raw).hexdigest(), **transfer},
     }
+    # The Blender text remains available when the operation envelope omits this field.
+    if transfer and len(encoded) <= 32 * 1024:
+        result['sceneDiagnosticsInline'] = encoded
+    return result
 
 
 def _jutsu_set_look(settings, name):
@@ -333,13 +337,16 @@ def render_previs(*, allow_quality_warnings=True):
         getattr(scene.render, "resolution_x", 640),
         getattr(scene.render, "resolution_y", 360),
     ]
-    scene.render.resolution_x, scene.render.resolution_y = _jutsu_render_size(*requested)
+    pixel_budget = 512 * 288
+    scene.render.resolution_x, scene.render.resolution_y = _jutsu_render_size(
+        *requested, max_side=512, max_pixels=pixel_budget,
+    )
     settings = {
         "requestedResolution": requested,
         "resolution": [scene.render.resolution_x, scene.render.resolution_y],
         "fps": getattr(scene.render, "fps", 24),
         "frameRange": [getattr(scene, "frame_start", 1), getattr(scene, "frame_end", 1)],
-        "pixelBudget": 230400,
+        "pixelBudget": pixel_budget,
         "shadows": False,
         "cavity": False,
     }

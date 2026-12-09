@@ -54,6 +54,8 @@ class UsageHistory:
                 return
             record = json.loads(previous['data']) if previous else {'jobId':identifier, 'kind':kind}
             record.update({key:job[key] for key in fields if key in job})
+            if (gate := job.get('sceneRenderGate')) is not None:
+                record['previsModelHandoff'] = gate.get('status') == 'ready_with_warnings'
             record['state'] = state
             if state=='completed' and record.get('previsRequestFingerprint'):
                 record['previsMediaIndex']=next((i for i,item in enumerate(job.get('media',[]))

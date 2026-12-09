@@ -14,7 +14,7 @@ from .prompt_filter import MODEL_INPUT_GUARD, attach_presentation_rules
 from .character_asset_policy import SINGLE_CHARACTER_RULE
 from .video.policy import ASSET_AUTHORITY_RULES
 from .previs_reference import scene_brief_for_frame
-from .spatial_guide_verification import guide_verification_diagnostic
+from .spatial_guide_verification import geometry_warning_summary, guide_verification_diagnostic
 
 ACTIVITY_SPACE_RULES = (
     'ACTIVITY SPACE: Evaluate whether the depicted surface and usable clearance support each subject\'s '
@@ -591,8 +591,9 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                             'geometryReview':verification['geometryReview']}
                         geometry_issues = verification['geometryReview'].get('issues', [])
                         logging.getLogger('uvicorn.error').warning(
-                            '[spatial-guide-verification] 측정 불확실 · index=%s · 항목=%s · 상세=verificationDiagnostic',
-                            index, len(geometry_issues))
+                            '[spatial-guide-verification] 측정 불확실 · job=%s · index=%s · 항목=%s · %s',
+                            bundle.get('jobId') or '-', index, len(geometry_issues),
+                            geometry_warning_summary(geometry_issues))
                         logging.getLogger('uvicorn.error').debug('[spatial-guide-verification] 측정 상세 · %s',
                             json.dumps(entry['verificationDiagnostic'], ensure_ascii=False))
                 save()

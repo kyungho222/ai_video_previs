@@ -36,7 +36,9 @@ def inherit_video_request(body, manager, service, *, read_reference):
     # Validate availability using the existing media/archive resolver, before downloads or AI.
     resolved_source = manager.source(source)
     reference = read_reference(service, source) or {}
-    if previous is None or not previous.get('provider_id'):
+    has_possible_assets = any((body.get('assets'), body.get('category'), saved.get('assets'),
+                               reference.get('previsCharacterAssets')))
+    if not has_possible_assets and not (previous or {}).get('provider_id'):
         try:
             ensure_video_reference(reference)
         except ValueError as error:

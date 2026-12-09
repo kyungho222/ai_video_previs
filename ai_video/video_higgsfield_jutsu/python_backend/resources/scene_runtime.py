@@ -959,11 +959,20 @@ def _scene_build_camera(scene, rigs, plan):
         if index not in transition_origins and previous_position is not None:
             transition_origins[index]=(previous_position.copy(),previous_target.copy())
         entering_focus=bool(index and blend<1 and set(setup['focus'])-set(setups[index-1]['camera']['focus']))
-        if index and blend < 1:
-            previous_setup = setups[index - 1]['camera']
+        previous_setup = setups[index - 1]['camera'] if index else setup
+        reframe = (index > 0 and setup.get('transition', 'continuous') != 'cut'
+                   and not (setup.get('interior') or previous_setup.get('interior'))
+                   and (setup['framing'] != previous_setup['framing']
+                        or set(setup['focus']) != set(previous_setup['focus'])))
+        # Solve the destination against its own subjects. During an entrance
+        # only the visibility envelope follows the transition between groups.
+        transition_points = actual_points
+        if index and blend < 1 and (not reframe or entering_focus):
             previous_roots = [rigs[key]['root'] for key in previous_setup['focus']]
             previous_points = _scene_bounds(previous_roots, scene, previous_setup['framing'])
-            points = [Vector(p) for p in blend_camera_bounds(previous_points, points, blend)]
+            transition_points = [Vector(p) for p in blend_camera_bounds(previous_points, actual_points, blend)]
+            if not reframe:
+                points = transition_points
         u = max(0, min(1, (time - beat['start']) / (beat['end'] - beat['start'])))
         if setup['movement'] in ('locked', 'pan'):
             interval_indices=camera_lock_intervals(plan,index)
@@ -1013,7 +1022,21 @@ def _scene_build_camera(scene, rigs, plan):
         # including changes of framing, not just the first .3 seconds of a card.
         settling_locked=(setup['movement']=='locked' and index in transition_origins
                          and setup.get('transition','continuous')!='cut')
-        if settling_locked:
+        if reframe and blend < 1 and index in transition_origins:
+            origin, look = transition_origins[index]
+            pose_blend = blend
+            if not entering_focus and setup['framing'] == 'close':
+                _, pose_blend = camera_transition(index, elapsed * 2, beat['end'] - beat['start'], 'continuous')
+            # Interpolate distance and direction about the moving look target.
+            # A straight chord can pass through the subject on a reverse angle.
+            start_ray, end_ray = origin - look, position - target
+            target = look.lerp(target, pose_blend)
+            rotation = start_ray.rotation_difference(end_ray)
+            from mathutils import Quaternion
+            ray = Quaternion().slerp(rotation, pose_blend) @ start_ray.normalized()
+            distance = start_ray.length + (end_ray.length - start_ray.length) * pose_blend
+            position = target + ray * distance
+        elif settling_locked:
             origin,look=transition_origins[index]
             position=origin.lerp(position,blend);target=look.lerp(target,blend)
             position_velocity = target_velocity = [0.,0.,0.]
@@ -1028,7 +1051,7 @@ def _scene_build_camera(scene, rigs, plan):
         smoothed_position = position.copy()
         # Fit the actual new subject as well as the interpolated region. Fitting
         # only the latter can hide clipping during an otherwise smooth transition.
-        fit_points = points if entering_focus else _scene_fit_points(actual_points, points)
+        fit_points = transition_points if entering_focus else _scene_fit_points(actual_points, points)
         support_floor = _scene_focus_support_height(scene, rigs, plan, setup['focus'])
         # Ensure all intended focus geometry is inside frame even through transitions.
         for _ in range(16):
@@ -1080,11 +1103,11 @@ def _scene_build_camera(scene, rigs, plan):
                 if head and pelvis:target=target.lerp(pelvis.matrix_world.translation,.25)
                 camera.location=position;camera.rotation_euler=(target-position).to_track_quat('-Z','Y').to_euler()
                 bpy.context.view_layer.update()
-        actual_views = [world_to_camera_view(scene, camera, point) for point in (points if entering_focus else actual_points)]
+        actual_views = [world_to_camera_view(scene, camera, point) for point in (transition_points if entering_focus else actual_points)]
         projection_issues = _scene_projection_issues([(p.x, p.y, p.z) for p in actual_views], setup['framing'])
         if projection_issues:
             projection_warnings.append({'frame': frame, 'issues': projection_issues, 'focus': list(setup['focus']),
-                'framing': setup['framing'],
+                'framing': setup['framing'], 'phase': 'transition' if blend < 1 else 'target',
                 'measurements': _scene_projection_measurements([(p.x, p.y, p.z) for p in actual_views], setup['framing']),
                 'cameraPosition': [round(v, 5) for v in position],
                 'cameraTarget': [round(v, 5) for v in target]})
@@ -2141,7 +2164,8 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
             issues = _scene_projection_issues(values, shot['framing'])
             if issues:
                 updated_projection.append({'frame': frame, 'issues': issues, 'focus': shot['focus'],
-                    'framing': shot['framing'], 'measurements': _scene_projection_measurements(values, shot['framing']),
+                    'framing': shot['framing'], 'phase': 'transition' if blend < 1 else 'target',
+                    'measurements': _scene_projection_measurements(values, shot['framing']),
                     'cameraPosition': shot['position'], 'cameraTarget': shot['target'], 'stage': 'after_facing'})
         scene.camera['previs_projection_warnings'] = json.dumps(updated_projection)
         for ident in {t['subject'] for t in facing_tracks}:

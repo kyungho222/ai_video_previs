@@ -2,6 +2,8 @@
 from copy import deepcopy
 import re
 import hashlib
+import json
+import math
 from .resources.scene_props import CATALOG, scene_prop_parts
 from .prop_layout import default_prop_spec, prop_position, add_environment_backdrop
 
@@ -230,6 +232,44 @@ def _source_handheld_props(text):
     return found
 
 
+def scoped_personal_props(source, actors):
+    """Find explicit per-person quantities in a single action clause."""
+    from .scene_execution_links import _is_clause_subject
+    from .scenario.contract import scene_directive
+
+    result = {}
+    for line in source.splitlines():
+        directive = scene_directive(re.sub(r'^[-*+]\s+', '', line.strip()))
+        if directive and directive[0] != 'action':
+            continue
+        if re.search(r'["“”]', line):
+            continue
+        for clause in re.split(r'[.!?;]', line):
+            for match in re.finditer(r'각자(?:의)?\s+|각각(?:의)?\s+|\btheir\s+own\s+', clause, re.I):
+                rest = clause[match.end():]
+                # Limit scope to the adjacent noun, with an optional held-state modifier.
+                noun = re.match(r'(?:손에\s+든\s+)?([가-힣]+(?:\s+잔)?|[a-z]+)', rest, re.I)
+                if not noun:
+                    continue
+                mentions = _mentions(noun[1], include_unmodeled=True)
+                if len(mentions) != 1:
+                    continue
+                role, label = mentions[0]
+                if not re.match(r'(?:손에\s+든\s+)?' + re.escape(label) + r'(?![A-Za-z0-9_])', rest, re.I):
+                    continue
+                if NEGATION.match(rest[rest.casefold().find(label.casefold()) + len(label):]):
+                    continue
+                before = clause[:match.start()]
+                owners = [a['id'] for a in actors if _is_clause_subject(before, a)]
+                group = re.search(r'(두|세|네)\s*(?:사람|명|인)\s*(?:모두|은|는|이|가)?\s*(?:다시\s*)?$|(?:모두|다\s+같이|\bboth\b|\ball\b)\s*(?:다시\s*)?$', before, re.I)
+                if group and not owners and (group[1] is None or {'두': 2, '세': 3, '네': 4}[group[1]] == len(actors)):
+                    owners = [a['id'] for a in actors]
+                if len(owners) >= 2:
+                    evidence = result.setdefault(role, {'label': label, 'owners': [], 'sourceQuote': clause.strip()})
+                    evidence['owners'] = list(dict.fromkeys([*evidence['owners'], *owners]))
+    return result
+
+
 def _registry_role(subject):
     if subject.get('kind') == 'human':
         numbered=_known_person(subject)
@@ -319,6 +359,29 @@ def build_object_registry(source, *, baseline=None, assets=()):
             raise SceneValidationError([{'path':'objectRegistry','message':'asset role conflicts with fixed object type','objectId':ident}])
         if asset.get('id') and asset['id'] not in row['assetIds']:
             row['assetIds'].append(asset['id'])
+    actors = [row for row in rows if row['kind'] == 'human' and row['required']]
+    personal = scoped_personal_props(text, actors)
+    prop_roles = {row['role']: row['label'] for row in rows
+                  if row['kind'] == 'prop' and row['role'] and row['required']}
+    for role, label in prop_roles.items():
+        evidence = personal.get(role)
+        owners = evidence['owners'] if evidence else []
+        quantity = _registry_instance_limit(label, 'prop', text)
+        if role == 'cup':
+            quantity = max(quantity, _registry_instance_limit('커피', 'prop', text))
+        instances = [row for row in rows if row['kind'] == 'prop' and row['role'] == role and row['required']]
+        for index in range(len(instances), max(quantity, len(owners))):
+            suffix = index + 1
+            ident = f'requested_{role}_{suffix}'
+            while ident in ids:
+                suffix += 1
+                ident = f'requested_{role}_{suffix}'
+            instances.append({'id': ident, 'kind': 'prop', 'label': label, 'role': role,
+                              'required': True, 'source': 'prompt', 'assetIds': []})
+            rows.append(instances[-1])
+            ids.add(ident)
+        if evidence:
+            evidence['objects'] = [row['id'] for row in instances[:len(owners)]]
     if sum(row['required'] for row in rows) > 24 or len(ids) != len(rows):
         raise SceneValidationError([{'path':'objectRegistry','message':'object registry exceeds 24 objects or contains duplicate IDs'}])
     candidates = []
@@ -327,6 +390,8 @@ def build_object_registry(source, *, baseline=None, assets=()):
         if ident not in ids: candidates.append(ident)
         if len(candidates) >= 24-sum(row['required'] for row in rows):break
     registry = {'version':1,'objects':rows,'candidateIds':candidates if sum(row['required'] for row in rows)<24 else []}
+    if personal:
+        registry['personalProps'] = personal
     resolutions = _seat_reference_resolutions(text)
     if resolutions:
         registry['sourceResolutions'] = resolutions
@@ -336,12 +401,14 @@ def build_object_registry(source, *, baseline=None, assets=()):
 def _registry_instance_limit(label, kind, source):
     numbers={'한':1,'두':2,'세':3,'네':4,'다섯':5,'여섯':6,'일곱':7,'여덟':8,'아홉':9,'열':10}
     count=r'(\d+|'+ '|'.join(numbers) +r')'
-    unit=r'(?:명|인)' if kind=='human' else r'(?:마리)' if kind in ('quadruped','bird') else r'(?:개|권|대|장|채|그루)'
+    unit=r'(?:명|인)' if kind=='human' else r'(?:마리)' if kind in ('quadruped','bird') else r'(?:개|권|대|장|채|그루|잔)'
     patterns=[re.escape(label)+r'\s*'+count+r'\s*'+unit,
               count+r'\s*'+unit+r'(?:의)?\s*'+re.escape(label)]
     found=[]
     for pattern in patterns:
         for m in re.finditer(pattern,source):
+            if NEGATION.match(source[m.end():]) or re.match(r'(?:이|가)?\s*(?:아니|아닌|말고)', source[m.end():]):
+                continue
             value=numbers.get(m[1],int(m[1]) if m[1].isdigit() else 1)
             if 1<=value<=24:found.append(value)
     return max(found,default=1)
@@ -423,6 +490,279 @@ def _restore_missing_reach_targets(result, registry, source):
     return changes
 
 
+def _restore_personal_props(result, registry, source):
+    """Reuse explicit actor/prop bindings, then fill source-backed inventory slots."""
+    from .contract_validation import contract_issues
+    from .scene_contract import VECTOR
+    from .scene_intent import source_scene_sections
+    from .scene_execution_links import _is_clause_subject
+    from .scene_state import _supported_prop_xy, support_top
+    from .resources.scene_props import scene_prop_key
+
+    rows = result['subjects']
+    objects = {row['id']: row for row in rows}
+    entries = {row['id']: row for row in registry['objects']}
+    beats = result.get('beats', [])
+    actions = [a for b in beats if isinstance(b, dict) for a in b.get('actions', []) if isinstance(a, dict)]
+    ownership = [r for r in result.get('initialOwnership') or [] if isinstance(r, dict)]
+    sections = source_scene_sections(source)
+    changes = []
+    for role, entry in registry.get('personalProps', {}).items():
+        owners = [actor for actor in entry['owners'] if actor in objects and objects[actor]['kind'] == 'human']
+        slots = entry['objects'][:]
+        assignments = {}
+        claims = {owner: {row['prop'] for row in ownership if row.get('owner') == owner and row.get('prop') in slots}
+                  for owner in owners}
+        for owner in owners:
+            if not claims[owner]:
+                claims[owner] = {a[field] for a in actions if a.get('subject') == owner
+                                 for field in ('target', 'interactionTarget') if a.get(field) in slots}
+        for owner, ids in claims.items():
+            if len(ids) == 1 and sum(bool(ids & other) for other in claims.values()) == 1:
+                assignments[owner] = next(iter(ids))
+        remaining = iter(ident for ident in slots if ident not in assignments.values())
+        for owner in owners:
+            if owner not in assignments:
+                assignments[owner] = next(remaining)
+        relations = result.get('relations')
+        if not isinstance(relations, list):
+            relations = []
+        surfaces = [row for row in rows if row.get('kind') == 'prop'
+                    and _registry_role(row) in ('table', 'desk', 'counter')
+                    and not contract_issues(row.get('position'), VECTOR)
+                    and not contract_issues(row.get('size'), VECTOR) and all(v > 0 for v in row['size'])
+                    and type(row.get('yaw')) in (int, float) and math.isfinite(row['yaw'])]
+        spatially_specified = any(
+            re.search(r'좌표|왼쪽|오른쪽|앞쪽|뒤쪽|가운데|구석|\b(?:left|right|corner|coordinates?)\b', line, re.I)
+            and any(key == role for key, _ in _mentions(line, include_unmodeled=True))
+            for line in source.splitlines())
+        for owner, ident in assignments.items():
+            if role not in CATALOG:
+                continue
+            label = entries[ident]['label']
+            if scene_prop_key(label) != role:
+                label = CATALOG[role][0][0]
+            actor = objects[owner]
+            position = actor.get('position')
+            if contract_issues(position, VECTOR):
+                continue
+            yaw = actor.get('yaw')
+            yaw = yaw if type(yaw) in (int, float) and math.isfinite(yaw) else 0
+            heading = math.radians(yaw)
+            size, color = default_prop_spec(role)
+            created = ident not in objects
+            if created and len(rows) >= 24:
+                continue
+            item = objects.get(ident) or {'id': ident, 'kind': 'prop', 'label': label, 'shape': 'box',
+                    'size': size, 'color': color, 'yaw': yaw,
+                    'position': [position[0] - .4 * math.sin(heading), position[1] + .4 * math.cos(heading), position[2]]}
+            if item.get('kind') != 'prop' or entries[ident]['source'] != 'prompt':
+                continue
+            old_label = item.get('label')
+            if scene_prop_key(old_label) is None and _registry_role(item) == role:
+                item['label'] = label
+                changes.append({'path': 'subjects', 'objectId': ident, 'before': old_label,
+                                'after': label, 'reason': 'source_personal_prop_catalog_alias'})
+            old_position = item.get('position')
+            free_placement = (not spatially_specified and not entries[ident]['assetIds']
+                             and not item.get('geometryLocked')
+                             and not any(row.get('prop') == ident for row in ownership)
+                             and not any(row.get('subject') == ident or row.get('target') == ident
+                                         for row in relations if isinstance(row, dict))
+                             and not any(a.get('subject') == ident or (a.get('target') == ident and
+                                         a.get('ownership') in ('transfer', 'release')) for a in actions))
+            if (free_placement and len(surfaces) == 1 and len(relations) < 48
+                    and not contract_issues(old_position, VECTOR) and not contract_issues(item.get('size'), VECTOR)):
+                surface = surfaces[0]
+                top = support_top(surface)
+                dx, dy = (surface['position'][i] - position[i] for i in range(2))
+                distance = math.hypot(dx, dy)
+                fraction = min(1, .35 / distance) if distance else 0
+                near = [position[0] + dx * fraction, position[1] + dy * fraction, top]
+                anchor = _supported_prop_xy(surface, {**item, 'position': near})
+                if math.dist(anchor, position[:2]) <= .65 and (
+                    created or math.dist(old_position[:2], position[:2]) > .65 or abs(old_position[2] - top) > .08
+                ):
+                    item['position'] = [*anchor, top]
+                    relations.append({'subject': ident, 'target': surface['id'], 'kind': 'supported_by',
+                                      'scope': 'initial', 'referenceFrame': 'world', 'evidence': entry['sourceQuote']})
+                    result['relations'] = relations
+                    if not created:
+                        changes.append({'path': 'subjects', 'objectId': ident, 'subject': owner,
+                                        'before': old_position, 'after': item['position'],
+                                        'reason': 'source_personal_prop_within_reach'})
+            if created:
+                rows.append(item)
+                objects[ident] = item
+                changes.append({'path': 'subjects', 'objectId': ident, 'subject': owner,
+                                'sourceQuote': entry['sourceQuote'], 'reason': 'source_personal_prop_restored'})
+        # Bind only actions in the clause that explicitly distributes the prop.
+        for index, beat in enumerate(beats):
+            card = beat.get('card')
+            if sections and (type(card) is not int or not 0 <= card < len(sections)):
+                continue
+            excerpt = sections[card]['text'] if sections else source if len(beats) == 1 else ''
+            scoped = scoped_personal_props(excerpt, [objects[actor] for actor in owners]).get(role) or {}
+            for action in beat.get('actions', []):
+                if not isinstance(action, dict) or action.get('subject') not in scoped.get('owners', []):
+                    continue
+                target = assignments[action['subject']]
+                current = action.get('target')
+                # Transfers and explicit multi-prop interactions keep their authored bindings.
+                if (target in objects and current in slots and current != target and
+                        action.get('ownership') not in ('transfer', 'release') and not action.get('interactionTarget')):
+                    action['target'] = target
+                    changes.append({'path': f'beats[{index}].actions', 'subject': action['subject'],
+                                    'before': current, 'after': target, 'reason': 'source_personal_prop_bound'})
+    return changes
+
+
+_AMBIGUOUS_PROP_REFERENCE = 'ambiguous_repeated_prop_reference'
+
+
+def _separate_placed_props(result, registry, source, report):
+    """Recover separate prop rows without assigning ambiguous grips by row order."""
+    rows = result['subjects']
+    known = {entry['id']: entry for entry in registry['objects']}
+    text = _visual_inventory_source(_registry_source(source))
+    occupied = set(re.findall(r'"(candidate_\d+)"', json.dumps(result, ensure_ascii=False)))
+    candidates = [ident for ident in registry['candidateIds'] if ident not in occupied]
+    seated = [row for row in rows if row.get('kind') == 'human' and isinstance(row.get('initialState'), dict)
+              and row['initialState'].get('posture') == 'sitting']
+    groups = {}
+
+    def xy(row):
+        position = row.get('position')
+        if isinstance(position, list) and len(position) == 3 and all(type(v) in (int, float) and math.isfinite(v) for v in position):
+            return tuple(position[:2])
+        return None
+
+    for ident, entry in known.items():
+        group = [row for row in rows if row['id'] == ident]
+        if len(group) < 2 or entry.get('source') != 'prompt' or entry.get('kind') != 'prop':
+            continue
+        role = entry['role']
+        if not role or any(row.get('kind') != 'prop' or _registry_role(row) != role for row in group):
+            continue
+        positions = {xy(row) for row in group}
+        if None in positions or len(positions) != len(group):
+            continue
+        count = _registry_instance_limit(entry['label'], 'prop', text)
+        if role == 'cup':
+            count = max(count, _registry_instance_limit('커피', 'prop', text))
+        if role == 'chair':
+            count = max(count, len({xy(actor) for actor in seated if xy(actor) is not None}))
+        if count < len(group):
+            continue
+        present = {row['id'] for row in rows}
+        reserved = [other['id'] for other in known.values()
+                    if other['role'] == role and other['kind'] == 'prop' and other['required']
+                    and other['source'] == 'prompt' and other['id'] not in present]
+        if len(reserved) + len(candidates) < len(group) - 1:
+            continue
+        groups[ident] = group
+        for row in group[1:]:
+            if reserved:
+                row['id'] = reserved.pop(0)
+                report['idChanges'].append({'before': ident, 'after': row['id'], 'reason': 'distinct_placed_prop'})
+                continue
+            row['id'] = candidates.pop(0)
+            report['idChanges'].append({'before': ident, 'after': row['id'], 'reason': 'distinct_placed_prop'})
+            report['candidates'].append({'id': row['id'], 'label': row['label'], 'kind': 'prop',
+                'status': 'source_evidence_checked', 'evidenceKind': 'distinct_placed_registered_prop'})
+    if not groups:
+        return
+
+    actors = {row['id']: row for row in rows if row.get('kind') == 'human'}
+
+    def seat_for(subject, target):
+        group = groups.get(target)
+        origin = xy(actors.get(subject, {}))
+        if not group or origin is None or known[target]['role'] != 'chair':
+            return None
+        ranked = sorted((math.dist(origin, xy(row)), row['id']) for row in group)
+        if ranked[0][0] <= .65 and ranked[1][0] - ranked[0][0] >= .15:
+            return ranked[0][1]
+        return None
+
+    def defer(path, record, fields):
+        ambiguous = next((record[field] for field in fields if isinstance(record.get(field), str) and record[field] in groups), None)
+        if ambiguous is None:
+            return None
+        issue = {'path': path, 'message': 'reference to repeated prop is ambiguous', 'objectId': ambiguous,
+                 'reason': _AMBIGUOUS_PROP_REFERENCE}
+        report['issues'].append(issue)
+        return issue
+
+    relations = result.get('relations', [])
+    if isinstance(relations, list):
+        kept = []
+        for index, relation in enumerate(relations):
+            if not isinstance(relation, dict):
+                kept.append(relation)
+                continue
+            subject, target = relation.get('subject'), relation.get('target')
+            if relation.get('kind') == 'supported_by' and not isinstance(subject, (list, dict)):
+                seat = seat_for(subject, target) if isinstance(target, str) else None
+                if seat:
+                    kept.append({**relation, 'target': seat})
+                    continue
+                evidence = relation.get('evidence')
+                if (isinstance(subject, str) and subject in groups and isinstance(target, str) and target not in groups
+                        and isinstance(evidence, str) and evidence and evidence in text):
+                    entry = known[subject]
+                    label = '커피' if entry['role'] == 'cup' else entry['label']
+                    if _registry_instance_limit(label, 'prop', evidence) == len(groups[subject]):
+                        kept.extend({**relation, 'subject': row['id']} for row in groups[subject])
+                        continue
+            if not defer(f'relations[{index}]', relation, ('subject', 'target')):
+                kept.append(relation)
+        chair_groups = [ident for ident in groups if known[ident]['role'] == 'chair']
+        if len(chair_groups) == 1:
+            allocated = {actor['id']: seat_for(actor['id'], chair_groups[0]) for actor in seated}
+            linked = [row for row in kept if isinstance(row, dict) and row.get('kind') == 'supported_by']
+            for actor, seat in allocated.items():
+                if (seat and list(allocated.values()).count(seat) == 1
+                        and not any(row.get('subject') == actor or row.get('target') == seat for row in linked)):
+                    relation = {'subject': actor, 'target': seat, 'scope': 'initial', 'kind': 'supported_by',
+                                'referenceFrame': 'world', 'evidence': ''}
+                    kept.append(relation)
+                    report.setdefault('normalizationChanges', []).append({'path': 'relations', 'after': relation,
+                        'reason': 'seated_actor_near_distinct_authored_seat'})
+        result['relations'] = kept
+
+    links = result.get('initialOwnership')
+    if isinstance(links, list):
+        kept = []
+        for index, link in enumerate(links):
+            if isinstance(link, dict) and defer(f'initialOwnership[{index}].prop', link, ('prop', 'owner')):
+                report.setdefault('deferredOwnership', []).append(deepcopy(link))
+            else:
+                kept.append(link)
+        result['initialOwnership'] = kept
+    for beat_index, beat in enumerate(result.get('beats') or []):
+        if not isinstance(beat, dict):
+            continue
+        for index, action in enumerate(beat.get('actions') or []):
+            if not isinstance(action, dict):
+                continue
+            path = f'beats[{beat_index}].actions[{index}]'
+            subject, target = action.get('subject'), action.get('target')
+            seat = (seat_for(subject, target) if action.get('action') in ('sit', 'lean')
+                    and isinstance(subject, str) and isinstance(target, str) else None)
+            if seat:
+                action['target'] = seat
+                fields = ('subject', 'releaseTarget', 'interactionTarget')
+            else:
+                fields = ('subject', 'target', 'releaseTarget', 'interactionTarget')
+            issue = defer(path+'.target', action, fields)
+            if issue:
+                report.setdefault('deferredActions', []).append({'path': path, 'action': deepcopy(action),
+                    'issues': [issue], 'status': 'delegated_to_video'})
+                action.update(action='idle', target=None, hand=None, ownership=None,
+                              releaseTarget=None, interactionTarget=None, motion=None)
+
+
 def bind_object_registry(value, registry, source, *, warning_only=False):
     """Authorize source-backed proposals and bind unambiguous legacy aliases."""
     from .scene_contract import KINDS, SceneValidationError
@@ -470,7 +810,7 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
             aliases[ident] = matches[0]['id']
             report['idChanges'].append({'before':ident,'after':matches[0]['id'],
                 'reason':'reserved_candidate_matches_missing_registered_role' if reserved else 'unique_registered_role'})
-    references = {'subject','target','owner','prop','parent','releaseTarget','facingTarget'}
+    references = {'subject','target','owner','prop','parent','releaseTarget','facingTarget','interactionTarget'}
     def bind(node):
         if isinstance(node,dict):
             for key,item in node.items():
@@ -483,13 +823,17 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
     for row in rows:
         if isinstance(row,dict):row['id']=aliases.get(row.get('id'),row.get('id'))
     bind(result)
+    if warning_only:
+        _separate_placed_props(result, registry, source, report)
+    split_ids = {item['id'] for item in report['candidates']}
     # This repair already runs in authored-direction normalization. Run it at
     # the earlier registry boundary too, so supported recovery is reachable.
     from .scene_intent import normalize_initial_facing_references
+    personal_changes = _restore_personal_props(result, registry, source) if registry.get('personalProps') else []
     initial_changes=normalize_initial_facing_references(rows)
     target_changes = _restore_missing_reach_targets(result, registry, source)
-    if initial_changes or target_changes:
-        report['normalizationChanges'] = initial_changes + target_changes
+    if personal_changes or initial_changes or target_changes:
+        report.setdefault('normalizationChanges', []).extend(personal_changes + initial_changes + target_changes)
     ids = [row.get('id') for row in rows if isinstance(row,dict)]
     kinds = {row.get('id'):row.get('kind') for row in rows if isinstance(row,dict)}
     for i,row in enumerate(rows):
@@ -497,6 +841,8 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
         ident = row.get('id');label = row.get('label','')
         if ids.count(ident)>1:
             issues.append({'path':f'subjects[{i}].id','message':'duplicate registered object ID'})
+        if ident in split_ids:
+            continue
         if ident in known:
             if row.get('kind') != known[ident]['kind']:
                 issues.append({'path':f'subjects[{i}].kind','message':'fixed object type changed','expected':known[ident]['kind']})
@@ -611,13 +957,14 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
     # An unrelated missing registered prop must not suppress independent,
     # source-proven manipulation repair. Identity/type/unknown-reference errors
     # still block repair; every unresolved issue remains a final gate failure.
+    identity_issues = [issue for issue in issues if issue.get('reason') != _AMBIGUOUS_PROP_REFERENCE]
     isolated_missing_props=all(issue.get('objectId') in known
         and known[issue['objectId']]['kind']=='prop' and issue['objectId'] not in kinds
         and (issue['message'].startswith('required registered object missing:')
-             or issue['message']=='reference requires a registered scene object') for issue in issues)
-    report['actionRecovery']={'enabled':not issues or isolated_missing_props,
-        'gateReason':'identity_valid_or_isolated_missing_props' if not issues or isolated_missing_props else 'blocking_identity_or_reference_errors'}
-    if not issues or isolated_missing_props:
+             or issue['message']=='reference requires a registered scene object') for issue in identity_issues)
+    report['actionRecovery']={'enabled':isolated_missing_props,
+        'gateReason':'identity_valid_or_isolated_missing_props' if isolated_missing_props else 'blocking_identity_or_reference_errors'}
+    if isolated_missing_props:
         from .scene_relations import repair_manipulation_roles
         result, repairs = repair_manipulation_roles(result, source,diagnostics=report['actionRecovery'])
         if repairs: report.setdefault('normalizationChanges',[]).extend(repairs)
@@ -658,12 +1005,13 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
         # Keep diagnostic truth and the original command. Do not send an invalid
         # articulated command to Blender or guess its owner/hand to pass a gate.
         report['status']='warning'
-        report['deferredActions']=[]
+        report.setdefault('deferredActions', [])
         for i,beat in enumerate(result.get('beats', [])):
             kept=[]
             for j,action in enumerate(beat.get('actions', [])):
                 path=f'beats[{i}].actions[{j}]'
-                action_issues=[issue for issue in issues if issue['path'].startswith(path+'.')]
+                action_issues=[issue for issue in issues if issue['path'].startswith(path+'.')
+                               and issue.get('reason') != _AMBIGUOUS_PROP_REFERENCE]
                 if action_issues:
                     report['deferredActions'].append({'path':path,'action':deepcopy(action),
                         'issues':deepcopy(action_issues),'status':'delegated_to_video'})
@@ -677,9 +1025,10 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
             report['deferredOwnership']=deepcopy(result.get('initialOwnership'))
             result['initialOwnership']=[]
         invalid_links={int(issue['path'].split('[')[1].split(']')[0]) for issue in issues
-                       if issue['path'].startswith('initialOwnership[')}
+                       if issue['path'].startswith('initialOwnership[')
+                       and issue.get('reason') != _AMBIGUOUS_PROP_REFERENCE}
         if invalid_links:
-            report['deferredOwnership']=[deepcopy(link) for i,link in enumerate(result.get('initialOwnership',[])) if i in invalid_links]
+            report.setdefault('deferredOwnership', []).extend(deepcopy(link) for i,link in enumerate(result.get('initialOwnership',[])) if i in invalid_links)
             result['initialOwnership']=[link for i,link in enumerate(result.get('initialOwnership',[])) if i not in invalid_links]
     return result,report
 

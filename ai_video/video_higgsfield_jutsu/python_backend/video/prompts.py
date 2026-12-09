@@ -565,12 +565,68 @@ _WAN_PROXY_SECTIONS = frozenset({
 _WAN_CONTEXTUAL_PROXY_SECTIONS = _WAN_PROXY_SECTIONS | {'camera'}
 
 
+UNBOUND_ASSET_DIRECTION = (
+    "Generate every subject or prop requested by the user without linked assets directly "
+    "from the user request, with natural appearance and motion. A requested object may be "
+    "absent from the reference video and must still appear where the request specifies."
+)
+
+
+def mapped_asset_image_matches(entity, parts, assets):
+    """Resolve mapped asset parts to their actual image positions after crops."""
+    for part_index in entity.get("assetIndices", []):
+        if 0 < part_index <= len(parts):
+            part = parts[part_index - 1]
+            yield [index for index, asset in enumerate(assets, 1)
+                   if asset.get("sourceIndex", index) == part.get("sourceIndex")
+                   and asset.get("bbox") == part.get("bbox")]
+
+
+def _previs_correction_directions(contract, output_duration):
+    rows = contract.get('previsCorrections') or []
+    if not rows:
+        return ''
+    scale = output_duration / contract['duration']
+    directions = {
+        'too_large': 'ease back to the requested {framing} framing.',
+        'outside_frame': 'keep the required subject inside the requested frame.',
+        'behind_camera': 'keep the required subject in view from the requested angle.',
+        'face_direction': 'match an explicitly requested facial view without changing the intended gaze.',
+        'hold_contact': 'realize the requested grip and prop contact.',
+        'character_contact': 'align the requested contact between the participants.',
+        'prop_interaction': 'complete the requested prop operation with natural contact.',
+        'prop_final_state': 'finish the prop operation in the requested state.',
+        'ownership_transfer': 'preserve the requested handover and resulting owner.',
+        'transfer_contact': 'align the participants and prop at the requested handover.',
+        'subject_missing': 'show this subject when the scenario requires it.',
+        'prohibited_action_present': 'omit the source-prohibited action.',
+    }
+    tasks = []
+    for row in rows:
+        kind = row['kind']
+        if kind == 'too_small':
+            instruction = ('ease into the requested {framing}; avoid undersizing during the move.'
+                           if row.get('phase') == 'transition' else
+                           'tighten to the requested {framing} framing.')
+        else:
+            instruction = directions[kind]
+        task = {'time': [round(t * scale, 4) for t in row['time']], 'subjects': row['subjects'],
+                'instruction': instruction.format(framing=row.get('framing', 'target'))}
+        if row.get('target'):
+            task['target'] = row['target']
+        tasks.append(task)
+    header = ('PREVIS CORRECTIONS — Apply only at these times and targets. Follow the latest user direction, '
+              'including intended offscreen subjects and cuts. Preserve other timing, actions and assets. '
+              'Never speak or display these notes.')
+    return header + '\n' + json.dumps(tasks, ensure_ascii=False, separators=(',', ':'))
+
+
 def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_prompt='', cast=(),
                           voice_plan=None, asset_files=(), bundle=None, reference_mode='video',
                           spatial_input='references', presentation='', audio_rule='', vocal_cues=None,
                           supports_reference_edit=False, camera_staging=False, requirements=(), object_links=None, asset_bindings=None,
                           max_length=None, opening_conflicts=(), wan_dialogue=False, compact_profile="",
-                          scoped_wan_mp4=False):
+                          scoped_wan_mp4=False, excluded_camera_objects=()):
     """Assemble selected direction once; all integrity/provenance stays internal."""
     from ..previs_reference import select_video_direction, _contract_json, continuous_shot_groups
     from ..character_direction import resolve_scene_appearance
@@ -645,6 +701,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         references.append(CAMERA_MP4_RULE)
     elif sends_video:references.append('Video 1 is the confirmed executed staging, paths, action order and camera reference. Preserve its actual structure; improve appearance and fine performance. It is not a new storyboard prompt.')
     else:references.append('Structure is defined below; no motion-reference video is supplied.')
+    if sends_video and excluded_camera_objects:
+        references.append(UNBOUND_ASSET_DIRECTION)
     asset_images=not reference_mode.startswith('spatial') or spatial_input=='references'
     if opening_window:
         opening_attributes = []
@@ -721,7 +779,12 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         references.append(
             'Where they conflict, bound CAST ASSETS images take priority for appearance over Video 1 and story descriptions. '
             'Keep resolved wardrobe and hairstyle changes.')
+    if any(row.get('reason') == 'previs_runtime_validation_failed' for row in contract.get('deferred', [])):
+        references.append('Reconstruct moments flagged by previs validation from the user request. '
+                          'Use the preview only where it agrees with those directions.')
     add('references','\n'.join(references))
+    if correction_text := _previs_correction_directions(contract, output_duration):
+        sections.append({'name': 'previs_corrections', 'text': correction_text, 'protected': True})
     if scoped_wan_mp4 and not {'castCountPreserved', 'cameraCompositionPreserved',
                               'sceneStatePreserved'}.intersection(opening_conflicts):
         from .segment_direction import screen_presence_section
@@ -732,12 +795,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         roots=list(dict.fromkeys((object_links or {}).get(i,i) for i in entity.get('sourceObjectIds',[])))
         if len(roots)!=1 or roots[0] not in known_ids or any(c.get('id')==roots[0] for c in cast_rows):continue
         parts=(bundle or {}).get('assetParts',[])
-        refs=[parts[i-1] for i in entity.get('assetIndices',[]) if 0<i<=len(parts)]
         images=[]
-        for reference in refs:
-            matches=[i for i,asset in enumerate(asset_files,1)
-                if asset.get('sourceIndex',i)==reference.get('sourceIndex')
-                and asset.get('bbox')==reference.get('bbox')]
+        for matches in mapped_asset_image_matches(entity, parts, asset_files):
             if len(matches)==1:images.append(matches[0])
             else:conflicts.append({'kind':'prop_image_link_unresolved','object':roots[0]})
         row={'id':roots[0],'label':entity.get('label',''),'appearance':entity.get('appearance','')}

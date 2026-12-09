@@ -299,11 +299,11 @@ def enforce_motion_clearance(design,request=''):
     pairs=[v for v in result.get('executionLinks',{}).get('requirements',[]) if v['kind']=='collision_free']
     detours=[t for t in result['tracks'] if (t.get('motion') or {}).get('mode')=='detour'
              and t['action'] in ('walk','run')]
-    from .office_layout import AISLE, OFFICE, OFFICE_OBSTACLES
+    from .office_layout import AISLE, OFFICE
     kind_by_id = {row['id']: row['kind'] for row in result['subjects']}
     office_aisle = bool(OFFICE.search(request) and AISLE.search(request))
     walking = [t for t in result['tracks']
-               if (t['action'] in ('walk','run') or office_aisle and t['action']=='move')
+               if t['action'] in ('walk','run','move')
                and kind_by_id.get(t['subject']) == 'human'
                and not t.get('motionPath')
                and (t.get('motion') or {}).get('mode') in (None,'approach','slow','backward','sideways')]
@@ -342,10 +342,8 @@ def enforce_motion_clearance(design,request=''):
                     and (obj['kind']!='prop' or obj['size'][2]>.35)
                     and scene_prop_key(obj.get('label')) not in ('floor','road','stage','terrain','stairs','ramp')]
         if automatic:
-            moving_obstacles = {t['subject'] for t in result['tracks'] if t.get('action') not in (None, 'idle')}
             candidates = [key for key in candidates if objects[key]['kind'] == 'prop'
-                          and key not in moving_obstacles
-                          and (track['action'] != 'move' or scene_prop_key(objects[key]['label']) in OFFICE_OBSTACLES)]
+                          and key not in moving_obstacles]
             if not candidates:
                 continue
         elif target not in objects or target==actor or target=='camera':
@@ -364,7 +362,8 @@ def enforce_motion_clearance(design,request=''):
         end_position=track['position']
         if automatic and math.dist(start_position[:2], end_position[:2]) < .05:
             continue
-        foreign={ident:[world_box(ident,t) for t in times] for ident in candidates}
+        foreign={ident: [world_box(ident,t) for t in times] if ident in moving_obstacles
+                 else [world_box(ident,times[0])]*len(times) for ident in candidates}
         # A parked chair has a narrower obstruction at hip height than a full desk
         # or partition. The generic explicit-detour envelope remains unchanged.
         contact_targets = {step['releaseTarget'] for step in result['tracks']

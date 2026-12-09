@@ -59,7 +59,7 @@ function remember() {
       selectedId,
       assets,
       guideSelection: 'key_scenes_v1',
-      inputPolicy: 'camera-text-endpoints-v1',
+      inputPolicy: 'default-mp4-v1',
       ...Object.fromEntries(['prompt', 'duration', 'resolution', 'region', 'reference-mode', 'spatial-input', 'guide-count', 'scene-project'].map(id => [id, $(id).value]))
     }));
   } catch {}
@@ -106,6 +106,9 @@ function updateControls() {
   }
   const available = !(spatial || comparing) || config?.spatialGuidesConfigured;
   $('guide-help').textContent = spatial && !available ? '공간 가이드에는 서버의 OPENAI_API_KEY 설정이 필요합니다.' : mode === 'spatial' ? '에셋을 적용한 공간 이미지만 전달합니다. MP4는 영상모델에 보내지 않으며 세부 동작은 모델이 구성합니다.' : mode === 'spatial_motion' ? '공간 이미지는 외형·구도, MP4는 동작 참고로 전달합니다. 동작이 더 강하게 고정될 수 있습니다.' : '원본 3D 장면에서 카메라·배치 전용 MP4를 렌더링합니다. 에셋과 행동 텍스트로 캐릭터의 세부 동작을 새로 생성합니다.';
+  if (mode === 'video' && selected()?.source?.uploadedId && !$('scene-project').value.trim()) {
+    $('guide-help').textContent = '업로드한 MP4와 선택한 에셋을 함께 전달합니다.';
+  }
   if (endpoints) $('guide-help').textContent = !available ? '상세 분석·이미지 합성에는 서버의 OPENAI_API_KEY 설정이 필요합니다.' : '카메라·동선 상세 텍스트와 에셋이 적용된 시작 이미지 1장과 마무리 텍스트로 생성합니다. 캐릭터의 세부 동작은 영상모델이 구성합니다.';
   if (continuous) $('guide-help').textContent = '첫 씬을 기준으로 시작하며, 후속 씬은 행동·대사·구도 의도를 참고해 직전 위치와 움직임에서 이어갑니다. 명시적인 컷·장소 변경은 유지합니다.';
   if (comparing) {
@@ -513,7 +516,7 @@ async function start() {
       selectedId = draft.selectedId ?? '';
       assets = Array.isArray(draft.assets) ? draft.assets.map(asset => ({...asset, role: asset.role === 'other' ? 'object' : asset.role})).filter(asset => /^[a-f0-9-]{36}$/.test(asset.id) && roles[asset.role]).slice(0, 15) : [];
       for (const id of ['prompt', 'duration', 'resolution', 'region', 'reference-mode', 'spatial-input', 'guide-count', 'scene-project'])
-        if ((id !== 'reference-mode' || draft.inputPolicy === 'camera-text-endpoints-v1') && (id !== 'guide-count' || draft.guideSelection === 'key_scenes_v1') && draft[id] && (!$(id).options || [...$(id).options].some(option => option.value === draft[id]))) $(id).value = draft[id];
+        if ((id !== 'reference-mode' || draft.inputPolicy === 'default-mp4-v1' || draft[id] !== 'text_endpoints') && (id !== 'guide-count' || draft.guideSelection === 'key_scenes_v1') && draft[id] && (!$(id).options || [...$(id).options].some(option => option.value === draft[id]))) $(id).value = draft[id];
       restoredRegion = ['singapore', 'beijing'].includes(draft.region);
     }
     const saved = JSON.parse(localStorage.getItem(pendingKey) || 'null');

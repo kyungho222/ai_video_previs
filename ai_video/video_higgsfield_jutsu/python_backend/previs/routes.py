@@ -411,6 +411,7 @@ def create_previs_router(service):
                            'baseVersion':archived['baseVersion'],
                            'completionStatus':record.get('completionStatus'),
                            'requestCompliance':record.get('requestCompliance'),
+                           'previsModelHandoff':record.get('previsModelHandoff', False),
                            'previsFallbackMode':(record.get('previsFallback') or {}).get('mode')}
                     if value['previsFallbackMode'] == 'minimal':
                         value['completionStatus'] = 'incomplete'

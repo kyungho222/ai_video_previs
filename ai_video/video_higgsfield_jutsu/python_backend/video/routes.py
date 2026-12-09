@@ -448,11 +448,11 @@ def create_video_router(service):
                         if previous_comparison == "A"
                         else "text_continuity" if previous_options.get("sceneFlowPolicy") == FIRST_SCENE_CONTINUITY
                         else "text_endpoints" if previous_options.get("previsTranscript")
-                        else previous_options.get("referenceMode", "video")
+                        else previous_options.get("requestedReferenceMode", previous_options.get("referenceMode", "video"))
                     )
                 )
             else:
-                requested_mode = "text_endpoints"
+                requested_mode = "video" if "video" in capabilities.reference_modes else "images"
         include_video = body.get(
             "referenceVideo",
             previous_job["options"].get("referenceVideo", False) if previous_job else True,
@@ -480,7 +480,23 @@ def create_video_router(service):
         ):
             raise HTTPException(400, detail="참고 입력 방식을 확인하세요.")
         mode = mode_aliases.get(requested_mode, requested_mode)
-        camera_mp4 = requested_mode == CAMERA_MP4_MODE
+        from ..previs_reference import ensure_video_reference, unreliable_mp4_reason
+        reference_scene = source_scene_reference(service, source) or {}
+        fallback_reason = None
+        if (mode in ('video', 'spatial_motion') and assets
+                and requested_mode not in ('compare_references', 'compare_first_frame')
+                and 'images' in capabilities.reference_modes and len(assets) <= capabilities.reference_image_limit):
+            fallback_reason = unreliable_mp4_reason(reference_scene)
+        if fallback_reason:
+            options['previsMp4Excluded'] = fallback_reason
+            options['requestedReferenceMode'] = requested_mode
+            mode = 'images'
+        elif not (previous_job or {}).get('provider_id'):
+            try:
+                ensure_video_reference(reference_scene)
+            except ValueError as error:
+                raise HTTPException(409, detail=str(error)) from None
+        camera_mp4 = requested_mode == CAMERA_MP4_MODE and not fallback_reason
         if camera_mp4:
             options["cameraMp4Reference"] = True
         text_endpoints = requested_mode == "text_endpoints"
@@ -500,7 +516,7 @@ def create_video_router(service):
             options["identityComparison"] = "A" if requested_mode == "compare_references" else "B"
             if previous_job is None or "referenceVideo" in previous_job["options"]:
                 options["referenceVideo"] = include_video
-        if mode == "images" and not {"character", "background"}.issubset(
+        if mode == "images" and not fallback_reason and not {"character", "background"}.issubset(
             {asset["role"] for asset in assets}
         ):
             raise HTTPException(
@@ -530,7 +546,8 @@ def create_video_router(service):
             options["sceneProjectId"] = explicit_project
         elif previous_job and previous_job["options"].get("sceneProjectId"):
             options["sceneProjectId"] = previous_job["options"]["sceneProjectId"]
-        if mode in ("video", "spatial_motion") and character_motion == "independent":
+        original_upload = bool(mode == "video" and source.get("uploadedId") and not options.get("sceneProjectId"))
+        if mode in ("video", "spatial_motion") and character_motion == "independent" and not original_upload:
             try:
                 project_id = scene_project_id(service, source, options.get("sceneProjectId"))
             except VideoError as error:
