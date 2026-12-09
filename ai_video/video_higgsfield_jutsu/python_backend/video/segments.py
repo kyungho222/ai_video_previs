@@ -83,7 +83,10 @@ def segment_prompt(delivery, full_prompt, start, end, duration, *, execution=Non
         overlap = bool(timed_voice_overlaps(cues) or any(
             row.get("overlapGroup") or row.get("explicitJoint") or len(row.get("speakers", [])) > 1
             for row in cues + performances))
-        voice = wan_voice_rules(modes, multiple=len(speakers) > 1, overlap=overlap) + ("\n" + voice if voice else "")
+        languages = ({row.get("language") for row in cues + performances if row.get("mode") != "humming"}
+                     if delivery.get("wanSpokenLanguageVersion") else None)
+        voice = wan_voice_rules(modes, multiple=len(speakers) > 1, overlap=overlap,
+                                languages=languages) + ("\n" + voice if voice else "")
     elif spoken:
         voice += ("\nSpeak only the assigned words. Within a shared scene window, follow cue order. "
                   "Layer distinct voices only for explicitly simultaneous cues or overlapping exact cue times.")

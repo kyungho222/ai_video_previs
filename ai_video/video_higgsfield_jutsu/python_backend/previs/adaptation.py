@@ -235,19 +235,28 @@ def prepare_execution(design, job, emit):
         job['relationQuality'] = {'status': 'warning', 'error': str(error)}
         emit('log', '[previs-relations] 관계 보정 오류 · 기존 유효 장면으로 계속: ' + str(error))
         emit('checkpoint', None)
-        fallback, correction = correct_scene(retain_spatial_context(design,
-            (job.get('sceneDirection') or {}).get('relations') or [],diagnostics=context_reports))
-        # A rejected unrelated relation must not skip known support/root handling.
-        supports=[r for r in (fallback.get('spatialContext') or {}).get('relations',[])
-                  if r.get('kind')=='supported_by']
-        fallback, support_state = resolve_scene_state(fallback, supports)
+        from ..scene_state import normalize_support_relations, validated_support_relations, validate_support_state
+        relations,reference_report=normalize_relation_references(design,
+            (job.get('sceneDirection') or {}).get('relations') or [])
+        context_reports.append(reference_report)
+        supports,other,changes=normalize_support_relations(design,relations,source)
+        usable,support_issues=validated_support_relations(design,supports)
+        fallback=retain_spatial_context(design,[*other,*usable])
+        fallback, correction=correct_scene(fallback,request=source)
+        fallback,support_state=resolve_scene_state(fallback,usable)
+        support_state['warnings'].extend(support_issues)
+        support_state['relationNormalization']=changes
+        support_state['supportValidation']=validate_support_state(fallback,usable)
+        if support_issues:
+            support_state['supportValidation']['issues'].extend(support_issues)
+            support_state['supportValidation'].update(passed=False,status='unverified')
         fallback, initial = resolve_initial_states(fallback)
         prepared = {'execution':fallback, 'objects':{}, 'beforeCorrection':design,
                     'correction':correction, 'relationQuality':job['relationQuality'],
                     'sceneState':{**support_state, 'initialStates':initial,
                         'warnings':[{'stage':'relations','message':str(error)}, *support_state['warnings'], *initial['warnings']]},
                     'version':1, 'conventions':{},
-                    'unresolved':[{'stage':'relations','message':str(error)}, *initial['warnings']]}
+                    'unresolved':[{'stage':'relations','message':str(error)}, *support_issues, *initial['warnings']]}
     if context_reports:
         prepared['correction']['contextReferenceValidation']=context_reports
         issues=[issue for report in context_reports for issue in report['issues']]

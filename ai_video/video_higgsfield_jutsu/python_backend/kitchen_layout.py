@@ -5,7 +5,7 @@ import re
 
 from .prop_layout import placement_basis
 from .resources.scene_motion import face_camera_yaw
-from .resources.scene_props import scene_geometry_base, scene_prop_key
+from .resources.scene_props import scene_prop_key
 from .scene_contract import SCENE_SCHEMA, action_channel
 from .scene_relations import source_has_coordinates
 from .scene_state import support_top
@@ -63,7 +63,7 @@ def prepare_kitchen_layout(design, relations, request, generated):
             put(obj,_local_xy(counter,side*span,0),counter['position'][2],counter['yaw'],'kitchen_zone_fixture')
 
     def support(obj, surface, x, y):
-        put(obj,_local_xy(surface,x,y),support_top(surface)-scene_geometry_base(obj),
+        put(obj,_local_xy(surface,x,y),support_top(surface),
             surface['yaw'],'kitchen_surface_contact')
         links.append({'subject':obj['id'],'target':surface['id'],'kind':'supported_by',
                       'scope':'initial','referenceFrame':'world','evidence':request})

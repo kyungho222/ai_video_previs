@@ -82,6 +82,8 @@ def _operation_geometry(rig, key, value, *, apply=False):
 
 def _prop_point(rig, factors):
     from mathutils import Vector
+    if frame:=rig.get('catalogFrame'):
+        factors=scene_prop_local_point(factors,*frame)
     size=rig.get('componentDimensions',(1.,1.,1.))
     return rig['root'].matrix_world @ Vector([a*b for a,b in zip(factors,size)])
 
@@ -172,6 +174,13 @@ def _interaction_grip_goal(actor, prop, sample, owner, name, other, scene, weigh
         rotation=Euler((-1.13,0,body_yaw),'XYZ').to_quaternion()
     else:
         return None
+    if name in ('drink','toast','pour') and prop.get('catalogFrame'):
+        # The mouth or rim is the physical top of an upright dimensions prop.
+        tip.z=sz
+    elif frame:=prop.get('catalogFrame'):
+        physical_size=(sx,sy,sz)
+        tip=Vector([a*b for a,b in zip(scene_prop_local_point(
+            [v/k for v,k in zip(tip,physical_size)],*frame),physical_size)])
     center=_prop_world_extent(prop,scene)
     box_center=Vector([(a+b)/2 for a,b in center])
     grip_local=Vector([a*b for a,b in zip(root.matrix_world.inverted() @ box_center,root.scale)])

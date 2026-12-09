@@ -114,6 +114,57 @@ def scoped_context(text, cards, windows=None, *, keep_unassigned=False):
     return "\n\n".join(sources)
 
 
+def screen_presence_section(contract, duration, *, start=0, end=None):
+    """Describe the clip's measured opening and first appearances."""
+    end = duration if end is None else end
+    scale = duration / contract["duration"]
+    labels = {row["id"]: " ".join(row["label"].split()) for row in contract["execution"]["subjects"]
+              if row["kind"] != "human"}
+
+    def ref(ident):
+        return f"{ident} ({labels[ident]})" if labels.get(ident) else ident
+
+    opening, absent, appearances = [], {}, {}
+    for sample in contract["samples"]:
+        time = round(sample["time"] * scale, 6)
+        if time < start or time >= end:
+            continue
+        for obj in sample["subjects"]:
+            ident = obj["id"]
+            presence = "hidden" if obj.get("rendered") is False else obj.get("projectionPresence")
+            if presence == "in_frame":
+                if time == start:
+                    box = obj.get("bbox")
+                    opening.append(((box[0] + box[2]) / 2 if box else None, ident))
+                elif ident in absent:
+                    appearances[ident] = (absent.pop(ident), time)
+            elif time == start and presence in ("offscreen", "hidden"):
+                absent[ident] = time
+            elif ident in absent and presence in ("offscreen", "hidden"):
+                absent[ident] = time
+    lines = []
+    if opening:
+        placed = sorted((x, ident) for x, ident in opening if x is not None)
+        if len(placed) > 1:
+            lines.append("First frame, left to right: " + ", ".join(ref(ident) for _, ident in placed) + ".")
+        elif placed:
+            x, ident = placed[0]
+            side = "left" if x < .33 else "right" if x > .67 else "center"
+            lines.append(f"First frame: {ref(ident)} at screen {side}.")
+        if unplaced := [ref(ident) for x, ident in opening if x is None]:
+            lines.append("First frame also includes: " + ", ".join(unplaced) + ".")
+        lines.append("Show these objects from frame one. Do not delay or fade them in.")
+    if appearances or absent:
+        lines.append("Keep offscreen or hidden at the start: " + ", ".join(map(ref, (*appearances, *absent))) + ".")
+    for ident, (left, right) in appearances.items():
+        lines.append(f"{ref(ident)} first comes into view after {left-start:.6g}s and by {right-start:.6g}s.")
+    if not lines:
+        return ""
+    lines.append("Honor explicitly directed entrances, exits, cuts and fades. Background images define the environment's look only."
+                 + (" Do not substitute a background-only opening for this composition." if opening else ""))
+    return "SCREEN PRESENCE\n" + "\n".join(lines)
+
+
 def segment_visual_sections(delivery, execution, start, end, duration):
     card_windows = {}
     if execution:
@@ -169,6 +220,8 @@ def segment_visual_sections(delivery, execution, start, end, duration):
                                      for (who, garment), action in prior.items()],
                     }
             clipped[name] = text.split("\n", 1)[0] + "\n" + json.dumps(local, ensure_ascii=False, separators=(",", ":"))
+        elif name == "screen_presence" and execution:
+            clipped[name] = screen_presence_section(execution, duration, start=start, end=end)
         elif name == "user_context" and cards:
             windows = card_windows if delivery.get("requestedReferenceUse") in (
                 WAN_CAMERA_ONLY_MP4_USE, WAN_CAMERA_ACTION_MP4_USE, WAN_CONTEXTUAL_MP4_USE, WAN_MP4_STAGING_USE,

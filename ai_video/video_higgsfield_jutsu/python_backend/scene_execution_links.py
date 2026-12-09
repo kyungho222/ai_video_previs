@@ -1,7 +1,7 @@
 """Server-owned relationship and timing execution; never requests another model."""
 from copy import deepcopy
 import math,re
-from .resources.scene_props import scene_prop_key,scene_anchor_definitions,scene_prop_parts,scene_geometry_base,CATALOG
+from .resources.scene_props import scene_prop_key,scene_anchor_definitions,scene_local_prop_parts,CATALOG
 from .resources.scene_motion import sample_track,_scene_rotate_xy,face_camera_yaw
 from .scene_contract import action_channel
 
@@ -137,8 +137,8 @@ def prepare_execution_links(design,*,relations,request,duration,authored_directi
                 # A legacy generated scalar may be height rather than scale. Resolve only
                 # when the explicit seated enclosure rules out the original interpretation.
                 height=a['size'][2];candidate=height/1.94;seat=anchors['seat'][2]*b['size'][2]
-                parts=scene_prop_parts(b.get('label')) or []
-                top=max((p[1][2]+p[2][2]/2 for p in parts),default=0)*b['size'][2]-scene_geometry_base(b)
+                parts=scene_local_prop_parts(b)
+                top=max((p[1][2]+p[2][2]/2 for p in parts),default=0)*b['size'][2]
                 if 1.3<=height<=2.5 and seat>=.51*candidate and top-seat>=1.01*candidate:
                     before=a['size'][:];a['size']=[candidate]*3;a['sizeMode']='scale';offset[2]=seat-.51*candidate
                     report['changes'].append({'subject':a['id'],'field':'size','before':before,'after':a['size'][:],'reason':'seated_enclosure_resolves_legacy_height','evidence':request})
@@ -313,10 +313,9 @@ def enforce_motion_clearance(design,request=''):
     bounds={}
     for ident,actor in objects.items():
         if actor['kind']=='prop':
-            parts=scene_prop_parts(actor.get('label')) or [('box',(0,0,.5),(1,1,1),1)]
+            parts=scene_local_prop_parts(actor)
             low=[min(p[1][i]-p[2][i]/2 for p in parts)*actor['size'][i] for i in range(3)]
             high=[max(p[1][i]+p[2][i]/2 for p in parts)*actor['size'][i] for i in range(3)]
-            base=scene_geometry_base(actor);low[2]-=base;high[2]-=base
         else:
             low,high=([-1,-.6,0],[1,.8,1.94]) if actor['kind']=='human' else ([-.4,-.8,0],[.4,.85,1.17])
             low=[v*s for v,s in zip(low,actor['size'])];high=[v*s for v,s in zip(high,actor['size'])]

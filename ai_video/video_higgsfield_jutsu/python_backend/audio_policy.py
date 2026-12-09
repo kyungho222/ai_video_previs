@@ -21,8 +21,27 @@ def resolve_audio_mix_mode(mode=None, prompt=''):
     return 'sequential'
 
 
+def resolve_wan_vocal_language(text, registered=None):
+    """Recognize distinct scripts, then use the registered language for ambiguous words."""
+    text = text or ''
+    if re.search(r'[가-힣ᄀ-ᇿㄱ-ㆎ]', text):
+        return 'ko'
+    if re.search(r'[ぁ-ゖァ-ヺ]', text):
+        return 'ja'
+    if re.search(r'[㐀-䶿一-鿿]', text):
+        return 'ja' if registered == 'ja' else 'zh'
+    if re.search(r'[¿¡ñ]', text, re.I):
+        return 'es'
+    if re.search(r'[œç]', text, re.I):
+        return 'fr'
+    if re.search(r'\b[A-Za-z]{2,}\b', text) and registered in (None, '', 'none', 'unresolved', 'ko', 'ja', 'zh'):
+        return 'en'
+    return registered if registered not in (None, '', 'none', 'unresolved') else 'ko'
+
+
 def vocal_overlap_contract(cast, request, context, duration, *, source_duration=None, execution_contract=None,
-                           source_prompt=None, dialogue_field_only=False, previs_script=False, preserve_source_overlap=False):
+                           source_prompt=None, dialogue_field_only=False, previs_script=False, preserve_source_overlap=False,
+                           wan_language=False):
     """Recover explicit vocal cues without assigning guessed speakers or times."""
     from .scenario.sessions import deduplicate_scenario_echo
     request = deduplicate_scenario_echo(request) if isinstance(request, str) else request
@@ -419,9 +438,17 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 active=[heading[1].strip()];in_dialogue=True
                 delivery_context=None;context_speakers=set();continue
             inline_context=None
+            line_language=None
             cue_interval=None
             if inline:
                 label,words=inline.groups()
+                if wan_language:
+                    tagged = re.fullmatch(r'(.+?)\s*[(（]([^()（）]+)[)）]\s*', label)
+                    if tagged and tagged[1].strip() in aliases:
+                        qualifier = re.sub(r'로$', '', tagged[2].strip())
+                        line_language = languages.get(qualifier.lower())
+                        if line_language:
+                            label = tagged[1]
                 if previs_script:
                     timed=re.fullmatch(r'\s*\(([^()]+)\)\s*(.+)|\s*(.+?)\s*\(([^()]+)\)\s*', label)
                     if timed:
@@ -496,10 +523,14 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             mode,issues=vocal_kind(actor_text,scoped(preamble,identity))
             unresolved.extend(issues)
             language=next((a.get('voice_language') for a in cast if aliases.get(speakers[0])=={a['character_id']}),None)
-            chosen=explicit_language(actor_text) or explicit_language(scoped(preamble,identity))
+            chosen = ({line_language} if line_language else
+                      (explicit_language(inline_context or '') if wan_language else set())
+                      or explicit_language(actor_text) or explicit_language(scoped(preamble,identity)))
             if len(chosen)==1:language=next(iter(chosen))
             elif len(chosen)>1:
                 language='unresolved';unresolved.append({'kind':'speaker_language_conflict','speaker_ids':[label]})
+            elif wan_language:
+                language=resolve_wan_vocal_language(words, language)
             row={'speaker_ids':speakers,'text':words,'order':order,'sourceScene':section_index,'mode':mode if mode!='vocal' else 'speech',
                  'delivery':'simultaneous' if len(speakers)>1 or joint_group else 'sequential'}
             if delivery_context and (identities==context_speakers or joint_group and identities<=context_speakers):
@@ -634,6 +665,11 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             chosen=explicit_language(actor_text) or explicit_language(global_text)
             # A conflicting or ambiguous language request remains in the original prose.
             if len(chosen)==1:performance['language']=next(iter(chosen))
+            elif wan_language and mode != 'humming':
+                if len(chosen) > 1:
+                    unresolved.append({'kind':'speaker_language_conflict','speaker_ids':[owners[0]['character_id']]})
+                else:
+                    performance['language']=resolve_wan_vocal_language('', owners[0].get('voice_language'))
             performances.append(performance)
         for cue in cues:
             window=cue.get('sceneInterval')

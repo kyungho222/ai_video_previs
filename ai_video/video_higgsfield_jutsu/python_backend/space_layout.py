@@ -4,7 +4,7 @@ import math
 import re
 
 from .resources.scene_motion import face_camera_yaw
-from .resources.scene_props import scene_geometry_base, scene_prop_key
+from .resources.scene_props import scene_prop_key
 from .scene_contract import SCENE_SCHEMA, action_channel
 from .scene_relations import source_has_coordinates
 from .scene_state import support_top
@@ -141,7 +141,7 @@ def prepare_space_layout(design, relations, request, generated):
             dx, dy = x-local_x, y-local_y
             xy = [support['position'][0]+math.cos(radians)*dx-math.sin(radians)*dy,
                   support['position'][1]+math.sin(radians)*dx+math.cos(radians)*dy]
-            z = support_top(support)-scene_geometry_base(support)
+            z = support_top(support)
             if key not in ('pillow', 'blanket', 'cushion'):
                 staged_relations.append({'subject': obj['id'], 'target': support['id'],
                                          'kind': 'supported_by', 'scope': 'initial',

@@ -2,7 +2,7 @@
 from copy import deepcopy
 import math
 import re
-from .resources.scene_props import scene_terrain_height, scene_prop_key, CATALOG, scene_prop_parts, scene_support_bounds, scene_geometry_base, scene_seat_xy
+from .resources.scene_props import scene_terrain_height, scene_prop_key, CATALOG, scene_prop_parts, scene_support_bounds, scene_local_prop_parts, scene_seat_xy, scene_support_is_planar, scene_part_bounds
 from .scene_contract import action_channel
 from .resources.scene_motion import _scene_rotate_xy, _TERRAIN_MODES, face_camera_yaw, sample_track, execution_sample_frames
 
@@ -248,6 +248,21 @@ def normalize_support_relations(design, relations, request):
             or re.search(r'\bon\s+(?:the\s+)?' + re.escape(alias) + r'\b', evidence, re.I)
             for alias in aliases))
         if relation.get('kind') == 'supported_by':
+            subject = objects.get(relation.get('subject'), {})
+            def names_surface(obj):
+                key = scene_prop_key(obj.get('label'))
+                names = (*CATALOG[key][0], obj.get('label')) if key else (obj.get('label'),)
+                return any(name and re.search(r'(?:' + re.escape(name) + r'\s*(?:위|상판|바닥)|'
+                                                r'\bon\s+(?:top\s+of\s+)?(?:the\s+)?' + re.escape(name) + r'\b)',
+                                                evidence, re.I) for name in names)
+            # Shape alone cannot disambiguate two boxes. Require a unique
+            # source-named supporting surface before reversing either pair.
+            if (subject.get('kind') == 'prop' and scene_support_is_planar(subject)
+                    and isinstance(evidence,str) and evidence and evidence in request
+                    and names_surface(subject) and not names_surface(target)):
+                relation['subject'], relation['target'] = relation['target'], relation['subject']
+                changes.append({'before':deepcopy(original),'after':deepcopy(relation),
+                                'reason':'source_confirmed_support_direction'})
             supports.append(relation)
         elif explicit_support and relation.get('kind') in ('in_front_of', 'behind'):
             relation.update(kind='supported_by', referenceFrame='world')
@@ -257,6 +272,48 @@ def normalize_support_relations(design, relations, request):
         else:
             spatial.append(relation)
     return supports, spatial, changes
+
+
+def support_graph_issues(supports):
+    targets = {}
+    for row in supports:
+        targets.setdefault(row['subject'], set()).add(row['target'])
+    issues = {subject:'multiple_support_targets' for subject, parents in targets.items() if len(parents)>1}
+    for subject in targets:
+        pending, visited = list(targets[subject]), set()
+        while pending:
+            parent = pending.pop()
+            if parent == subject:
+                issues[subject] = 'cyclic_support_relations'
+                break
+            if parent not in visited:
+                visited.add(parent)
+                pending.extend(targets.get(parent, ()))
+    return issues
+
+
+def validated_support_relations(design, supports, generated=()):
+    from .resources.scene_props import scene_environment_type
+    objects={row['id']:row for row in design['subjects']}
+    eligible, issues = [], []
+    for relation in supports:
+        target=objects.get(relation['target'],{})
+        size=target.get('size')
+        key=scene_prop_key(target.get('label'))
+        known_surface=(scene_environment_type(target.get('label')) in ('floor','road','terrain','room')
+                       or key in ('stage','table','counter','retail_shelf','fridge','cutting_board','podium',
+                                  'chair','subway_seat','sofa','bench','bed','nightstand','sink','weight_rack'))
+        irregular_size=(size and size[2]>2*min(size[:2]) and key not in ('retail_shelf','fridge','podium'))
+        if (target.get('kind')!='prop' or not scene_support_is_planar(target)
+                or (relation['target'] in generated and not known_surface) or irregular_size):
+            issues.append({'stage':'support_geometry','subject':relation['subject'],'target':relation['target'],
+                           'size':size,'reason':'support_axes_or_placeholder_geometry_unconfirmed'})
+        else:
+            eligible.append(relation)
+    graph_issues=support_graph_issues(eligible)
+    issues.extend({'stage':'support_geometry','subject':r['subject'],'target':r['target'],
+                   'reason':graph_issues[r['subject']]} for r in eligible if r['subject'] in graph_issues)
+    return [r for r in eligible if r['subject'] not in graph_issues],issues
 
 
 def support_top(subject):
@@ -277,7 +334,7 @@ def _lying_support_xy(support, actor, track):
     """Fit the length of the proxy to the support in its own coordinates."""
     reach = actor['size'][2]
     low, high = [list(v) for v in scene_support_bounds(support)]
-    for shape, center, size, _ in scene_prop_parts(support.get('label')) or ():
+    for shape, center, size, _ in scene_local_prop_parts(support):
         if shape != 'box' or center[2] + size[2]/2 <= high[2] + .09*reach/support['size'][2]:
             continue
         for axis in (0,1):
@@ -316,13 +373,15 @@ def _supported_prop_xy(support, prop):
     dx, dy = prop['position'][0] - sx, prop['position'][1] - sy
     local = [c * dx + s * dy, -s * dx + c * dy]
     relative = math.radians(prop.get('yaw', 0)) - angle
-    rc, rs = abs(math.cos(relative)), abs(math.sin(relative))
-    width, depth = prop['size'][:2]
-    radii = [(rc * width + rs * depth) / 2, (rs * width + rc * depth) / 2]
+    rc, rs = math.cos(relative), math.sin(relative)
+    prop_low, prop_high = scene_part_bounds(scene_local_prop_parts(prop))
+    corners = [(x*rc-y*rs,x*rs+y*rc)
+               for x in (prop_low[0]*prop['size'][0],prop_high[0]*prop['size'][0])
+               for y in (prop_low[1]*prop['size'][1],prop_high[1]*prop['size'][1])]
     low, high = scene_support_bounds(support)
     for axis in range(2):
-        start = low[axis] * support['size'][axis] + radii[axis]
-        end = high[axis] * support['size'][axis] - radii[axis]
+        start = low[axis] * support['size'][axis] - min(corner[axis] for corner in corners)
+        end = high[axis] * support['size'][axis] - max(corner[axis] for corner in corners)
         if start > end:
             return prop['position'][:2]
         local[axis] = max(start, min(end, local[axis]))
@@ -343,7 +402,7 @@ def validate_support_state(design,supports):
             state=sample_track(design,actor['id'],time)
             if state['action'] in ('jump','fly','fall','lie_down','lie_prone') or state.get('posture') in ('fall','lie_down','lie_prone'):continue
             seated=state['action']=='sit' or state.get('posture')=='sit'
-            height=state['position'][2]+scene_geometry_base(actor)
+            height=state['position'][2]
             delta=support_top(target)-height
             contact_can_reach=0<=delta<=.79*actor['size'][2] if seated else abs(delta)<=.06+1e-8
             reason=('outside_support_footprint' if not _support_contains(target,state['position']) else
@@ -517,7 +576,7 @@ def resolve_scene_state(design, supports, *, repaired_seats=None, source_section
                 initial['posture'] = 'floor_sitting'
             seated_initial = True
         surface= support_top(support) if support else None
-        offset=.51*actor['size'][2] if seated_initial else scene_geometry_base(actor)
+        offset=.51*actor['size'][2] if seated_initial else 0
         base = max(0,surface-offset) if support else 0 if initial_seat else actor['position'][2]
         state = {'rootAnchor':'feet', 'supportId':support['id'] if support else None,
                   'supportHeight':surface if support else base, 'status':'resolved' if support or base==0 else 'inherited',
@@ -593,7 +652,7 @@ def resolve_scene_state(design, supports, *, repaired_seats=None, source_section
                     parents=links.get(previous['id'],[])
                     support=objects[parents[0]] if len(parents)==1 else None
                     surface=support_top(support) if support else None
-                    base=max(0,surface-scene_geometry_base(actor)) if support else 0
+                    base=max(0,surface) if support else 0
                     changes.append({'subject':ident,'field':'supportId','before':previous['id'],
                         'after':support['id'] if support else None,'start':t['start'],
                         'reason':'initial_seat_support_released'})
@@ -638,7 +697,7 @@ def resolve_scene_state(design, supports, *, repaired_seats=None, source_section
                     mode='unresolved_support_exit'
                     warnings.append({'subject':ident,'start':t['start'],'reason':mode})
             if grounded or (mode=='seated' and (support or use_floor)):
-                desired=surface-(.51*actor['size'][2] if mode=='seated' else scene_geometry_base(actor)) if support else base
+                desired=surface-(.51*actor['size'][2] if mode=='seated' else 0) if support else base
                 change(t,[*t['position'][:2],max(0,desired)],ident,'track.position','grounded_root_on_support')
             state['transitions'].append({'start':t['start'],'end':t['end'],'action':action,'mode':mode,
                                          'rootPosition':t['position'][:],

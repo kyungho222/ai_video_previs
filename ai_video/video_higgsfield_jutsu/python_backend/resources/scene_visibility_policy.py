@@ -87,23 +87,51 @@ def _surface_contains(point,footprint,tolerance=.02):
     return not signs or all(signs) or not any(signs)
 
 
-def validate_environment_execution(plan, frames, *, excluded_by_frame=None):
+def validate_environment_execution(plan, frames, *, excluded_by_frame=None, rest_dimensions=None):
     """Check final measured visibility and support contact; missing evidence never proves success."""
     roles=scene_visibility_roles(plan);checks=[]
     relations=(plan.get('spatialContext') or {}).get('relations',[])
     declarations={s['id']:s for s in plan['subjects']}
     if not frames and (roles['protected'] or relations):
         return {'passed':False,'status':'unverified','checks':[],'issues':[{'reason':'environment_measurements_missing'}]}
+    if rest_dimensions is not None:
+        for subject in declarations.values():
+            if subject['kind']!='prop' or subject.get('sizeMode')!='dimensions':
+                continue
+            actual=rest_dimensions.get(subject['id'])
+            expected=subject['size']
+            status=('unverified' if actual is None else 'observed' if
+                    all(abs(a-b)<=max(.0001,.002*b) for a,b in zip(actual,expected)) else 'missing')
+            checks.append({'kind':'prop_dimensions','subject':subject['id'],'status':status,
+                           'expected':expected,'measured':actual,'evidence':'evaluated_mesh_rest_vertices'})
     for frame in frames:
         objects={s['id']:s for s in frame.get('subjects',[])}
         time=frame.get('time',0)
+        for ident,declared in declarations.items():
+            if not declared.get('floorContact') or time>=declared.get('floorContactUntil',float('inf')):
+                continue
+            obj=objects.get(ident) or {}
+            if obj.get('ownership') or obj.get('bodyAttachment') or obj.get('placedOn') or obj.get('parentId'):continue
+            bounds=obj.get('meshBounds')
+            ground=frame.get('groundHeight')
+            distance=abs(bounds['min'][2]-ground) if bounds and ground is not None else None
+            checks.append({'kind':'prop_ground_contact','subject':ident,'time':time,
+                           'status':'unverified' if distance is None else 'observed' if distance<=.03 else 'missing',
+                           'verticalError':distance})
+        collisions={(r['subject'],r['target']) for r in frame.get('collisions',[])
+                    if r.get('scope')=='support_contact' and r.get('classification')=='surface_intersection'}
+        relations_at_time=[*relations]
+        relations_at_time.extend({'subject':o['id'],'target':o['placedOn'],'kind':'supported_by'}
+                                 for o in objects.values() if o.get('placedOn') and
+                                 not any(r['kind']=='supported_by' and r['subject']==o['id'] and r['target']==o['placedOn']
+                                         and (r.get('scope')!='initial' or time<=1/24) for r in relations))
         excluded=excluded_by_frame.get(frame.get('frame'),()) if excluded_by_frame else ()
         for ident in roles['protected']:
             if ident in excluded:continue
             obj=objects.get(ident)
             checks.append({'kind':'protected_visibility','subject':ident,'time':time,
                            'status':'observed' if obj and obj.get('rendered') is True else 'missing' if obj else 'unverified'})
-        for relation in relations:
+        for relation in relations_at_time:
             if relation['subject'] in excluded or relation['target'] in excluded:continue
             if relation.get('scope')=='initial' and time>1/24:continue
             actor=objects.get(relation['subject']);target=objects.get(relation['target'])
@@ -128,6 +156,8 @@ def validate_environment_execution(plan, frames, *, excluded_by_frame=None):
                                'relation':relation['kind'],'time':time,'status':status})
                 continue
             if relation.get('kind')!='supported_by':continue
+            if actor and actor.get('parentId'):
+                continue
             if declarations.get(relation['subject'],{}).get('kind')=='prop' and actor:
                 if actor.get('ownership') or actor.get('bodyAttachment'):
                     continue
@@ -152,8 +182,10 @@ def validate_environment_execution(plan, frames, *, excluded_by_frame=None):
                 distance=abs(point[2]-surface['height'])
                 status='observed' if (target.get('rendered') is True and distance<=.06+1e-8
                     and _surface_contains(point,surface.get('footprint',[]))) else 'missing'
+            intersection=(relation['subject'],relation['target']) in collisions
             checks.append({'kind':'support_contact','subject':relation['subject'],'target':relation['target'],
-                           'time':time,'status':status,'verticalError':distance})
+                           'time':time,'status':'missing' if intersection else status,'verticalError':distance,
+                           **({'reason':'support_mesh_intersection'} if intersection else {})})
     issues=[c for c in checks if c['status']!='observed']
     return {'passed':not issues,'status':'sampled' if checks else 'not_applicable',
             'checks':checks,'issues':issues,'evidence':'evaluated_blender_geometry'}

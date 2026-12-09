@@ -58,6 +58,8 @@ for timing_field in ('signalSwitchAt','doorOpenAt','doorOpenDuration','doorClose
         'type':'number','minimum':0,'maximum':120}
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['doorInitialOpen']={'type':'boolean'}
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['geometryLocked']={'type':'boolean'}
+SCENE_SCHEMA['properties']['subjects']['items']['properties']['floorContact']={'type':'boolean'}
+SCENE_SCHEMA['properties']['subjects']['items']['properties']['floorContactUntil']={'type':'number','minimum':0}
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['sizeMode']={'type':'string','enum':['scale','dimensions']}
 # Server-owned spatial references, carried into runtime protection/validation, never AI direction fields.
 SCENE_SCHEMA['properties']['spatialContext'] = obj({'relations':array(obj({

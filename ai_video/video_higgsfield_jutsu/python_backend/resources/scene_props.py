@@ -491,16 +491,33 @@ def scene_support_is_planar(subject):
     return (all(parts[i][0]=='box' for i in scene_support_part_indices(subject)) if parts else subject.get('shape')=='box')
 
 
+def scene_part_bounds(parts):
+    return ([min(p[1][i]-p[2][i]/2 for p in parts) for i in range(3)],
+            [max(p[1][i]+p[2][i]/2 for p in parts) for i in range(3)])
+
+
+def scene_prop_frame(subject):
+    """Transform catalog units into the base-root frame shared by Python and Blender."""
+    parts = scene_prop_parts(subject.get('label')) or [(subject.get('shape', 'box'), (0,0,.5), (1,1,1), 1)]
+    low, high = scene_part_bounds(parts)
+    factors = [1 / (b-a) for a,b in zip(low, high)] if subject.get('sizeMode') == 'dimensions' else [1,1,1]
+    return parts, low[2], factors
+
+
+def scene_prop_local_point(point, base, factors):
+    return (point[0]*factors[0], point[1]*factors[1], (point[2]-base)*factors[2])
+
+
+def scene_local_prop_parts(subject, geometry=None):
+    parts, base, factors = geometry if geometry is not None else scene_prop_frame(subject)
+    return [(shape, scene_prop_local_point(center,base,factors),
+             tuple(n*f for n,f in zip(size,factors)), shade) for shape,center,size,shade in parts]
+
+
 def scene_support_bounds(subject):
-    parts=scene_prop_parts(subject.get('label')) or [('box',(0,0,.5),(1,1,1),1)]
+    parts=scene_local_prop_parts(subject)
     selected=[parts[i] for i in scene_support_part_indices(subject)]
-    return ([min(p[1][i]-p[2][i]/2 for p in selected) for i in range(3)],
-            [max(p[1][i]+p[2][i]/2 for p in selected) for i in range(3)])
-
-
-def scene_geometry_base(subject):
-    parts=scene_prop_parts(subject.get('label')) or [('box',(0,0,.5),(1,1,1),1)]
-    return min(p[1][2]-p[2][2]/2 for p in parts)*subject['size'][2] if subject.get('kind')=='prop' else 0
+    return scene_part_bounds(selected)
 
 
 def is_display_prop(label):
@@ -511,15 +528,18 @@ def is_display_prop(label):
 def scene_anchor_definitions(subject):
     """Catalog-owned local unit anchors, separate from visual support surfaces."""
     key=scene_prop_key(subject.get('label'))
+    anchors = {}
     if key=='car':
-        base=scene_geometry_base(subject)/subject['size'][2]
         anchors={'seat':[-.22,-.10,.42],'left_contact':[-.255,0,.80],
                  'right_contact':[-.185,0,.80],'camera':[-.22,.32,.86],
                  'left_pedal':[-.28,.06,.27],'right_pedal':[-.16,.06,.27]}
-        return {k:[v[0],v[1],v[2]-base] for k,v in anchors.items()}
-    if key=='subway_strap':return {'grip':[0,0,.14]}
+    if key=='subway_strap':
+        anchors={'grip':[0,0,.14]}
     if key=='bag':
-        return {'carry_handle':[0,0,.99-scene_geometry_base(subject)/subject['size'][2]]}
+        anchors={'carry_handle':[0,0,.99]}
+    if anchors:
+        _, base, factors = scene_prop_frame(subject)
+        return {k:list(scene_prop_local_point(v,base,factors)) for k,v in anchors.items()}
     if key in ('chair','bench','subway_seat','sofa','bed','swivel_chair','driver_seat'):
         low,high=scene_support_bounds(subject)
         return {'seat':[(low[0]+high[0])/2,(low[1]+high[1])/2,high[2]]}

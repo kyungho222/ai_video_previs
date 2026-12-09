@@ -127,7 +127,7 @@ def _scene_posture_support(plan, subjects, ident, time, sample):
             continue
         origin = _scene_target_position(plan, target_id, time)
         height=(vehicle_seat[2]*support['size'][2] if vehicle_seat else
-                support['size'][2]*scene_support_bounds(support)[1][2]-scene_geometry_base(support))
+                support['size'][2]*scene_support_bounds(support)[1][2])
         surface=origin[2]+height
         if posture == 'sit':
             sample[seat_key] = max(0., (surface - sample['position'][2]) / scale)
@@ -144,8 +144,7 @@ def _scene_posture_support(plan, subjects, ident, time, sample):
     yaw = _scene_position_heading(plan, target_id, time)
     local = _scene_rotate_xy([a-b for a,b in zip(sample['position'], origin)], -yaw)
     rear = _scene_rotate_xy([0,-1,0], sample['yaw'] - yaw)
-    local[2] += scene_geometry_base(support)
-    parts = scene_prop_parts(support.get('label')) or [(support['shape'],(0,0,.5),(1,1,1),1)]
+    parts = scene_local_prop_parts(support)
     distances = []
     for shape, center, size, _ in parts:
         low = [(c - d/2) * k for c,d,k in zip(center,size,support['size'])]
@@ -1256,6 +1255,24 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports):
                     intersects=_scene_surface_intersects(scene,rigs[requirement['subject']],rigs[requirement['target']]) if overlap else False
                     collisions.append({'subject':requirement['subject'],'target':requirement['target'],'classification':'surface_intersection' if intersects else 'aabb_overlap_only' if overlap else 'separated','containmentChecked':False})
 
+                support_pairs={(r['subject'],r['target']) for r in plan.get('spatialContext',{}).get('relations',[])
+                               if r['kind']=='supported_by' and (r.get('scope')!='initial' or frame<=2)}
+                support_pairs.update((o['id'],o['placedOn']) for o in objects if o.get('placedOn'))
+                for child,parent in sorted(support_pairs):
+                    actor,target=by_id.get(child),by_id.get(parent)
+                    if not actor or not target or actor.get('ownership') or actor.get('bodyAttachment'):
+                        continue
+                    if any(a['subject']==child and a['start']<=(frame-1)/24<a['end']
+                           for a in plan.get('executionLinks',{}).get('attachments',[])):
+                        continue
+                    if actor.get('placedOn') and actor['placedOn']!=parent:
+                        continue
+                    a,b=actor.get('meshBounds'),target.get('meshBounds')
+                    if a and b and all(min(a['max'][i],b['max'][i])-max(a['min'][i],b['min'][i])>.008 for i in range(3)):
+                        if _scene_surface_intersects(scene,rigs[child],rigs[parent]):
+                            collisions.append({'subject':child,'target':parent,'classification':'surface_intersection',
+                                               'scope':'support_contact','containmentChecked':False})
+
                 for contact in plan.get('executionLinks',{}).get('contacts',[]):
                     if not contact['start'] <= (frame-1)/24 < contact['end']:continue
                     actor=by_id.get(contact['subject']);part=rigs[contact['subject']]['parts'].get('L_Hand' if contact['hand']=='left' else 'R_Hand')
@@ -1271,8 +1288,10 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports):
                                 'eyeHeight':round(float(face['LEye'].scale.z),5),
                                 'browAngle':round(float(face['LBrow'].rotation_euler.y),5)}
                         by_id[ident]['partRotations']={name:list(part.rotation_euler) for name,part in rig['parts'].items() if name=='tail' or name.startswith('part_')}
-                        if ident in {a['subject'] for a in plan.get('executionLinks',{}).get('attachments',[])}:
-                            by_id[ident]['parentId']=next(a['parent'] for a in plan['executionLinks']['attachments'] if a['subject']==ident)
+                        parent=next((a['parent'] for a in plan.get('executionLinks',{}).get('attachments',[])
+                                     if a['subject']==ident and a['start']<=(frame-1)/24<a['end']),None)
+                        if parent:
+                            by_id[ident]['parentId']=parent
 
                 for ident, obj in by_id.items():
                     state = obj.get('state', {})
@@ -1462,9 +1481,8 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
         else:
             root = bpy.data.objects.new(s['id'], None)
             scene.collection.objects.link(root)
-            definitions = scene_prop_parts(s['label'])
-            if definitions is None:
-                definitions = [(s['shape'], (0, 0, .5), (1, 1, 1), 1)]
+            geometry = scene_prop_frame(s)
+            definitions = scene_local_prop_parts(s, geometry)
             parts = {}
             for index, (shape, position, size, shade) in enumerate(definitions):
                 color = tuple(max(0, min(1, channel * shade)) for channel in s['color'])
@@ -1473,9 +1491,9 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                 parts['part_' + str(index)] = _scene_primitive(
                     s['id'] + '_part_' + str(index), shape, position, size, color, root)
             rig = {'root': root, 'parts': parts}
+            if s.get('sizeMode')=='dimensions':
+                rig['catalogFrame']=geometry[1:]
         if s['kind']=='prop':
-            base=scene_geometry_base(s)/s['size'][2]
-            for part in rig['parts'].values():part.location.z-=base
             rig['anchors']={}
             for name,offset in scene_anchor_definitions(s).items():
                 anchor=bpy.data.objects.new(s['id']+'_anchor_'+name,None)
@@ -1499,6 +1517,12 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
         bpy.context.view_layer.update()
         return {key: [float(v) for v in rig['root'].matrix_world.translation] for key, rig in rigs.items()}
     created_positions = world_positions()
+    rest_dimensions={}
+    for subject in plan['subjects']:
+        if subject['kind']=='prop' and subject.get('sizeMode')=='dimensions':
+            bounds=_scene_mesh_bounds(scene, rigs[subject['id']])
+            if bounds:
+                rest_dimensions[subject['id']]=[b-a for a,b in zip(bounds['min'],bounds['max'])]
     fixture_timing = []
     for fixture in plan['subjects']:
         rig=rigs[fixture['id']]
@@ -2151,7 +2175,7 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
     pair_reports=_scene_measure_pairs(scene,rigs,pair_frames) if pair_frames else []
     object_contacts=_scene_measure_object_contacts(scene,rigs,plan,scopes)
     screen_composition = _scene_capture_composition(scene, rigs, plan, pair_reports)
-    environment_validation=validate_environment_execution(plan,screen_composition['samples'],
+    environment_validation=validate_environment_execution(plan,screen_composition['samples'], rest_dimensions=rest_dimensions,
                                                           excluded_by_frame=excluded_by_frame)
     continuity_validation=validate_execution_continuity(plan,screen_composition['samples'])
     _measured_at=_phase_clock.perf_counter()

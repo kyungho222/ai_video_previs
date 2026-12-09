@@ -2,14 +2,23 @@
 from copy import deepcopy
 import colorsys
 import re
-from .resources.scene_props import CATALOG, scene_prop_parts, is_display_prop, scene_environment_type, scene_prop_key, scene_seat_xy
+from .resources.scene_props import CATALOG, scene_prop_parts, is_display_prop, scene_environment_type, scene_prop_key, scene_seat_xy, scene_support_bounds
 
 
-def source_requests_elevation(request):
+def source_requests_elevation(request, subject=None, *, use_aliases=True):
     if request is None:
         return True
     physical = '\n'.join(line for line in request.splitlines()
         if not re.match(r'^\s*(?:[-*]\s*)?(?:카메라|발성|camera|delivery)\s*[:：]', line, re.I))
+    if subject:
+        key = scene_prop_key(subject.get('label'))
+        names = (subject.get('label'), subject.get('id'), *(CATALOG[key][0] if key and use_aliases else ()))
+        physical = '\n'.join(clause for clause in re.split(r'\n|[.!?。](?=\s|$)|[,，](?!\s*-?\d)|\band\b|반면', physical, flags=re.I)
+                             if any(name and name.casefold() in clause.casefold() for name in names))
+        # A dimension such as "table height: 80 cm" is not elevation evidence.
+        physical = re.sub(r'\bheight\s*[:=]\s*\d+(?:\.\d+)?\s*(?:cm|m)\b|'
+                          r'높이\s*[:=]?\s*\d+(?:\.\d+)?\s*(?:cm|m|센티미터|미터)(?!\s*(?:에|에서|위))',
+                          '', physical, flags=re.I)
     return bool(re.search(
         r'공중|떠\s*있|매달|띄[워운]|부유|높이\s*(?:[:=]?\s*\d|에(?:서)?\b)|고도|좌표|\d+\s*층|'
         r'[\[(]\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*[\])]|'
@@ -26,6 +35,9 @@ def correct_scene(design, *, request=None):
     # supporting/animation link, a positive base is an unsupported float, not
     # an invitation to swap coordinate axes. Legacy callers without source
     # context retain their prior behavior.
+    from .scene_intent import source_scene_sections
+    sections = source_scene_sections(request or '')
+    opening = request[:request.index(sections[0]['text'])] + sections[0]['text'] if sections else request
     elevated = source_requests_elevation(request)
     relations=(result.get('spatialContext') or {}).get('relations',[])
     linked={r.get('subject') for r in relations if r.get('kind') in
@@ -37,18 +49,46 @@ def correct_scene(design, *, request=None):
     wall_objects = {'window', 'blackboard'}
     floor_to_ceiling = bool(re.search(r'통유리|바닥부터|floor.to.ceiling', request or '', re.I))
     animated = {track['subject'] for track in result['tracks'] if track.get('action') != 'idle'}
+    first_motion = {}
+    for track in result['tracks']:
+        if track['action']!='idle':
+            ident=track['subject']
+            first_motion[ident]=min(first_motion.get(ident,float('inf')),track['start'])
+    roles = [scene_prop_key(s.get('label')) for s in subjects.values() if s['kind']=='prop']
+    explicit_dimensions = {s['id'] for s in subjects.values() if s.get('sizeMode')=='dimensions' and any(
+        s['label'].casefold() in line.casefold() and re.search(
+            r'(?:높이|너비|깊이|가로|세로|크기|치수|\b(?:height|width|depth|size|dimensions)\b)'
+            r'\s*[:=]?\s*\d', line, re.I) for line in (request or '').splitlines())}
     for subject in subjects.values():
         ident = subject['id']
-        if elevated or subject['kind'] != 'prop' or subject.get('geometryLocked') or ident in animated:
+        if subject['kind'] != 'prop':
+            continue
+        subject.pop('floorContact', None)
+        subject.pop('floorContactUntil', None)
+        motion_time=first_motion.get(ident)
+        if subject.get('geometryLocked') or motion_time==0:
             continue
         role = scene_prop_key(subject.get('label'))
+        use_aliases=roles.count(role)<=1
+        if source_requests_elevation(opening, subject, use_aliases=use_aliases):
+            continue
+        if motion_time is not None and not any(
+                source_requests_elevation(section['text'],subject,use_aliases=use_aliases)
+                for section in sections[1:]):
+            # A later motion with no scoped source evidence may already begin
+            # at an authored elevated root. Preserve the existing trajectory.
+            continue
         bottom = subject['position'][2]
         mounted_to_wall = any(r.get('subject') == ident and r.get('kind') in ('inside', 'attached_to')
                               and scene_environment_type(subjects.get(r.get('target'), {}).get('label')) == 'wall'
                               for r in relations)
-        if role in floor_objects and ident not in linked and bottom > .06:
-            height = 0
-            reason = 'floor_furniture_base'
+        if role in floor_objects and ident not in linked:
+            subject['floorContact'] = True
+            if motion_time is not None:
+                subject['floorContactUntil']=motion_time
+            if bottom <= .06:
+                continue
+            height, reason = 0, 'floor_furniture_base'
         elif (role in wall_objects and (ident not in linked or mounted_to_wall)
               and (bottom > 1.6 or (role == 'window' and bottom < .35
                                     and subject['size'][2] < 2.1 and not floor_to_ceiling))):
@@ -60,7 +100,8 @@ def correct_scene(design, *, request=None):
         subject['position'][2] = height
         # Constant idle tracks otherwise put the uncorrected root back on frame one.
         for track in result['tracks']:
-            if track['subject'] == ident:
+            if track['subject'] == ident and (motion_time is None or
+                    track['action']=='idle' and track['start']<motion_time and track['end']<=motion_time):
                 track['position'][2] = height
         changes.append({'subject': ident, 'field': 'position', 'before': before,
                         'after': subject['position'][:], 'reason': reason})
@@ -85,6 +126,8 @@ def correct_scene(design, *, request=None):
     for subject in subjects.values():
         environment=scene_environment_type(subject.get('label'))
         if subject['kind'] != 'prop':
+            continue
+        if subject['id'] in explicit_dimensions:
             continue
         role = scene_prop_key(subject.get('label'))
         if not elevated and role == 'curtain' and not subject.get('geometryLocked') and subject['id'] not in animated:
@@ -115,6 +158,8 @@ def correct_scene(design, *, request=None):
                             'environmentType':environment,'axes':['width','depth','height']})
     for subject in subjects.values():
         if subject['kind'] != 'prop' or not is_display_prop(subject.get('label')):
+            continue
+        if subject['id'] in explicit_dimensions:
             continue
         if re.search(r'눕|수평|바닥|laid|horizontal|floor', str(subject.get('label', '')), re.I):
             continue
@@ -162,11 +207,12 @@ def correct_scene(design, *, request=None):
                     warnings.append({'subject': actor['id'], 'reason': 'target_is_not_known_seating'})
                     support = None
                     continue
-                surface = parts[0][1][2] + parts[0][2][2] / 2 if seating else 1.
+                surface = scene_support_bounds(support)[1][2]
                 # Legacy inferred chairs may be undersized; authored geometry and other seats
                 # instead determine the animated pelvis height.
                 minimum_height = .51 * actor['size'][2]
                 if (track.get('initialPosture') and not support.get('geometryLocked')
+                        and support.get('sizeMode')!='dimensions'
                         and parts == CATALOG['chair'][1] and support['size'][2] * surface < minimum_height):
                     old_size = support['size'][:]
                     support['size'][2] = minimum_height / surface
@@ -174,6 +220,10 @@ def correct_scene(design, *, request=None):
                                     'after': support['size'][:], 'reason': 'seat_height_for_actor'})
                 top = support['position'][2] + support['size'][2] * surface
                 track['position'] = [*(seated_xy or support['position'][:2]), max(0, top - .51 * actor['size'][2])]
+                if track.get('initialPosture') and track['start']==0 and actor['position']!=track['position']:
+                    changes.append({'subject':actor['id'],'field':'position','before':actor['position'][:],
+                                    'after':track['position'][:],'reason':'initial_seat_root_alignment'})
+                    actor['position']=track['position'][:]
                 if track['position'] != before:
                     changes.append({'subject': actor['id'], 'field': 'track.position',
                                     'start': track['start'], 'before': before,
@@ -189,14 +239,15 @@ def correct_scene(design, *, request=None):
         if not actors:continue
         # An explicit model field is preserved; local adapter supplies this only
         # when a source statement specifies this object's physical dimensions.
-        if table.get('geometryLocked'):continue
+        if table.get('geometryLocked') or table.get('sizeMode')=='dimensions':continue
         scale=min(a['size'][2] for a in actors)
-        top=table['position'][2]+.84*table['size'][2]
+        surface=scene_support_bounds(table)[1][2]
+        top=table['position'][2]+surface*table['size'][2]
         base=min(a['position'][2] for a in actors)
         if top>base+1.06*scale:
             before={'position':table['position'][:],'size':table['size'][:]}
             table['position'][2]=base
-            table['size'][2]=.76*scale/.84
+            table['size'][2]=.76*scale/surface
             changes.append({'subject':table['id'],'field':'seated_work_surface','before':before,
                 'after':{'position':table['position'][:],'size':table['size'][:]},'reason':'seated_work_surface_below_shoulders'})
     return result, {'version': 1, 'changes': changes + color_changes, 'warnings': warnings, 'aiCalls': 0}

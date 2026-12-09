@@ -470,7 +470,8 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
     character_contract = direction_prompt(prompt_direction["cast"], direction["plan"]) if cast else ""
     vocal_cues = vocal_overlap_contract(direction['cast'], options['prompt'],
                                         character_context, options['duration'],
-                                        source_duration=metadata.get('previsTranscript', {}).get('sourceDuration'), execution_contract=confirmed)
+                                        source_duration=metadata.get('previsTranscript', {}).get('sourceDuration'), execution_contract=confirmed,
+                                        wan_language=capabilities.provider == 'wan')
     metadata['vocalOverlap'] = vocal_cues
     if vocal_cues['prompt']:
         character_contract += '\n' + vocal_cues['prompt']
@@ -692,6 +693,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
         source_duration=metadata.get('previsTranscript',{}).get('sourceDuration'),execution_contract=contract,
         source_prompt=source_scene.get('request') or source_scene.get('scenePrompt'),
         dialogue_field_only=client.capabilities.provider == 'wan',
+        wan_language=client.capabilities.provider == 'wan',
         preserve_source_overlap=client.capabilities.prompt_profile == 'seedance-v2')
     audio_rule=video_audio_rule(client.capabilities.provider, options)
     from ..character_voice import VoiceContractError

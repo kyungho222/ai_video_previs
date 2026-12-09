@@ -5,7 +5,7 @@ import re
 
 from .prop_layout import default_prop_spec, placement_basis
 from .resources.scene_motion import face_camera_yaw
-from .resources.scene_props import CATALOG, scene_geometry_base, scene_prop_key
+from .resources.scene_props import CATALOG, scene_prop_key
 from .scene_contract import SCENE_SCHEMA, action_channel
 from .scene_relations import source_has_coordinates
 from .scene_state import support_top
@@ -66,7 +66,7 @@ def prepare_store_layout(design, relations, request, generated):
         report['changes'].append({'id':obj['id'],'reason':reason,'position':position})
 
     def support(obj, surface, x, y):
-        place(obj,[*_xy(surface,x,y),support_top(surface)-scene_geometry_base(obj)],
+        place(obj,[*_xy(surface,x,y),support_top(surface)],
               surface['yaw'],'store_supported_stock')
         links.append({'subject':obj['id'],'target':surface['id'],'kind':'supported_by',
                       'scope':'initial','referenceFrame':'world','evidence':request})

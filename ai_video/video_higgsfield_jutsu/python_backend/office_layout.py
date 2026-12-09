@@ -5,7 +5,7 @@ import math
 import re
 
 from .prop_layout import default_prop_spec, placement_basis
-from .resources.scene_props import CATALOG, scene_geometry_base, scene_prop_key
+from .resources.scene_props import CATALOG, scene_prop_key
 from .scene_state import _support_contains, _supported_prop_xy, support_top
 
 OFFICE = re.compile(r'사무실|업무 공간|\b(?:open.plan office|office)\b', re.I)
@@ -181,7 +181,7 @@ def _place_item(item, desk, role, links, report, request, *, force, actors, dono
         position = [*nearest, z]
     else:
         x, y = DESK_OFFSETS[role]
-        top = support_top(desk) - scene_geometry_base(item)
+        top = support_top(desk)
         if donor:
             position = [*_supported_prop_xy(desk, {**item, 'position': donor['position']}), top]
         elif not force and _support_contains(desk, before) and abs(before[2] - top) < .07:

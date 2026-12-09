@@ -2,7 +2,7 @@
 from copy import deepcopy
 import math
 import re
-from .resources.scene_props import CATALOG, scene_prop_key, scene_prop_parts, scene_support_bounds
+from .resources.scene_props import CATALOG, scene_anchor_definitions, scene_prop_key, scene_prop_parts, scene_support_bounds
 from .resources.scene_motion import initial_posture_action, _scene_rotate_xy
 from .scene_source_patterns import REAR_WALL_SOURCE
 
@@ -1191,9 +1191,7 @@ def build_anchor_catalog(design):
                       'head': [0, 0, 1.76]}
         else:
             points = {'base': [0, 0, 0], 'center': [0, 0, .5], 'top': [0, 0, 1]}
-            parts = scene_prop_parts(obj.get('label'))
-            if parts and any(parts == CATALOG[key][1] for key in ('chair', 'bench', 'sofa', 'bed')):
-                points['seat'] = [0, 0, parts[0][1][2] + parts[0][2][2] / 2]
+            points.update(scene_anchor_definitions(obj))
         catalog[ident] = {'source': 'estimated', 'coordinateSystem': 'local_normalized' if obj.get('kind') != 'human' else 'local_rig', 'points': points}
     return catalog
 

@@ -5,7 +5,7 @@ import re
 
 from .prop_layout import default_prop_spec, placement_basis
 from .resources.scene_motion import face_camera_yaw
-from .resources.scene_props import CATALOG, scene_geometry_base, scene_prop_key
+from .resources.scene_props import CATALOG, scene_prop_key
 from .scene_contract import SCENE_SCHEMA, action_channel
 from .scene_state import _support_contains, support_top
 
@@ -156,7 +156,7 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
             continue
         x,y=TABLE_ITEMS[role]
         if item['id'] in generated or not _support_contains(table,item['position']):
-            item['position']=[*_xy(table,x*width,y*depth),support_top(table)-scene_geometry_base(item)]
+            item['position']=[*_xy(table,x*width,y*depth),support_top(table)]
         links.append({'subject':item['id'],'target':table['id'],'kind':'supported_by','scope':'initial',
                       'referenceFrame':'world','evidence':request})
     if presenter and screen:

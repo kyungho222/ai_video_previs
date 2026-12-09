@@ -3,13 +3,13 @@ from copy import deepcopy
 import math
 import re
 from .prop_layout import placement_basis
-from .resources.scene_props import CATALOG, scene_prop_parts, scene_prop_key
+from .resources.scene_props import CATALOG, scene_prop_parts, scene_prop_key, scene_local_prop_parts
 from .resources.scene_visibility_policy import scene_visibility_roles
 from .scene_source_patterns import REAR_WALL_SOURCE
 
 
 def _bounds(subject):
-    parts=scene_prop_parts(subject.get('label')) if subject.get('kind')=='prop' else None
+    parts=scene_local_prop_parts(subject) if subject.get('kind')=='prop' else None
     if subject.get('kind')!='prop':
         parts=[('box',(0,0,.97),(.8,.65,1.94),1)]
     parts=parts or [('box',(0,0,.5),(1,1,1),1)]

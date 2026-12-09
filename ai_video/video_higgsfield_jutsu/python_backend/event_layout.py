@@ -5,7 +5,7 @@ import re
 
 from .prop_layout import default_prop_spec, placement_basis
 from .resources.scene_motion import face_camera_yaw
-from .resources.scene_props import CATALOG, scene_geometry_base, scene_prop_key, scene_terrain_height
+from .resources.scene_props import CATALOG, scene_prop_key, scene_terrain_height
 from .scene_contract import SCENE_SCHEMA, action_channel
 from .scene_relations import source_has_coordinates
 from .scene_state import _support_contains, support_top
@@ -150,12 +150,12 @@ def prepare_event_layout(design, relations, request, generated):
 
     if podium and can_place(mic):
         place(mic, _at(podium, -.17*podium['size'][0], 0,
-                       support_top(podium)-scene_geometry_base(mic)), podium['yaw'],
+                       support_top(podium)), podium['yaw'],
               'event_podium_microphone')
         support(mic, podium)
     if podium and can_place(plaque):
         place(plaque, _at(podium, .19*podium['size'][0], 0,
-                          support_top(podium)-scene_geometry_base(plaque)), podium['yaw'],
+                          support_top(podium)), podium['yaw'],
               'event_plaque_pickup')
         support(plaque, podium)
 
@@ -167,7 +167,7 @@ def prepare_event_layout(design, relations, request, generated):
         if can_place(prop):
             if role == 'banner':
                 prop['size'][0] = min(prop['size'][0], width*.25)
-            place(prop, _at(stage, horizontal, longitudinal, deck-scene_geometry_base(prop)),
+            place(prop, _at(stage, horizontal, longitudinal, deck),
                   _fixture_yaw(role, stage), f'event_stage_{role}')
             support(prop, stage)
     for index, lamp in enumerate(roles.get('spotlight', [])):

@@ -329,13 +329,10 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
             if any(r.get('subject')==actor['id'] and r.get('kind') in ('supported_by','inside','attached_to','rides_with','moves_with') for r in relations):continue
             relations.append({'subject':actor['id'],'target':support['id'],'kind':'supported_by','scope':'entire',
                               'referenceFrame':'world','evidence':collective})
-    for subject in execution['subjects']:
-        if subject['kind']=='prop' and scene_prop_parts(subject.get('label'))==CATALOG['table'][1]:
-            if any(re.search(r'(?:높이|height|크기|dimensions)',line,re.I) and
-                   re.search(r'\d',line) and any(alias in line.lower() for alias in CATALOG['table'][0])
-                   for line in effective_request.splitlines()):subject['geometryLocked']=True
     execution,gaze_changes=connect_legacy_gaze(execution,effective_request)
     execution,relations,ownership=prepare_initial_ownership(execution,relations,effective_request)
+    initial_supports,other_relations,initial_support_changes=normalize_support_relations(execution,relations,effective_request)
+    relations=[*other_relations,*initial_supports]
     relations,provenance=prioritize_relations(execution,relations,effective_request)
     from .scene_execution_links import prepare_execution_links
     execution,link_report=prepare_execution_links(execution,relations=relations,request=effective_request,
@@ -344,7 +341,7 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     if objects['skipped']:
         raise RelationError('필수 객체 수가 씬 한도를 초과합니다: '+str(objects['skipped']))
     before=deepcopy(execution)
-    execution, correction=correct_scene(execution,request=effective_request)
+    correction={}
     correction['relationReferences']=reference_report
     correction['officeLayout']=office_layout
     correction['meetingLayout']=meeting_layout
@@ -359,35 +356,26 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
         correction['backpackMotion']=backpack_motion
     correction['spaceLayout']=space_layout
     from .scene_background import prevent_background_intrusions
-    execution, background_placement=prevent_background_intrusions(execution, relations, request=effective_request)
-    correction['backgroundPlacement']=background_placement
     execution, relations, contacts=prepare_initial_contacts(execution,relations,effective_request)
     execution=retain_spatial_context(execution,relations)
     correction['initialContact']=contacts
     supports, spatial, support_changes=normalize_support_relations(execution,relations,effective_request)
-    attached={a['subject'] for a in execution.get('executionLinks',{}).get('attachments',[])}
+    duration=max(s['end'] for s in execution['scenes'])
+    attached={a['subject'] for a in execution.get('executionLinks',{}).get('attachments',[])
+              if a['start']<=0 and a['end']>=duration}
     supports=[s for s in supports if s['subject'] not in attached]
     spatial=[s for s in spatial if s.get('kind') not in ('inside','attached_to','moves_with','rides_with')]
     execution['spatialContext']['relations']=[s for s in execution['spatialContext']['relations'] if not(s['subject'] in attached and s['kind']=='supported_by')]
     correction['executionLinks']=link_report
-    subjects={s['id']:s for s in execution['subjects']}
-    unresolved, usable_supports=deepcopy(reference_report['issues']),[]
-    generated={row['id'] for row in objects['added']}
-    from .resources.scene_props import CATALOG, scene_prop_parts, scene_environment_type, scene_support_is_planar
-    for relation in supports:
-        target=subjects.get(relation.get('target'))
-        size=target.get('size') if target else None
-        known_surface=bool(target and (scene_environment_type(target.get('label')) in ('floor','road','terrain','room')
-                           or any(scene_prop_parts(target.get('label'))==CATALOG[key][1]
-                           for key in ('stage','table','counter','retail_shelf','fridge','cutting_board','podium','chair','subway_seat','sofa','bench','bed','nightstand','sink','weight_rack'))))
-        if (target and (not scene_support_is_planar(target) or (target['id'] in generated and not known_surface) or
-                (isinstance(size,list) and len(size)==3 and size[2]>2*min(size[:2])
-                    and scene_prop_key(target.get('label')) not in ('retail_shelf','fridge','podium')))):
-            unresolved.append({'stage':'support_geometry','subject':relation.get('subject'),
-                               'target':target['id'],'size':deepcopy(size),
-                               'reason':'support_axes_or_placeholder_geometry_unconfirmed'})
-        else:
-            usable_supports.append(relation)
+    from .scene_state import validated_support_relations
+    usable_supports,support_issues=validated_support_relations(execution,supports,{row['id'] for row in objects['added']})
+    unresolved=[*deepcopy(reference_report['issues']),*support_issues]
+    relations=[row for row in relations if row['kind']!='supported_by']+usable_supports
+    execution=retain_spatial_context(execution,relations)
+    execution, grounded=correct_scene(execution,request=effective_request)
+    correction.update(grounded)
+    execution, background_placement=prevent_background_intrusions(execution, relations, request=effective_request)
+    correction['backgroundPlacement']=background_placement
     placement_limits=derive_movement_limits(effective_request,execution) if limits is None else limits
     execution, relation_quality=reconcile_relations(execution,spatial,limits=placement_limits)
     relation_quality['referenceValidation']=reference_report
@@ -454,7 +442,7 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     state['flowResolution']=flow_resolution
     state['warnings'].extend(flow_resolution['issues'])
     state['initialStates']=initial
-    state['relationNormalization']=support_changes
+    state['relationNormalization']=[*initial_support_changes,*support_changes]
     state['warnings'].extend(unresolved + initial['warnings']+ownership['warnings']+dependencies['warnings']+link_report['issues'])
     state['unresolvedSupports']=[deepcopy(r) for r in supports if r not in usable_supports]
     state['supportValidation']=validate_support_state(execution,usable_supports)

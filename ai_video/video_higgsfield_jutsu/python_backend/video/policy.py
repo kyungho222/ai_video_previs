@@ -91,7 +91,16 @@ def wan_silent_audio(duration):
             'Never read prompt text aloud. ' + WAN_AUDIO_SCOPE)
 
 
-def wan_voice_rules(modes, *, multiple=False, overlap=False):
+def wan_spoken_language(languages):
+    if set(languages) == {'ko'}:
+        return ('SPOKEN LANGUAGE / 발화 언어: Korean only. Speak the exact Hangul dialogue with natural native Korean '
+                'pronunciation. 한국어 대사 원문을 그대로 발화한다. 중국어와 기타 언어 발화, 번역·음역·대체를 금지한다.')
+    return ('SPOKEN LANGUAGE: Each cue uses only its assigned language and exact wording. '
+            'Use natural native pronunciation. Do not translate, transliterate, substitute or add languages. '
+            'CAST voice descriptions define voice identity only.')
+
+
+def wan_voice_rules(modes, *, multiple=False, overlap=False, languages=None):
     rules = [
         'Only assigned words and vocal performances. Keep exact dialogue and lyrics, speaker, language, '
         'time, order and repetitions. Never read instructions or labels aloud.',
@@ -99,7 +108,7 @@ def wan_voice_rules(modes, *, multiple=False, overlap=False):
     ]
     if not modes:
         return '\n'.join(rules)
-    rules.append(DELIVERY_LANGUAGE_DEFAULTS)
+    rules.append(DELIVERY_LANGUAGE_DEFAULTS if languages is None else wan_spoken_language(languages))
     if modes - {'narration'}:
         rules.append('Match visible lip movements to the assigned voice.')
     if multiple:

@@ -67,6 +67,8 @@ DIRECTION_SCHEMA['properties']['requirements']['items']['properties'].update({
 DIRECTION_SCHEMA['properties']['beats']['items']['properties']['timingEvidence'] = {'type': ['string', 'null']}
 DIRECTION_SCHEMA['properties']['initialOwnership']=deepcopy(SCENE_SCHEMA['properties']['initialOwnership'])
 DIRECTION_SCHEMA['properties']['subjects']['items']['properties'].pop('geometryLocked',None)
+DIRECTION_SCHEMA['properties']['subjects']['items']['properties'].pop('floorContact',None)
+DIRECTION_SCHEMA['properties']['subjects']['items']['properties'].pop('floorContactUntil',None)
 DIRECTION_SCHEMA['properties']['subjects']['items']['properties']['sizeMode']={'type':['string','null'],'enum':[None,'scale','dimensions']}
 DIRECTION_SCHEMA['properties']['relations']['items']['properties']['distance']={'type':['number','null'],'minimum':0}
 DIRECTION_SCHEMA['properties']['relations']['items']['properties']['kind']['enum'].append('distance')

@@ -5,7 +5,7 @@ import re
 
 from .prop_layout import placement_basis
 from .resources.scene_motion import face_camera_yaw
-from .resources.scene_props import scene_geometry_base, scene_prop_key
+from .resources.scene_props import scene_prop_key
 from .scene_contract import SCENE_SCHEMA, action_channel
 from .scene_relations import source_has_coordinates
 from .scene_state import _support_contains, support_top
@@ -59,7 +59,7 @@ def prepare_cafe_layout(design, relations, request, generated):
     def support(obj, surface, x, y):
         if obj['id'] in authored_props | moving | held or obj.get('geometryLocked'):
             return
-        z = support_top(surface) - scene_geometry_base(obj)
+        z = support_top(surface)
         if obj['id'] in movable or not _support_contains(surface,obj['position']) or abs(z-obj['position'][2]) > .08:
             place(obj, [*_xy(surface,x,y), z], surface['yaw'], 'cafe_surface_placement')
         links.append({'subject': obj['id'], 'target': surface['id'], 'kind': 'supported_by',

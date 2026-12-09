@@ -480,10 +480,15 @@ def audit_execution_measurements(plan, runtime):
             from .resources.scene_motion import _scene_rotate_xy
             expected=[a+b for a,b in zip(parent['worldPosition'],_scene_rotate_xy(link['offset'],parent['worldYaw']))]
             errors.append(math.dist(child['worldPosition'],expected))
-            seat=(parent.get('anchors') or {}).get('seat');pelvis=(child.get('joints') or {}).get('Pelvis')
-            if seat and pelvis:seat_errors.append(math.dist(seat,pelvis))
+            seat=(parent.get('anchors') or {}).get('seat')
+            contact=child.get('postureContact')
+            if link.get('anchor')=='seat' and seat and contact:
+                seat_errors.append(math.dist(seat,contact))
         record('parent_motion','unverified' if len(errors)!=tested or not tested else 'matched' if max(errors)<=.03 else 'mismatch',subject=link['subject'],target=link['parent'],maximumError=max(errors,default=None))
-        if seat_errors:record('seat_contact','matched' if max(seat_errors)<=.05 else 'mismatch',subject=link['subject'],target=link['parent'],maximumError=max(seat_errors))
+        if link.get('anchor')=='seat':
+            record('seat_contact','unverified' if len(seat_errors)!=tested or not tested
+                   else 'matched' if max(seat_errors)<=.05 else 'mismatch',
+                   subject=link['subject'],target=link['parent'],maximumError=max(seat_errors,default=None))
     for contact in execution_links.get('contacts',[]):
         tested=0;errors=[];times=[]
         for row in frames:

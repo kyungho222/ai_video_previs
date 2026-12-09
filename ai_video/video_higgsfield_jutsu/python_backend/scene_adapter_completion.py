@@ -340,6 +340,32 @@ def semantic_field_items(direction, source, *, sections=None):
     if sections is None:
         sections = source_scene_sections(source)
     subjects=direction.get('subjects',[]);ids=[s['id'] for s in subjects]
+    from .scene_state import normalize_support_relations, support_graph_issues
+    from .resources.scene_props import scene_support_is_planar
+    from .scene_direction import DIRECTION_SCHEMA
+    relations=direction.get('relations') or []
+    objects={s['id']:s for s in subjects}
+    supports,_,repairs=normalize_support_relations(direction,relations,source)
+    graph_issues=support_graph_issues(supports)
+    recovered=[r['before'] for r in repairs if r['reason']=='source_confirmed_support_direction']
+    for index,row in enumerate(relations):
+        if row.get('kind')!='supported_by' or row in recovered:
+            continue
+        target=objects.get(row.get('target'),{})
+        reason=graph_issues.get(row.get('subject'))
+        if not reason and (target.get('kind')!='prop' or not scene_support_is_planar(target)):
+            reason='support_surface_or_direction_unconfirmed'
+        if not reason:
+            continue
+        spec=deepcopy(DIRECTION_SCHEMA['properties']['relations']['items'])
+        spec['properties']['kind']['enum']=['supported_by','unsupported']
+        spec['properties']['subject']['enum']=ids
+        spec['properties']['target']['enum']=ids
+        spec['required']=list(spec['properties'])
+        items.append({'path':f'relations[{index}]','schema':spec,
+                      'context':{'source':str(source)[:1800],'issue':reason,'originalFields':row,
+                                 'subjects':[{'id':s['id'],'label':s['label'],'kind':s['kind']} for s in subjects],
+                                 'instruction':'Resolve only this support from the source. Use supported_by with the supported object as subject, or unsupported if ambiguous. Preserve the original scope unless contradicted by source.'}})
     source_speakers={match.group(1).strip() for match in re.finditer(r'(?m)^([^\n:：]{1,30})[:：]\s*["“]',source)}
     # Generic translated roles are not missing proper names. Reuse the existing
     # role vocabulary; additional words in a real name still require preservation.

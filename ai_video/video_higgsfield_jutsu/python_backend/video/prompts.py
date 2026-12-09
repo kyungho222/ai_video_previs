@@ -16,7 +16,7 @@ from ..character_voice import (bind_voice_cues, verify_voice_bindings, project_v
                                mark_offscreen_dialogue, render_wan_natural_dialogue, WAN_NATURAL_DIALOGUE, WAN_SYNCHRONIZED_DIALOGUE)
 from .prompt_sections import normalize_sections, cast_reference_summary, project_direction_owners, compact_delivery_sections
 from .policy import (WAN_ASSET_RULE, delivery_common_policies, delivery_voice_rules,
-                     wan_common_policies, wan_silent_audio, wan_voice_rules)
+                     wan_common_policies, wan_silent_audio, wan_spoken_language, wan_voice_rules)
 
 from .errors import PromptLengthError
 from .policy import (
@@ -722,6 +722,11 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             'Where they conflict, bound CAST ASSETS images take priority for appearance over Video 1 and story descriptions. '
             'Keep resolved wardrobe and hairstyle changes.')
     add('references','\n'.join(references))
+    if scoped_wan_mp4 and not {'castCountPreserved', 'cameraCompositionPreserved',
+                              'sceneStatePreserved'}.intersection(opening_conflicts):
+        from .segment_direction import screen_presence_section
+        if presence := screen_presence_section(contract, output_duration):
+            sections.append({'name': 'screen_presence', 'text': presence, 'protected': True})
     known_ids={s['id'] for s in contract['execution']['subjects']}
     for entity in (bundle or {}).get('mapping',{}).get('entities',[]):
         roots=list(dict.fromkeys((object_links or {}).get(i,i) for i in entity.get('sourceObjectIds',[])))
@@ -1003,6 +1008,22 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     from ..scene_intent import source_scene_sections
     speech_source = user_prompt if source_scene_sections(user_prompt) else scene_prompt or user_prompt
     mark_offscreen_dialogue(voice_links['cues'], speech_source, contract['execution']['scenes'])
+    if wan_dialogue or scoped_wan_mp4:
+        spoken_languages = {}
+        for event in voice_links['cues'] + voice_links['performances']:
+            if event.get('language') and event['language'] != 'unresolved':
+                for speaker in event['speakers']:
+                    spoken_languages.setdefault(speaker, set()).add(event['language'])
+        for actor in cast_rows:
+            ident = actor.get('id')
+            if ident in spoken_languages and ident in voice_links['bindings']:
+                language = '/'.join(sorted(spoken_languages[ident]))
+                actor['voice']['voice_language'] = language
+                voice_links['bindings'][ident]['voice_language'] = language
+        for speaker in spoken_languages.keys() & {'narrator'} & voice_links['bindings'].keys():
+            voice_links['bindings'][speaker]['voice_language'] = '/'.join(sorted(spoken_languages[speaker]))
+        next(row for row in sections if row['name'] == 'cast_assets')['text'] = (
+            'CAST ASSETS\n' + json.dumps(cast_rows, ensure_ascii=False, separators=(',', ':')))
     voice_validation=validate_vocal_contract(cast_rows,voice_links,duration=output_duration)
     cues=voice_links['cues'];cue_voices=voice_links['bindings']
     speech_modes = {cue.get('mode', 'speech') for cue in cues}
@@ -1094,6 +1115,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         delivery_voice_rules(has_speech='speech' in speech_modes, speech_only=speech_only,
                              assigned_only=bool(dialogue_field_only and cues)) + '\n'
     )
+    languages = {event.get('language') for event in vocal_events if event.get('mode') != 'humming'}
     if scoped_wan_mp4:
         modes = {row.get('mode', 'speech') for row in vocal_events}
         voices = {speaker for row in vocal_events for speaker in row.get('speakers', [])}
@@ -1101,7 +1123,14 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             row.get('overlapGroup') or row.get('explicitJoint') or len(row.get('speakers', [])) > 1
             for row in vocal_events))
         voice = (wan_silent_audio(output_duration) if full_silence else
-                 wan_voice_rules(modes, multiple=len(voices) > 1, overlap=overlap)) + '\n'
+                 wan_voice_rules(modes, multiple=len(voices) > 1, overlap=overlap, languages=languages)) + '\n'
+    elif wan_dialogue and languages:
+        from .policy import DELIVERY_LANGUAGE_DEFAULTS
+        language_rule = wan_spoken_language(languages)
+        if DELIVERY_LANGUAGE_DEFAULTS in voice:
+            voice = voice.replace(DELIVERY_LANGUAGE_DEFAULTS, language_rule, 1)
+        else:
+            voice = language_rule + '\n' + voice
     if any(cue.get('offscreen') for cue in cues):
         voice = voice.replace('Use each assigned CAST voice with matching lip sync.',
                               'Use each assigned CAST voice; match lip sync only when the speaker is visible.')
@@ -1422,6 +1451,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         from .policy import WAN_MP4_REFERENCE_POLICY_VERSION
         record['requestedReferenceUse'] = WAN_MP4_STAGING_USE
         record['referencePolicyVersion'] = WAN_MP4_REFERENCE_POLICY_VERSION
+        record['wanSpokenLanguageVersion'] = 1
         record['confirmedNoVocal'] = full_silence
     if wan_timed_dialogue:
         record['wanTimedDialogue'] = WAN_NATURAL_DIALOGUE if natural_single_speech else WAN_SYNCHRONIZED_DIALOGUE
