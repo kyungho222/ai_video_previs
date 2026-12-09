@@ -121,6 +121,17 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
     if not job.get('objectRegistry'):
         job['objectRegistry'] = build_object_registry(registry_source, baseline=payload.get('baseline'), assets=job.get('assets') or ())
     payload['objectRegistry'] = job['objectRegistry']
+    if not repairing:
+        from ..prop_layout import PROFILES, default_prop_spec
+        from ..resources.scene_props import scene_prop_key
+        prop_defaults = {}
+        for row in job['objectRegistry']['objects']:
+            if row.get('kind') == 'prop':
+                key = scene_prop_key(row.get('label'))
+                if key in PROFILES:
+                    prop_defaults[row['id']] = default_prop_spec(key)[0]
+        if prop_defaults:
+            payload['propPlacementDefaults'] = prop_defaults
     if job.get('previsCharacterAssets'):
         from ..character_direction import previs_character_cast
         objects = [row for row in job['objectRegistry']['objects'] if row['required']]
@@ -288,6 +299,15 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                 'issues':recovered.get('errors',[]), 'changes':recovered['changes']}, ensure_ascii=False))
         finally:
             job.setdefault('pipelineTiming',{})['normalization_and_recovery']=time.monotonic()-adapter_started
+        recovery_issues = [
+            {**change, 'message': message}
+            for change in job.get('normalizationChanges', [])
+            if (message := {
+                'unverified_locomotion_prop': '이동은 유지했지만 함께 사용하는 소품과 손 연결은 미확정입니다.',
+                'unverified_continuity_deferred': '충돌하는 연속성 값은 미확정으로 남겼습니다.',
+            }.get(change.get('reason')))
+        ]
+        _record_validation_warning(job, {'issues': recovery_issues}, 'partial_direction_recovery')
         job['sceneDesign'] = design
         job['plan'] = legacy_plan(design)
         job['pipeline'] = {'version': 'direction-v2', 'model': actual_model,

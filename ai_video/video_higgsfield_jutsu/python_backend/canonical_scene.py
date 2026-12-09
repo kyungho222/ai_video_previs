@@ -1,5 +1,6 @@
 """Provider-neutral scene normalization. No inference from the model identifier."""
 from copy import deepcopy
+import json
 import math
 import re
 from .resources.scene_props import CATALOG, scene_prop_parts
@@ -19,6 +20,91 @@ _ACTIONS = {'walking':'walk', 'running':'run', 'sprint':'run', 'jog':'run', 'lea
             'lying_face_down':'lie_prone', 'leaning':'lean', 'bend_over':'bend', 'pointing':'point', 'waving':'wave', 'bowing':'bow'}
 _KINDS = {'person':'human', 'object':'prop'}
 _UNITS = {'m': 1, 'meter': 1, 'metre': 1, 'cm': .01, 'mm': .001}
+
+
+def _normalize_continuity_wrapper(beat, index, changes):
+    from .scene_contract import CONTINUITY
+
+    outer = beat.get('continuity')
+    inner = outer.get('continuity') if isinstance(outer, dict) else None
+    fields = CONTINUITY['properties']
+    if not isinstance(inner, dict) or not inner or set(inner) - fields.keys():
+        return
+    before = deepcopy(outer)
+    outer.pop('continuity')
+    for field, value in inner.items():
+        path = f'beats[{index}].continuity.{field}'
+        if field in outer and outer[field] is not None and value is not None and outer[field] != value:
+            changes.append({'path': path, 'before': [outer.pop(field), value],
+                            'reason': 'continuity_field_conflict'})
+        elif field not in outer or outer[field] is None:
+            outer[field] = value
+    changes.append({'path': f'beats[{index}].continuity', 'before': before,
+                    'after': deepcopy(outer), 'reason': 'unwrap_continuity'})
+
+
+def _detach_locomotion_prop_refs(design, request, changes):
+    """Keep the movement; move a proven grip to the independent arm channel."""
+    from .object_union import build_object_registry
+    from .scene_execution_links import _is_clause_subject
+    from .scene_intent import source_scene_sections
+    from .scene_relations import _source_prop_manipulation
+
+    subjects = {row['id']: row for row in design['subjects'] if isinstance(row.get('id'), str)}
+    registered = None
+    orphaned = set()
+    for beat_index, beat in enumerate(design['beats']):
+        actions = beat['actions']
+        for index, track in enumerate(actions[:]):
+            target = track.get('interactionTarget')
+            if track.get('action') not in ('walk', 'run', 'move') or not isinstance(target, str):
+                continue
+            if registered is None:
+                registered = {row['id'] for row in build_object_registry(request)['objects'] if row.get('required')}
+                sections = source_scene_sections(request)
+            actor, prop = subjects.get(track.get('subject')), subjects.get(target)
+            card = beat.get('card')
+            text = sections[card]['text'] if type(card) is int and 0 <= card < len(sections) else request if not sections else ''
+            hand, ownership = track.get('hand'), track.get('ownership')
+            original = deepcopy(track)
+            track['interactionTarget'] = None
+            if ownership == 'keep':
+                track.update(hand=None, ownership=None)
+            matching = [row for row in actions if row.get('subject') == track.get('subject')
+                        and row.get('action') == 'hold' and row.get('target') == target]
+            carrying_evidence = [
+                clause.strip() for clause in re.split(r'[.!?\n;]', text)
+                if actor and prop and _is_clause_subject(clause, actor)
+                and _source_prop_manipulation(clause, prop, handheld=True)
+                and not re.search(r'않|금지|\b(?:not|never|without)\b', clause, re.I)
+            ]
+            hands = {'left' if match.casefold() in ('왼손', 'left hand') else 'right'
+                     for clause in carrying_evidence
+                     for match in re.findall(r'왼손|오른손|\b(?:left|right) hand\b', clause, re.I)}
+            if len(hands) == 1:
+                hand = next(iter(hands))
+            can_hold = (
+                ownership == 'keep' and hand in ('left', 'right') and target in registered
+                and actor and actor['kind'] == 'human' and prop and prop['kind'] == 'prop'
+                and carrying_evidence and len(hands) <= 1
+                and (any(row.get('hand') in (None, hand) for row in matching)
+                     or not any(row.get('subject') == track.get('subject')
+                         and action_channel(row.get('action'), row.get('bodyPart')) == 'gesture'
+                         for row in actions))
+            )
+            if can_hold and not matching:
+                actions.append({**track, 'action': 'hold', 'target': target, 'hand': hand,
+                                'ownership': 'keep', 'motion': None})
+            if not can_hold and target not in registered and re.fullmatch(r'candidate_\d+', target):
+                orphaned.add(target)
+            changes.append({'path': f'beats[{beat_index}].actions[{index}].interactionTarget',
+                            'before': target, 'after': None, 'sourceCards': [card] if type(card) is int else [],
+                            'originalAction': original,
+                            'reason': 'locomotion_prop_as_hold' if can_hold else 'unverified_locomotion_prop'})
+    if orphaned:
+        referenced = json.dumps({key: value for key, value in design.items() if key != 'subjects'}, ensure_ascii=False)
+        design['subjects'] = [row for row in design['subjects']
+                              if row.get('id') not in orphaned or json.dumps(row['id']) in referenced]
 
 
 def normalize_scene(value, *, request=''):
@@ -150,6 +236,8 @@ def normalize_scene(value, *, request=''):
             if normalized != kind:
                 item['kind'] = normalized
                 changes.append({'path':f'subjects[{index}].kind','before':kind,'after':normalized,'reason':'object_type_alias'})
+    from .prop_layout import recover_walkway_dimensions
+    changes.extend(recover_walkway_dimensions(subjects, request))
     validate_physical_sizes(subjects)
     from .scene_relations import normalize_initial_ownership
     result, ownership_changes=normalize_initial_ownership(result,request)
@@ -160,6 +248,7 @@ def normalize_scene(value, *, request=''):
     for index, beat in enumerate(beats):
         if not isinstance(beat, dict):
             raise CanonicalSceneError('연출 구간은 JSON 객체여야 합니다.')
+        _normalize_continuity_wrapper(beat, index, changes)
         camera = beat.get('camera')
         if isinstance(camera, dict):
             if 'timingEvidence' in camera and camera['timingEvidence'] is None:
@@ -241,6 +330,8 @@ def normalize_scene(value, *, request=''):
                 if normalized != name:
                     action['action'] = normalized
                     changes.append({'path':path+'.action','before':name,'after':normalized,'reason':'action_alias'})
+    if 'beats' in result and 'subjects' in result:
+        _detach_locomotion_prop_refs(result, request, changes)
     for index, beat in enumerate(beats):
         actions = beat.get('actions', [])
         roots = {}

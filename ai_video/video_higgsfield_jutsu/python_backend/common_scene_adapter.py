@@ -62,6 +62,13 @@ def adapt_scene_response(response, *, request, duration, titles=()):
         from .scene_direction import DIRECTION_SCHEMA
         _nullable_defaults(named,DIRECTION_SCHEMA,changes)
         normalized, normalized_changes=normalize_scene(named,request=request)
+        conflicts = [change for change in normalized_changes if change['reason'] == 'continuity_field_conflict']
+        if conflicts:
+            from .scene_contract import SceneValidationError
+            raise SceneValidationError([
+                {'path': change['path'], 'message': 'continuity field conflict', 'alternatives': change['before']}
+                for change in conflicts
+            ])
         direction, adjustments=prepare_authored_direction(normalized, request, duration=duration)
         from .scene_relations import repair_authored_destinations
         direction,destination_changes=repair_authored_destinations(direction,request)

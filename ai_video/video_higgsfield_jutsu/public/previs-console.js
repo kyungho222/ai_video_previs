@@ -675,7 +675,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       return true;
     });
     if (!items.length && output.media?.length) return;
-    const result = message((output.version ? 'v' + output.version + ' · ' : '') + output.message),
+    const completion = {incomplete: '연출 미완성 · ', unverified: '연출 미검증 · '}[output.completionStatus] ?? '';
+    const result = message((output.version ? 'v' + output.version + ' · ' : '') + completion + output.message),
       links = document.createElement('div');
     const firstSource = items.map(mediaSource).find(Boolean);
     if (firstSource) {
@@ -684,16 +685,17 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       label.textContent = '프리비즈 작업 ' + result.dataset.previsJob.slice(0,8) + ' · ';
       result.prepend(label);
     }
-    const quality = output.intentQuality;
+    const quality = output.intentQuality || (output.requestCompliance?.issues?.length ? {issues: []} : null);
     if (quality) {
       const details = document.createElement('details');
       const summary = document.createElement('summary');
-      summary.textContent = '요청 반영 확인 · 불일치 ' + (quality.issues?.length ?? 0) + '건 · 의미 일치 확인 불가';
+      const findings = output.requestCompliance?.issues ?? quality.issues ?? [];
+      summary.textContent = '요청 반영 확인 · 검토 사항 ' + findings.length + '건';
       details.append(summary);
       const labels = {framing: '화면 크기·구도', locked_drift: '고정 샷 이동', action_missing: '동작 누락',
         action_off_camera: '동작 중 촬영 누락', camera_instruction_changed: '카메라 지시 변경',
         requirement_not_represented: '요청 지시 누락', invalid_source_quote: '요청 근거 불일치'};
-      for (const issue of quality.issues ?? []) {
+      for (const issue of findings) {
         const row = document.createElement('p');
         row.textContent = (labels[issue.kind] ?? issue.message ?? issue.kind ?? '실행 검증 경고') +
           ' · ' + [issue.subject, ...(issue.subjects ?? []), issue.value, issue.field, ...(issue.reasons ?? [])].filter(Boolean).join(' / ');
@@ -764,7 +766,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
           };
           result.append(revise);
         }
-        if (source) void attachWan(result, source, media.scenePrompt ?? '', media.sourceDuration, media.workSettings);
+        if (source && output.previsFallbackMode !== 'minimal')
+          void attachWan(result, source, media.scenePrompt ?? '', media.sourceDuration, media.workSettings);
       }
       const link = document.createElement('a');
       link.href = apiUrl(media.url) + (media.url.includes('?') ? '&' : '?') + 'download=1';
@@ -867,7 +870,9 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         videoSource:{[item.kind === 'uploaded' ? 'uploadedId' : item.kind === 'recovered' ? 'recoveredId' : 'jobId']:item.jobId,
                      mediaIndex:value.index ?? 0},
         scenePrompt:item.scenePrompt || item.request || '',workSettings:item.workSettings}));
-      if (media.length) renderOutput({message:'불러온 프리비즈 · ' + item.jobId,media,version:item.version});
+      if (media.length) renderOutput({message:'불러온 프리비즈 · ' + item.jobId,media,version:item.version,
+        completionStatus:item.previsFallback?.mode === 'minimal' ? 'incomplete' : item.completionStatus,
+        requestCompliance:item.requestCompliance, previsFallbackMode:item.previsFallback?.mode});
       else message('작업 ' + item.jobId + ' · ' + (item.state === 'failed' ? '생성 실패 · History의 응답 JSON을 확인하세요.' : '보관된 프리비즈 파일이 없습니다.'));
       if (item.kind === 'job' && media.length) {
         revisionSourceJobId = item.jobId;
@@ -949,7 +954,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     duration.min = String(Math.max(2, config.minDuration ?? 2));
     duration.max = String(config.maxDuration ?? 30);
     duration.step = '1';
-    duration.value = String(Number.isFinite(sourceDuration) ? Math.max(2, Math.min(30, Math.round(sourceDuration))) : 5);
+    duration.value = String(Number.isFinite(sourceDuration) ? Math.max(2, Math.round(sourceDuration)) : 5);
     duration.required = true;
     const resolutions = config.resolutions ?? ['480P', '720P', '1080P'];
     const resolution = select(resolutions.map(value => [value, value.toLowerCase()]));
@@ -1157,6 +1162,11 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       const continuous = mode === 'text_continuity';
       const cameraMp4 = mode === 'camera_mp4';
       const spatial = endpoints || continuous || opening || cameraMp4 || mode.startsWith('spatial');
+      const fullPrevis = mode === 'video' && config.referenceClipSeconds
+        && Number.isFinite(sourceDuration) && sourceDuration > config.referenceClipSeconds;
+      duration.max = String(fullPrevis ? Math.round(sourceDuration) : config.maxDuration ?? 30);
+      if (fullPrevis) duration.value = String(Math.round(sourceDuration));
+      else if (Number(duration.value) > Number(duration.max)) duration.value = duration.max;
       const audioCount = countAssets(true);
       for (const option of referenceMode.options) {
         const modeName = ['text_endpoints', 'text_continuity'].includes(option.value) ? 'spatial' : option.value === 'compare_references' ? 'video' : ['compare_first_frame', 'camera_mp4'].includes(option.value) ? 'spatial_motion' : option.value;
@@ -1193,6 +1203,10 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         guideCount.value = '1';
         if (available) note.textContent = '카메라·배치 MP4와 합성 시작 구도 한 장을 참조합니다. 캐릭터의 세부 동작은 영상모델이 구성합니다.';
       }
+      if (fullPrevis && config.configured) {
+        note.textContent = '원본 프리비즈를 ' + config.referenceClipSeconds
+          + '초씩 전달하고 생성된 영상은 순서대로 연결합니다.';
+      }
       audioPicker.disabled = locked || !config.referenceAudioLimit;
       if (audioCount > (config.referenceAudioLimit ?? 0)) {
         submit.disabled = true;
@@ -1206,6 +1220,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       if (spatialInput.value === 'first_frame') guideCount.value = '1';
       if (spatialInput.value === 'first_last') guideCount.value = '2';
       guideCount.disabled = locked || !spatial || spatialInput.value !== 'references' || cameraMp4;
+      duration.disabled = locked;
+      duration.readOnly = Boolean(fullPrevis);
       if (spatial && !cameraMp4 && spatialInput.value === 'references') note.textContent += ' AI가 씬·카메라·등장·배치 변화와 최종 구도를 선택합니다. 에셋 ' + countAssets(false) + '장 기준 가이드는 최대 ' + Math.max(0, (config.referenceImageLimit ?? 10) - countAssets(false)) + '장입니다. 이미지 생성 수에 따라 요금과 시간이 늘어납니다.';
       if (spatial && spatialInput.value !== 'references') note.textContent += ' 시작·종료 방식은 별도 에셋 이미지를 보내지 않으므로, 해당 프레임 밖 캐릭터의 외형 유지가 약해질 수 있습니다.';
       const target = videoModelTarget(modelChoices.get(providerSelect.value));

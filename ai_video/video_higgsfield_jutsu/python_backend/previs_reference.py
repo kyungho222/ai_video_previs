@@ -135,8 +135,14 @@ def execution_asset_bindings(subjects, cast, object_links=None):
     return bindings
 
 
+def ensure_video_reference(source):
+    if ((source or {}).get('previsFallback') or {}).get('mode') == 'minimal':
+        raise ValueError('설계 복구에 실패한 최소 프리비즈입니다. 프리비즈를 다시 생성한 후 영상을 요청하세요.')
+
+
 def build_execution_contract(source, source_identity, *, cast=(), object_links=None):
     """Freeze executed data, never replace missing measurements with authored claims."""
+    ensure_video_reference(source)
     design = (source or {}).get('sceneDesign')
     if not isinstance(design, dict) or not design.get('subjects') or not design.get('scenes'):
         return None  # Uploaded MP4s have no native IDs; do not manufacture them.

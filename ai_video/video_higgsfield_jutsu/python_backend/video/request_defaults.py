@@ -3,6 +3,7 @@ import re
 from uuid import uuid4
 
 from fastapi import HTTPException
+from ..previs_reference import ensure_video_reference
 from .errors import UUID
 
 ASPECTS = frozenset(('21:9', '16:9', '4:3', '1:1', '3:4', '9:16'))
@@ -35,6 +36,11 @@ def inherit_video_request(body, manager, service, *, read_reference):
     # Validate availability using the existing media/archive resolver, before downloads or AI.
     resolved_source = manager.source(source)
     reference = read_reference(service, source) or {}
+    if previous is None or not previous.get('provider_id'):
+        try:
+            ensure_video_reference(reference)
+        except ValueError as error:
+            raise HTTPException(409, detail=str(error)) from None
     if source.get('uploadedId') and not reference:
         reference = manager.previs.get(source['uploadedId'])[0]
 

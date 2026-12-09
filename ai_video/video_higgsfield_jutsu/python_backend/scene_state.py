@@ -527,11 +527,12 @@ def resolve_scene_state(design, supports, *, repaired_seats=None, source_section
             xy=scene_seat_xy(support,actor['position'],shared=sum(support['id'] in values for values in links.values())>1) if seated_initial and any(
                 scene_prop_parts(support.get('label'))==CATALOG[k][1] for k in ('chair','bench','sofa','bed')) else actor['position'][:2]
             reason = 'initial_seat_alignment' if xy != actor['position'][:2] else 'support_surface_root'
+            support_kind = scene_prop_key(support.get('label'))
             if (actor['kind'] == 'prop' and not actor.get('geometryLocked')
                     and all(track['action'] == 'idle' for track in tracks)
-                    and scene_prop_parts(support.get('label')) == CATALOG['table'][1]):
+                    and support_kind in ('table', 'bench')):
                 xy = _supported_prop_xy(support, actor)
-                reason = 'tabletop_prop_placement'
+                reason = 'tabletop_prop_placement' if support_kind == 'table' else 'bench_surface_prop_placement'
             change(actor, [*xy, base], ident, 'position', reason)
         seated = seated_initial
         # An initial seat contact is not a permanent platform for standing.

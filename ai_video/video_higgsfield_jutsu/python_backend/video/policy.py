@@ -34,14 +34,20 @@ PREVIS_VIDEO_EDIT_RULES = (
     'lighting and requested audio. Do not generate a new storyboard or replace the confirmed staging.'
 )
 
-WAN_MP4_STAGING_USE = 'spatial_camera_video_edit'
+WAN_LEGACY_MP4_STAGING_USE = 'spatial_camera_video_edit'
+WAN_CAMERA_ONLY_MP4_USE = 'camera_reference_with_loose_staging'
+WAN_CAMERA_ACTION_MP4_USE = 'camera_and_action_reference_with_loose_staging'
+WAN_MP4_STAGING_USE = 'contextual_previs_reference'
 WAN_MP4_STAGING_RULE = (
-    'Edit Video 1 using its actor and prop positions, spatial layout, travel paths, '
-    'and camera angle, framing, motion and cuts at their shown times. '
-    'Follow text for posture, fine motion, interaction, prop handling, contact, ownership, '
-    'state continuity, gaze, gesture, expression, dialogue, delivery and sound. '
-    'Replace mannequin appearance with linked assets and apply resolved styling changes. '
-    'Rebuild movement naturally; avoid copying proxy joint motion.'
+    'Use Video 1 for optional visual guidance. Refer to camera angle, framing, movement, cuts and their timing, '
+    'character actions, posture changes, gestures and interactions, and actor and prop positions, layout and travel paths '
+    'only where they fit the user brief and surrounding scene. CAMERA checkpoints are optional reference cues. '
+    'Invent a coherent alternative for any reference detail that conflicts with the brief or the scene continuity. '
+    'Keep the same seat or support, physical contact and prop ownership across camera changes until the story changes them. '
+    'Show how a character changes seats or supports when the story calls for it. '
+    'Continue actions and natural idle motion independently of camera movement, while honoring requested stillness. '
+    'Honor explicit user direction, action order, timing, assigned speech and sound. '
+    'Use linked assets and resolved styling for appearance. Avoid copying proxy joint motion or mannequin appearance.'
 )
 
 

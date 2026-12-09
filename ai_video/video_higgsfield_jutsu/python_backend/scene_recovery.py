@@ -69,6 +69,12 @@ def recover_scene(raw, *, source, duration, titles=()):
         changes.extend(named_changes)
         candidate, normalized_changes = normalize_scene(candidate,request=source)
         changes.extend(normalized_changes)
+        conflicted_beats = {int(change['path'].split('[', 1)[1].split(']', 1)[0])
+                           for change in normalized_changes if change['reason'] == 'continuity_field_conflict'}
+        for index in sorted(conflicted_beats):
+            continuity = candidate['beats'][index].pop('continuity', None)
+            changes.append({'path': f'beats[{index}].continuity', 'before': continuity,
+                            'after': None, 'reason': 'unverified_continuity_deferred'})
     except (ValueError, TypeError, KeyError, AttributeError) as error:
         if getattr(error, 'invalid_physical_size', False):
             raise  # A zero-size reference must not become a fabricated physical actor.

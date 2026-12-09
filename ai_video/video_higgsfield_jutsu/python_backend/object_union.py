@@ -101,7 +101,8 @@ def _mentions(text, *, include_unmodeled=False, include_context=False):
                 # Korean 책장 is both a bookcase and a page. A page-turning
                 # predicate is not evidence for a separate furniture instance.
                 if alias == '책장' and re.match(
-                    r'(?:을|를|이|가)?\s*(?:(?:천천히|빠르게|조심스럽게|한\s*장씩)\s*)*(?:넘기|넘긴|넘겨|넘겼|넘김|넘어가)',
+                    r'(?:을|를|이|가)?\s*(?:(?:천천히|빠르게|조심스럽게|'
+                    r'(?:한|두|세|네|몇|\d+)\s*장(?:씩|을)?)\s*)*(?:넘기|넘긴|넘겨|넘겼|넘김|넘어가)',
                     text[match.end():]):
                     continue
                 matches.append((match.start(), match.end(), key, match.group()))
@@ -601,6 +602,11 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
                 check(item,p)
         elif isinstance(node,list):
             for i,item in enumerate(node):check(item,f'{path}[{i}]')
+    if result.get('initialOwnership'):
+        from .scene_relations import normalize_initial_ownership
+        result, repairs = normalize_initial_ownership(result, source)
+        if repairs:
+            report.setdefault('normalizationChanges', []).extend(repairs)
     check(result)
     # An unrelated missing registered prop must not suppress independent,
     # source-proven manipulation repair. Identity/type/unknown-reference errors

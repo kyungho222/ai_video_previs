@@ -13,7 +13,10 @@ from .models import VideoCapabilities, provider_checks_prompt_length
 from ..previs_reference import verify_execution_contract, verify_execution_source, execution_contract_prompt
 from ..camera_reference import source_scene_reference
 from .errors import VideoError
-from .policy import PREVIS_VIDEO_EDIT_RULES, WAN_MP4_STAGING_USE
+from .policy import (PREVIS_VIDEO_EDIT_RULES, WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE,
+                     WAN_LEGACY_MP4_STAGING_USE, WAN_MP4_STAGING_USE)
+from .camera_mp4 import REFERENCE_CLIP_SECONDS
+from .segments import prepare_segments
 
 @dataclass(frozen=True)
 class SubmissionInputs:
@@ -54,7 +57,10 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     scene_prompt = inputs.scene_prompt
     contract = metadata.get('executionContract')
     requested_reference_use = (metadata.get('deliveryDirection') or {}).get('requestedReferenceUse')
-    if requested_reference_use == WAN_MP4_STAGING_USE and not (
+    scoped_wan = requested_reference_use in (
+        WAN_LEGACY_MP4_STAGING_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CAMERA_ACTION_MP4_USE, WAN_MP4_STAGING_USE,
+    )
+    if scoped_wan and not (
         contract and capabilities.provider == 'wan' and mode == 'video' and sends_video and asset_files
     ):
         raise VideoError('카메라·공간 참조 정책에는 WAN 참조 영상과 에셋 이미지가 필요합니다.')
@@ -114,11 +120,12 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         raise PromptLengthError(
             f"통합 프롬프트는 선택 모델 기준 {capabilities.prompt_limit}자 이하여야 합니다."
         )
-    reference_url = await client.upload(model_reference, options["region"]) if sends_video else None
+    segmented = (capabilities.provider == "wan" and mode == "video" and sends_video
+                 and max(options["duration"], metadata.get("duration") or 0) > REFERENCE_CLIP_SECONDS)
     ratio = options.get('aspect') or "adaptive"
     if (
         not options.get('aspect')
-        and (comparison or mode == "images" or spatial and spatial_input == "references")
+        and (segmented or comparison or mode == "images" or spatial and spatial_input == "references")
         and metadata.get("width")
         and metadata.get("height")
     ):
@@ -133,6 +140,16 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         ratio = min(
             ratios, key=lambda key: abs(ratios[key] - metadata["width"] / metadata["height"])
         )
+    if segmented:
+        if not contract or not metadata.get("deliveryDirection"):
+            raise VideoError("긴 프리비즈 MP4를 나눠 전달하려면 저장된 프리비즈 실행 및 대사 정보가 필요합니다.")
+        await asyncio.to_thread(bind_source_identity, job["source"], reference, metadata["sourceIdentity"])
+        metadata["referenceDelivery"] = client.reference_delivery(
+            mode, spatial_input, has_video=True, guide_count=0)
+        if requested_reference_use:
+            metadata["referenceDelivery"]["requestedUse"] = requested_reference_use
+        return await prepare_segments(self, job, update, inputs, ratio)
+    reference_url = await client.upload(model_reference, options["region"]) if sends_video else None
     reference_images = []
     for current in asset_files if not spatial or spatial_input == "references" else []:
         path = current["path"]
@@ -169,7 +186,7 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
                     referenceVideoKind='camera_staging' if separated else 'original' if sends_video else None,
                     imageCount=sum(t in ('reference_image','first_frame','last_frame') for t in media_types),
                     startingImageCount=media_types.count('first_frame'))
-    if requested_reference_use == WAN_MP4_STAGING_USE:
+    if scoped_wan:
         delivery['requestedUse'] = requested_reference_use
     else:
         delivery['requestedUse'] = ('structure_preserving_video_edit' if contract and delivery['referenceVideoSent']

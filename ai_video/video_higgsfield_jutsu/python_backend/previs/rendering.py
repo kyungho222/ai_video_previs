@@ -2,6 +2,7 @@
 
 import ast
 import json
+import re
 import time
 from uuid import uuid4
 
@@ -13,6 +14,36 @@ from ..remote_tools import tool_kind, result_data, call_tool, settle_operation, 
 
 SCENE_REVIEW_LIMIT = 5
 INITIAL_BUILD_LIMIT = 3
+
+_RENDER_MARKER = re.compile(
+    r"^JUTSU_RENDER (prepare_start|validation_start|check_start|check_end|validation_complete|"
+    r"allocation_start|frame_plan|render_start|frame_start|frame_complete|render_error|render_return|"
+    r"render_complete|publish_start|publish_complete|published|manifest_start|manifest_end)\b(.*)$"
+)
+_RENDER_FIELD = re.compile(
+    r"\b(check|frame|elapsed|seconds|frame_seconds|last_started|last_completed|post_write_seconds|"
+    r"start|end|step|fps|width|height|objects)="
+    r"(None|-?\d{1,9}(?:\.\d{1,6})?|visibility|scene_build|motion|stage_camera|camera|vehicle|dog_mirror)(?=\s|$)"
+)
+
+
+def _render_progress(content, operation_id):
+    if not isinstance(content, dict):
+        return []
+    operation = content.get("operation") or {}
+    if operation.get("id") != operation_id:
+        return []
+    stdout = (operation.get("output") or {}).get("stdoutTail")
+    if not isinstance(stdout, str):
+        return []
+    events = []
+    for line in stdout.splitlines():
+        match = _RENDER_MARKER.fullmatch(line.strip())
+        if match:
+            phase, detail = match.groups()
+            fields = {} if phase == "render_start" else dict(_RENDER_FIELD.findall(detail))
+            events.append({"phase": phase, **fields})
+    return events
 
 
 CAMERA_QUALITY_REPORT_CODE = """
@@ -127,6 +158,11 @@ def completion_result(job, message="프리비즈 MP4 생성이 완료되었습�
     from copy import deepcopy
     from ..scene_adapter_completion import semantic_completion_handoff
     issues=deepcopy((quality or {}).get('issues',[]))
+    fallback_mode = (job.get('previsFallback') or {}).get('mode')
+    if fallback_mode == 'minimal':
+        issues.append({'kind': 'previs_fallback', 'status': 'mismatch', 'mode': fallback_mode,
+                       'message': '요청 장면을 복구하지 못해 최소 프리비즈를 저장했습니다.'})
+    issues.extend(deepcopy((job.get('executionPreflight') or {}).get('issues', [])))
     for warning in job.get('pythonValidationWarnings',[]):
         issues.append({'kind':'python_validation_unmet',**deepcopy(warning)})
     remaining=semantic_completion_handoff(job['sceneDirection'],job.get('request','')) if job.get('sceneDirection') else []
@@ -143,7 +179,8 @@ def completion_result(job, message="프리비즈 MP4 생성이 완료되었습�
     elif not verified:message+=' 요청 연출의 완전한 구현은 아직 확인되지 않았습니다.'
     outcome={'generationOutcome':'succeeded','completionStatus':status,'requestCompliance':compliance}
     job.update(deepcopy(outcome))
-    return {"message": message, "media": job["media"], "intentQuality": quality,**outcome}
+    return {"message": message, "media": job["media"], "intentQuality": quality,
+            "previsFallbackMode": fallback_mode, **outcome}
 
 
 async def finalize_current_previs(client, job, history, emit, *, settled_operation=None):
@@ -176,10 +213,59 @@ async def finalize_current_previs(client, job, history, emit, *, settled_operati
             "payload",
             {"endpoint": client.status["endpoint"], "tool": tool["name"], "arguments": arguments},
         )
-        response = await call_tool(client, tool["name"], arguments, emit)
-        emit("response", response)
-        response = await settle_operation(client, response, emit)
-        content = result_data(response)
+        operation_id = arguments.get("operationId")
+        trace_render = operation_id and operation_id == job["finalization"].get("operationId") and kind in (
+            "run_python", "get_operation",
+        )
+        started = time.monotonic()
+        progress = {}
+
+        def capture(content):
+            for event in _render_progress(content, operation_id):
+                phase = event["phase"]
+                if phase in ("frame_start", "frame_complete") and phase in progress:
+                    if int(event.get("frame", 0)) < int(progress[phase].get("frame", 0)):
+                        continue
+                key = phase + "." + event["check"] if event.get("check") else phase
+                progress.pop(key, None)
+                progress[key] = event
+
+        def tap(event, value):
+            if trace_render and event == "response" and isinstance(value, dict):
+                capture(result_data(value))
+            emit(event, value)
+
+        content = None
+        try:
+            response = await call_tool(client, tool["name"], arguments, tap)
+            tap("response", response)
+            response = await settle_operation(client, response, tap)
+            content = result_data(response)
+        finally:
+            if trace_render:
+                capture(content)
+                operation = (content.get("operation") or {}) if isinstance(content, dict) else {}
+                if operation.get("status") in ("succeeded", "failed", "timed_out", "expired"):
+                    error = content.get("error") or operation.get("error") or {}
+                    previous = job["finalization"].get("renderDiagnostics") or {}
+                    diagnostic = {
+                        "operationId": operation_id,
+                        "status": operation["status"],
+                        "errorCode": error.get("code") if isinstance(error, dict) else None,
+                        "observedWaitSeconds": round(time.monotonic() - started, 2),
+                        "lastMarker": next(reversed(progress.values()), previous.get("lastMarker")),
+                        "framePlan": progress.get("frame_plan", previous.get("framePlan")),
+                        "lastCompletedFrame": progress.get("frame_complete", previous.get("lastCompletedFrame")),
+                        "validationSeconds": (progress.get("validation_complete") or {}).get("seconds"),
+                        "renderSeconds": (progress.get("render_complete") or {}).get("seconds"),
+                        "publishSeconds": (progress.get("publish_complete") or {}).get("seconds"),
+                        "markers": list(progress.values()) or previous.get("markers", []),
+                    }
+                    job["finalization"]["renderDiagnostics"] = diagnostic
+                    emit("log", "[previs-render] " + json.dumps(
+                        {k: v for k, v in diagnostic.items() if k != "markers"}, ensure_ascii=False,
+                    ))
+                    emit("checkpoint", None)
         if not isinstance(content, dict):
             raise RuntimeError("결과 마무리 도구 응답 형식이 올바르지 않습니다: " + kind)
         if content.get("ok") is False or (content.get("operation") or {}).get("status") in (
@@ -359,6 +445,8 @@ async def finalize_current_previs(client, job, history, emit, *, settled_operati
     job.setdefault("codeOperations", []).append(record)
     job["finalization"].update(state="rendering", operationId=operation_id)
     emit("checkpoint", None)
+    emit("log", f"[previs-render] 제출 · operationId={operation_id} · revision={revision} · "
+        f"sceneSequence={sequence} · pythonBytes={len(arguments['code'].encode('utf-8'))}")
     render_started=time.monotonic()
     try:
         content, _ = await invoke("run_python", arguments)

@@ -7,6 +7,7 @@ from .errors import VideoError, PromptLengthError
 from ..character_voice import VoiceContractError
 from . import results as video_results
 from .results import LostLease
+from .segments import run_segments
 from ..stage_usage import STAGE_USAGE_SINK as VIDEO_USAGE_SINK
 
 async def run(self, job_id, owner):
@@ -50,11 +51,14 @@ async def run(self, job_id, owner):
         folder.mkdir(parents=True, exist_ok=True)
         logger.info("[작업 %s] 영상 실행 슬롯 대기", job_id)
         async with self.service.slots:
-            if not job["provider_id"]:
+            if not job["provider_id"] and not job["metadata"].get("segmentedDelivery"):
                 job = await self._prepare_submission(job, owner, reference, folder, update)
             else:
                 logger.info("[작업 %s] 기존 영상 작업의 상태 조회 재개", job_id)
-            await self._wait_for_result(job, owner, reference, candidate, folder, update)
+            if job["metadata"].get("segmentedDelivery"):
+                await run_segments(self, job, owner, reference, candidate, folder, update)
+            else:
+                await self._wait_for_result(job, owner, reference, candidate, folder, update)
     except asyncio.CancelledError:
         logger.warning("[작업 %s] 영상 처리 중단 · 서버 종료", job_id)
         self.store.update(job_id, owner=owner, lease=0)

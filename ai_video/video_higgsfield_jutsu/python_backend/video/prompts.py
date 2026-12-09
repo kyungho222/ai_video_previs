@@ -558,6 +558,12 @@ async def optimize_video_prompt(
 
 
 
+_WAN_PROXY_SECTIONS = frozenset({
+    'opening', 'key_actions', 'state_continuity', 'scene_flow', 'delegated_details', 'unresolved_conflicts',
+})
+_WAN_CONTEXTUAL_PROXY_SECTIONS = _WAN_PROXY_SECTIONS | {'camera'}
+
+
 def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_prompt='', cast=(),
                           voice_plan=None, asset_files=(), bundle=None, reference_mode='video',
                           spatial_input='references', presentation='', audio_rule='', vocal_cues=None,
@@ -815,7 +821,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             checkpoints=deepcopy(group_rows)
             for row in checkpoints[1:]:row['transition']='continuous'
             combined={'time':group['time'][:],'continuousTake':True,'checkpoints':checkpoints,
-                'rule':'Connect timed framing/view/motion checkpoints smoothly in the same space; no cuts or scene resets inside the take. Action and speech times stay unchanged.'}
+                'rule': ('Use compatible checkpoints to guide smooth camera motion. Follow explicit cuts and scene timing.'
+                         if scoped_wan_mp4 else
+                         'Connect timed framing/view/motion checkpoints smoothly in the same space; no cuts or scene resets inside the take. Action and speech times stay unchanged.')}
             if checkpoints[0].get('transition') == 'cut':
                 combined['transition'] = 'cut'
         else:
@@ -914,7 +922,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     projected_sources=[];no_speech=[]
     for source_name,text in (('latest',user_prompt),('original',scene_prompt)):
         projected,intervals,changes=project_spoken_source(strip_applied_common_voice(text or '',cast),cues,cast,cast_ids,
-            duration=output_duration,source_duration=contract['duration'],performances=voice_links['performances'])
+            duration=output_duration,
+            source_duration=(vocal_cues or {}).get('confirmedAuthoredDuration', contract['duration']),
+            performances=voice_links['performances'])
         # Original context cannot introduce a new silence constraint after a
         # latest request. Its text still uses the existing conservative dedup.
         if source_name=='latest' or not user_prompt.strip():
@@ -1129,7 +1139,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         voice+='NO SPEECH INTERVALS\n'+json.dumps(no_speech,separators=(',',':'))+'\n'
     if cues or ensembles or voice_links['performances'] or no_speech or dialogue_field_only:add('voice_dialogue',voice)
     if data['delegatedDetails']:add('delegated_details',data['delegatedDetails'])
-    supplied='\n'.join(s['text'] for s in sections)
+    supplied='\n'.join(s['text'] for s in sections if not scoped_wan_mp4 or s['name'] not in _WAN_CONTEXTUAL_PROXY_SECTIONS)
     remaining=[]
     last_source=None
     for source_name,block in retained:
@@ -1176,7 +1186,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         meaning=quote_text or requirement.get('value')
         if requirement.get('id') in resolved_vocal_requirements:
             via='assigned_vocal_cues_not_output_verification'
-        elif requirement.get('id') in deferred_ids:
+        elif requirement.get('id') in deferred_ids and not scoped_wan_mp4:
             via='explicit_delegation_or_unresolved_core'
         elif isinstance(meaning,str) and meaning and meaning in (user_prompt+'\n'+scene_prompt):
             via='retained_user_context_or_script'
@@ -1192,7 +1202,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         requirement_trace.append({'id':requirement.get('id'),'via':via})
     completion_requested=bool(common_direction['unresolvedCore'] or conflicts)
     visual_completion_texts = []
-    if wan_dialogue and continuity.get('unresolvedCore'):
+    if wan_dialogue and not scoped_wan_mp4 and continuity.get('unresolvedCore'):
         visual_kinds = {'action', 'camera', 'camera_movement', 'setting', 'staging', 'position',
                         'orientation', 'pose', 'movement', 'relationship', 'prop', 'ownership'}
         model_tasks = deepcopy(continuity['unresolvedCore'])
@@ -1219,7 +1229,10 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             dedup.append({'kind': 'wan_visual_completion_prose_relocated',
                           'count': len(visual_completion_texts), 'addedToContext': len(added)})
     if remaining:
-        if opening_window:
+        if scoped_wan_mp4:
+            context_rule = ('NON-SPOKEN CONTEXT: Follow explicit user direction. '
+                            'Direct the scene from this brief and its continuity, using compatible previs details as visual guidance.')
+        elif opening_window:
             context_rule = ('NON-SPOKEN CONTEXT: implement the authored directions for the attributes delegated by '
                             'OPENING OVERRIDE, plus any listed unresolved tasks. Preserve other confirmed direction.')
         else:
@@ -1365,6 +1378,14 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     record['projectionProof']=proof
     record['appearanceTimeline'] = appearance_timeline
     record['sha256']=digest({k:v for k,v in record.items() if k!='sha256'})
+    if scoped_wan_mp4:
+        # Verify the complete internal projection before excluding proxy acting from the payload.
+        verify_delivery_prompt(contract, record, record['prompt'])
+        result = _delegate_wan_performance(record)
+        if max_length is not None and len(result['prompt']) > max_length:
+            result = compact_delivery_for_budget(result, max_length, profile=compact_profile)
+        verify_delivery_prompt(contract, result, result['prompt'])
+        return result
     before_length=len(prompt);steps=[]
     for operation in ('vocal_references','conflict_once','broadcast_changes','endpoint_delta','quote_guide','stationary_camera',
                       'opening_geometry','opening_defaults','action_groups','camera_defaults','continuity_defaults'):
@@ -1487,10 +1508,30 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         record = compact_delivery_for_budget(record, max_length, profile=compact_profile,
                                              mp4_samples=contract['samples'] if full_mp4 else ())
         verify_delivery_prompt(contract, record, record['prompt'])
-    if scoped_wan_mp4:
-        record = _compact_wan_timed_direction(record)
-        verify_delivery_prompt(contract, record, record['prompt'])
     return record
+
+
+def _delegate_wan_performance(delivery, *, include_camera_checkpoints=False):
+    from ..previs_reference import _contract_json
+    from .policy import WAN_MP4_STAGING_USE
+
+    original = delivery['sections']
+    internal_sections = _WAN_PROXY_SECTIONS if include_camera_checkpoints else _WAN_CONTEXTUAL_PROXY_SECTIONS
+    sections = [section for section in original if section['name'] not in internal_sections]
+    prompt = '\n\n'.join(section['text'] for section in sections)
+    diagnostics = {**delivery['diagnostics'], 'finalCharacters': len(prompt),
+                   'sectionCharacters': {row['name']: len(row['text']) for row in sections},
+                   'characterMotionAuthority': ('video_model_with_optional_previs_reference'
+                       if delivery.get('requestedReferenceUse') == WAN_MP4_STAGING_USE
+                       else 'reference_mp4_subject_to_user_direction'),
+                   'videoModelDirectsFinePerformance': True,
+                   'internalProxySections': [row['name'] for row in original if row not in sections]}
+    result = {**delivery, 'sections': sections, 'prompt': prompt, 'diagnostics': diagnostics,
+              'wanPerformanceProjection': {'sourceSections': original, 'sourceHash': delivery['sha256'],
+                                           'cameraCheckpointsInternal': not include_camera_checkpoints,
+                                           'sourceDiagnostics': delivery['diagnostics']}}
+    result['sha256'] = hashlib.sha256(_contract_json({k:v for k,v in result.items() if k!='sha256'}).encode()).hexdigest()
+    return result
 
 
 def _timed_direction_section(section):
@@ -1631,6 +1672,17 @@ def verify_delivery_prompt(contract, delivery, prompt):
                 mp4_samples=contract['samples'] if projection.get('mp4Observations') else (),
                 ) != delivery['sections'] or prompt != delivery['prompt']:
             raise ValueError('최종 압축 프롬프트의 내용이 변경됐습니다.')
+        return verify_delivery_prompt(contract, original, original['prompt'])
+    if projection := delivery.get('wanPerformanceProjection'):
+        original = {k: v for k, v in delivery.items() if k != 'wanPerformanceProjection'}
+        original.update(sections=projection['sourceSections'], sha256=projection['sourceHash'],
+                        diagnostics=projection['sourceDiagnostics'])
+        original['prompt'] = '\n\n'.join(row['text'] for row in original['sections'])
+        restored = _delegate_wan_performance(
+            original, include_camera_checkpoints=not projection.get('cameraCheckpointsInternal', False),
+        )
+        if restored['sections'] != delivery['sections'] or restored['prompt'] != prompt:
+            raise ValueError('WAN 참조 범위 또는 제출용 연출 정보가 변경됐습니다.')
         return verify_delivery_prompt(contract, original, original['prompt'])
     # Multiline cue text is encoded once as a JSON string. Verify its decoded
     # value rather than requiring a second raw script copy beside ASSIGNED CUES.

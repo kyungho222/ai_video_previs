@@ -408,7 +408,12 @@ def create_previs_router(service):
                 if archived:
                     value={'message':'보관된 프리비즈 MP4를 불러왔습니다.',
                            'media':archived['media'],'sceneId':archived['sceneId'],'version':archived['version'],
-                           'baseVersion':archived['baseVersion']}
+                           'baseVersion':archived['baseVersion'],
+                           'completionStatus':record.get('completionStatus'),
+                           'requestCompliance':record.get('requestCompliance'),
+                           'previsFallbackMode':(record.get('previsFallback') or {}).get('mode')}
+                    if value['previsFallbackMode'] == 'minimal':
+                        value['completionStatus'] = 'incomplete'
                     event={'sequence':0,'type':'complete','value':value,
                            'time':datetime.fromtimestamp(record['createdAt'],timezone.utc).isoformat()}
                     return {'state':'completed','events':[event] if complete_only or after<0 else [],

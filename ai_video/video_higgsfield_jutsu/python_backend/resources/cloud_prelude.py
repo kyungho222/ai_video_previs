@@ -250,6 +250,46 @@ def _jutsu_render_size(width, height, max_side=640, max_pixels=230400):
     return x, y
 
 
+def _jutsu_render_animation(scene):
+    started = _jutsu_time.monotonic()
+    last_log = started
+    last_started = last_completed = None
+    frame_started = started
+    last_write = started
+
+    def frame_start(current):
+        nonlocal last_started, frame_started
+        last_started = current.frame_current
+        frame_started = _jutsu_time.monotonic()
+        if last_completed is None or frame_started - last_log >= 15:
+            print(f"JUTSU_RENDER frame_start frame={last_started} elapsed={frame_started-started:.1f}", flush=True)
+
+    def frame_complete(current):
+        nonlocal last_completed, last_write, last_log
+        last_completed = current.frame_current
+        last_write = _jutsu_time.monotonic()
+        frame_seconds = round(last_write - frame_started, 3)
+        if (last_completed == scene.frame_start or last_completed + scene.frame_step > scene.frame_end
+                or last_write - last_log >= 15 or frame_seconds >= 2):
+            last_log = last_write
+            print(f"JUTSU_RENDER frame_complete frame={last_completed} frame_seconds={frame_seconds} "
+                  f"elapsed={last_write-started:.1f}", flush=True)
+
+    handlers = _jutsu_bpy.app.handlers
+    handlers.render_pre.append(frame_start)
+    handlers.render_write.append(frame_complete)
+    try:
+        _jutsu_bpy.ops.render.render(animation=True)
+    except Exception:
+        print(f"JUTSU_RENDER render_error last_started={last_started} last_completed={last_completed}", flush=True)
+        raise
+    finally:
+        handlers.render_pre.remove(frame_start)
+        handlers.render_write.remove(frame_complete)
+    flush_seconds = round(_jutsu_time.monotonic() - last_write, 3) if last_completed is not None else None
+    print(f"JUTSU_RENDER render_return last_completed={last_completed} post_write_seconds={flush_seconds}", flush=True)
+
+
 def render_previs(*, allow_quality_warnings=True):
     global _jutsu_rendered, _jutsu_render_result
     if _jutsu_rendered:
@@ -258,6 +298,7 @@ def render_previs(*, allow_quality_warnings=True):
     if scene.camera is None:
         raise RuntimeError("Cannot render the current scene: no active camera exists.")
     started = _jutsu_time.monotonic()
+    print("JUTSU_RENDER prepare_start", flush=True)
     upright_report = previs_camera_upright(scene.camera)
     if upright_report.get("corrected"):
         print("JUTSU_RENDER camera_upright " + _jutsu_json.dumps(upright_report), flush=True)
@@ -266,6 +307,8 @@ def render_previs(*, allow_quality_warnings=True):
     validation_warnings = []
 
     def quality_check(name, validator):
+        check_started = _jutsu_time.monotonic()
+        print(f"JUTSU_RENDER check_start check={name}", flush=True)
         try:
             return validator(_jutsu_motion_requirements)
         except Exception as error:
@@ -275,6 +318,8 @@ def render_previs(*, allow_quality_warnings=True):
             validation_warnings.append(warning)
             print("JUTSU_RENDER quality_warning " + name + ": " + warning["message"], flush=True)
             return {"checked": True, "passed": False, "warning": warning["message"]}
+        finally:
+            print(f"JUTSU_RENDER check_end check={name} seconds={_jutsu_time.monotonic()-check_started:.3f}", flush=True)
 
     visibility_report = quality_check("visibility", previs_validate_visibility)
     build_report = quality_check("scene_build", previs_validate_build_quality)
@@ -311,22 +356,32 @@ def render_previs(*, allow_quality_warnings=True):
     scene.render.image_settings.file_format = "FFMPEG"
     scene.render.ffmpeg.format = "MPEG4"
     scene.render.ffmpeg.codec = "H264"
+    print("JUTSU_RENDER allocation_start", flush=True)
     target = _jutsu_artifact_file(name="previs.mp4", media_type="video/mp4")
     scene.render.filepath = str(target.path)
     render_started = _jutsu_time.monotonic()
+    print(f"JUTSU_RENDER frame_plan start={scene.frame_start} end={scene.frame_end} step={scene.frame_step} "
+          f"fps={scene.render.fps} width={scene.render.resolution_x} height={scene.render.resolution_y} "
+          f"objects={len(scene.objects)}", flush=True)
     print("JUTSU_RENDER render_start settings=" + str(settings), flush=True)
-    _jutsu_bpy.ops.render.render(animation=True)
+    _jutsu_render_animation(scene)
     render_seconds = _jutsu_time.monotonic() - render_started
     print("JUTSU_RENDER render_complete seconds=" + str(round(render_seconds, 3)), flush=True)
+    publish_started = _jutsu_time.monotonic()
+    print("JUTSU_RENDER publish_start", flush=True)
     target.publish()
+    print(f"JUTSU_RENDER publish_complete seconds={_jutsu_time.monotonic()-publish_started:.3f}", flush=True)
     print("JUTSU_RENDER published", flush=True)
     spatial_manifest = None
     try:
+        print("JUTSU_RENDER manifest_start", flush=True)
         spatial_manifest = _jutsu_export_spatial_manifest()
     except Exception as error:
         validation_warnings.append(
             {"check": "spatial_manifest", "message": str(error) or type(error).__name__}
         )
+    finally:
+        print(f"JUTSU_RENDER manifest_end elapsed={_jutsu_time.monotonic()-started:.3f}", flush=True)
     _jutsu_rendered = True
     _jutsu_render_result = {
         "name": "previs.mp4",

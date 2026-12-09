@@ -118,6 +118,7 @@ def build_previs_diagnostics(job):
     return {'objectRegistryValidation':deepcopy(job.get('objectRegistryValidation')),
             'pythonValidationWarnings':deepcopy(job.get('pythonValidationWarnings')),
             'previsFallback':deepcopy(job.get('previsFallback')),
+            'executionPreflight':deepcopy(job.get('executionPreflight')),
             'canonicalNormalization': {'status': job.get('canonicalSceneStatus', 'not_started'),
                                        'changes': deepcopy(job.get('normalizationChanges')),
                                        'errors': deepcopy(job.get('designValidation'))},

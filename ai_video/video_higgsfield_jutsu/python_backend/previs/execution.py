@@ -13,7 +13,7 @@ from .compiler import compile_scene
 from ..remote_tools import operation_recovery_needed
 from ..scene_contract import legacy_plan
 from ..scene_intent import assess_intent, request_sources
-from .adaptation import prepare_execution
+from .adaptation import prepare_execution, review_prepared_execution
 from .projects import invoke, ensure_project
 
 class SceneDesignError(RuntimeError):
@@ -43,7 +43,7 @@ def execution_validation_issues(validation):
             issues.append({'path': check, 'message': 'Runtime validation failed', 'status': status, 'details': details})
     return issues or [{'path': 'execution', 'message': 'Runtime validation failed', 'details': validation}]
 
-async def run_scene(client, job, design, history, emit,*,correction_request=None, prepared=False):
+async def run_scene(client, job, design, history, emit,*,correction_request=None, prepared=False, review_request=None):
     prepared_started=time.monotonic()
     if not prepared and job.get('previsFallback',{}).get('used') and job['previsFallback'].get('mode')!='recovered':
         from ..scene_contract import validate_scene
@@ -57,6 +57,8 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         job['relationQuality']={'status':'warning','passed':False}
     elif not prepared:
         design = prepare_execution(design, job, emit)
+    if review_request is not None:
+        design = await review_prepared_execution(review_request, job, design, emit)
     if job.get('previsCharacterAssets'):
         from ..character_direction import previs_asset_appearance, previs_character_cast
         from ..scene_contract import validate_scene

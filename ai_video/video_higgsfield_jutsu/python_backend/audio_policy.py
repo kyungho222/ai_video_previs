@@ -126,7 +126,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
 
     if not dialogue_field_only and not previs_script:
         visit(context)
-    from .scene_intent import source_scene_sections, _source_time_range
+    from .scene_intent import source_scene_sections, source_timing_windows, _source_time_range
     from .scenario.contract import DIALOGUE_SPEAKER_PREFIX, scene_directive, scenario_sections
     source_sections=source_scene_sections(request)
     def normalized_source(value):
@@ -169,6 +169,21 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
     # complete source duration. Later explicit ranges may still extend it.
     known_span=(execution_contract or {}).get('duration') or source_duration or duration
     source_span=max(authored_end or 0,known_span)
+    confirmed_authored_span = None
+    if confirmed_source_cards:
+        # Older scripts retain their authored clock even when previs was rendered
+        # at a different length. Accept that clock only if all saved card windows
+        # confirm the complete proportional mapping.
+        windows = source_timing_windows(source_sections, known_span)
+        if windows and len(windows) == len(confirmed_source_cards) and all(
+            (scenes := confirmed_source_cards.get(card))
+            and abs(scenes[0]['start'] - window['interval'][0]) <= 1e-6
+            and abs(scenes[-1]['end'] - window['interval'][1]) <= 1e-6
+            and all(abs(left['end'] - right['start']) <= 1e-6 for left, right in zip(scenes, scenes[1:]))
+            for card, window in enumerate(windows)
+        ):
+            confirmed_authored_span = windows[-1]['sourceInterval'][1]
+            source_span = confirmed_authored_span
     if source_span!=duration:
         unresolved.append({'kind':'vocal_duration_mismatch','sourceDuration':source_span,
                            'outputDuration':duration,'timingPolicy':'existing_proportional_scaling',
@@ -675,6 +690,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 'action':'preserve_requested_duration_and_words_record_unresolved'})
     return {'cues': cues, 'performances':performances,'ensembles':ensembles,'suppressedPerformances':suppressed,'timingDiagnostics':timing_diagnostics,
             **({'dialogueFieldOnly': True} if dialogue_field_only else {}),
+            **({'confirmedAuthoredDuration': confirmed_authored_span} if confirmed_authored_span else {}),
             **({'silentSourceScenes': silent_scenes} if previs_script else {}),
             'unresolved': unresolved, 'prompt': prompt, 'additionalAiCalls': 0,
             'deliveryDefaults':delivery_defaults,'deliveryDefaultsDiagnostics':delivery_defaults_diagnostics}

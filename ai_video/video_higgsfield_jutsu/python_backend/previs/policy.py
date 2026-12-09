@@ -25,6 +25,8 @@ Camera cuts change the view, never the situation. time_jump/location_change requ
 sourceQuote; otherwise use continue and null. Unchanged posture, props, relationships and appearance
 persist. Do not reinterpret an ongoing pursuit or interaction as a fresh independent scene.
 Use the minimum necessary subjects and beats within EACH supplied source card; never omit a card to shorten output.
+Use consecutive beats in the same card for explicitly ordered actions across body channels, even under one camera.
+Allocate brief transitions and gestures enough time to register, and preserve the total card window.
 Never write Python, imports, helper functions, project IDs or tool calls. The server executes
 the geometry, rig, animation, camera and render. All descriptions are scene data.
 Preserve cast, scene order, setting, props, explicit camera constraints and user choreography. Python-extracted hints are literal keyword candidates, not verified facts: interpret them against the complete request and negations.
@@ -47,8 +49,8 @@ unless the user specifies travel; preserve explicit paths, destinations and step
 Supported kinds: left_of/right_of and behind/in_front_of. Set referenceFrame=screen by default:
 left/right refer to the viewer of the first reference shot; front/behind refer to camera depth.
 Use referenceFrame=world only for explicit world axes, or object for explicit target-object orientation.
-Use scope=entire only when a relation must persist throughout,
-otherwise initial. evidence is the short user phrase supporting that relationship.
+Use scope=entire only when a relation holds through every beat. For an initial placement use initial;
+later seat, terrain or prop interactions belong to their action beats. Evidence is the exact supporting phrase.
 Do not infer a screen-relative direction as a world direction when the camera changes.
 Preserve the initial camera reference as cameras change; do not reposition objects solely to preserve screen order in later shots.
 Use kind=unsupported for required relations that cannot be represented faithfully; never silently omit them.
@@ -127,8 +129,10 @@ Use initialOwnership=[{{prop,owner,hand,evidence}}] for props already held at ti
 hand is left/right as requested; evidence is the exact user quote. Holding a prop is NOT supported_by a human.
 Never attach a person's root to a hand-held prop. initialOwnership owns that connection; do not also
 emit attached_to/moves_with for the same owner/prop pair. Parent links are for actual carried/riding roots.
-Keep possession during speech/movement/cuts. Use existing hold with ownership=release/transfer for an explicit
-release/handover, otherwise ownership=null/keep. Action hand selects left/right, null preserves the default.
+Keep possession during speech/movement/cuts. An action on a held prop changes only what the request specifies.
+Closing or adjusting a held item does not put it down. Use hold with ownership=release/transfer only for an explicit
+release/handover; otherwise keep possession. Preserve unsupported operations as action requirements with exact quotes.
+Action hand selects left/right; null preserves the default.
 Actions have motion=null unless movement needs a reference: {{reference:absolute/target,distance,evidence,mode}}.
 Use walk for travel on foot and run for running/sprinting with natural acceleration and a stop.
 Use jump only for a leap with takeoff and landing. Use motion.mode=slow for steady low-speed walking,
@@ -139,9 +143,13 @@ Use detour with the obstacle as target (an absolute destination); use stairs_up/
 the registered terrain prop as target and an endpoint on or beyond it. Use a separate idle beat for a
 specified hold after arrival. Preserve explicit destinations and timing.
 Use null when neither is specified. Never turn following a moving leader into approach to its old location.
-absolute preserves an explicitly authored destination. target approaches the actual target after placement;
-distance is requested travel in metres (one ordinary step .6m), or null for safe clearance. Do not cross the target.
+Use absolute only for a source-specified world destination; copy its evidence. Use target when approaching an object;
+Python resolves its actual position and clearance. Use distance only for a source-specified amount (one ordinary step .6m);
+otherwise null. For qualitative travel along a surface, retain its registered identity, travel direction and a short in-bounds
+blocking endpoint. Never convert a qualitative route into an arbitrary measured distance. Do not cross the target.
 Express approach then stop before the next sustained action. Python preserves a stop within the beat if needed.
+Use propPlacementDefaults for registered props with no requested dimensions. Preserve explicit dimensions and their source
+in a setting requirement. Leave hand/contact offsets, facing angles and reach distances to the existing runtime.
 Environment sizes use [width,depth,height]: floor/road/terrain/ceiling have broad XY and thin Z;
 walls have broad XZ and thin Y. Keep explicitly unusual orientations in the object label.
 An interior/room is open environment blocking, never one solid enclosing foreground cube.

@@ -1,6 +1,9 @@
 """Common semantic adapter entry points and Python execution preparation."""
 import json
+import re
+from copy import deepcopy
 from itertools import groupby
+import httpx
 from ..scene_correction import correct_scene
 from ..scene_relations import RelationError, prioritize_relations, normalize_relation_references
 from ..scene_contract import SCENE_SCHEMA, validate_scene
@@ -352,3 +355,142 @@ def prepare_execution(design, job, emit):
 
 def correction_has_environment(correction):
     return any(c.get('environmentType') for c in correction.get('changes',[]))
+
+
+_REVIEW_FIELDS = re.compile(
+    r'(?:subjects\[\d+\]\.(?:size|position)|'
+    r'beats\[\d+\]\.actions\[\d+\]\.(?:position|target|releaseTarget|hand|ownership)|'
+    r'relations\[\d+\]\.(?:target|kind|scope)|initialOwnership\[\d+\]\.(?:owner|hand|prop))'
+)
+
+
+async def review_prepared_execution(request, job, design, emit):
+    """Ask the repair model to compare source intent with the plan before Blender."""
+    from .policy import DEFAULT_REPAIR_MODEL
+    from ..contract_validation import contract_issues
+    from ..scene_contract import array, obj
+    from ..scene_direction import DIRECTION_SCHEMA
+    from ..scene_response_adapter import extract_scene_object
+    from ..scene_adapter_completion import apply_field_patches, missing_field_items, request_missing_fields
+    from ..scene_contract import SceneValidationError
+    from ..scene_recovery import recover_scene
+
+    source = deduplicate_scenario_echo(job.get('scenePrompt') or job.get('request', ''))
+    direction = job.get('sceneDirection')
+    if job.get('executionPreflight') or direction is None or not source or (
+            job.get('previsFallback') or {}).get('mode') == 'minimal':
+        return design
+    model = job.get('repairModel') or DEFAULT_REPAIR_MODEL
+    support = (job.get('sceneState') or {}).get('supportValidation') or {}
+    support_issues = support.get('issues', [])
+    report = {'model': model, 'status': 'unverified', 'issues': []}
+    job['executionPreflight'] = report
+    schema = obj({
+        'status': {'type': 'string', 'enum': ['matched', 'issues_found', 'unverified']},
+        'issues': {**array(obj({
+            'path': {'type': 'string', 'maxLength': 120},
+            'message': {'type': 'string', 'maxLength': 300},
+            'evidence': {'type': 'string', 'maxLength': 240},
+        })), 'maxItems': 10},
+    })
+    execution = {key: design[key] for key in (
+        'subjects', 'scenes', 'tracks', 'initialOwnership', 'spatialContext',
+    ) if key in design}
+    body = {
+        'model': model, 'max_output_tokens': 1800,
+        'instructions': (
+            'Compare the user source to the prepared previs execution before rendering. Review dimensions, '
+            'physical support, initial ownership, and travel routes including direction, destination and '
+            'support exits. Check action, subject, target, order and shot continuity against the source. '
+            'Distinguish missing intent from ordinary proxy rendering limits. Each issue must cite a verbatim '
+            'source excerpt. For an incorrect existing field give its exact path in authoredFieldIndex; '
+            'use an empty path for omissions or ambiguity. Return findings only, with no new design or coordinates. '
+            'Use matched only when you found no issue or uncertainty.'
+        ),
+        'input': json.dumps({
+            'source': source, 'execution': execution, 'pythonSupportChecks': support_issues,
+            'authoredFieldIndex': {
+                'subjects': [row['id'] for row in direction.get('subjects', [])],
+                'beats': [{'card': beat.get('card'), 'actions': [
+                    {key: row[key] for key in ('subject', 'action', 'target') if key in row}
+                    for row in beat.get('actions', [])
+                ]} for beat in direction.get('beats', [])],
+                'relations': [{key: row[key] for key in ('subject', 'target', 'kind', 'scope') if key in row}
+                              for row in direction.get('relations', [])],
+                'initialOwnership': direction.get('initialOwnership', []),
+            },
+        }, ensure_ascii=False, separators=(',', ':')),
+        'text': {'format': {'type': 'json_schema', 'name': 'previs_execution_review', 'strict': True, 'schema': schema}},
+    }
+    try:
+        response = await request('responses', body, stage_label='프리비즈 실행 전 AI 검증')
+        review = extract_scene_object(response)
+        if contract_issues(review, schema):
+            raise ValueError('invalid_execution_review')
+        report['actualModel'] = response.get('model') or model
+        report['issues'] = [
+            {'kind': 'ai_execution_preflight', 'status': 'mismatch',
+             'path': row['path'].removeprefix('authoredFieldIndex.'),
+             'message': row['message'], 'sourceQuote': row['evidence']}
+            for row in review['issues'] if row['evidence'].strip() and row['evidence'] in source
+        ]
+        if len(report['issues']) != len(review['issues']):
+            report['issues'].append({'kind': 'ai_execution_preflight', 'status': 'unverified',
+                                     'message': '일부 AI 검증 결과의 원문 근거를 확인하지 못했습니다.'})
+        report['status'] = ('issues_found' if any(row['status'] == 'mismatch' for row in report['issues'])
+                            else 'matched' if review['status'] == 'matched' and not review['issues']
+                            else 'unverified')
+    except (ValueError, TypeError, KeyError, AttributeError, RuntimeError,
+            TimeoutError, ConnectionError, httpx.HTTPError) as error:
+        report['errorType'] = type(error).__name__
+    if report['status'] == 'unverified' and not report['issues']:
+        report['issues'].append({'kind': 'ai_execution_preflight', 'status': 'unverified',
+                                 'message': '실행 전 AI 검증 결과를 확인하지 못했습니다.'})
+    repair_findings = {
+        row['path']: row for row in report['issues'] if _REVIEW_FIELDS.fullmatch(row.get('path', ''))
+    }
+    items = []
+    for path, finding in repair_findings.items():
+        field_error = SceneValidationError([{'path': path, 'message': 'required field missing'}])
+        fields = missing_field_items(field_error, direction, finding['sourceQuote'], DIRECTION_SCHEMA)
+        for item in fields:
+            item['context'].update(issue=finding['message'])
+        items.extend(fields)
+    patches = await request_missing_fields(request, job, items, {})
+    if patches:
+        candidate_job = deepcopy(job)
+        try:
+            candidate = apply_field_patches(direction, patches)
+            recovered = recover_scene(candidate, source=source, duration=job['duration'],
+                                      titles=job.get('scenarioTitles') or ())
+            candidate_job['sceneDirection'] = recovered['direction']
+            candidate_design = prepare_execution(recovered['execution'], candidate_job, lambda *_: None)
+
+            def track_keys(plan):
+                return sorted((t['subject'], t['action'], t['start'], t['end']) for t in plan['tracks'])
+
+            if (track_keys(candidate_design) != track_keys(design)
+                    or candidate_design['scenes'] != design['scenes']
+                    or candidate_job['sceneState'].get('supportValidation', {}).get('issues')):
+                raise ValueError('prepared_execution_revalidation_failed')
+        except (ValueError, TypeError, KeyError, AttributeError, RuntimeError) as error:
+            job['sceneAdapterCompletion'].update(applied=[], revalidation={
+                'status': 'rejected', 'errorType': type(error).__name__,
+            })
+        else:
+            job.update(candidate_job)
+            report = job['executionPreflight']
+            job['sceneAdapterCompletion']['revalidation'] = {'status': 'accepted', 'scope': 'execution_preflight'}
+            report['patchedPaths'] = list(patches)
+            report['issues'] = [row for row in report['issues'] if row.get('path') not in patches]
+            report['status'] = 'issues_found' if report['issues'] else 'patched_pending_measurement'
+            design = candidate_design
+            support_issues = []
+    for issue in support_issues:
+        report['issues'].append({**issue, 'kind': 'python_support_preflight', 'status': 'mismatch',
+                                 'message': '실행 전 지지·이동 경로 검증 미충족'})
+    if support_issues:
+        report['status'] = 'issues_found'
+    emit('log', f"[previs-validation] 실행 전 AI 검증 · {report['status']} · 문제 {len(report['issues'])}건")
+    emit('checkpoint', None)
+    return design

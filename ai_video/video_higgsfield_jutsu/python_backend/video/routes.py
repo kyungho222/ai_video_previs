@@ -23,7 +23,7 @@ from ..job_repository import VIDEO_QUEUE_LIMIT
 from ..pipeline_log import log_request, logger
 from ..scene_flow import FIRST_SCENE_CONTINUITY
 from ..spatial_guides import spatial_guide_budget
-from .camera_mp4 import CAMERA_MP4_MODE
+from .camera_mp4 import CAMERA_MP4_MODE, REFERENCE_CLIP_SECONDS
 from .errors import UUID, MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, AssetError, VideoError
 from .media import LimitedUploadRoute, inspect_video, create_previs_upload_router
 from .prompts import DEFAULT_VIDEO_PROMPT, PROMPT_POLICY_VERSION
@@ -149,6 +149,7 @@ def create_video_router(service):
             "resolutions": list(capabilities.resolutions),
             "minDuration": capabilities.min_duration,
             "maxDuration": capabilities.max_duration,
+            "referenceClipSeconds": REFERENCE_CLIP_SECONDS if capabilities.provider == "wan" else None,
             "referenceModes": list(capabilities.reference_modes),
             "spatialGuidesConfigured": bool(service.config.get("OPENAI_API_KEY")),
             "identityComparisonModes": (

@@ -236,7 +236,7 @@ def missing_field_items(error, raw, source, schema):
     """Only structurally missing leaf fields qualify; never repair arbitrary paths."""
     items=[]
     for issue in getattr(error,'issues',[]):
-        if issue.get('message')!='required field missing':
+        if issue.get('message') not in ('required field missing', 'continuity field conflict'):
             continue
         path=issue.get('path','')
         tokens=re.findall(r'([A-Za-z_][A-Za-z_0-9]*)|\[([0-9]+)\]',path)
@@ -257,6 +257,8 @@ def missing_field_items(error, raw, source, schema):
             if numeric and not re.search(r'[0-9]',excerpt):
                 continue
             related = {key:node[key] for key in ('id','subject','target','action','focus','kind') if key in node} if isinstance(node,dict) else {}
+            if issue.get('alternatives'):
+                related['conflictingValues'] = issue['alternatives']
             items.append({'path':path,'schema':deepcopy(spec),'context':{'label':label,'source':excerpt,
                 'issue':issue['message'],'originalFields':related}})
         except (KeyError,TypeError,IndexError):
@@ -290,7 +292,9 @@ async def _adapt_structural_fields(request, response, job, *, source, duration, 
         # recovery as a finished interpretation or spending a call per schema error.
         from .scene_recovery import recover_scene
         try:
-            recovered=recover_scene(trace['raw'],source=source,duration=duration,titles=titles)
+            recovered = None if any(issue.get('message') == 'continuity field conflict'
+                                    for issue in getattr(error, 'issues', [])) else recover_scene(
+                                        trace['raw'], source=source, duration=duration, titles=titles)
         except (ValueError,TypeError,KeyError,AttributeError):
             recovered=None
         if recovered is not None:

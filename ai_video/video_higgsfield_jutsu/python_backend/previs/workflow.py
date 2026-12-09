@@ -36,8 +36,8 @@ async def build_scene(request, client, job, history, emit):
     while True:
         before=len(job.get('codeOperations',[]))
         try:
-            # Quality warnings no longer trigger a second model design request.
             return await run_scene(client, job, design, history, emit, correction_request=None,
+                                   **({'review_request': request} if request is not None else {}),
                                    **({'prepared': True} if prepared else {}))
         except recoverable as error:
             operations=job.get('codeOperations',[])[before:]
@@ -81,12 +81,13 @@ async def run(agent, job, history, emit):
     async with httpx.AsyncClient(timeout=httpx.Timeout(180, connect=15), transport=agent.transport,
                                  follow_redirects=False) as http:
         async def request(path, body, *, stage_label=None):
+            execution_review = stage_label == '프리비즈 실행 전 AI 검증'
             repair_record = {
                 PARTIAL_REPAIR_STAGE: 'sceneAdapterCompletion',
                 DESIGN_REPAIR_STAGE: 'runtimeRepairDesignBudget',
             }.get(stage_label)
             if path == 'responses':
-                if not repair_record and stage_label != INITIAL_DESIGN_STAGE:
+                if not repair_record and not execution_review and stage_label != INITIAL_DESIGN_STAGE:
                     body = {**body, 'model': model}
                 elif body.get('model') not in available_models():
                     raise ValueError('프리비즈 설계·보정 모델이 지원 모델 목록에 없습니다.')
@@ -103,7 +104,7 @@ async def run(agent, job, history, emit):
                 emit('ai_usage', row)
 
             return await request_openai(http, agent.api_key, path, body, emit,
-                                        stage_label=stage_label, allow_fallback=not repair_record,
+                                        stage_label=stage_label, allow_fallback=not (repair_record or execution_review),
                                         usage_sink=record_usage,
                                         job_id=job['id'], session_id=job.get('sessionId'))
         job['promptFilter'] = await filter_user_prompts(

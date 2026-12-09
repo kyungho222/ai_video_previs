@@ -663,7 +663,12 @@ def normalize_initial_ownership(design, request=''):
             else:
                 a='(?:'+'|'.join(map(re.escape,terms(owner)))+')'
                 b='(?:'+'|'.join(map(re.escape,terms(prop)))+')'
-                if re.search(a+r'\s*(?:의\s*)?(?:위|상단|표면)(?:에|에서)?[^\n.!?]{0,80}'+b,line,re.I) or re.search(b+r'[^\n.!?]{0,80}(?:\bon\s+(?:the\s+)?'+a+'|'+a+r'\s*(?:의\s*)?(?:위|상단|표면))',line,re.I):matches.append(line.strip())
+                placed_on = (a+r'\s*에(?:는|도)?\s*(?:(?!에(?:는|도)\s)[^\n,.!?]){0,60}'
+                             +b+r'[^\n,.!?]{0,30}(?:놓여|놓인|올려져|얹혀)')
+                if (re.search(a+r'\s*(?:의\s*)?(?:위|상단|표면)(?:에|에서)?[^\n.!?]{0,80}'+b,line,re.I)
+                        or re.search(b+r'[^\n.!?]{0,80}(?:\bon\s+(?:the\s+)?'+a+'|'+a+r'\s*(?:의\s*)?(?:위|상단|표면))',line,re.I)
+                        or re.search(placed_on,line,re.I)):
+                    matches.append(line.strip())
         matches=list(dict.fromkeys(matches))
         return matches[0] if matches and (not unique or len(matches)==1) else None
     kept=[]
@@ -687,7 +692,12 @@ def normalize_initial_ownership(design, request=''):
                     context=result.setdefault('spatialContext',{})
                     target=context.setdefault('relations',[]) if isinstance(context,dict) else None
                 if isinstance(target,list):
-                    if relation not in target:target.append(relation)
+                    existing = next((row for row in target if isinstance(row,dict) and all(
+                        row.get(key) == relation[key] for key in ('subject','target','kind','scope'))), None)
+                    if existing is None:
+                        target.append(relation)
+                    else:
+                        relation = existing
                     changes.append({'path':f'initialOwnership[{index}]','before':original,'after':relation,
                         'reason':'ownership_to_initial_support'})
                     continue

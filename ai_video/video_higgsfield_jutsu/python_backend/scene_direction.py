@@ -211,6 +211,23 @@ def sequential_root_actors(beat):
         (r.get('action'),repr(r.get('position')),r.get('yaw')) for r in rows})>1}
 
 
+def ordered_mixed_phases(beat):
+    """Preserve hand actions authored between distinct movement/posture phases."""
+    actions = beat.get('actions', [])
+    result = {}
+    for actor in sequential_root_actors(beat):
+        channels = {i: action_channel(row.get('action'), row.get('bodyPart'))
+                    for i, row in enumerate(actions) if isinstance(row, dict) and row.get('subject') == actor}
+        roots = [i for i, channel in channels.items() if channel in ('movement', 'posture')]
+        if not any(roots[0] < i < roots[-1] and channel == 'gesture' for i, channel in channels.items()):
+            continue
+        result[actor] = [i for i, channel in channels.items() if i in roots or channel == 'gesture' and (
+            roots[0] < i < roots[-1] or actions[i].get('ownership') == 'release'
+            or i > roots[-1] and actions[i].get('target') == 'camera'
+        )]
+    return result
+
+
 def compile_direction(value, duration, titles=(), *, adjustments=None, source=None):
     """Validate one direction; derive synchronous intervals and focus in Python.
 
@@ -256,6 +273,7 @@ def compile_direction(value, duration, titles=(), *, adjustments=None, source=No
         actor_roots = {}
         sequential = sequential_root_actors(beat)
         actions = beat.get('actions') if isinstance(beat.get('actions'), list) else []
+        mixed = ordered_mixed_phases({**beat, 'actions': actions})
         gesture_slots=sequential_grasp_actions(beat,source=source,subjects=value.get('subjects',[]))
         for row, action in enumerate(actions):
             if not isinstance(action, dict):
@@ -268,9 +286,10 @@ def compile_direction(value, duration, titles=(), *, adjustments=None, source=No
                 channel = action_channel(action.get('action'),action.get('bodyPart'))
                 root = (action.get('position'), action.get('yaw'))
                 ordered_root = actor in sequential and channel in ('movement', 'posture')
+                ordered_phase = ordered_root or row in mixed.get(actor, ())
                 if channel=='gaze':
                     pass  # Head yaw is not a root heading or translation command.
-                elif actor in actor_roots and root != actor_roots[actor] and not ordered_root:
+                elif actor in actor_roots and root != actor_roots[actor] and not ordered_phase:
                     fail(p + '.position', 'simultaneous channels require the same root position and yaw')
                 else:
                     actor_roots[actor] = root
@@ -279,7 +298,7 @@ def compile_direction(value, duration, titles=(), *, adjustments=None, source=No
                     and action_channel(prior.get('action'),prior.get('bodyPart'))=='gesture']
                 parallel_hold=(channel=='gesture' and len(prior_gestures)==1
                                and independent_gesture_pair(prior_gestures[0],action))
-                if (actor, channel) in actors and not ordered_root and row not in gesture_slots and not parallel_hold:
+                if (actor, channel) in actors and not ordered_phase and row not in gesture_slots and not parallel_hold:
                     fail(p + '.subject', 'overlapping actions in the same channel are unsupported')
                 if not ordered_root and channel in ('movement', 'posture') and any((actor, x) in actors for x in ('movement', 'posture')):
                     fail(p + '.subject', 'simultaneous movement and posture changes are unsupported')
@@ -517,6 +536,9 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
         ordered_indices={actor:[i for i,a in enumerate(actions) if a.get('subject')==actor and (
             action_channel(a.get('action'),a.get('bodyPart')) in ('movement','posture') or i in gesture_slots)]
             for actor in sequential}
+        mixed = ordered_mixed_phases({**beat, 'actions': actions})
+        for actor, indices in mixed.items():
+            ordered_indices[actor] = sorted({*ordered_indices[actor], *indices})
         expression_slots={}
         for action_index,action in enumerate(actions):
             if action_channel(action.get('action'))=='expression':
@@ -529,8 +551,13 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
                 slot=expression_indices.index(action_index)
                 start,finish=cursor+span*slot/len(expression_indices),cursor+span*(slot+1)/len(expression_indices)
             elif actor in ordered_indices and action_index in ordered_indices[actor]:
-                slot=ordered_indices[actor].index(action_index);count=len(ordered_indices[actor])
-                start,finish=cursor+span*slot/count,cursor+span*(slot+1)/count
+                ordered = ordered_indices[actor]
+                slot = ordered.index(action_index)
+                weights = [3 if actor in mixed and action_channel(
+                    actions[i].get('action'), actions[i].get('bodyPart')) == 'movement' else 1 for i in ordered]
+                total = sum(weights)
+                start = cursor + span * sum(weights[:slot]) / total
+                finish = end if slot == len(weights) - 1 else cursor + span * sum(weights[:slot + 1]) / total
             elif action_index in gesture_slots:
                 slot,count=gesture_slots[action_index]
                 start,finish=cursor+span*slot/count,cursor+span*(slot+1)/count

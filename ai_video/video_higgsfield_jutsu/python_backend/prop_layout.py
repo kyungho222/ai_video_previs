@@ -1,7 +1,7 @@
 """Reusable prop dimensions and open environment blocking, without model calls."""
 import math
 import re
-from .resources.scene_props import scene_prop_parts, CATALOG
+from .resources.scene_props import scene_prop_key, scene_prop_parts, CATALOG
 from .resources.scene_runtime import _scene_view_angles
 from .scene_source_patterns import REAR_WALL_SOURCE as REAR_WALL_SOURCE
 
@@ -131,6 +131,32 @@ PROFILES.update({
 def default_prop_spec(key):
     size, color = PROFILES.get(key, ([.7, .7, .9], [.4, .4, .4]))
     return list(size), list(color)
+
+
+def recover_walkway_dimensions(subjects, source):
+    """Use the registered walkway profile when inferred dimensions cannot execute."""
+    aliases = '|'.join(re.escape(alias) for alias in CATALOG['walkway'][0])
+    walkway = r'(?:' + aliases + r')'
+    measurement = r'\d+(?:\.\d+)?\s*(?:(?:mm|cm|m)(?![A-Za-z])|밀리미터|센티미터|미터)'
+    if re.search(walkway + r'[^\n.!?]{0,60}' + measurement + '|' +
+                 measurement + r'[^\n.!?]{0,30}' + walkway, source, re.I):
+        return []
+    changes = []
+    for index, subject in enumerate(subjects):
+        size = subject.get('size')
+        if (subject.get('kind') != 'prop' or subject.get('sizeMode') != 'dimensions'
+                or subject.get('geometryLocked') or scene_prop_key(subject.get('label')) != 'walkway'
+                or not isinstance(size, list) or len(size) != 3 or not all(
+                    type(value) in (int, float) and math.isfinite(value) and value > 0 for value in size)
+                or max(size[:2]) <= 20 or size[2] > 20):
+            continue
+        profile, _ = default_prop_spec('walkway')
+        if size[1] > size[0]:
+            profile[0], profile[1] = profile[1], profile[0]
+        subject['size'] = profile
+        changes.append({'path':f'subjects[{index}].size', 'before':size, 'after':profile[:],
+                        'reason':'inferred_walkway_profile_dimensions'})
+    return changes
 
 
 def placement_basis(design):
