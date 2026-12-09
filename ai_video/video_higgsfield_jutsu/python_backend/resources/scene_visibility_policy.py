@@ -131,6 +131,52 @@ def validate_environment_execution(plan, frames, *, excluded_by_frame=None, rest
             obj=objects.get(ident)
             checks.append({'kind':'protected_visibility','subject':ident,'time':time,
                            'status':'observed' if obj and obj.get('rendered') is True else 'missing' if obj else 'unverified'})
+        transitioning = set()
+        for ident, obj in objects.items():
+            state = obj.get('state') or {}
+            if (state.get('action') not in ('sit', 'stand_up') or not obj.get('footContacts')
+                    or (state['action'] == 'sit' and state.get('phase', 1.) >= .98) or ident in excluded):
+                continue
+            seat = (state.get('target') if state['action'] == 'sit' else state.get('postureTarget'))
+            grounds = {r['target'] for r in relations_at_time if r.get('kind') == 'supported_by'
+                       and r.get('subject') == ident and r.get('target') != seat
+                       and (r.get('scope') != 'initial' or time <= 1 / 24)}
+            if seat not in objects or not grounds:
+                continue
+            candidates = [(target, point) for target in grounds for point in obj['footContacts']]
+            if obj.get('postureContact') and (state['action'] == 'sit' or state.get('phase', 0.) < .98):
+                candidates.append((seat, obj['postureContact']))
+            measured = []
+            for target, point in candidates:
+                support = objects.get(target, {})
+                surface = support.get('supportSurface') or {}
+                height = surface.get('height')
+                if (height is not None and support.get('rendered') is True
+                        and _surface_contains(point, surface.get('footprint', []))):
+                    measured.append((abs(point[2] - height), target))
+            error, target = min(measured, default=(None, seat))
+            checks.append({'kind': 'transition_support_contact', 'subject': ident, 'target': target,
+                           'time': time, 'verticalError': error,
+                           'status': 'observed' if error is not None and error <= .06 else 'missing'})
+            transitioning.add(ident)
+        active_posture_supports = {}
+        for ident, obj in objects.items():
+            if ident in transitioning:
+                continue
+            state = obj.get('state') or {}
+            if state.get('action') in ('sit', 'lie_down', 'lie_prone'):
+                target = state.get('target') or state.get('postureTarget')
+            elif state.get('posture') in ('sit', 'lie_down', 'lie_prone'):
+                target = state.get('postureTarget')
+            else:
+                target = None
+            if target in objects and target != ident:
+                active_posture_supports[ident] = target
+        posture_subjects = transitioning | active_posture_supports.keys()
+        relations_at_time = [relation for relation in relations_at_time if relation.get('kind') != 'supported_by'
+                             or relation['subject'] not in posture_subjects]
+        relations_at_time.extend({'kind': 'supported_by', 'subject': actor, 'target': target}
+                                 for actor, target in active_posture_supports.items())
         for relation in relations_at_time:
             if relation['subject'] in excluded or relation['target'] in excluded:continue
             if relation.get('scope')=='initial' and time>1/24:continue

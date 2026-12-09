@@ -37,10 +37,24 @@ def _scene_pair_goals(tracks, rigs, samples, busy, time, scopes):
             return preferred or min(('L','R'),key=lambda s:
                 (point(ident,s+'_Shoulder')-roots[other].translation).length_squared)
 
+        def occupied(ident,palm):
+            state=samples[ident]
+            gesture=state.get('gesture_action') or state['action']
+            partner_id=partner if ident==actor else actor
+            if gesture==action and action_target(state)==partner_id:
+                return False
+            return (gesture in ARM_ACTIONS+PROP_ACTIONS+(
+                'hold','reach','point','wave','wave_both','clap','handshake','hand_heart','arms_up')
+                and scene_arm_uses_side(gesture,palm,state))
+
+        def available(ident, palm):
+            return (ident, palm) not in busy and (ident, palm) not in claims and not occupied(ident, palm)
+
         specified={'left':'L','right':'R'}
         hand=side(actor,partner,specified.get(row.get('hand')) or ('R' if action=='handshake' else None))
         other=(specified.get(reverse.get('hand')) if reverse else None) or (hand if action=='handshake' else None) or min(
-            ('L','R'),key=lambda palm:(point(partner,palm+'_Shoulder')-point(actor,hand+'_Shoulder')).length_squared)
+            ('L','R'),key=lambda palm:(not available(partner, palm),
+                (point(partner,palm+'_Shoulder')-point(actor,hand+'_Shoulder')).length_squared))
         start=max(row['start'],reverse['start']) if reverse else row['start']
         end=min(row['end'],reverse['end']) if reverse else row['end']
         elapsed=time-start
@@ -89,6 +103,16 @@ def _scene_pair_goals(tracks, rigs, samples, busy, time, scopes):
             ra=.06*rigs[actor]['root'].scale.x
             rb=.06*rigs[partner]['root'].scale.x
             anchored=[(actor,hand,center-unit*ra),(partner,other,center+unit*rb)]
+            if action == 'hold_hands' and one is None and two is None:
+                # Give occupied-hand alternatives a reachable grip height
+                # without changing either actor's root or authored hand.
+                shoulder_midpoint = (a + b) / 2
+                for lift in (.25, .5, .75, 1.):
+                    if all(scene_arm_can_reach(roots[ident], joints[ident][palm+'_Shoulder'], goal)
+                           for ident, palm, goal in anchored):
+                        break
+                    adjusted = center.lerp(shoulder_midpoint, lift)
+                    anchored = [(actor, hand, adjusted-unit*ra), (partner, other, adjusted+unit*rb)]
             joined=ra+rb
         elif action=='hug':
             for ident,target in ((actor,partner),(partner,actor)):
@@ -122,16 +146,7 @@ def _scene_pair_goals(tracks, rigs, samples, busy, time, scopes):
                 anchor.z-=.11*rigs[partner]['root'].scale.z
             anchored=[(actor,hand,anchor)]
         hands={(ident,palm) for ident,palm,_ in anchored}
-        def occupied(ident,palm):
-            state=samples[ident]
-            gesture=state.get('gesture_action') or state['action']
-            partner_id=partner if ident==actor else actor
-            if gesture==action and action_target(state)==partner_id:
-                return False
-            return (gesture in ARM_ACTIONS+PROP_ACTIONS+(
-                'hold','reach','point','wave','wave_both','clap','handshake','hand_heart','arms_up')
-                and scene_arm_uses_side(gesture,palm,state))
-        blocked=bool(hands & (busy | claims)) or any(occupied(ident,palm) for ident,palm in hands)
+        blocked=any(not available(ident,palm) for ident,palm in hands)
         blocked=blocked or any(not scene_arm_can_reach(roots[ident],joints[ident][palm+'_Shoulder'],anchor)
                                for ident,palm,anchor in anchored)
         observation=(None if blocked else anchored,joined) if weight>=.999 else ([],None)

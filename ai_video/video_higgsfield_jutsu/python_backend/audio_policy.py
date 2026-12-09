@@ -236,6 +236,13 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
     # textual order; do not invent word-level or equal-duration subdivisions.
     inline_pattern = re.compile(
         r'^\s*[-*]?\s*'+DIALOGUE_SPEAKER_PREFIX+r'([^:：\n]+)[:：]\s*[“"]([^”"]*)[”"]\s*$', re.S|re.I)
+    prose_speakers = sorted((name for name, members in aliases.items() if name and len(members) == 1),
+                            key=len, reverse=True) if previs_script and not dialogue_field_only else []
+    prose_dialogue = re.compile(
+        r'(?<![\w])(' + '|'.join(map(re.escape, prose_speakers)) + r')\s*[이가은는]\s*'
+        r'(“[^”\r\n]+”|"[^"\r\n]+")\s*이?라고\s*'
+        r'(?:말한다|말하고|말하며|묻는다|묻고|대답한다|대답하고|답한다|속삭인다|외친다)(?=\s|[.,!?。]|$)'
+    ) if prose_speakers else None
     delivery_marker = re.compile(r'(?:발성|말투|delivery)\s*[:：]', re.I)
     named_delivery_pattern = re.compile(r'([^:："“”\n]+)[:：]\s*([^"“”\n]+)')
     voice_style = re.compile(r'목소리|음성|말투|어조|톤|속도|\b(?:voice|tone|pace|pitch)\b', re.I)
@@ -392,6 +399,12 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 continue
             last_spoken=[]
             directive=scene_directive(directive_line)
+            if prose_dialogue and (not directive or directive[0] == 'action'):
+                spoken = list(prose_dialogue.finditer(directive[1] if directive else line))
+                if len(spoken) == 1:
+                    speaker, quotation = spoken[0].groups()
+                    line = f'{speaker}: {quotation}'
+                    directive = None
             if directive:
                 kind,body=directive
                 if kind != 'action':

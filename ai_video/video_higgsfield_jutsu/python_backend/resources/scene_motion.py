@@ -271,7 +271,7 @@ def _sample_single_track(plan, subject_id, time, release=None):
             terrain_target=None
         if last_action == 'sit_up':
             posture, posture_target, floor_seat = 'sit', last_target, False
-        elif last_action in _HELD_POSTURES:
+        elif last_action in _HELD_POSTURES and not (last_action == 'lean' and posture == 'sit'):
             posture, posture_target = last_action, last_target
             floor_seat = last_action == 'sit' and last_target is None
         elif last_action in ('stand_up', 'move', 'walk', 'run', 'jump', 'fly'):
@@ -321,7 +321,8 @@ def independent_gesture_pair(first, second):
         return True
     paired=(*PAIR_ACTIONS,'handshake')
     one_hand=('reach','point','wave','raise_hand','throw_arm','hold')
-    return (first.get('target') is not None and second.get('target') is not None
+    return ((first.get('target') is not None or first.get('action') == 'point')
+            and (second.get('target') is not None or second.get('action') == 'point')
             and first.get('hand') in ('left','right') and second.get('hand') in ('left','right')
             and first['hand']!=second['hand']
             and ((first['action'] in paired and first['action']!='hug' and second['action'] in one_hand)
@@ -1008,7 +1009,7 @@ _HEAD_HAND_OFFSETS={'touch_head':(.188,.025,.040),
 
 def scene_arm_uses_side(action,side,sample):
     selected='L' if sample.get('gesture_hand')=='left' else 'R'
-    if action in ('raise_hand','wave','touch_head','rest_chin','point','reach','throw_arm'):
+    if action in ('raise_hand','wave','touch_head','rest_chin','point','reach','hold','throw_arm'):
         return side==selected
     if action in ('hands_in_pockets','cover_face','hands_on_hips','gesture','lower_arms'):
         return not sample.get('gesture_hand_specified') or side==selected
@@ -1080,7 +1081,8 @@ def human_pose(sample):
     if sample.get('treadmill'):
         gait*=max(0.,_scene_math.sin(_scene_math.pi*u))**.3
     previous = sample.get('posture')
-    if action == 'sit_up':
+    seated_lean = action == 'lean' and previous == 'sit'
+    if action == 'sit_up' or seated_lean:
         current = 'sit'
     elif action in _HELD_POSTURES:
         current = action
@@ -1118,7 +1120,7 @@ def human_pose(sample):
     floor_sitting = before * (previous == 'sit' and prior_seat < .15) + after * (current == 'sit' and seat < .15)
     kneeling = before * (previous == 'kneel') + after * (current == 'kneel')
     seated = before * (previous == 'sit' and 'previousSeatHeight' in sample and prior_seat >= .15)
-    seated += after * (current == 'sit' and 'seatHeight' in sample and seat >= .15)
+    seated += after * (current == 'sit' and ('seatHeight' in sample or seated_lean and prior_contact) and seat >= .15)
     neutral = before * (previous is None) + after * (current is None)
     hip_back = -.16 * (before * (previous == 'crouch') + after * (current == 'crouch'))
     shift = sample.get('locomotionShift', .018 * neutral if action in (
@@ -1130,6 +1132,8 @@ def human_pose(sample):
     bow = .55 * max(0., _scene_math.sin(_scene_math.pi * arm_u)) if arm_action == 'bow' else 0.
     angles = {'bend': .78, 'crouch': .26, 'lean': sample.get('leanAngle', 0.)}
     bow += before * angles.get(previous, 0.) + after * angles.get(current, 0.) + sample.get('locomotionLean',0.)
+    if seated_lean:
+        bow += angles['lean'] * (u * u * (3 - 2 * u))
     if rising:
         bow += .32 * _scene_math.sin(_scene_math.pi * u ** .72)
     horizontal = {'lie_down': 1., 'lie_prone': -1., 'fall': 1.}

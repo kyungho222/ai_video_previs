@@ -402,6 +402,9 @@ def validate_support_state(design,supports):
             state=sample_track(design,actor['id'],time)
             if state['action'] in ('jump','fly','fall','lie_down','lie_prone') or state.get('posture') in ('fall','lie_down','lie_prone'):continue
             seated=state['action']=='sit' or state.get('posture')=='sit'
+            posture_target = state.get('target') if state['action'] == 'sit' else state.get('postureTarget')
+            if seated and posture_target and posture_target != target['id']:
+                continue
             height=state['position'][2]
             delta=support_top(target)-height
             contact_can_reach=0<=delta<=.79*actor['size'][2] if seated else abs(delta)<=.06+1e-8
@@ -456,6 +459,16 @@ def resolve_terrain_paths(design):
         track['position']=surface(end)
         changes.append({'subject':actor['id'],'start':track['start'],'target':support['id'],
                         'reason':'terrain_surface_path','waypoints':len(points)})
+        if mode == 'stairs_up' and re.search(r'첫\s*(?:번째\s*)?(?:계단|단)', (track.get('motion') or {}).get('evidence') or ''):
+            later = sorted((row for row in design['tracks'] if row['subject'] == actor['id']
+                            and row['start'] >= track['end']), key=lambda row: row['start'])
+            for row in later:
+                if row['action'] not in ('idle', 'lean', 'bend', 'stand_up'):
+                    if action_channel(row['action'], row.get('bodyPart')) in ('movement', 'posture'):
+                        break
+                    continue
+                if math.dist(row['position'][:2], track['position'][:2]) <= .06:
+                    row['position'] = track['position'][:]
     return {'changes':changes,'warnings':warnings,'aiCalls':0}
 
 
@@ -593,6 +606,7 @@ def resolve_scene_state(design, supports, *, repaired_seats=None, source_section
                 xy = _supported_prop_xy(support, actor)
                 reason = 'tabletop_prop_placement' if support_kind == 'table' else 'bench_surface_prop_placement'
             change(actor, [*xy, base], ident, 'position', reason)
+        standing_support = support
         seated = seated_initial
         # An initial seat contact is not a permanent platform for standing.
         # Retain an explicit entire-scene support, and inherit the seat's own
@@ -604,7 +618,7 @@ def resolve_scene_state(design, supports, *, repaired_seats=None, source_section
                 if r.get('subject')==ident and r.get('target')==support['id']))
         root_position=actor['position'][:]
         root_yaw=actor['yaw']
-        for t in tracks:
+        for slot, t in enumerate(tracks):
             action = t['action']
             released_seat = None
             if action=='idle':
@@ -617,6 +631,39 @@ def resolve_scene_state(design, supports, *, repaired_seats=None, source_section
                 seat=objects.get(t.get('target'))
                 if seat and seat['kind']=='prop' and seat.get('shape')=='box' and not any(
                         x['subject']==seat['id'] and x['position']!=seat['position'] for x in result['tracks']):
+                    if support is not seat and scene_prop_key(seat.get('label')) in ('chair', 'bench', 'sofa', 'bed', 'subway_seat'):
+                        peers = [row for row in result['tracks'] if row.get('target') == seat['id']
+                                 and row['action'] == 'sit' and row['start'] < t['end'] and t['start'] < row['end']]
+                        if len({row['subject'] for row in peers}) > 1:
+                            angle = math.radians(seat['yaw'])
+                            axis = (math.cos(angle), math.sin(angle))
+                            peers.sort(key=lambda row: (sum(objects[row['subject']]['position'][i] * axis[i]
+                                                           for i in range(2)), row['subject']))
+                            low, high = scene_support_bounds(seat)
+                            order = next(i for i, row in enumerate(peers) if row is t)
+                            fraction = (order + .5) / len(peers)
+                            offset = (low[0] + (high[0] - low[0]) * fraction) * seat['size'][0]
+                            xy = [seat['position'][i] + axis[i] * offset for i in range(2)]
+                            change(t, [*xy, t['position'][2]], ident, 'track.position', 'shared_seat_distinct_slots')
+                    prior_walks = [row for row in tracks[:slot] if row['action'] == 'walk'
+                                   and abs(row['end'] - t['start']) < 1e-6]
+                    if len(prior_walks) == 1 and standing_support and standing_support is not seat:
+                        walk = prior_walks[0]
+                        motion = walk.get('motion') or {}
+                        if (motion.get('reference') == 'absolute' and motion.get('distance')
+                                and motion.get('mode') in (None, 'slow', 'linear') and not motion.get('evidence')
+                                and not walk.get('target') and not walk.get('motionPath')
+                                and not limits.get(ident, {}).get('locked')):
+                            front_clearance = seat['size'][1] / 2 + .65 * actor['size'][0]
+                            forward = _scene_rotate_xy([0, front_clearance, 0], t['yaw'])
+                            approach = [t['position'][i] + forward[i] for i in range(2)] + [support_top(standing_support)]
+                            if (_support_contains(standing_support, approach)
+                                    and math.dist(approach, walk['position']) > .55):
+                                change(walk, approach, ident, 'track.position', 'walking_ends_within_seating_reach')
+                                root_position = approach[:]
+                                if state['transitions'] and state['transitions'][-1]['action'] == 'walk':
+                                    state['transitions'][-1]['rootPosition'] = approach[:]
+                                t['end'] = min(t['end'], t['start'] + 1.)
                     support=seat
                     surface=support_top(seat)
                     seat_only=not any(
@@ -650,7 +697,7 @@ def resolve_scene_state(design, supports, *, repaired_seats=None, source_section
                     if seated_initial and repaired_seats.get(ident)==previous['id']:
                         released_seat = previous
                     parents=links.get(previous['id'],[])
-                    support=objects[parents[0]] if len(parents)==1 else None
+                    support=objects[parents[0]] if len(parents)==1 else (standing_support if standing_support is not previous else None)
                     surface=support_top(support) if support else None
                     base=max(0,surface) if support else 0
                     changes.append({'subject':ident,'field':'supportId','before':previous['id'],

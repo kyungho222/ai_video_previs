@@ -1,5 +1,7 @@
 """Preflight authored contacts without inferring actions or objects from prose."""
 
+import re
+
 from .resources.scene_motion import (
     MUTUAL_PAIR_ACTIONS, PAIR_ACTIONS, interaction_scopes, interaction_track_enabled,
 )
@@ -44,7 +46,14 @@ def exclude_prohibited_tracks(design, requirements, source):
                 or value[7:] not in ACTIONS or not isinstance(quote, str) or not quote.strip()
                 or quote not in source or not row.get('beats')):
             continue
-        forbidden.append((value[7:], set(row.get('subjects') or ()), set(row['beats']), row.get('id')))
+        if (value in ('forbid:walk', 'forbid:move', 'forbid:run')
+                and re.search(r'관통|충돌|\b(?:penetrat\w*|collid\w*)\b', quote, re.I)
+                and not re.search(r'(?:걷|이동하|달리)지\s*않|\b(?:not|never)\s+(?:walk|move|run)\b', quote, re.I)):
+            continue
+        body_turn_only = value == 'forbid:turn' and bool(re.search(
+            r'(?:몸|몸통|상체)(?:을|를|은|는)?\s*(?:돌리지|회전하지)|\b(?:do not|does not)\s+turn\s+(?:the|their|his|her)\s+body\b',
+            quote, re.I))
+        forbidden.append((value[7:], set(row.get('subjects') or ()), set(row['beats']), row.get('id'), body_turn_only))
 
     rows, omitted = [], []
     for track in design['tracks']:
@@ -52,7 +61,8 @@ def exclude_prohibited_tracks(design, requirements, source):
         if track['action'] in MUTUAL_PAIR_ACTIONS:
             actors.add(track.get('target'))
         blocked = next((entry for entry in forbidden if entry[0]==track['action']
-                        and track.get('sourceBeat') in entry[2] and (not entry[1] or actors & entry[1])),None)
+                        and track.get('sourceBeat') in entry[2] and (not entry[1] or actors & entry[1])
+                        and not (entry[4] and track.get('bodyPart') == 'head')),None)
         if blocked:
             omitted.append({'reason':'source_prohibited_action','requirementId':blocked[3],
                             'subject':track['subject'],'action':track['action'],

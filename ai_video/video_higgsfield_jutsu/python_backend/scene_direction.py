@@ -232,10 +232,16 @@ def ordered_mixed_phases(beat):
         channels = {i: action_channel(row.get('action'), row.get('bodyPart'))
                     for i, row in enumerate(actions) if isinstance(row, dict) and row.get('subject') == actor}
         roots = [i for i, channel in channels.items() if channel in ('movement', 'posture')]
-        if not any(roots[0] < i < roots[-1] and channel == 'gesture' for i, channel in channels.items()):
+        def between_roots(index, channel):
+            return (roots[0] < index < roots[-1] and channel == 'gesture'
+                    and not (actions[index].get('action') == 'hold_hands'
+                             and actions[roots[0]].get('action') == 'stand_up'
+                             and actions[roots[-1]].get('action') in ('walk', 'run')))
+
+        if not any(between_roots(i, channel) for i, channel in channels.items()):
             continue
         result[actor] = [i for i, channel in channels.items() if i in roots or channel == 'gesture' and (
-            roots[0] < i < roots[-1] or actions[i].get('ownership') == 'release'
+            between_roots(i, channel) or actions[i].get('ownership') == 'release'
             or i > roots[-1] and actions[i].get('target') == 'camera'
         )]
     return result
@@ -299,7 +305,11 @@ def compile_direction(value, duration, titles=(), *, adjustments=None, source=No
                 channel = action_channel(action.get('action'),action.get('bodyPart'))
                 root = (action.get('position'), action.get('yaw'))
                 ordered_root = actor in sequential and channel in ('movement', 'posture')
-                ordered_phase = ordered_root or row in mixed.get(actor, ())
+                walking_handhold = action.get('action') == 'hold_hands' and actor in sequential and any(
+                    later.get('subject') == actor and later.get('action') in ('walk', 'run')
+                    and (later.get('position'), later.get('yaw')) == root
+                    for later in actions[row + 1:] if isinstance(later, dict))
+                ordered_phase = ordered_root or walking_handhold or row in mixed.get(actor, ())
                 if channel=='gaze':
                     pass  # Head yaw is not a root heading or translation command.
                 elif actor in actor_roots and root != actor_roots[actor] and not ordered_phase:
@@ -556,6 +566,7 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
         for action_index,action in enumerate(actions):
             if action_channel(action.get('action'))=='expression':
                 expression_slots.setdefault(action['subject'],[]).append(action_index)
+        beat_track_start = len(tracks)
         for action_index,action in enumerate(actions):
             start, finish = cursor, end
             actor = action.get('subject')
@@ -587,6 +598,26 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
                 owners[action.get('target')]=actor;held_hands[action.get('target')]=action.get('hand') or 'right'
             elif action.get('ownership')=='release' and owners.get(action.get('target'))==actor:
                 owners.pop(action['target'],None);held_hands.pop(action['target'],None)
+        beat_tracks = tracks[beat_track_start:]
+        rise_ends = {track['subject']: track['end'] for track in beat_tracks if track['action'] == 'stand_up'}
+        walkers = {track['subject'] for track in beat_tracks if track['action'] in ('walk', 'run')}
+        for pair in beat_tracks:
+            if pair['action'] != 'hold_hands':
+                continue
+            participants = {pair['subject'], pair.get('target')}
+            if not participants <= walkers or not participants <= rise_ends.keys():
+                continue
+            begin = max(rise_ends[actor] for actor in participants)
+            if pair['start'] < begin <= pair['end'] - 1 / 24:
+                before = pair['start']
+                pair['start'] = begin
+                for point in beat_tracks:
+                    if (point['subject'] == pair['subject'] and point['action'] == 'point'
+                            and point['start'] == before and independent_gesture_pair(pair, point)):
+                        point['start'] = begin
+                if adjustments is not None:
+                    adjustments.append({'beat': source_index, 'subject': pair['subject'],
+                                        'reason': 'walking_contact_after_rise', 'before': before, 'after': begin})
         camera = {k: deepcopy(v) for k, v in raw_camera.items() if k in CAMERA['properties'] and k != 'focus'}
         camera['focus'] = focus
         camera['directionPolicy'] = camera_execution_policy(raw_camera, focus)
@@ -765,7 +796,7 @@ def camera_execution_policy(camera, focus):
     occlusion = bool(re.search(r'의도.*가림|가려.*촬영|어깨\s*너머|over.the.shoulder|deliberate\s+occlusion|intentionally\s+occlud', evidence, re.I))
     numeric = bool(re.search(r'방위각|azimuth|월드|world|(?:-?\d+(?:\.\d+)?)\s*(?:도|degrees?|°)', evidence, re.I))
     views=[]
-    for view,pattern in [('front',r'정면|front\s+view'),('back',r'후면|뒷모습|뒤통수|등\s*뒤|rear\s+view|back\s+view|from\s+behind'),
+    for view,pattern in [('front',r'정면|front\s+view'),('back',r'후면|뒷모습|뒤통수|등\s*뒤|뒤에서\s*(?:따라|추적)|rear\s+view|back\s+view|from\s+behind'),
                          ('side',r'측면|옆모습|side\s+view|profile')]:
         for match in re.finditer(pattern,evidence,re.I):
             following=evidence[match.end():match.end()+14]

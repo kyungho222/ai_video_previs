@@ -48,7 +48,7 @@ def repair_manipulation_roles(direction, source, *, diagnostics=None):
     from .scene_intent import source_scene_sections
     from .scenario.contract import scene_directive
     from .asset_object_bindings import character_role_terms
-    from .scene_execution_links import _mentions_entity
+    from .scene_execution_links import _is_clause_subject, _mentions_entity
     from .scene_contract import action_channel
     from .previs_diagnostics import record_recovery_decision
     result = deepcopy(direction); changes = []; prior = []
@@ -78,6 +78,49 @@ def repair_manipulation_roles(direction, source, *, diagnostics=None):
                     'sourceCard':card,'status':status,'reason':reason,'actorCandidates':sorted(actors),
                     'sourceSpan':[start,start+len(quote)] if start>=0 else None,**details})
         actions=beat.get('actions',[]);removed=set()
+        for command in actions:
+            ident = command.get('subject')
+            motion = command.get('motion') or {}
+            if (command.get('action') != 'walk' or command.get('target') is not None
+                    or motion.get('reference') != 'target' or ident not in actors):
+                continue
+            approaches = []
+            for clause in re.split(r'[.!?;\n]', quote):
+                if not _is_clause_subject(clause, objects[ident]) or re.search(r'않|금지', clause):
+                    continue
+                destination = re.search(r'([^\s,]+?)\s*의\s*앞(?:으로|까지)\s*(?:걸어|다가)', clause)
+                if destination:
+                    approaches.extend((obj['id'], clause.strip()) for obj in people
+                                      if obj['id'] != ident and _mentions_entity(destination[1], obj))
+            if len(set(approaches)) == 1:
+                target, evidence = approaches[0]
+                before = deepcopy(command)
+                command.update(target=target, motion={**motion, 'mode': 'approach', 'distance': None, 'evidence': evidence})
+                changes.append({'beat': index, 'subject': ident, 'before': before, 'after': deepcopy(command),
+                                'sourceQuote': evidence, 'reason': 'unique_source_movement_target'})
+        for slot, command in enumerate(actions):
+            fixture_id = command.get('subject')
+            if (not isinstance(fixture_id, str) or command.get('action') != 'open_door'
+                    or command.get('target') not in (None, fixture_id)):
+                continue
+            fixture = objects.get(fixture_id, {})
+            if fixture.get('kind') != 'prop' or scene_prop_key(fixture.get('label')) not in ('door', 'fridge'):
+                continue
+            reaches = [a for a in actions if a.get('action') == 'reach' and a.get('target') == fixture_id
+                       and isinstance(a.get('subject'), str) and objects.get(a['subject'], {}).get('kind') == 'human']
+            if len(reaches) != 1:
+                continue
+            reach = reaches[0]
+            evidence = next((clause.strip() for clause in re.split(r'[.!?;\n]', quote)
+                if _is_clause_subject(clause, objects[reach['subject']]) and _mentions_entity(clause, fixture)
+                and re.search(r'열(?:다|고|어|면|기)|\bopens?\b', clause, re.I)
+                and not re.search(r'열지\s*않|\b(?:not|never)\b', clause, re.I)), None)
+            if evidence:
+                before = deepcopy(reach)
+                reach['action'] = 'open_door'
+                removed.add(slot)
+                changes.append({'beat': index, 'subject': reach['subject'], 'prop': fixture_id, 'before': before,
+                                'after': deepcopy(reach), 'sourceQuote': evidence, 'reason': 'door_open_actor_bound_to_handle_reach'})
         # A placement needs one manipulated item and a different destination.
         speakers = {row['subject'] for row in actions if row.get('action') == 'speak'
                     and isinstance(row.get('subject'), str) and objects.get(row['subject'], {}).get('kind') == 'human'}
@@ -115,6 +158,31 @@ def repair_manipulation_roles(direction, source, *, diagnostics=None):
             line,re.I) and not re.search(r'않|금지|\b(?:not|never)\b',line,re.I)]
         for slot,donor in enumerate(actions):
             owner,recipient=donor.get('subject'),donor.get('target')
+            hinted_recipient, hinted_prop = donor.get('interactionTarget'), donor.get('releaseTarget')
+            if (isinstance(owner, str) and isinstance(hinted_recipient, str) and isinstance(hinted_prop, str)
+                    and owner != hinted_recipient and {owner, hinted_recipient} <= actors
+                    and recipient in (None, hinted_recipient) and donor.get('action') == 'hold'
+                    and donor.get('ownership') == 'release' and scene_prop_key(objects.get(hinted_prop, {}).get('label'))):
+                item = objects[hinted_prop]
+                links = [link for link in (result.get('initialOwnership') or []) if link.get('prop') == hinted_prop]
+                receivers = [a for a in actions if a.get('subject') == hinted_recipient and a.get('action') == 'hold'
+                             and a.get('target') in (None, hinted_prop) and a.get('ownership') == 'transfer'
+                             and a.get('hand') in ('left', 'right') and not a.get('releaseTarget')]
+                evidence = next((clause.strip() for line in transfer_lines for clause in re.split(r'[.!?;]', line)
+                                 if item.get('kind') == 'prop' and _mentions_entity(clause, item)
+                                 and all(_mentions_entity(clause, objects[ident]) for ident in (owner, hinted_recipient))
+                                 and re.search(r'건네|전달|\b(?:hands?|passes?)\b', clause, re.I)), None)
+                if (len(links) == len(receivers) == 1 and evidence and links[0].get('owner') == owner
+                        and links[0].get('hand') in ('left', 'right') and donor.get('hand') in (None, links[0]['hand'])
+                        and links[0].get('evidence') and links[0]['evidence'] in str(source)
+                        and not any(a.get('target') == hinted_prop and a.get('ownership') in ('release', 'transfer') for a in prior)):
+                    before = [deepcopy(donor), deepcopy(receivers[0])]
+                    donor.update(target=hinted_prop, hand=links[0]['hand'], releaseTarget=None, interactionTarget=None)
+                    receivers[0].update(target=hinted_prop, interactionTarget=None)
+                    changes.append({'beat': index, 'subject': owner, 'recipient': hinted_recipient, 'prop': hinted_prop,
+                                    'before': before, 'after': [deepcopy(donor), deepcopy(receivers[0])],
+                                    'sourceQuote': evidence, 'reason': 'handover_uses_held_prop_as_target'})
+                    continue
             if (owner==recipient or owner not in actors or recipient not in actors
                     or donor.get('action') not in ('hold','reach')
                     or donor.get('ownership') not in ('release','transfer')
@@ -1107,7 +1175,7 @@ def prepare_initial_contacts(design, relations, request):
     for actor in people:
         if (actor.get('initialState') or {}).get('posture')!='sitting':continue
         initial=[t for t in result.get('tracks',[]) if t['subject']==actor['id'] and t['start']==0]
-        if any(t['action'] in ('sit','stand_up','walk','run','move','jump','fly','lie_down','lie_prone','kneel') for t in initial):continue
+        if any(t['action'] in ('sit','lean','stand_up','walk','run','move','jump','fly','lie_down','lie_prone','kneel') for t in initial):continue
         seats=list(dict.fromkeys(r.get('target') for r in kept if r.get('subject')==actor['id']
             and r.get('kind')=='supported_by' and r.get('target') in objects
             and any(scene_prop_parts(objects[r['target']].get('label'))==CATALOG[k][1]

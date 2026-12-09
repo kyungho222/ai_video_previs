@@ -146,10 +146,13 @@ def _scene_posture_support(plan, subjects, ident, time, sample):
     rear = _scene_rotate_xy([0,-1,0], sample['yaw'] - yaw)
     parts = scene_local_prop_parts(support)
     distances = []
+    contact_height = 1.21
+    if previous == 'sit' and 'previousSeatHeight' in sample:
+        contact_height -= max(0., .79 - sample['previousSeatHeight'])
     for shape, center, size, _ in parts:
         low = [(c - d/2) * k for c,d,k in zip(center,size,support['size'])]
         high = [(c + d/2) * k for c,d,k in zip(center,size,support['size'])]
-        if not low[2] <= local[2] + 1.21 * scale <= high[2]:
+        if not low[2] <= local[2] + contact_height * scale <= high[2]:
             continue
         if shape == 'cylinder':
             # Intersect the rear-facing ray with the column's horizontal section.
@@ -1211,7 +1214,7 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports):
                                         'worldPosition':[round(float(v),4) for v in rig['root'].matrix_world.translation],
                                         'worldYaw':round(_scene_math.degrees(rig['root'].matrix_world.to_euler().z),3),
                                         'state':{k:v for k,v in sample_track(plan,ident,(frame-1)/24).items()
-                                                 if k in ('action','phase','posture','target','gesture_action','gesture_target','vocal_action')},
+                                                 if k in ('action','phase','posture','target','postureTarget','gesture_action','gesture_target','vocal_action')},
                                         'stateEvidence':'python_execution_sampler',
                                         'ownership':rig.get('attachmentSamples',{}).get(frame,[])})
                         continue
@@ -1229,7 +1232,7 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports):
                         'meshBounds':_scene_mesh_bounds(scene,rig),
                         'worldBounds':({'min':[round(float(min(p[i] for p in points)),4) for i in range(3)],
                                        'max':[round(float(max(p[i] for p in points)),4) for i in range(3)]} if points else None),
-                        'state':{k:state[k] for k in ('action','phase','posture','target','gesture_action','gesture_target','vocal_action','headYaw','headPitch','headRoll','headMotion','headApproximate','headUnverified','gazeTarget','tracking','expression_action','expressionWeights') if k in state},
+                        'state':{k:state[k] for k in ('action','phase','posture','target','postureTarget','gesture_action','gesture_target','vocal_action','headYaw','headPitch','headRoll','headMotion','headApproximate','headUnverified','gazeTarget','tracking','expression_action','expressionWeights') if k in state},
                         'headWorldYaw':(round(_scene_math.degrees((rig['parts'].get('Head') or rig['parts'].get('head')).matrix_world.to_euler().z),3)
                                         if 'Head' in rig['parts'] or 'head' in rig['parts'] else None),
                         'headVisible':_scene_head_visible(scene,rig),
@@ -1262,6 +1265,16 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports):
                             objects[-1]['placedOn']=places[-1]
                     elif declared['kind']=='human':
                         from mathutils import Vector
+                        if state['action'] in ('sit', 'stand_up'):
+                            points = []
+                            for foot in ('L_Foot', 'R_Foot'):
+                                part = rig['parts'].get(foot)
+                                if part:
+                                    bounds = [part.matrix_world @ Vector(corner) for corner in part.bound_box]
+                                    lowest = min(bounds, key=lambda point: point.z)
+                                    points.append([float(part.matrix_world.translation.x),
+                                                   float(part.matrix_world.translation.y), float(lowest.z)])
+                            objects[-1]['footContacts'] = points
                         posture = state['action'] if state['action'] in _HELD_POSTURES else state.get('posture')
                         contact = {'sit':'Pelvis','kneel':'L_Knee','lie_down':'Torso','lie_prone':'Nose'}.get(posture)
                         if contact:
@@ -1611,9 +1624,26 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
         if track.get('fixturePose') and subject_by_id[track['subject']]['kind']=='prop':
             fixture_tracks.setdefault(track['subject'],[]).append(track)
     pedal_tracks=[track for track in plan['tracks'] if track['action']=='press_pedal']
+    door_passages = [track for track in plan['tracks'] if track['action'] == 'walk'
+                     and scene_prop_key(subject_by_id.get(track.get('target'), {}).get('label')) == 'door'
+                     and (track.get('motion') or {}).get('reference') == 'absolute'
+                     and '통과' in ((track.get('motion') or {}).get('evidence') or '')
+                     and any(row['action']=='open_door' and row.get('target')==track.get('target')
+                             and row['end']<=track['start']+1e-6 for row in plan['tracks'])]
+    blocked_passages = {}
     for frame in range(1, scene.frame_end + 1):
         t = (frame - 1) / 24
         samples = {s['id']: sample_track(plan, s['id'], t) for s in plan['subjects']}
+        for passage in door_passages:
+            ident, door_id = passage['subject'], passage['target']
+            if passage['start'] <= t < passage['end'] and abs(rigs[door_id].get('componentValue', 0.)) < _scene_math.radians(65):
+                blocked_passages.setdefault(ident, (passage, sample_track(plan, ident, passage['start'])))
+        for ident, (passage, stopped) in list(blocked_passages.items()):
+            if any(row['subject']==ident and row['action'] in ('walk','move','run','turn')
+                   and passage['end'] <= row['start'] <= t for row in plan['tracks']):
+                del blocked_passages[ident]
+                continue
+            samples[ident].update(position=stopped['position'][:], yaw=stopped['yaw'], action='idle')
         if len(scopes[0])>1:
             for ident,sample in samples.items():
                 target=action_target(sample)

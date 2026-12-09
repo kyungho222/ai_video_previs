@@ -190,7 +190,36 @@ def _registry_source(source):
                 continue
             line=tail
         lines.append(line)
+    lines.extend(noun for _, _, noun, _ in _pointed_scene_props(source))
     return '\n'.join(lines)
+
+
+def _pointed_scene_props(source):
+    """Identify a catalog prop from a gesture and a deictic line in the same scene."""
+    from .scene_intent import source_scene_sections
+    from .scenario.contract import scene_directive
+    for card, section in enumerate(source_scene_sections(source)):
+        local = section['text']
+        actions = [directive[1] for line in local.splitlines()
+                   if (directive := scene_directive(re.sub(r'^\s*[-*]\s+', '', line)))
+                   and directive[0] == 'action']
+        if not any(re.search(r'가리킨|가리키|\bpoint(?:s|ing|ed)?\b', action, re.I)
+                   and not re.search(r'가리키지\s*않|\b(?:never|does not|do not)\s+point', action, re.I)
+                   for action in actions):
+            continue
+        candidates = {}
+        for line in local.splitlines():
+            spoken = re.fullmatch(r'\s*[-*]?\s*[^:：]+[:：]\s*["“]([^"”]+)["”]\s*', line)
+            if not spoken:
+                continue
+            label = re.match(r'\s*(?:저기|저쪽(?:에 있는)?|저|저기 있는|look at (?:that|the))\s+(.+)',
+                             spoken[1], re.I)
+            if label:
+                for role, noun in _mentions(label[1]):
+                    candidates[role] = (noun, spoken[1])
+        if len(candidates) == 1:
+            role, (noun, quote) = next(iter(candidates.items()))
+            yield card, role, noun, quote
 
 
 def _neutral_person(text):
@@ -1065,6 +1094,33 @@ def recover_registered_objects(value, registry, source, *, diagnostics=None):
                and isinstance(s.get('position'),list) and len(s['position'])==3 for s in rows):
         record_recovery_decision(diagnostics,{'phase':'passive_environment','status':'skipped','reason':'registered_actor_basis_missing'})
         return result,changes
+    for card, role, noun, quote in _pointed_scene_props(source):
+        entries = [entry for entry in registry['objects'] if entry.get('role') == role and entry.get('required')]
+        points = [a for beat in result.get('beats', []) if beat.get('card') == card
+                  for a in beat.get('actions', []) if isinstance(a, dict)
+                  and a.get('action') == 'point' and not a.get('target')]
+        if len(entries) != 1 or len(points) != 1:
+            continue
+        entry, point = entries[0], points[0]
+        ident = entry['id']
+        existing = next((row for row in rows if row.get('id') == ident), None)
+        if existing is not None and existing.get('kind') != 'prop':
+            continue
+        if existing is None:
+            if len(rows) >= 24:
+                continue
+            bases = [{'camera': (result.get('beats') or [{}])[0].get('camera') or {}}]
+            candidate, _ = merge_requested_props(noun, {'subjects': rows, 'tracks': [], 'scenes': bases})
+            matching = [item for item in candidate['subjects'] if item['id'] not in ids and _registry_role(item) == role]
+            if len(matching) != 1:
+                continue
+            added = matching[0]
+            added['id'] = ident
+            rows.append(added)
+            ids.add(ident)
+        point['target'] = ident
+        changes.append({'path': 'subjects', 'objectId': ident, 'sourceCard': card, 'sourceQuote': quote,
+                        'reason': 'deictic_point_target_resolved', 'status': 'approximated'})
     visual=_visual_inventory_source(_registry_source(source))
     for entry in registry['objects']:
         ident,role=entry['id'],entry.get('role')

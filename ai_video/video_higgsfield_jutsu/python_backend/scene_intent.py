@@ -266,6 +266,7 @@ def _source_camera_movement(text):
         ('locked', r'고정|움직이지\s*않|\blocked\b|\bstatic\b'),
         ('orbit', r'오빗|공전|\borbit\b|주위를?\s*돈'),
         ('pull', r'멀어|뒤로\s*(?:이동|물러)|(?:줌|돌리)\s*아웃|pull[- ]?back|dolly[- ]?out'),
+        ('track', r'(?:옆모습|측면|옆에서|뒤에서).*?(?:따라가|따라오는)|\b(?:track|follow)\w*\s+from\s+(?:the\s+side|behind)\b'),
         ('pan', r'\bpan\b|패닝|팬\s*(?:\(|하|을|으)'),
         ('push', r'접근|다가|(?:줌|돌리)\s*인|push[- ]?in|dolly[- ]?in'),
         ('track', r'추적|트래킹|따라가|따라\s*이동|tracking'),

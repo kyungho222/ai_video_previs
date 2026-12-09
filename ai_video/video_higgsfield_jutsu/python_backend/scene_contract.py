@@ -339,7 +339,7 @@ def validate_scene(value, duration, scene_count=None):
             overlap = known_actor and start < previous.get(key, 0) - 1e-6
             if known_actor and key[1]=='gesture':
                 prior=gestures.setdefault(actor,[])
-                if overlap and prior and start>=prior[-1]['start']-1e-6 and isinstance(target,str):
+                if overlap and prior and start>=prior[-1]['start']-1e-6:
                     overlapping=[row for row in prior if start<row['end']-1e-6]
                     overlap=len(overlapping)!=1 or not independent_gesture_pair(overlapping[0],t)
                 prior.append(t)

@@ -9,7 +9,7 @@ from .scene_contract import ACTIONS, HEAD_ACTIONS, KINDS, CAMERA, action_channel
 class CanonicalSceneError(ValueError):
     pass
 
-_ACTIONS = {'walking':'walk', 'running':'run', 'sprint':'run', 'jog':'run', 'leap':'jump', 'speaking':'speak', 'talking':'speak',
+_ACTIONS = {'look_up':'head_up', 'look_down':'head_down', 'walking':'walk', 'running':'run', 'sprint':'run', 'jog':'run', 'leap':'jump', 'speaking':'speak', 'talking':'speak',
             'sitting':'sit', 'crouching':'crouch', 'standing_up':'stand_up', 'stand up':'stand_up',
             'open_book':'read_book', 'flip_page':'turn_page', 'typing':'type_keyboard',
             'answer_call':'answer_phone', 'press':'press_button', 'put_on_bag':'wear_bag', 'lower_arm':'lower_arms', 'lower_hand':'lower_arms', 'gesticulate':'gesture',
@@ -28,6 +28,8 @@ def _normalize_continuity_wrapper(beat, index, changes):
     outer = beat.get('continuity')
     inner = outer.get('continuity') if isinstance(outer, dict) else None
     fields = CONTINUITY['properties']
+    if isinstance(inner, str) and inner in fields['mode']['enum']:
+        inner = {'mode': inner}
     if not isinstance(inner, dict) or not inner or set(inner) - fields.keys():
         return
     before = deepcopy(outer)

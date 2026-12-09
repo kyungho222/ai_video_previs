@@ -56,16 +56,211 @@ def _named_axes(value):
     return result, changes
 
 
+def _restore_opening_travel_support(direction, source):
+    """Move later seat support into its sit action and retain a proven walking surface."""
+    from .resources.scene_props import scene_environment_type, scene_prop_key
+    from .scene_intent import source_scene_sections
+    from .scene_execution_links import _mentions_entity
+    from .scene_state import _support_contains
+    from .scenario.contract import scene_directive
+
+    sections = source_scene_sections(source)
+    beats = direction.get('beats')
+    subjects = direction.get('subjects')
+    relations = direction.get('relations')
+    if (len(sections) < 2 or not isinstance(beats, list) or len(beats) < 2
+            or not isinstance(relations, list) or not isinstance(subjects, list)):
+        return []
+    actions_by_card = [(beat.get('card'), [action for action in beat['actions'] if isinstance(action, dict)])
+                       for beat in beats if isinstance(beat, dict) and isinstance(beat.get('actions'), list)]
+    objects = {row['id']: row for row in subjects
+               if isinstance(row, dict) and isinstance(row.get('id'), str)}
+    opening = [directive[1] for line in sections[0]['text'].splitlines()
+               if (directive := scene_directive(re.sub(r'^\s*[-*]\s+', '', line)))
+               and directive[0] == 'action']
+    changes, actors = [], []
+    for row in relations[:]:
+        if (not isinstance(row, dict) or row.get('kind') != 'supported_by'
+                or row.get('scope') != 'initial'):
+            continue
+        if not all(isinstance(row.get(key), str) for key in ('subject', 'target')):
+            continue
+        actor = objects.get(row['subject'], {})
+        seat = objects.get(row['target'], {})
+        evidence = row.get('evidence')
+        origin = actor.get('position')
+        if (actor.get('kind') != 'human' or scene_prop_key(seat.get('label')) not in
+                ('chair', 'bench', 'sofa', 'bed', 'subway_seat')
+                or (actor.get('initialState') or {}).get('posture') not in (None, 'standing')
+                or contract_issues(origin, VECTOR) or not isinstance(evidence, str) or not evidence
+                or any(evidence in line for line in opening)
+                or not any(evidence in section['text'] for section in sections[1:])):
+            continue
+        if not any(card == 0 and any(action.get('subject') == actor['id']
+                   and action.get('action') in ('walk', 'run') for action in actions)
+                   for card, actions in actions_by_card):
+            continue
+        if not any(type(card) is int and card > 0 and any(action.get('subject') == actor['id']
+                   and action.get('action') == 'sit' and action.get('target') == seat['id']
+                   for action in actions) for card, actions in actions_by_card):
+            continue
+        candidates = [(obj, line) for obj in objects.values() for line in opening
+                      if scene_environment_type(obj.get('label')) == 'floor'
+                      and not contract_issues(obj.get('position'), VECTOR)
+                      and not contract_issues(obj.get('size'), VECTOR)
+                      and type(obj.get('yaw', 0)) in (int, float)
+                      and _mentions_entity(line, obj) and _mentions_entity(line, actor)
+                      and re.search(r'걷|걸어|달리|\b(?:walk|run)\w*\b', line, re.I)
+                      and _support_contains(obj, origin)]
+        floor_ids = {obj['id'] for obj, _ in candidates}
+        if len(floor_ids) != 1:
+            continue
+        floor, quote = candidates[0]
+        relations.remove(row)
+        after = {'subject': actor['id'], 'target': floor['id'], 'kind': 'supported_by',
+                 'scope': 'entire', 'referenceFrame': 'world', 'evidence': quote}
+        if not any(isinstance(other, dict) and other.get('subject') == actor['id'] and other.get('target') == floor['id']
+                   and other.get('kind') == 'supported_by' for other in relations):
+            relations.append(after)
+        actors.append((actor, floor, quote))
+        changes.append({'path': 'relations', 'before': row, 'after': after,
+                        'reason': 'later_seat_support_replaced_by_opening_travel_surface'})
+    if len(actors) == 2 and actors[0][1]['id'] == actors[1][1]['id']:
+        (first, floor, quote), (second, _, _) = actors
+        from .resources.scene_motion import _scene_rotate_xy
+        if re.search(r'나란히|side.by.side', quote, re.I) and not re.search(r'좌표|coordinates?', quote, re.I):
+            yaw = first.get('yaw') or 0
+            delta = _scene_rotate_xy([b - a for a, b in zip(first['position'], second['position'])], -yaw)
+            if abs(delta[0]) < .25 and abs(delta[1]) > .35:
+                center = [(a + b) / 2 for a, b in zip(first['position'], second['position'])]
+                lateral = _scene_rotate_xy([max(.45, abs(delta[1]) / 2), 0, 0], yaw)
+                locations = [[center[i] + sign * lateral[i] for i in range(3)] for sign in (-1, 1)]
+                if all(_support_contains(floor, position) for position in locations):
+                    for actor, position in zip((first, second), locations):
+                        changes.append({'path': 'subjects', 'subject': actor['id'],
+                                        'before': actor['position'], 'after': position,
+                                        'reason': 'explicit_side_by_side_opening_formation'})
+                        actor['position'] = position
+    return changes
+
+
+def _restore_first_tread(direction, source):
+    from .resources.scene_motion import _scene_rotate_xy
+    from .resources.scene_props import scene_prop_key, scene_terrain_height
+    from .scene_execution_links import _is_clause_subject
+
+    objects = {obj['id']: obj for obj in direction.get('subjects', []) if isinstance(obj, dict) and 'id' in obj}
+    sole_actor = sum(obj.get('kind') == 'human' for obj in objects.values()) == 1
+    relations = direction.get('relations') or []
+    changes = []
+    for beat in direction.get('beats') or []:
+        if not isinstance(beat, dict):
+            continue
+        actions = beat.get('actions') or []
+        for step in list(actions):
+            if not isinstance(step, dict) or step.get('action') != 'step_up':
+                continue
+            actor, stair = (objects.get(step.get(field), {}) for field in ('subject', 'target'))
+            if (actor.get('kind') != 'human' or stair.get('kind') != 'prop' or scene_prop_key(stair.get('label')) != 'stairs'
+                    or any(obj.get('geometryLocked') or contract_issues(obj.get('position'), VECTOR) for obj in (actor, stair))
+                    or contract_issues(stair.get('size'), VECTOR) or not all(value > 0 for value in stair['size'])
+                    or any(r.get('kind') == 'supported_by' and r.get('subject') in (actor['id'], stair['id']) for r in relations)):
+                continue
+            evidence = next((clause.strip() for clause in re.split(r'[.!?;\n]', source)
+                             if (sole_actor or _is_clause_subject(clause, actor))
+                             and re.search(r'첫\s*(?:번째\s*)?(?:계단|단).{0,25}올라', clause)
+                             and not re.search(r'않|금지|\d+(?:\.\d+)?\s*(?:m\b|cm\b|미터|센티)', clause)), None)
+            if not evidence or re.search(r'\[\s*-?\d+[^\]]*,[^\]]*\]', source):
+                continue
+            origin, root = actor['position'], stair['position']
+            yaw = stair.get('yaw') or 0
+            local = _scene_rotate_xy([a-b for a,b in zip(origin, root)], -yaw)
+            if local[1] >= -.5 * stair['size'][1] or abs(local[0]) >= .4 * stair['size'][0]:
+                continue
+            # Use the grounded first tread when the authored stairs are elevated
+            # without a supporting object or source elevation.
+            if root[2] > origin[2] and re.search(r'낮은\s*계단', source):
+                stair['position'] = root = [*root[:2], origin[2]]
+            offset = _scene_rotate_xy([local[0], -.4 * stair['size'][1], 0], yaw)
+            x, y = root[0] + offset[0], root[1] + offset[1]
+            destination = [x, y, scene_terrain_height(stair, x, y, origin[2])]
+            slot = actions.index(step)
+            previous = actions[slot - 1] if slot else None
+            if (isinstance(previous, dict) and previous.get('action') == 'walk'
+                    and previous.get('subject') == actor['id'] and previous.get('target') == stair['id']
+                    and not (previous.get('motion') or {}).get('evidence')):
+                actions.remove(previous)
+            before = deepcopy(step)
+            step.update(action='walk', position=destination, yaw=yaw,
+                        motion={'reference': 'absolute', 'mode': 'stairs_up', 'distance': None, 'evidence': evidence})
+            direction['relations'] = relations = [r for r in relations if not (
+                r.get('subject') == actor['id'] and r.get('target') == stair['id']
+                and r.get('kind') == 'in_front_of' and r.get('scope') in (None, 'initial')
+                and re.search(r'(?:계단)\s*앞', str(r.get('evidence') or '')))]
+            if re.search(r'멈추|정지', evidence) and actions[-1] is step:
+                actions.append({'subject': actor['id'], 'action': 'idle', 'target': None, 'role': 'performer',
+                                'position': destination[:], 'yaw': yaw})
+            changes.append({'subject': actor['id'], 'target': stair['id'], 'before': before, 'after': deepcopy(step),
+                            'sourceQuote': evidence, 'reason': 'source_first_tread_geometry'})
+    return changes
+
+
+def _order_door_crossing(direction, source):
+    from .resources.scene_props import scene_prop_key
+    from .scene_execution_links import _mentions_entity
+
+    objects = {obj['id']: obj for obj in direction.get('subjects', []) if isinstance(obj, dict) and 'id' in obj}
+    changes = []
+    for beat in direction.get('beats') or []:
+        if not isinstance(beat, dict):
+            continue
+        actions = beat.get('actions') or []
+        if len(actions) != 2 or not all(isinstance(action, dict) for action in actions):
+            continue
+        opening, walk = actions
+        door = objects.get(opening.get('target'), {})
+        actor = objects.get(opening.get('subject'), {})
+        if (opening.get('action') != 'open_door' or walk.get('action') != 'walk'
+                or door.get('kind') != 'prop' or scene_prop_key(door.get('label')) != 'door'
+                or actor.get('kind') != 'human' or walk.get('subject') != actor['id']
+                or walk.get('target') is not None or walk.get('position') is not None):
+            continue
+        evidence = next((clause.strip() for clause in re.split(r'[.!?;\n]', source)
+                         if _mentions_entity(clause, door) and re.search(r'열린\s*뒤.{0,45}통과', clause)
+                         and not re.search(r'않|금지|\d+\s*초', clause)), None)
+        if not evidence:
+            continue
+        walk.update(target=door['id'], motion={'reference':'target','mode':'slow','distance':None,'evidence':evidence})
+        if re.search(r'닫힌\s*문', source) and door.get('doorInitialOpen') is None:
+            door['doorInitialOpen'] = False
+        idle = {'subject':actor['id'],'action':'idle','target':None,'role':'performer'}
+        # The mixed phase compiler already sequences a gesture between root
+        # states. Give the hinge operation a phase before the crossing starts.
+        actions.insert(0, dict(idle))
+        if re.search(r'멈추|정지', evidence):
+            actions.append(dict(idle))
+        changes.append({'subject':actor['id'],'target':door['id'],'sourceQuote':evidence,
+                        'reason':'source_door_open_before_crossing'})
+    return changes
+
+
 def complete_authored_execution_values(direction, *, source='', recover_invalid=False):
     """Resolve absent execution values and recognizable semantic aliases in Python."""
-    changes = inherit_action_positions(direction, recover_invalid=recover_invalid)
+    changes = _restore_opening_travel_support(direction, source)
+    changes.extend(_restore_first_tread(direction, source))
+    changes.extend(_order_door_crossing(direction, source))
+    changes.extend(inherit_action_positions(direction, source=source, recover_invalid=recover_invalid))
     subjects, beats = direction.get('subjects'), direction.get('beats')
     if not isinstance(subjects, list) or not isinstance(beats, list):
         return changes
     from .resources.scene_motion import EXPRESSION_ACTIONS, face_camera_yaw
     from .resources.scene_props import scene_prop_key
     from .scene_relations import object_reference_candidates
-    from .scene_intent import source_quote_match
+    from .scene_intent import source_quote_match, source_scene_sections
+    from .scene_execution_links import _is_clause_subject
+    from .scenario.contract import scene_directive
+
+    sections = source_scene_sections(source)
 
     objects = {row['id']: row for row in subjects if isinstance(row, dict) and isinstance(row.get('id'), str)}
     positions = {ident: row['position'] for ident, row in objects.items()
@@ -94,7 +289,28 @@ def complete_authored_execution_values(direction, *, source='', recover_invalid=
         actions = beat.get('actions') if isinstance(beat, dict) else None
         if not isinstance(actions, list):
             continue
+        card = beat.get('card', index)
+        excerpt = (sections[card]['text'] if type(card) is int and 0 <= card < len(sections)
+                   else source if not sections and len(beats) == 1 else '')
+        for head in list(actions):
+            if (not isinstance(head, dict) or head.get('action') != 'turn' or head.get('bodyPart') != 'head'
+                    or not isinstance(head.get('subject'), str) or not isinstance(head.get('target'), str)
+                    or objects.get(head['target'], {}).get('kind') != 'human'):
+                continue
+            actor = objects.get(head['subject'], {})
+            listeners = [action for action in actions if isinstance(action, dict) and action.get('action') == 'listen'
+                         and action.get('subject') == head['subject'] and action.get('target') == head['target']]
+            evidence = next((clause.strip() for clause in re.split(r'[.!?;\n]', excerpt)
+                             if re.search(r'(?:계속|지속적으로)\s*(?:응시|바라)|\bkeep(?:s)?\s+(?:looking|watching)\b', clause, re.I)
+                             and not re.search(r'응시하지|바라보지|\bnot\s+(?:keep|look|watch)', clause, re.I)
+                             and actor and _is_clause_subject(re.split(r'동안|\bwhile\b', clause, flags=re.I)[-1], actor)), None)
+            if len(listeners) == 1 and evidence:
+                head['tracking'] = 'continuous'
+                actions.remove(listeners[0])
+                changes.append({'path': f'beats[{index}].actions', 'subject': head['subject'], 'target': head['target'],
+                                'sourceQuote': evidence, 'reason': 'redundant_listen_resolved_to_continuous_head_gaze'})
         beat_heading = headings.copy()
+        positions_before_beat = positions.copy()
         roots = {}
         for slot, action in enumerate(actions):
             if not isinstance(action, dict):
@@ -170,11 +386,104 @@ def complete_authored_execution_values(direction, *, source='', recover_invalid=
             changes.append({'path': path + '.expression', 'before': authored, 'subject': actor,
                             'sourceCards': [beat['card']] if type(beat.get('card')) is int else [],
                             'reason': 'expression_channel_mapped' if can_overlay else 'expression_unresolved'})
+        card = beat.get('card', index)
+        if type(card) is int and 0 <= card < len(sections):
+            points = [row for row in actions if isinstance(row, dict) and row.get('action') == 'point']
+            for line in sections[card]['text'].splitlines():
+                directive = scene_directive(re.sub(r'^\s*[-*]\s+', '', line))
+                if not directive or directive[0] != 'action':
+                    continue
+                for clause in re.split(r'[.!?]', directive[1]):
+                    named = [row for row in objects.values() if row.get('kind') == 'human'
+                             and _is_clause_subject(clause, row)]
+                    if (len(points) == 1 and len(named) == 1 and re.search(r'가리킨|가리키|\bpoints?\b', clause, re.I)
+                            and not re.search(r'가리키지\s*않|\b(?:never|does not|do not)\s+point', clause, re.I)):
+                        point, actor = points[0], named[0]['id']
+                        if actor in positions and point.get('subject') != actor:
+                            before = point.get('subject')
+                            point.update(subject=actor, position=positions[actor][:], yaw=headings.get(actor, 0))
+                            changes.append({'path': f'beats[{index}].actions', 'before': before, 'after': actor,
+                                            'reason': 'pointing_actor_restored_from_source'})
+                    if not re.search(r'끄덕|\bnods?\b', clause, re.I) or re.search(
+                            r'끄덕(?:이|이지)?\s*(?:않|지\s*않)|\b(?:never|does not|do not)\s+nod', clause, re.I):
+                        continue
+                    actors = [row for row in objects.values() if row.get('kind') == 'human'
+                              and _is_clause_subject(clause, row)]
+                    if len(actors) == 1:
+                        actor = actors[0]['id']
+                        if actor in positions and not any(isinstance(a, dict) and a.get('subject') == actor and action_channel(
+                                a.get('action'), a.get('bodyPart')) == 'gaze' for a in actions + overlays):
+                            overlays.append({'subject': actor, 'action': 'nod', 'role': 'performer',
+                                             'position': positions[actor][:], 'yaw': headings.get(actor, 0)})
+                            changes.append({'path': f'beats[{index}].actions', 'subject': actor,
+                                            'reason': 'source_nod_restored', 'sourceQuote': clause.strip()})
         actions.extend(overlays)
+        for pair in actions:
+            if not isinstance(pair, dict) or pair.get('action') != 'hold_hands':
+                continue
+            actor, partner = pair.get('subject'), pair.get('target')
+            if not isinstance(actor, str) or not isinstance(partner, str) or actor not in positions or partner not in positions:
+                continue
+            points = [row for row in actions if isinstance(row, dict) and row.get('subject') == actor
+                      and row.get('action') == 'point']
+            if len(points) != 1 or pair.get('hand') or points[0].get('hand'):
+                continue
+            angle = math.radians(pair.get('yaw') or 0)
+            lateral = sum((positions[partner][i] - positions[actor][i]) * axis
+                          for i, axis in enumerate((math.cos(angle), math.sin(angle))))
+            if abs(lateral) > .05:
+                pair['hand'] = 'right' if lateral > 0 else 'left'
+                points[0]['hand'] = 'left' if lateral > 0 else 'right'
+                changes.append({'path': f'beats[{index}].actions', 'subject': actor,
+                                'reason': 'inside_hand_contact_and_free_hand_point'})
+        # Concurrent upper-body tracks share the compiled root endpoint.
+        for actor, root_commands in roots.items():
+            moving = [row for row in root_commands if row.get('action') in ('walk', 'run', 'move')]
+            if len(moving) != 1:
+                continue
+            move = moving[0]
+            for action in actions:
+                if (action.get('subject') == actor and action is not move
+                        and action_channel(action.get('action'), action.get('bodyPart')) in ('vocal', 'gesture', 'expression')
+                        and (action.get('position') == positions_before_beat.get(actor)
+                             or any(action.get('position') == row.get('position') for row in root_commands))):
+                    action.update(position=move['position'][:], yaw=move['yaw'])
+        for slot, action in enumerate(actions):
+            if action.get('action') != 'reach' or action.get('hand') or not action.get('target'):
+                continue
+            next_grip = next((row for row in actions[slot + 1:] if row.get('subject') == action.get('subject')
+                              and action_channel(row.get('action'), row.get('bodyPart')) == 'gesture'), None)
+            if (next_grip and next_grip.get('action') == 'hold' and next_grip.get('target') == action['target']
+                    and next_grip.get('hand') in ('left', 'right')):
+                action['hand'] = next_grip['hand']
+                changes.append({'path': f'beats[{index}].actions[{slot}].hand', 'after': action['hand'],
+                                'reason': 'reach_inherits_following_grip_hand'})
     return changes
 
 
-def inherit_action_positions(direction, *, recover_invalid=False):
+def _supported_walk_endpoint(origin, yaw, distance, support):
+    from .scene_state import _support_contains, support_top
+
+    angle = math.radians(yaw)
+    axis = (-math.sin(angle), math.cos(angle))
+    def endpoint(length):
+        return [origin[0] + axis[0] * length, origin[1] + axis[1] * length, support_top(support)]
+
+    if not _support_contains(support, origin):
+        return None
+    if _support_contains(support, endpoint(distance)):
+        return endpoint(distance)
+    low, high = 0., distance
+    for _ in range(18):
+        step = (low + high) / 2
+        if _support_contains(support, endpoint(step)):
+            low = step
+        else:
+            high = step
+    return endpoint(low) if low >= .1 else None
+
+
+def inherit_action_positions(direction, *, source='', recover_invalid=False):
     """Supply root coordinates before relationship code reads action positions."""
     subjects = direction.get('subjects')
     beats = direction.get('beats')
@@ -183,6 +492,20 @@ def inherit_action_positions(direction, *, recover_invalid=False):
     positions = {row['id']: row['position'] for row in subjects
                  if isinstance(row, dict) and isinstance(row.get('id'), str)
                  and not contract_issues(row.get('position'), VECTOR)}
+    from .resources.scene_props import scene_environment_type
+    from .scene_intent import source_scene_sections
+
+    objects = {row['id']: row for row in subjects
+               if isinstance(row, dict) and isinstance(row.get('id'), str) and row['id'] in positions}
+    sections = source_scene_sections(source)
+    supports = {}
+    for relation in direction.get('relations') or []:
+        if not isinstance(relation, dict) or relation.get('kind') != 'supported_by':
+            continue
+        target = relation.get('target')
+        actor = relation.get('subject')
+        if isinstance(target, str) and target in objects and isinstance(actor, str):
+            supports.setdefault(actor, set()).add(target)
     travel_actions = {'walk', 'run', 'move', 'fly'}
     changes = []
     for index, beat in enumerate(beats):
@@ -214,6 +537,29 @@ def inherit_action_positions(direction, *, recover_invalid=False):
                 action['motion'] = {'reference': 'target', 'mode': 'approach', 'distance': None, 'evidence': None}
             fallback = positions[actor] if channel in ('movement', 'posture') else beat_start[actor]
             path = f'beats[{index}].actions[{slot}]'
+            if (name in ('walk', 'run') and target is None and motion.get('reference') == 'target'
+                    and motion.get('mode') in (None, 'linear', 'slow') and objects[actor].get('kind') == 'human'
+                    and type(distance) in (int, float) and math.isfinite(distance) and distance > 0):
+                card = beat.get('card', index)
+                local = sections[card]['text'] if type(card) is int and 0 <= card < len(sections) else ''
+                support_ids = supports.get(actor, set())
+                if len(support_ids) == 1:
+                    support = objects[next(iter(support_ids))]
+                    yaw = action.get('yaw')
+                    if yaw is None:
+                        yaw = objects[actor].get('yaw')
+                    if (scene_environment_type(support.get('label')) == 'floor'
+                            and not contract_issues(support.get('size'), VECTOR)
+                            and type(yaw) in (int, float) and math.isfinite(yaw)
+                            and re.search(r'걷|걸어|달리|\b(?:walk|run)\w*\b', local, re.I)
+                            and not re.search(r'걷지\s*않|걸어가지\s*않|\b(?:never|do not)\s+(?:walk|run)', local, re.I)):
+                        position = _supported_walk_endpoint(fallback, yaw, distance, support)
+                        if position is not None:
+                            action.update(position=position, motion={**motion, 'reference': 'absolute'})
+                            positions[actor] = position
+                            changes.append({'path': path, 'reason': 'bounded_forward_motion_on_support',
+                                            'subject': actor, 'target': support['id'], 'after': position[:]})
+                            continue
             if isinstance(name, str) and name in travel_actions and not can_resolve:
                 original = deepcopy(action)
                 replacement = {key: action[key] for key in ('subject', 'yaw', 'role') if key in action}
@@ -226,6 +572,28 @@ def inherit_action_positions(direction, *, recover_invalid=False):
                 action['position'] = fallback[:]
                 changes.append({'path': path + '.position', 'before': position, 'after': fallback[:],
                                 'reason': 'missing_destination_preserved_position'})
+        final_roots = {action['subject']: action for action in actions if isinstance(action, dict)
+                       and isinstance(action.get('subject'), str) and action['subject'] in positions
+                       and action_channel(action.get('action'), action.get('bodyPart')) in ('movement', 'posture')}
+        seats = {}
+        for actor, action in final_roots.items():
+            target = action.get('target')
+            if action.get('action') == 'sit' and isinstance(target, str) and target in objects:
+                seats.setdefault(target, set()).add(actor)
+        from .resources.scene_props import scene_prop_key, scene_support_bounds
+        for target, actors in seats.items():
+            seat = objects[target]
+            if (scene_prop_key(seat.get('label')) not in ('chair', 'bench', 'sofa', 'bed', 'subway_seat')
+                    or contract_issues(seat.get('size'), VECTOR)):
+                continue
+            angle = math.radians(seat.get('yaw') or 0)
+            axis = (math.cos(angle), math.sin(angle))
+            ordered = sorted(actors, key=lambda actor: (sum(positions[actor][i] * axis[i] for i in range(2)), actor))
+            low, high = scene_support_bounds(seat)
+            for rank, actor in enumerate(ordered):
+                fraction = (rank + .5) / len(ordered)
+                offset = (low[0] + (high[0] - low[0]) * fraction) * seat['size'][0]
+                positions[actor] = [seat['position'][i] + axis[i] * offset for i in range(2)] + [positions[actor][2]]
     return changes
 
 
@@ -352,6 +720,148 @@ def retain_spatial_context(design, relations, *, diagnostics=None):
     return result
 
 
+def _place_seated_grip_props(execution, sections):
+    """Put a source-described nearby prop beside its seat before reaching."""
+    from .resources.scene_motion import _scene_rotate_xy
+    from .resources.scene_props import scene_support_bounds, scene_support_is_planar
+    from .scene_state import support_top
+    from .scene_execution_links import _mentions_entity
+    from .scenario.contract import scene_directive
+
+    objects = {row['id']: row for row in execution['subjects']}
+    tracks = execution['tracks']
+    placed = {row.get('prop') for row in execution.get('initialOwnership', [])}
+    links = execution.get('spatialContext', {}).get('relations', [])
+    placed.update(row['subject'] for row in links if row['kind'] in ('attached_to', 'inside'))
+    changes = []
+    for hold in tracks:
+        prop = objects.get(hold.get('target'))
+        card = hold.get('sourceCard')
+        if (hold['action'] != 'hold' or hold.get('ownership') not in (None, 'keep')
+                or not prop or prop['kind'] != 'prop' or prop['id'] in placed or prop.get('geometryLocked')
+                or any(row['subject'] == prop['id'] for row in tracks)
+                or type(card) is not int or not 0 <= card < len(sections)):
+            continue
+        lines = [directive[1] for line in sections[card]['text'].splitlines()
+                 if (directive := scene_directive(re.sub(r'^\s*[-*]\s+', '', line)))
+                 and directive[0] == 'action']
+        local = [line for line in lines if _mentions_entity(line, prop)]
+        if (not any(re.search(r'옆에\s*(?:놓|둔|있는)|\b(?:beside|next to)\b', line, re.I) for line in local)
+                or any(re.search(r'바닥|테이블|탁자|선반|좌표|\bfloor\b|\btable\b|\bshelf\b', line, re.I) for line in local)):
+            continue
+        seats = [row for row in tracks if row['subject'] == hold['subject'] and row['action'] == 'sit'
+                 and row.get('sourceCard') == card and row['start'] <= hold['start']]
+        if len(seats) != 1:
+            continue
+        pose = seats[0]
+        seat = objects.get(pose.get('target'))
+        if not seat or not scene_support_is_planar(seat):
+            continue
+        if any(row['subject'] == prop['id'] and row['kind'] == 'supported_by' and row['target'] != seat['id']
+               for row in links):
+            continue
+        low, high = scene_support_bounds(seat)
+        side = -1 if hold.get('hand') == 'left' else 1
+        offset = _scene_rotate_xy([side * .34, .14, 0.], pose['yaw'])
+        desired = [pose['position'][i] + offset[i] - seat['position'][i] for i in range(3)]
+        local_pos = _scene_rotate_xy(desired, -seat['yaw'])
+        for axis in range(2):
+            margin = prop['size'][axis] / 2
+            minimum = low[axis] * seat['size'][axis] + margin
+            # Keep the centre well on the seat while allowing a small front
+            # overhang. Reserving a full footprint at both edges can put
+            # shallow seats' props into their rear backrest.
+            front_margin = min(margin, .05) if axis == 1 else margin
+            maximum = high[axis] * seat['size'][axis] - front_margin
+            if minimum > maximum:
+                break
+            local_pos[axis] = min(max(local_pos[axis], minimum), maximum)
+        else:
+            world = _scene_rotate_xy(local_pos, seat['yaw'])
+            before = prop['position'][:]
+            prop.update(position=[seat['position'][0] + world[0], seat['position'][1] + world[1],
+                                  support_top(seat) + .01], yaw=seat['yaw'])
+            placed.add(prop['id'])
+            changes.append({'subject': prop['id'], 'target': seat['id'], 'before': before,
+                            'after': prop['position'][:], 'reason': 'nearby_prop_on_reachable_seat_surface'})
+    return changes
+
+
+def _place_stationary_work_surface_operator(execution, supports, relations, request):
+    from .resources.scene_motion import _scene_rotate_xy, face_camera_yaw
+    from .resources.scene_props import scene_prop_key
+    from .scene_contract import action_channel
+
+    if re.search(r'\[\s*-?\d+[^\]]*,[^\]]*\]|\d+(?:\.\d+)?\s*(?:m\b|cm\b|미터|센티)', request):
+        return []
+    objects = {obj['id']: obj for obj in execution['subjects']}
+    parents = {r['subject']: r['target'] for r in supports if r['kind'] == 'supported_by'}
+    changes = []
+    for actor in objects.values():
+        ident = actor['id']
+        if actor['kind'] != 'human' or actor.get('geometryLocked') or (actor.get('initialState') or {}).get('posture') not in (None, 'standing'):
+            continue
+        tracks = [track for track in execution['tracks'] if track['subject'] == ident]
+        if any(action_channel(t['action'], t.get('bodyPart')) in ('movement', 'posture') and t['action'] != 'idle' for t in tracks):
+            continue
+        writing = [t for t in tracks if t['action'] == 'write' and t.get('interactionTarget')
+                   and parents.get(t.get('interactionTarget')) == parents.get(t.get('target'))]
+        if len(writing) != 1:
+            continue
+        operation = writing[0]
+        tool, surface = operation['target'], parents.get(operation['target'])
+        table = objects.get(surface)
+        if (not table or scene_prop_key(table.get('label')) != 'table'
+                or not any(t.get('target') == tool and t.get('releaseTarget') == surface and t.get('ownership') == 'release' for t in tracks)
+                or not any(r.get('subject') == ident and r.get('target') == surface and r.get('kind') == 'in_front_of'
+                           and r.get('evidence') and r['evidence'] in request
+                           for r in relations)):
+            continue
+        root = actor['position']
+        yaw = table['yaw']
+        local = _scene_rotate_xy([a-b for a,b in zip(root,table['position'])], -yaw)
+        normal = max((0,1), key=lambda axis: abs(local[axis])/table['size'][axis])
+        edge = table['size'][normal]/2
+        if abs(local[normal]) < edge or abs(local[normal]) > edge + .9:
+            continue
+        margin = .20 * actor['size'][1]
+        if abs(local[normal]) <= edge + margin:
+            continue
+        local[normal] = math.copysign(edge + margin, local[normal])
+        offset = _scene_rotate_xy(local, yaw)
+        position = [table['position'][0]+offset[0], table['position'][1]+offset[1], root[2]]
+        heading = face_camera_yaw(position, objects[operation['interactionTarget']]['position'], actor['yaw'])
+        before = {'position': root, 'yaw': actor['yaw']}
+        actor.update(position=position, yaw=heading)
+        pen = objects[tool]
+        if not pen.get('geometryLocked') and scene_prop_key(pen.get('label')) == 'pen':
+            pen_local = _scene_rotate_xy([a-b for a,b in zip(pen['position'],table['position'])], -yaw)
+            normal_position = math.copysign(max(0., edge - .11), local[normal])
+            if abs(pen_local[normal] - local[normal]) > abs(normal_position - local[normal]):
+                old_pen = pen['position']
+                pen_local[normal] = normal_position
+                pen_offset = _scene_rotate_xy(pen_local, yaw)
+                pen['position'] = [table['position'][0]+pen_offset[0],table['position'][1]+pen_offset[1],old_pen[2]]
+                changes.append({'subject':tool,'target':surface,'before':old_pen,'after':pen['position'],
+                                'reason':'work_tool_position_within_reach'})
+        for track in tracks:
+            if track['action'] == 'idle' or action_channel(track['action'], track.get('bodyPart')) in ('gesture', 'vocal', 'gaze'):
+                track.update(position=[*position[:2], track['position'][2]], yaw=heading)
+        grip = [t for t in tracks if t.get('target') == tool and t['action'] in ('reach','hold','write')]
+        if grip and table['size'][2] < .95 * actor['size'][2]:
+            start, end = min(t['start'] for t in grip), max(t['end'] for t in grip)
+            posture = {'subject':ident,'channel':'posture','action':'bend','target':None,
+                       'start':start,'end':end,'position':position[:],'yaw':heading}
+            execution['tracks'].append(posture)
+            scene_end = max(shot['end'] for shot in execution['scenes'])
+            if scene_end - end >= 1/24:
+                execution['tracks'].append({**posture,'action':'stand_up','start':end,'end':scene_end})
+            execution['tracks'].sort(key=lambda t: t['start'])
+        changes.append({'subject': ident, 'target': surface, 'before': before,
+                        'after': {'position': position, 'yaw': heading}, 'reason': 'stationary_work_surface_contact_rebased'})
+    return changes
+
+
 def prepare_scene_execution(design, *, relations, request, limits=None, revision_request=None,
                             allow_camera_split=True, authored_direction=False, object_registry=None):
     # The AI returns a complete revised scene. Do not resurrect its removals
@@ -373,13 +883,16 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     office_layout = meeting_layout = cafe_layout = kitchen_layout = store_layout = {'issues': []}
     park_layout = intersection_layout = event_layout = subway_layout = space_layout = {'issues': []}
     backpack_motion = None
-    if authored_direction and any(row.get('kind') == 'supported_by' for row in relations):
-        from .meeting_layout import prepare_meeting_layout
+    if authored_direction:
+        from .meeting_layout import OPPOSITE_AT_TABLE, prepare_meeting_layout
         required_chairs = [row for row in (object_registry or {}).get('objects', []) if row.get('required')
                            and row.get('kind') == 'prop' and row.get('role') == 'chair' and row.get('source') == 'prompt']
-        execution, relations, meeting_layout = prepare_meeting_layout(
-            execution, relations, effective_request, authored_seating_only=True,
-            registered_chair=required_chairs[0] if len(required_chairs) == 1 else None)
+        registered_chair = required_chairs[0] if len(required_chairs) == 1 else None
+        if any(row.get('kind') == 'supported_by' for row in relations) or (
+                registered_chair and OPPOSITE_AT_TABLE.search(initial)):
+            execution, relations, meeting_layout = prepare_meeting_layout(
+                execution, relations, effective_request, authored_seating_only=True,
+                registered_chair=registered_chair)
     if not authored_direction:
         from .office_layout import prepare_office_layout
         generated_objects = {row['id'] for row in objects['added']}
@@ -506,6 +1019,8 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
         first_state_changes=state['changes']
         execution,state=resolve_scene_state(execution,usable_supports,**state_options)
         state['changes']=[*first_state_changes,*[row for row in state['changes'] if row not in first_state_changes]]
+    correction['seatedGripPlacement'] = _place_seated_grip_props(execution, sections)
+    correction['stationaryWorkSurface'] = _place_stationary_work_surface_operator(execution, usable_supports, relations, effective_request)
     support_warnings=deepcopy(state['warnings'])+unresolved
     execution, initial=resolve_initial_states(execution)
     from .scene_execution_links import refresh_execution_links
