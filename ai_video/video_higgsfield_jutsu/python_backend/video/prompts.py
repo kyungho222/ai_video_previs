@@ -644,7 +644,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                           spatial_input='references', presentation='', audio_rule='', vocal_cues=None,
                           supports_reference_edit=False, camera_staging=False, requirements=(), object_links=None, asset_bindings=None,
                           max_length=None, opening_conflicts=(), wan_dialogue=False, compact_profile="",
-                          scoped_wan_mp4=False, excluded_camera_objects=()):
+                          scoped_wan_mp4=False, excluded_camera_objects=(), audio_driven=False):
     """Assemble selected direction once; all integrity/provenance stays internal."""
     from ..previs_reference import select_video_direction, _contract_json, continuous_shot_groups
     from ..character_direction import resolve_scene_appearance
@@ -664,7 +664,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                     and action['time']==[performance['start'],performance['end']]):
                 if performance['mode'] not in ('vocal','unresolved','none'):action['performance']=performance['mode']
                 if performance.get('language'):action['languageOverride']=performance['language']
-    for suppressed in (vocal_cues or {}).get('suppressedPerformances',[]):
+    for suppressed in (() if audio_driven else (vocal_cues or {}).get('suppressedPerformances', [])):
         for action in data['actions']:
             if (action['object']==suppressed['subject'] and action.get('channel')=='vocal'
                     and action['time']==[suppressed['start'],suppressed['end']]):
@@ -752,7 +752,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     references.append(f'Output {output_duration}s; times are output seconds, already scaled.')
     if asset_images and asset_files and not scoped_wan_mp4:
         references.append('No asset sheets, split panels or headless bodies on screen. Render each linked actor complete.')
-    if not scoped_wan_mp4 and (vocal_cues or {}).get('suppressedPerformances'):
+    if not audio_driven and not scoped_wan_mp4 and (vocal_cues or {}).get('suppressedPerformances'):
         references.append('audioIntent=silent_listener is a faulty vocal proxy, not speech. '
             'Follow ASSIGNED CUES for speakers/order; silent listeners stay silent even if a proxy says speak.')
     cast_summary, cast_diagnostics = cast_reference_summary(
@@ -1107,7 +1107,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     vocal_events = cues + voice_links['performances']
     unresolved_voice = bool((vocal_cues or {}).get('unresolved') or voice_links['conflicts'])
     vocal_tracks = any(track.get('channel') == 'vocal' for track in contract['execution'].get('tracks', []))
-    full_silence = (scoped_wan_mp4 and bool(vocal_cues) and not vocal_events and not scripts
+    full_silence = (not audio_driven and scoped_wan_mp4 and bool(vocal_cues) and not vocal_events and not scripts
                     and not unresolved_voice and not vocal_tracks and not (vocal_cues or {}).get('ensembles')
                     and no_speech == [[0, output_duration]])
     if scoped_wan_mp4:
@@ -1208,12 +1208,15 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             voice = voice.replace(DELIVERY_LANGUAGE_DEFAULTS, language_rule, 1)
         else:
             voice = language_rule + '\n' + voice
-    if any(cue.get('offscreen') for cue in cues):
+    if audio_driven:
+        voice = ('The timing and words below identify performers only. '
+                 'Sync visible articulation to Audio 1 instead of producing recorded speech.\n')
+    if not audio_driven and any(cue.get('offscreen') for cue in cues):
         voice = voice.replace('Use each assigned CAST voice with matching lip sync.',
                               'Use each assigned CAST voice; match lip sync only when the speaker is visible.')
         voice += ('Off-screen cues are audible only. Keep the assigned speaker outside the shot, '
                   'hold the requested listener framing, and lip sync only visible speakers.\n')
-    if dialogue_field_only and not cues and not scoped_wan_mp4:
+    if not audio_driven and dialogue_field_only and not cues and not scoped_wan_mp4:
         voice += (f'0–{output_duration:g}s: No dialogue. Do not voice any prompt text. '
                   'Keep requested non-speech audio.\n')
     if 'narrator' in cue_voices:
@@ -1303,7 +1306,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         conflict.setdefault('implementation','unverified')
     if voice_links['performances']:
         voice+='VOCAL PERFORMANCES\n'+json.dumps(voice_links['performances'],ensure_ascii=False,separators=(',',':'))+'\n'
-    if no_speech and not wan_timed_dialogue and not full_silence:
+    if not audio_driven and no_speech and not wan_timed_dialogue and not full_silence:
         voice += 'Keep all characters silent during these intervals; preserve requested ambience and effects.\n'
         voice+='NO SPEECH INTERVALS\n'+json.dumps(no_speech,separators=(',',':'))+'\n'
     if cues or ensembles or voice_links['performances'] or no_speech or dialogue_field_only or scoped_wan_mp4:add('voice_dialogue',voice)

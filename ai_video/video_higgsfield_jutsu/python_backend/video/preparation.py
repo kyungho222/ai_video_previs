@@ -21,7 +21,7 @@ from .camera_mp4 import (
 from .media import inspect_video
 from ..bgm import VOICE_ONLY
 from ..character_voice import vocal_overlap_contract
-from .audio_controls import video_audio_rule
+from .audio_controls import music_drives_lip_sync, video_audio_rule
 from ..voice_diagnostics import build_voice_diagnostics
 from ..scene_flow import FIRST_SCENE_CONTINUITY, SCENE_FLOW_RULES
 from ..creative_policy import KOREAN_ATMOSPHERE_RULE
@@ -731,6 +731,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
             user_prompt=generation_prompt,scene_prompt=scene_prompt,cast=direction['cast'],voice_plan=direction['plan'],
             asset_files=asset_files,bundle=bundle,reference_mode=mode,spatial_input=spatial_input,
             presentation=presentation,audio_rule=audio_rule,vocal_cues=vocal,
+            audio_driven=client.capabilities.provider == 'wan' and music_drives_lip_sync(options),
             supports_reference_edit=supports_video_edit(client, options),
             camera_staging=bool(options.get("cameraMp4Reference") or model_reference != reference),
             requirements=(source_scene.get('intentQuality') or {}).get('requirements',[]),

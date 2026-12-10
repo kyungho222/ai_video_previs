@@ -133,6 +133,9 @@ hand is left/right as requested; evidence is the exact user quote. Holding a pro
 Never attach a person's root to a hand-held prop. initialOwnership owns that connection; do not also
 emit attached_to/moves_with for the same owner/prop pair. Parent links are for actual carried/riding roots.
 Keep possession during speech/movement/cuts. An action on a held prop changes only what the request specifies.
+For a handheld performance prop, preserve the hand and time the hold with the corresponding vocal action.
+Keep an explicit raise-to-use instruction in the action requirements. If the prop starts elsewhere,
+use reach before hold, then the requested vocal interval.
 Closing or adjusting a held item does not put it down. Use hold with ownership=release/transfer only for an explicit
 release/handover; otherwise keep possession. Preserve unsupported operations as action requirements with exact quotes.
 Action hand selects left/right; null preserves the default.

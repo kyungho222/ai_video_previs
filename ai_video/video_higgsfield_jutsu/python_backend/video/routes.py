@@ -397,7 +397,7 @@ def create_video_router(service):
                                   or "voiceEnabled" in body or "musicEnabled" in body):
             from .audio_controls import wan_audio_options
             try:
-                audio_options = wan_audio_options(body, saved_options, has_music=bool(audio_assets))
+                audio_options = wan_audio_options(body, saved_options, has_music=bool(audio_assets), prompt=prompt)
             except ValueError as error:
                 raise HTTPException(400, detail=str(error)) from None
             audio_mode = "bgm" if audio_options["musicEnabled"] else "generated"

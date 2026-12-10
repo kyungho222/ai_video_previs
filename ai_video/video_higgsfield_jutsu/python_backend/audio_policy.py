@@ -21,6 +21,22 @@ def resolve_audio_mix_mode(mode=None, prompt=''):
     return 'sequential'
 
 
+def is_music_performance(prompt):
+    """Identify music-video or sung performance requests for audio assembly."""
+    return any(
+        re.search(
+            r'뮤직\s*비디오|\bmusic[ -]video\b|(?:노래|듀엣곡?|곡|후렴|소절)[을를]?\s*부(?:르|른|를|름)'
+            r'|(?:노래|랩)(?:를|을)?\s*(?:한다|하고|하며|하기)|\bsing(?:s|ing)?\s+(?:a|the|their|his|her)\b',
+            clause, re.I
+        ) and not re.search(
+            r'(?:부르지\s*않|부르지\s*말|노래(?:를)?\s*(?:하지\s*않|금지)|'
+            r'뮤직\s*비디오(?:를|는)?\s*(?:아닌|제외|금지)|\b(?:no|never|without|do not)\s+(?:singing|sing|music[ -]video)\b)',
+            clause, re.I
+        )
+        for clause in re.split(r'[\n.!?;]+', prompt or '')
+    )
+
+
 def resolve_wan_vocal_language(text, registered=None):
     """Recognize distinct scripts, then use the registered language for ambiguous words."""
     text = text or ''
@@ -226,11 +242,13 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
         return '\n'.join(rows)
     languages={'한국어':'ko','영어':'en','일본어':'ja','중국어':'zh','스페인어':'es','프랑스어':'fr',
                'korean':'ko','english':'en','japanese':'ja','chinese':'zh','spanish':'es','french':'fr'}
+    music_performance = is_music_performance(request)
+
     def explicit_language(value):
         value=re.sub(r'“[^”]*”|"[^"\n]*"','',value)
         value='\n'.join(line for line in value.splitlines() if not VOCAL_NEGATIVE.search(line))
         matches=re.findall(r'(한국어|영어|일본어|중국어|스페인어|프랑스어)로|\bin\s+(Korean|English|Japanese|Chinese|Spanish|French)\b'
-                           r'|(?:발화 언어|speech language)[ \t]*[:：][ \t]*(한국어|영어|일본어|중국어|스페인어|프랑스어|Korean|English|Japanese|Chinese|Spanish|French)(?=[ \t.,。\r\n]|$)',value,re.I)
+                           r'|(?:발화 언어|가사 언어|보컬 언어|노래 언어|speech language|lyric language|vocal language)[ \t]*[:：][ \t]*(한국어|영어|일본어|중국어|스페인어|프랑스어|Korean|English|Japanese|Chinese|Spanish|French)(?=[ \t.,。\r\n]|$)',value,re.I)
         return {languages[(a or b or c).lower()] for a,b,c in matches}
     # The existing source section parser owns timing. Preserve scene windows and
     # textual order; do not invent word-level or equal-duration subdivisions.
@@ -670,7 +688,8 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 continue
             if matching_cues:
                 performance['explicitJoint']=any(c.get('delivery') in ('simultaneous','overlap') for c in matching_cues)
-            elif dialogue_field_only and mode != 'humming':
+            elif (dialogue_field_only and mode != 'humming'
+                  and not (music_performance and mode in ('singing', 'rap', 'chanting'))):
                 suppressed.append({**performance, 'reason': 'no_authored_dialogue_for_track'})
                 continue
             chosen=explicit_language(actor_text) or explicit_language(global_text)
@@ -680,7 +699,10 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 if len(chosen) > 1:
                     unresolved.append({'kind':'speaker_language_conflict','speaker_ids':[owners[0]['character_id']]})
                 else:
-                    performance['language']=resolve_wan_vocal_language('', owners[0].get('voice_language'))
+                    song_vocal = mode in ('singing', 'rap', 'chanting') or (
+                        music_performance and mode in ('vocal', 'unresolved'))
+                    registered = 'ko' if song_vocal else owners[0].get('voice_language')
+                    performance['language'] = resolve_wan_vocal_language('', registered)
             performances.append(performance)
         for cue in cues:
             window=cue.get('sceneInterval')
