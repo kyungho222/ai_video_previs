@@ -78,6 +78,13 @@ def _mark_timed_vocal_overlap(cues, scene_index):
                        overlapGroup=group_id)
 
 
+SCENARIO_SPEAKER_PLACEHOLDER = 'CAST LABEL'
+
+
+def _is_scenario_speaker_placeholder(label):
+    return ' '.join(label.split()).casefold() == SCENARIO_SPEAKER_PLACEHOLDER.casefold()
+
+
 def resolve_speaker_labels(label, aliases):
     """Resolve a literal label or a list of distinct, uniquely registered speakers."""
     def numbered_name(value):
@@ -88,6 +95,8 @@ def resolve_speaker_labels(label, aliases):
     def resolve_one(name):
         if name in aliases:
             return name if len(aliases[name]) == 1 else None
+        if _is_scenario_speaker_placeholder(name) and len(aliases.get(SCENARIO_SPEAKER_PLACEHOLDER, ())) == 1:
+            return SCENARIO_SPEAKER_PLACEHOLDER
         key = numbered_name(name)
         if key:
             candidates = []
@@ -156,6 +165,10 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
         aliases[name] = {'__narrator__'}
     from .character_voice import character_delivery_defaults
     delivery_defaults,delivery_defaults_diagnostics=character_delivery_defaults(cast,request,aliases)
+    # Older scenario instructions leaked this literal speaker slot into cards.
+    # An otherwise unnamed line has a deterministic owner only with a sole cast member.
+    if len(cast) == 1:
+        aliases.setdefault(SCENARIO_SPEAKER_PLACEHOLDER, {cast[0]['character_id']})
     cues, unresolved = [], []
     silent_scenes = []
 
@@ -531,9 +544,10 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                         timed_label = True
             # A qualified speaker row is explicit even without Markdown bullets.
             standalone_timed = bool(dialogue_field_only and wan_language and timed_label)
-            standalone_named = bool(dialogue_field_only and wan_language and inline
-                                    and resolve_speaker_labels(speaker_label, aliases) and section.get('range')
-                                    and re.match(r'^[-*]\s+', line))
+            placeholder_speaker = bool(inline and _is_scenario_speaker_placeholder(speaker_label))
+            standalone_named = bool(dialogue_field_only and wan_language and inline and section.get('range')
+                                    and re.match(r'^[-*]\s+', line)
+                                    and (placeholder_speaker or resolve_speaker_labels(speaker_label, aliases)))
             legacy_named_line = (legacy_allowed and inline and re.match(r'^[-*]\s+', line)
                                  and (line_index in legacy_delivery_rows or (
                                      len(members := aliases.get(inline[1].strip(), ())) == 1
@@ -556,7 +570,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                     unresolved.append({'kind': 'vocal_timing_unresolved', 'sourceScene': section_index})
                     continue
                 resolved_labels = resolve_speaker_labels(label, aliases)
-                if standalone_timed and not resolved_labels:
+                if (standalone_timed or placeholder_speaker) and not resolved_labels:
                     unresolved.append({'kind': 'speaker_unresolved', 'speaker_ids': [label], 'text': words})
                     continue
                 if wan_language:

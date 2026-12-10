@@ -2,7 +2,7 @@
 from copy import deepcopy
 import math
 import re
-from .resources.scene_props import scene_terrain_height, scene_prop_key, CATALOG, scene_prop_parts, scene_support_bounds, scene_local_prop_parts, scene_seat_xy, scene_support_is_planar, scene_part_bounds
+from .resources.scene_props import scene_terrain_height, scene_environment_type, scene_prop_key, CATALOG, scene_prop_parts, scene_support_bounds, scene_local_prop_parts, scene_seat_xy, scene_support_is_planar, scene_part_bounds
 from .scene_contract import action_channel
 from .resources.scene_motion import _scene_rotate_xy, _TERRAIN_MODES, face_camera_yaw, sample_track, execution_sample_frames
 
@@ -576,7 +576,7 @@ def resolve_scene_state(design, supports, *, repaired_seats=None, source_section
                 initial['posture'] = 'floor_sitting'
             seated_initial = True
         surface= support_top(support) if support else None
-        offset=.51*actor['size'][2] if seated_initial else 0
+        offset=.51*actor['size'][2] if seated_initial and scene_environment_type((support or {}).get('label')) != 'floor' else 0
         base = max(0,surface-offset) if support else 0 if initial_seat else actor['position'][2]
         state = {'rootAnchor':'feet', 'supportId':support['id'] if support else None,
                   'supportHeight':surface if support else base, 'status':'resolved' if support or base==0 else 'inherited',
@@ -697,7 +697,9 @@ def resolve_scene_state(design, supports, *, repaired_seats=None, source_section
                     mode='unresolved_support_exit'
                     warnings.append({'subject':ident,'start':t['start'],'reason':mode})
             if grounded or (mode=='seated' and (support or use_floor)):
-                desired=surface-(.51*actor['size'][2] if mode=='seated' else 0) if support else base
+                floor = support and scene_environment_type(support.get('label')) == 'floor'
+                offset = .51 * actor['size'][2] if mode == 'seated' and not floor else 0
+                desired = surface - offset if support else base
                 change(t,[*t['position'][:2],max(0,desired)],ident,'track.position','grounded_root_on_support')
             state['transitions'].append({'start':t['start'],'end':t['end'],'action':action,'mode':mode,
                                          'rootPosition':t['position'][:],

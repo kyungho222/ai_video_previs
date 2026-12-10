@@ -10,7 +10,7 @@ from .cloud_python import prepare_cloud_python
 from .video_errors import VideoError, MAX_REFERENCE_BYTES
 from .video_media import download_video, inspect_video
 
-CAMERA_REFERENCE_VERSION = 3
+CAMERA_REFERENCE_VERSION = 4
 
 
 def unbound_camera_reference_ids(subjects, assets, character_bindings, object_links=None, *, mapped_object_ids=()):
@@ -66,7 +66,7 @@ def scene_project_id(service, descriptor, explicit=None):
 
 
 async def prepare_camera_reference(client, project_id, target, record, save, progress, *,
-                                   authentication=None, excluded_object_ids=()):
+                                   authentication=None, excluded_object_ids=(), hide_actor_markers=False):
     """Persist a render operation before submission and resume it by operation ID."""
     await require_connection(client, authentication=authentication)
 
@@ -88,7 +88,8 @@ async def prepare_camera_reference(client, project_id, target, record, save, pro
         raise VideoError("재개할 카메라 참조 작업의 프로젝트가 일치하지 않습니다.")
     excluded_object_ids = sorted(set(excluded_object_ids))
     if (record and record.get("version") == CAMERA_REFERENCE_VERSION and record.get("operationId")
-            and record.get("excludedObjectIds") == excluded_object_ids):
+            and record.get("excludedObjectIds") == excluded_object_ids
+            and record.get("hideActorMarkers") == hide_actor_markers):
         response, _ = await invoke("get_operation", {
             "projectId": project_id, "operationId": record["operationId"],
         })
@@ -100,18 +101,25 @@ async def prepare_camera_reference(client, project_id, target, record, save, pro
             raise VideoError("카메라 참조를 렌더링할 확정 3D 장면이 없습니다.")
         record = {"version": CAMERA_REFERENCE_VERSION, "projectId": project_id,
                   "operationId": "camera-reference-" + uuid4().hex[:16], "state": "submitted",
-                  "excludedObjectIds": excluded_object_ids}
+                  "excludedObjectIds": excluded_object_ids, "hideActorMarkers": hide_actor_markers}
         save(dict(record))
         response, _ = await invoke("run_python", {
             "projectId": project_id, "operationId": record["operationId"],
             "revision": revision, "expectedSceneSequence": sequence, "waitSeconds": 8,
-            "code": prepare_cloud_python(f"result=render_camera_staging_reference({excluded_object_ids!r})"),
+            "code": prepare_cloud_python(
+                f"result=render_camera_staging_reference({excluded_object_ids!r}, {hide_actor_markers!r})"),
         })
     response = await settle_operation(client, response, emit)
     data = result_data(response) or {}
     operation = data.get("operation") or {}
     if operation.get("status") != "succeeded":
         raise VideoError("카메라·배치 전용 MP4 렌더링이 완료되지 않았습니다. 원격 작업 상태를 확인하세요.")
+    details = operation.get("result") or {}
+    if hide_actor_markers and details.get("actorMarkers") != "hidden":
+        raise VideoError("인물 마커 제거가 확인되지 않은 카메라 MP4는 사용할 수 없습니다.")
+    if hide_actor_markers and details.get("skipReason") == "no_visible_scene_landmarks":
+        save({**record, "state": "skipped", "render": details})
+        return None
     artifacts = [item for item in operation.get("generatedArtifacts", [])
                  if item.get("mediaType") == "video/mp4"]
     artifact = next((item for item in artifacts if item.get("name") == "camera-staging.mp4"),
@@ -129,7 +137,6 @@ async def prepare_camera_reference(client, project_id, target, record, save, pro
     await download_video(download["url"], target, headers=download.get("headers"),
                          max_bytes=MAX_REFERENCE_BYTES)
     info = inspect_video(target, max_duration=None, min_fps=0, check_dimensions=False)
-    details = operation.get("result") or {}
     record = {**record, "state": "ready", "duration": info["duration"],
               "referenceKind": "camera_staging", "artifactId": artifact["id"], "render": details}
     try:

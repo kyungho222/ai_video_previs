@@ -376,6 +376,21 @@ def audit_execution_measurements(plan, runtime):
             record('root_execution','unverified' if len(errors)!=len(values) else 'matched' if max(errors)<=.03 else 'mismatch',
                    subject=track['subject'],action=track['action'],sourceBeat=track.get('sourceBeat'),maximumPositionError=max(errors,default=None))
             if yaw_errors:record('root_direction','matched' if max(yaw_errors)<=3 else 'mismatch',subject=track['subject'],maximumError=max(yaw_errors))
+        if track['action'] == 'bow':
+            angles = []
+            for row, obj in values:
+                joints = obj.get('joints') or {}
+                head, pelvis = joints.get('Head'), joints.get('Pelvis')
+                if all(isinstance(point, (list, tuple)) and len(point) == 3
+                       and all(_measurement_number(value) for value in point) for point in (head, pelvis)):
+                    dx, dy, dz = (a - b for a, b in zip(head, pelvis))
+                    angles.append(math.degrees(math.atan2(math.hypot(dx, dy), dz)))
+            kneeling = any((obj.get('state') or {}).get('posture') == 'kneel' for _, obj in values)
+            minimum = 40 if kneeling else 12
+            peak = max(angles, default=None)
+            record('bow_pose_execution', 'unverified' if peak is None else 'matched' if peak >= minimum else 'mismatch',
+                   subject=track['subject'], sourceBeat=track.get('sourceBeat'), action='bow',
+                   maximumInclination=peak, minimumInclination=minimum, measuredSamples=len(angles))
         if track.get('faceCamera') and track['action']=='turn' and track.get('bodyPart')!='head':
             # Check the settled end of the requested turn, including inherited
             # head orientation. A concurrent speech/gesture track is not a

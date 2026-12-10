@@ -1185,7 +1185,12 @@ def human_pose(sample):
         if action in ('idle','walk','run','move','turn',*_HELD_POSTURES) else None) or action
     arm_u = sample.get('gesture_phase', sample.get('vocal_phase', u))
     arm_seconds = sample.get('gesture_seconds', sample.get('vocal_seconds', seconds))
-    bow = .55 * max(0., _scene_math.sin(_scene_math.pi * arm_u)) if arm_action == 'bow' else 0.
+    bow_arc = max(0., _scene_math.sin(_scene_math.pi * arm_u)) if arm_action == 'bow' else 0.
+    # A standing greeting uses a shallow bend; a bow from a kneeling pose
+    # lowers the torso far enough to read as a distinct action from the front.
+    bow = (.55 + .65 * kneeling) * bow_arc
+    if arm_action == 'bow' and kneeling:
+        crouch += .16 * kneeling * bow_arc
     angles = {'bend': .78, 'crouch': .26, 'lean': sample.get('leanAngle', 0.)}
     bow += before * angles.get(previous, 0.) + after * angles.get(current, 0.) + sample.get('locomotionLean',0.)
     if rising:
@@ -1208,12 +1213,13 @@ def human_pose(sample):
         joints[side + '_Foot'] = [sign * .13, step, .08 + max(0, step) * .6]
         if seated:
             joints[side + '_Foot'][1] += .38 * seated
-        if floor_sitting:
-            joints[side + '_Foot'] = _scene_mix(joints[side + '_Foot'], [sign * .17, .44, .08], floor_sitting)
-            joints[side + '_Knee'] = [sign * .38, .25, .15]
-        if kneeling:
-            joints[side + '_Foot'] = _scene_mix(joints[side + '_Foot'], [sign * .13, -.45, .08], kneeling)
-            joints[side + '_Knee'] = [sign * .13, .08, .075]
+        floor_pose = floor_sitting + kneeling
+        if floor_pose:
+            kneel_weight = kneeling / floor_pose
+            knee = _scene_mix([sign * .38, .25, .15], [sign * .13, .08, .075], kneel_weight)
+            floor_foot = _scene_mix([sign * .17, .44, .08], [sign * .13, -.45, .08], kneel_weight)
+            joints[side + '_Knee'] = knee
+            joints[side + '_Foot'] = _scene_mix(joints[side + '_Foot'], floor_foot, floor_pose)
         if sample.get('locomotionFeet') and not sample.get('treadmill'):
             joints[side + '_Foot'] = sample['locomotionFeet'][side]
         if side == 'R' and action in ('kick', 'stomp'):
@@ -1281,7 +1287,7 @@ def human_pose(sample):
     support_progress = after * (current in ('lie_down','lie_prone')) + before * (previous in ('lie_down','lie_prone'))
     return {'joints': joints, 'crouch': crouch,'pelvisShift':shift,'pelvisBack':hip_back,'legLength':.4255, 'bow':bow,
             'jump':jump,
-            'fall':fall, 'pitch':pitch, 'rootLift':root_lift, 'kneeBlend':max(floor_sitting,kneeling),
+            'fall':fall, 'pitch':pitch, 'rootLift':root_lift, 'kneeBlend':floor_sitting+kneeling,
             'supportProgress':support_progress}
 
 

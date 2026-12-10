@@ -108,8 +108,9 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
                     raise ValueError('최종 입력의 확정 연출 정보가 누락·변경 또는 중복됐습니다.')
         except ValueError as error:
             raise VideoError(str(error)) from None
+    camera_fallback = not sends_video and metadata.get('cameraReferenceFallback')
     fallback = None if user_template else metadata.get('previsConflictFallback')
-    if fallback and (mode != fallback['usedInput'] or spatial or sends_video != (mode == 'video')
+    if fallback and ((mode != fallback['usedInput'] and not camera_fallback) or spatial or sends_video != (mode == 'video')
                      or not asset_files or (bundle or {}).get('guides')):
         raise VideoError('시작 구도 충돌로 제외한 가이드를 제출할 수 없습니다.')
     character_selection = {} if user_template else metadata.get('characterReferenceDelivery') or {}
@@ -143,13 +144,16 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         raise PromptLengthError(
             f"통합 프롬프트는 선택 모델 기준 {capabilities.prompt_limit}자 이하여야 합니다."
         )
-    segmented = (capabilities.provider == "wan" and mode == "video" and sends_video
-                 and max(options["duration"], metadata.get("duration") or 0) > REFERENCE_CLIP_SECONDS)
+    segmented = (capabilities.provider == "wan" and (
+        (mode == "video" and sends_video
+         and max(options["duration"], metadata.get("duration") or 0) > REFERENCE_CLIP_SECONDS)
+        or (camera_fallback and options["duration"] > REFERENCE_CLIP_SECONDS)
+    ))
     voice_master = None
     if options.get("voiceClips"):
         from .audio_first import prepare_voice_master
 
-        if segmented or not sends_video or not contract or not metadata.get("deliveryDirection"):
+        if segmented or not (sends_video or camera_fallback) or not contract or not metadata.get("deliveryDirection"):
             raise VideoError("화자별 음원 합성에는 분할하지 않는 MP4와 확정 발화 계약이 필요합니다.")
         try:
             voice_master, metadata["voiceMaster"] = await prepare_voice_master(
@@ -161,7 +165,7 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     ratio = options.get('aspect') or "adaptive"
     if (
         not options.get('aspect')
-        and (segmented or comparison or mode == "images" or spatial and spatial_input == "references")
+        and (segmented or comparison or mode in ("images", "text") or spatial and spatial_input == "references")
         and metadata.get("width")
         and metadata.get("height")
     ):
@@ -181,8 +185,10 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
             raise VideoError("긴 프리비즈 MP4를 나눠 전달하려면 저장된 프리비즈 실행 및 대사 정보가 필요합니다.")
         await asyncio.to_thread(bind_source_identity, job["source"], reference, metadata["sourceIdentity"])
         metadata["referenceDelivery"] = client.reference_delivery(
-            mode, spatial_input, has_video=True, guide_count=0)
-        metadata["referenceDelivery"]["segmentSourceKind"] = "camera_staging"
+            mode, spatial_input, has_video=sends_video, guide_count=0)
+        metadata["referenceDelivery"]["segmentSourceKind"] = "camera_staging" if sends_video else None
+        if camera_fallback:
+            metadata["referenceDelivery"]["videoExclusionReason"] = camera_fallback["reason"]
         if requested_reference_use:
             metadata["referenceDelivery"]["requestedUse"] = requested_reference_use
         if requested_reference_use == WAN_MP4_STAGING_USE:
@@ -231,6 +237,8 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
                     referenceVideoKind='camera_staging' if separated else 'original' if sends_video else None,
                     imageCount=sum(t in ('reference_image','first_frame','last_frame') for t in media_types),
                     startingImageCount=media_types.count('first_frame'))
+    if camera_fallback:
+        delivery['videoExclusionReason'] = camera_fallback['reason']
     if capabilities.provider == 'replicate_video' and image_assets:
         delivery['imageAssets'] = [
             {'assetId': asset.get('id'),

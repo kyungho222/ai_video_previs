@@ -26,7 +26,7 @@ def array(items):
 
 TEXT = {'type': 'string'}
 NUMBER = {'type': 'number'}
-CAMERA_ELEVATION = {**NUMBER, 'minimum': -45, 'maximum': 70}
+CAMERA_ELEVATION = {**NUMBER, 'minimum': -45, 'maximum': 89}
 VECTOR = {**array(NUMBER), 'minItems': 3, 'maxItems': 3}
 CAMERA = obj({'focus': array(TEXT), 'framing': {'type': 'string', 'enum': list(FRAMINGS)},
               'movement': {'type': 'string', 'enum': list(MOVEMENTS)},
@@ -175,6 +175,24 @@ class SceneValidationError(ValueError):
             f"{index}. {issue['path']}: {issue['message']}" for index, issue in enumerate(issues, 1)))
 
 
+MAX_PHYSICAL_SIZE = 20
+MAX_SAND_FOOTPRINT = 50
+
+
+def physical_size_maximum(subject, axis):
+    if axis < 2 and subject.get('kind') == 'prop' and subject.get('sizeMode') == 'dimensions':
+        from .resources.scene_props import scene_environment_type, scene_prop_key
+        label = subject.get('label')
+        if scene_prop_key(label) == 'sand':
+            return MAX_SAND_FOOTPRINT
+        size = subject.get('size')
+        if (subject.get('shape') == 'box' and isinstance(size, list) and len(size) == 3
+                and type(size[2]) in (int, float) and 0 < size[2] <= .5
+                and scene_environment_type(label) in ('floor', 'road', 'terrain')):
+            return MAX_SAND_FOOTPRINT
+    return MAX_PHYSICAL_SIZE
+
+
 def physical_size_issues(subjects):
     """Dimensions and rig scales must be positive; thin props are not 5cm thick."""
     issues = []
@@ -185,13 +203,14 @@ def physical_size_issues(subjects):
         if not isinstance(size, list) or len(size) != 3:
             continue  # The structural contract handles missing/malformed vectors.
         for axis, value in enumerate(size):
-            if type(value) in (int, float) and math.isfinite(value) and 0 < value <= 20:
+            maximum = physical_size_maximum(subject, axis)
+            if type(value) in (int, float) and math.isfinite(value) and 0 < value <= maximum:
                 continue
             ident, label = subject.get('id'), subject.get('label')
             issues.append({'path':f'subjects[{index}].size[{axis}]', 'kind':'invalid_physical_size',
                 'subjectId':ident, 'label':label, 'value':value, 'sizeMode':subject.get('sizeMode'),
-                'expected':{'exclusiveMinimum':0,'maximum':20},
-                'message':f'physical size must be finite and 0 < size <= 20; object={ident} ({label}), value={value}; cannot infer geometry or group membership'})
+                'expected':{'exclusiveMinimum':0,'maximum':maximum},
+                'message':f'physical size must be finite and 0 < size <= {maximum}; object={ident} ({label}), value={value}; cannot infer geometry or group membership'})
     return issues
 
 def validate_physical_sizes(subjects):
@@ -521,7 +540,8 @@ def execution_scene(value, duration, *, titles=(), request=''):
             'kind': subject.get('kind') if subject.get('kind') in KINDS else 'human',
             'shape': subject.get('shape') if subject.get('shape') in ('box', 'sphere', 'cylinder') else 'box',
             'color': vector(subject.get('color'), 0, 1, [.4, .5, .7]),
-            'size': vector(subject.get('size'), math.nextafter(0, 1), 20, [1, 1, 1]),
+            'size': subject['size'][:] if isinstance(subject.get('size'), list) and len(subject['size']) == 3
+                    else vector(subject.get('size'), math.nextafter(0, 1), MAX_PHYSICAL_SIZE, [1, 1, 1]),
             'position': vector(subject.get('position'), -50, 50, [0, 0, 0], ground=True),
             'yaw': number(subject.get('yaw'), -720, 720)})
         initial = subject.get('initialState')

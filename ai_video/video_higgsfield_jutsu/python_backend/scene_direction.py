@@ -40,7 +40,7 @@ DIRECTION_SCHEMA = obj({
         'intent': {'type': 'string'},
         'weight': {'type': 'number', 'minimum': .001, 'maximum': 100},
         'seconds': {'type': ['number', 'null'], 'minimum': 1 / 24},
-        'actions': {**array(_action), 'minItems': 1, 'maxItems': 24},
+        'actions': {**array(_action), 'maxItems': 24},
         'camera': _camera,
     })), 'minItems': 1, 'maxItems': 40},
 })
@@ -97,10 +97,12 @@ def direction_wire_schema(*,source=None,object_registry=None,sections=None):
     # Keep provider-facing numeric ranges aligned with the execution validator.
     # Homogeneous vectors remain provider compatible: per-axis ground checks and
     # cross-field actor/ownership rules still run in Python after normalization.
+    from .scene_contract import MAX_SAND_FOOTPRINT
+
     def execution_ranges(schema):
         for key,child in schema.get('properties',{}).items():
             if key in ('size','color','background','position','handPosition') and child.get('items',{}).get('type')=='number':
-                bounds=({'exclusiveMinimum':0,'maximum':20} if key=='size' else
+                bounds=({'exclusiveMinimum':0,'maximum':MAX_SAND_FOOTPRINT} if key=='size' else
                         {'minimum':0,'maximum':1} if key in ('color','background') else
                         {'minimum':-50,'maximum':50})
                 child['items'].update(bounds)

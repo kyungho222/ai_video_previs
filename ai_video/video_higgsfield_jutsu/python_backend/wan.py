@@ -251,7 +251,7 @@ class WanClient:
         generate_audio=True,
     ):
         base = self.base(region)
-        if reference_mode not in ("video", "images", "spatial", "spatial_motion") or (
+        if reference_mode not in ("video", "images", "spatial", "spatial_motion", "text") or (
             reference_mode == "video" and not reference
         ):
             raise WanError("참고 입력 방식을 확인하세요.")
@@ -293,7 +293,7 @@ class WanClient:
             prompt = final_prompt
         body = {
             "model": MODEL,
-            "input": {"prompt": prompt, "media": media},
+            "input": {"prompt": prompt, **({"media": media} if media else {})},
             "parameters": {
                 "duration": duration,
                 "resolution": resolution,
@@ -303,7 +303,7 @@ class WanClient:
             },
         }
         logger = logging.getLogger('uvicorn.error')
-        media_types = [item['type'] for item in body['input']['media']]
+        media_types = [item['type'] for item in media]
         if logger.isEnabledFor(logging.DEBUG):
             # Use the actual HTTP body, with neither prompt text nor media URLs in the log.
             prompt_bytes = body['input']['prompt'].encode('utf-8')

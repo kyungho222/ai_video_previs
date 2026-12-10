@@ -69,6 +69,7 @@ Never replace the source name with only a transliteration. Do not guess gender o
 Labels are source identity evidence for asset and dialogue linking, not decorative descriptions.
 Human sizes are scale factors
 relative to a 1.94m human (sizeMode=scale); use sizeMode=dimensions only for actual metre dimensions. Quadruped/bird sizes scale a 1m proxy; prop sizes are metres.
+For terrain and water, use local proxy dimensions around the action and preserve the shore, ground and water placement. Keep each size axis at or below 20 except the horizontal metre dimensions of sand, which may reach 50 when needed to support the action.
 Positions are world metres, Z up, ground z=0; subject front is +Y, yaw is degrees around Z.
 Each subject has initialState={{posture,facingTarget,facingPart}}. Use the schema posture matching the requested initial pose, including prone,
 kneeling and floor_sitting, or null when unspecified. facingTarget is the stable ID of the
@@ -182,7 +183,9 @@ Actions last for their enclosing beat. Compose concurrent root, arm, speech and 
 include a locomotion action when talking or gesturing while moving. Only root actions move the root.
 Use one action per channel, except holds on different props in explicit opposite hands with ownership null/keep.
 Keep posture changes and locomotion in separate beats. Omitted actors retain their prior pose.
-Use bow for a brief upper-body bow and natural return; crouch is a sustained lowered-knee posture,
+Put camera movement in beat.camera. For a shot with only camera movement and no actor action, actions may be empty.
+Use bow for an upper-body bow and return. For an explicitly kneeling bow, establish the kneeling posture
+before or during the approach to the bow and keep the named floor as its support. A crouch is a sustained lowered-knee posture,
 not a polite bow. Use kneel for knees on a support, lie_down face up and lie_prone face down;
 name a bed or sofa as the action target, or use null for the floor. Use sit with a seat target for
 furniture and null for floor sitting (initialState.posture=floor_sitting if initially on the floor).

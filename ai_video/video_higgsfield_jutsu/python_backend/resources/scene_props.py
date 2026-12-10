@@ -450,7 +450,7 @@ def scene_environment_type(label):
         return key if key in ('stage','wall','stairs','ramp','window','door','fence','sliding_door') else None
     text=str(label or '').casefold()
     for kind,pattern in (
-        ('floor',r'\bfloor\b|\bground\b|바닥|지면'),
+        ('floor',r'\bfloor\b|\bground\b|바닥|지면|대청마루|목재\s*마루'),
         ('road',r'\broad(?:way)?\b|\bstreet\b|도로|차도'),
         ('ceiling',r'\bceiling\b|\broof\b|천장|지붕'),
         ('terrain',r'\bterrain\b|지형'),

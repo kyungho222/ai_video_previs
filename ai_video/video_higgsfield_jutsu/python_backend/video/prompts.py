@@ -7,8 +7,9 @@ import time
 from copy import deepcopy
 
 import httpx
+from ..asset_roles import canonical_asset_role
 from ..creative_policy import KOREAN_ATMOSPHERE_RULE
-from ..audio_policy import resolve_speaker_labels, schedule_scene_dialogue
+from ..audio_policy import SCENARIO_SPEAKER_PLACEHOLDER, resolve_speaker_labels, schedule_scene_dialogue
 from ..scene_flow import SCENE_FLOW_RULES
 from ..character_voice import (bind_voice_cues, verify_voice_bindings, project_voice_profile,
                                timed_voice_overlaps, spoken_cue_rows, performance_expression_notes, authored_performance_notes,
@@ -32,7 +33,7 @@ from .policy import (
     SPEECH_LANGUAGE_RULES,
 )
 
-PROMPT_POLICY_VERSION = "previs-compact-python-v44-shot-framing-reference"
+PROMPT_POLICY_VERSION = "previs-compact-python-v45-reference-asset-roles"
 
 
 def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_duration, performances=(),
@@ -51,6 +52,8 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
         ident = cast_ids[actor['character_id']]
         for name in [actor.get('label'), *actor.get('aliases', []), *actor.get('source_object_ids', [])]:
             if name: aliases.setdefault(name, set()).add(ident)
+    if len(cast) == 1:
+        aliases.setdefault(SCENARIO_SPEAKER_PLACEHOLDER, {cast_ids[cast[0]['character_id']]})
     projected = []; silence = []; diagnostics = []
     numbered_sections = bool(sections)
     if sections:
@@ -270,12 +273,14 @@ def build_video_prompt(
     roles = {
         "character": "final character identity and appearance",
         "background": "environment atmosphere reference; reconstruct for the authored staging",
-        "other": "prop or style reference",
+        "object": "reference for the assigned object, prop or garment; use it as specified in the scene",
+        "composition": "reference for scene composition and placement",
+        "continuity": "reference for continuity with the preceding scene or clip",
     }
     for index, item in enumerate(reference_images or [], 1):
-        references.append(
-            f"Image {index}: {roles[item['role']]}. Multiple views in one sheet describe the same asset."
-        )
+        role = canonical_asset_role(item.get("role"))
+        purpose = roles.get(role, "general visual reference; use only where relevant to the request")
+        references.append(f"Image {index}: {purpose}. Multiple views in one sheet describe the same asset.")
     generation = [MOTION_RULES, INDEPENDENT_REACTION_RULES, CONTINUITY_RULES, SPEECH_LANGUAGE_RULES]
     if has_previs and reference_images:
         generation.insert(1, ASSET_REBUILD_RULES)
@@ -744,6 +749,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     references=[]
     if scoped_wan_mp4:
         references.append(WAN_MP4_STAGING_RULE)
+        if camera_staging:
+            references.append('Video 1 may show scenery without performers. Use the written staging, timing and '
+                              'cast references to place and move each performer. Keep the scene populated as requested.')
         references.append('Only requested performers may appear on stage; do not add a band, backing singers or extras. '
                           'Honor the requested starting framing of each scene, even when it reverses or restarts a camera move.')
     elif sends_video and camera_staging:

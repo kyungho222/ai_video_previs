@@ -1,6 +1,7 @@
 """Scenario wire schemas and output text normalization."""
 import math
 import re
+from copy import deepcopy
 
 from .sections import (
     COMMON_HEADINGS,
@@ -255,6 +256,15 @@ def number_scenario_cast(scenes):
 
 
 DEFAULT_SCENARIO_DURATION = 15
+LONG_SCENE_SECONDS = 15
+
+
+def scenario_scene_limits(duration):
+    if duration is not None and duration > LONG_SCENE_SECONDS:
+        full, remainder = divmod(duration, LONG_SCENE_SECONDS)
+        count = int(full) + bool(remainder)
+        return count, count
+    return MIN_SCENES, MAX_SCENES
 
 
 def _scenario_seconds(raw):
@@ -269,23 +279,33 @@ def _scenario_seconds(raw):
 def resolve_scenario_duration(body, text):
     """Honor explicit total length and otherwise use the scenario default."""
     unquoted = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”', '', text or '')
-    patterns = (
-        r'(?:전체\s*(?:영상\s*)?|영상\s*)(?:길이|시간|분량)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*초',
-        r'(\d+(?:\.\d+)?)\s*초\s*(?:분량(?:의)?(?:\s*영상)?|(?:짜리\s*)?(?:영상|숏폼|시나리오))',
+    korean_time = r'(?:(\d+(?:\.\d+)?)\s*분(?:\s*(\d+(?:\.\d+)?)\s*초)?|(\d+(?:\.\d+)?)\s*초)'
+    korean_patterns = (
+        r'(?:전체\s*(?:영상\s*)?|영상\s*)(?:길이|시간|분량)\s*[:=]?\s*' + korean_time,
+        korean_time + r'\s*(?:분량(?:의)?(?:\s*영상)?|(?:짜리\s*)?(?:영상|숏폼|시나리오))',
+    )
+    second_patterns = (
         r'\b(?:video|total)\s+(?:duration|length)\s*(?:is|=|:)?\s*(\d+(?:\.\d+)?)\s*(?:seconds?|s)\b',
         r'(?m)^\s*(?:#{1,6}\s*)?(?:TIMELINE|타임라인)\s*[—–:\-]?\s*(\d+(?:\.\d+)?)\s*(?:초|s(?:ec(?:onds)?)?\b)',
     )
-    declared = {_scenario_seconds(match[1]) for pattern in patterns for match in re.finditer(pattern, unquoted, re.I)}
+    declared = {_scenario_seconds(match[1]) for pattern in second_patterns for match in re.finditer(pattern, unquoted, re.I)}
+    for pattern in korean_patterns:
+        for minutes, minute_seconds, seconds in re.findall(pattern, unquoted):
+            declared.add(_scenario_seconds(60 * float(minutes or 0) + float(minute_seconds or seconds or 0)))
     selected = _scenario_seconds(body['duration']) if body.get('duration') is not None else None
     if len(declared) > 1 or (selected is not None and declared and selected not in declared):
         raise ValueError('duration과 요청문의 전체 영상 길이가 다릅니다. 동일한 시간으로 지정하세요.')
-    return selected if selected is not None else next(iter(declared), DEFAULT_SCENARIO_DURATION)
+    duration = selected if selected is not None else next(iter(declared), DEFAULT_SCENARIO_DURATION)
+    if duration > LONG_SCENE_SECONDS * MAX_SCENES:
+        raise ValueError(f'15초 단위 시나리오는 최대 {LONG_SCENE_SECONDS * MAX_SCENES}초까지 생성할 수 있습니다.')
+    return duration
 
 
 def scenario_time_issues(scenes, duration, source):
     """Inspect authored windows without rescaling, inventing time or changing words."""
     from ..scene_intent import _source_time_range, source_scene_sections
     source = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”', '', source or '')
+    fixed_windows = duration is not None and duration > LONG_SCENE_SECONDS
     authored = {tuple(interval) for line in source.splitlines()
                 if (interval := _source_time_range(line)) is not None}
     issues, windows = [], []
@@ -325,7 +345,16 @@ def scenario_time_issues(scenes, duration, source):
         if current[0] < previous[0]:
             issues.append({'kind':'order', 'scenes':[previous[2],current[2]]})
     authored_scenes = source_scene_sections(source)
-    if authored_scenes and all(row['range'] is not None for row in authored_scenes):
+    if fixed_windows:
+        count, _ = scenario_scene_limits(duration)
+        if len(scenes) != count:
+            issues.append({'kind': 'segment_scene_count_mismatch', 'expected': count, 'actual': len(scenes)})
+        for start, end, index in windows:
+            expected = [index * LONG_SCENE_SECONDS, min((index + 1) * LONG_SCENE_SECONDS, duration)]
+            if [start, end] != expected:
+                issues.append({'kind': 'segment_scene_range_mismatch', 'scene': index,
+                               'expected': expected, 'actual': [start, end]})
+    elif authored_scenes and all(row['range'] is not None for row in authored_scenes):
         actual = {index:[start,end] for start,end,index in windows}
         if len(authored_scenes) != len(scenes):
             issues.append({'kind':'authored_scene_count_changed', 'expected':len(authored_scenes), 'actual':len(scenes)})
@@ -421,6 +450,15 @@ SCENARIO_FORMAT = {
         "required": ["scenes"],
     },
 }
+
+
+def scenario_format(duration):
+    minimum, maximum = scenario_scene_limits(duration)
+    if (minimum, maximum) == (MIN_SCENES, MAX_SCENES):
+        return SCENARIO_FORMAT
+    result = deepcopy(SCENARIO_FORMAT)
+    result['schema']['properties']['scenes'].update(minItems=minimum, maxItems=maximum)
+    return result
 
 OUTPUT_SETTING = re.compile(
     r"화면\s*비율\s*[:：]?\s*\d{1,2}\s*[:：]\s*\d{1,2}\b"

@@ -7,7 +7,7 @@ from ..openai_accounts import openai_accounts
 from ..ai_usage import report_usage
 from ..pipeline_log import logger
 from ..prompt_filter import apply_presentation_rules, filter_user_prompts
-from .contract import SCENARIO_FORMAT, resolve_scenario_duration
+from .contract import resolve_scenario_duration, scenario_format
 from .policy import SCENARIO_INSTRUCTIONS
 from .response import normalize_scenario_response
 
@@ -40,7 +40,7 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         "input": [
             {"role": "user", "content": json.dumps(source, ensure_ascii=False)},
         ],
-        "text": {"format": SCENARIO_FORMAT},
+        "text": {"format": scenario_format(duration)},
     }
     body = apply_presentation_rules("responses", body, review["generationRules"])
     logger.info("[요청 %s] 시나리오 AI 생성 시작 · 모델 %s", request_id, model)

@@ -5,13 +5,12 @@ import re
 from ..pipeline_log import logger
 from ..prompt_filter import check_local_terms, model_object
 from .contract import (
-    MAX_SCENES,
-    MIN_SCENES,
     clean_scene_output,
     format_scene_prompt,
     move_scene_title_time_to_body,
     number_scenario_cast,
     scenario_banner,
+    scenario_scene_limits,
     scenario_time_issues,
     strip_generated_character_voices,
     use_demographic_cast_labels,
@@ -72,10 +71,12 @@ def normalize_scenario_response(response, *, title, summary, duration, request_i
     except (AttributeError, KeyError, TypeError, ValueError):
         logger.warning("[요청 %s] 시나리오 반환 오류 · JSON 또는 scenes 필드 불완전", request_id)
         raise RuntimeError("AI 시나리오 응답이 미완성이거나 JSON 형식이 올바르지 않습니다. 다시 시도하세요.") from None
-    if not isinstance(scenes, list) or not MIN_SCENES <= len(scenes) <= MAX_SCENES:
-        count = len(scenes) if isinstance(scenes, list) else None
-        logger.warning("[요청 %s] 시나리오 씬 수 오류 · 반환 %s · 허용 %d~%d", request_id, count, MIN_SCENES, MAX_SCENES)
-        raise RuntimeError(f"AI는 완성된 씬을 최소 {MIN_SCENES}개 반환해야 합니다. 반환 씬 수: {count if count is not None else '확인 불가'}.")
+    minimum, maximum = scenario_scene_limits(duration)
+    if not isinstance(scenes, list) or not minimum <= len(scenes) <= maximum:
+        count = len(scenes) if isinstance(scenes, list) else '확인 불가'
+        logger.warning("[요청 %s] 시나리오 씬 수 오류 · 반환 %s · 허용 %d~%d", request_id, count, minimum, maximum)
+        required = f'정확히 {minimum}개' if minimum == maximum else f'최소 {minimum}개'
+        raise RuntimeError(f"AI는 완성된 씬을 {required} 반환해야 합니다. 반환 씬 수: {count}.")
     normalized = [_normalize_card(scene, index, request_id) for index, scene in enumerate(scenes, 1)]
     normalized = number_scenario_cast(use_demographic_cast_labels(order_scenario_sections(normalized)))
     timing_issues = scenario_time_issues(normalized, duration, title + '\n' + summary)

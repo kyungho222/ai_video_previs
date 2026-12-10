@@ -1299,7 +1299,16 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports):
                         from mathutils import Vector
                         posture = state['action'] if state['action'] in _HELD_POSTURES else state.get('posture')
                         contact = {'sit':'Pelvis','kneel':'L_Knee','lie_down':'Torso','lie_prone':'Nose'}.get(posture)
-                        if contact:
+                        floor_transition = ({state['action'], state.get('posture')} == {'sit', 'kneel'}
+                                            and state['phase'] < 1
+                                            and next((scene_environment_type(obj.get('label')) == 'floor'
+                                                      for obj in plan['subjects'] if obj['id'] == state.get('target')), False))
+                        if floor_transition and objects[-1]['meshBounds']:
+                            # Contact transfers between knees, feet and pelvis on the same plane.
+                            bottom = objects[-1]['meshBounds']['min'][2]
+                            position = rig['root'].matrix_world.translation
+                            objects[-1]['postureContact'] = [round(position.x,4),round(position.y,4),round(bottom,4)]
+                        elif contact:
                             part = rig['parts'][contact]
                             position = part.matrix_world.translation
                             bottom = min((part.matrix_world @ Vector(corner)).z for corner in part.bound_box)

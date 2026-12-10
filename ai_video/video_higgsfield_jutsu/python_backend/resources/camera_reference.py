@@ -29,7 +29,51 @@ def _camera_reference_animated(obj):
     return False
 
 
-def render_camera_staging_reference(excluded_object_ids=()):
+def _camera_staging_has_landmarks(scene, candidates):
+    """Find renderable scenery in sampled camera views after removing actor geometry."""
+    import bpy
+    from bpy_extras.object_utils import world_to_camera_view
+    from mathutils import Vector
+
+    if not candidates:
+        return False
+    step = max(1, round(scene.render.fps / scene.render.fps_base / 2))
+    frames = set(range(scene.frame_start, scene.frame_end + 1, step))
+    frames.add(scene.frame_end)
+    frames.update(marker.frame for marker in scene.timeline_markers
+                  if scene.frame_start <= marker.frame <= scene.frame_end)
+    for frame in sorted(frames):
+        scene.frame_set(frame)
+        graph = bpy.context.evaluated_depsgraph_get()
+        camera = scene.camera.evaluated_get(graph)
+        for obj in candidates:
+            evaluated = obj.evaluated_get(graph)
+            if evaluated.hide_render:
+                continue
+            corners = [evaluated.matrix_world @ Vector(corner) for corner in evaluated.bound_box]
+            extent = [max(point[i] for point in corners) - min(point[i] for point in corners)
+                      for i in range(3)]
+            if max(extent) <= 0:
+                continue
+            projected = [world_to_camera_view(scene, camera, point) for point in corners]
+            if all(point.z <= camera.data.clip_start or point.z >= camera.data.clip_end for point in projected):
+                continue
+            near = [point for point in projected if point.z > camera.data.clip_start]
+            if not near:
+                continue
+            x0, x1 = min(point.x for point in near), max(point.x for point in near)
+            y0, y1 = min(point.y for point in near), max(point.y for point in near)
+            width = min(1, x1) - max(0, x0)
+            height = min(1, y1) - max(0, y0)
+            # A uniform floor filling the frame offers no apparent position cue.
+            if extent[2] < 0.05 * max(extent) and width >= 0.98 and height >= 0.98:
+                continue
+            if width >= 0.01 and height >= 0.01:
+                return True
+    return False
+
+
+def render_camera_staging_reference(excluded_object_ids=(), hide_actor_markers=False):
     import bpy
     import hashlib
     import json
@@ -85,6 +129,8 @@ def render_camera_staging_reference(excluded_object_ids=()):
         for index, root in enumerate(roots):
             members = [root, *root.children_recursive]
             character_members.update(members)
+            if hide_actor_markers:
+                continue
             minimum, maximum = geometry_bounds(members, graph)
             height = max(0.2, maximum.z - minimum.z)
             tagged = bpy.data.objects.get(root.get("previs_body_anchor", ""))
@@ -120,6 +166,12 @@ def render_camera_staging_reference(excluded_object_ids=()):
                     excluded.add(obj)
                     break
                 parent = parent.parent
+        if hide_actor_markers:
+            landmarks = [obj for obj in original_objects if obj not in excluded
+                         and obj.type in {'MESH', 'CURVE', 'FONT', 'META', 'SURFACE'}]
+            if not _camera_staging_has_landmarks(scene, landmarks):
+                return {"referenceKind": "camera_staging", "actorMarkers": "hidden",
+                        "skipReason": "no_visible_scene_landmarks"}
         camera_hash = hashlib.sha256()
         for frame in range(scene.frame_start, scene.frame_end + 1):
             scene.frame_set(frame)
@@ -173,8 +225,8 @@ def render_camera_staging_reference(excluded_object_ids=()):
         bpy.ops.render.render(animation=True)
         target.publish()
         return {"name": "camera-staging.mp4", "mediaType": "video/mp4",
-                "referenceKind": "camera_staging", "characters": len(characters),
-                "actorMarkers": "low_poly_head_and_torso",
+                "referenceKind": "camera_staging", "characters": len(roots),
+                "actorMarkers": "hidden" if hide_actor_markers else "low_poly_head_and_torso",
                 "cameraMatrixSha256": camera_hash.hexdigest(),
                 "trajectorySources": ["actor_root_xy"] * len(characters),
                 "fps": scene.render.fps / scene.render.fps_base,

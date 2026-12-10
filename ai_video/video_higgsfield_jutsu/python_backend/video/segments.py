@@ -30,7 +30,7 @@ def file_sha256(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def segment_prompt(delivery, full_prompt, start, end, duration, *, execution=None):
+def segment_prompt(delivery, full_prompt, start, end, duration, *, execution=None, has_video=True):
     """Use clip-local direction and spoken cues."""
     windows = reference_windows(duration)
     cues = []
@@ -121,8 +121,9 @@ def segment_prompt(delivery, full_prompt, start, end, duration, *, execution=Non
         opening = f"Generate {end-start}s following the clip's camera from frame one. "
     else:
         opening = f"Generate {end-start}s starting at Video 1 frame one and continue its existing state. "
-    return (f"Video 1 is the already-trimmed reference for source seconds {start}–{end}. "
-            f"{opening}"
+    intro = (f"Video 1 is the already-trimmed reference for source seconds {start}–{end}. {opening}"
+             if has_video else f"Generate the {end-start}s clip covering source seconds {start}–{end} using the timed text and any supplied asset images. ")
+    return (f"{intro}"
             f"Visual events and audio cues count from zero in this clip.\n\n"
             f"{prompt.strip()}\n\nCLIP AUDIO\n{voice}")
 
@@ -131,23 +132,31 @@ async def prepare_segments(self, job, update, inputs, ratio):
     options, metadata = job["options"], inputs.metadata
     duration = options["duration"]
     directory = inputs.model_reference.parent / "segments"
-    clips = await asyncio.to_thread(split_reference_mp4, inputs.model_reference, directory, duration=duration)
+    directory.mkdir(parents=True, exist_ok=True)
+    clips = (await asyncio.to_thread(split_reference_mp4, inputs.model_reference, directory, duration=duration)
+             if inputs.sends_video else [])
+    clip_paths = {(clip.start, clip.end): clip.path for clip in clips}
     parts = []
-    for clip in clips:
+    for start, end in reference_windows(duration):
+        path = clip_paths.get((start, end))
         prompt = segment_prompt(metadata.get("deliveryDirection") or {}, inputs.prepared["prompt"],
-                                clip.start, clip.end, duration, execution=metadata.get("executionContract"))
+                                start, end, duration, execution=metadata.get("executionContract"),
+                                has_video=path is not None)
         if len(prompt) > inputs.capabilities.prompt_limit:
-            raise PromptLengthError(f"{clip.start}–{clip.end}초 구간의 영상 프롬프트가 한도를 초과합니다.")
-        parts.append({"start": clip.start, "end": clip.end, "file": clip.path.name, "prompt": prompt,
-                      "sha256": await asyncio.to_thread(file_sha256, clip.path)})
+            raise PromptLengthError(f"{start}–{end}초 구간의 영상 프롬프트가 한도를 초과합니다.")
+        part = {"start": start, "end": end, "prompt": prompt}
+        if path is not None:
+            part.update(file=path.name, sha256=await asyncio.to_thread(file_sha256, path))
+        parts.append(part)
     assets = [{"path": str(Path(a["path"]).resolve().relative_to(self.root.resolve())),
                "role": a["role"], "mediaType": a.get("mediaType", "image/jpeg")} for a in inputs.asset_files]
     delivery = metadata["referenceDelivery"]
-    delivery.update(payloadStatus="prepared", referenceVideoKind="segmented",
+    reference_kind = "segmented" if inputs.sends_video else None
+    delivery.update(payloadStatus="prepared", referenceVideoKind=reference_kind,
                     referenceVideoSent=False, referenceClipSeconds=REFERENCE_CLIP_SECONDS)
     update(metadata={
         **metadata, "referenceMode": inputs.mode, "referenceVideoSent": False,
-        "referenceVideoKind": "segmented", "outputRatio": ratio,
+        "referenceVideoKind": reference_kind, "outputRatio": ratio,
         "submittedPrompt": inputs.prepared["prompt"],
         "segmentedDelivery": {"parts": parts, "assets": assets},
     })
@@ -243,11 +252,12 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                 if options.get("audioMode") != "bgm":
                     audio = await upload_reference_audio(client, self.assets, options.get("audioAssets", []), options["region"])
             segment_images = images
+            has_video = bool(part.get("file"))
             if paths:
                 image_number = len(images) + 1
                 next_direction = (
                     "Direct subsequent action and cuts from the user brief. Carry over the seat, contact and props only where consistent with it. "
-                    if reference_use in (WAN_CONTEXTUAL_MP4_USE, WAN_MP4_STAGING_USE)
+                    if not has_video or reference_use in (WAN_CONTEXTUAL_MP4_USE, WAN_MP4_STAGING_USE)
                     else "Follow Video 1 and the timeline for subsequent action and any prescribed cut or change. "
                 )
                 hint = (
@@ -278,11 +288,13 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                             "status": "included", "imageIndex": image_number, "file": frame.name,
                             "previousSegment": index - 1,
                         }
-            path = directory / part["file"]
-            clip_sha256 = part.get("sha256")
-            if clip_sha256 and await asyncio.to_thread(file_sha256, path) != clip_sha256:
-                raise VideoError("보관된 참조 영상 구간이 제출 준비 시점과 다릅니다.")
-            url = await client.upload(path, options["region"])
+            url = None
+            if has_video:
+                path = directory / part["file"]
+                clip_sha256 = part.get("sha256")
+                if clip_sha256 and await asyncio.to_thread(file_sha256, path) != clip_sha256:
+                    raise VideoError("보관된 참조 영상 구간이 제출 준비 시점과 다릅니다.")
+                url = await client.upload(path, options["region"])
             audio_args = {}
             if "voiceEnabled" in options:
                 audio_args["generate_audio"] = options["voiceEnabled"]
@@ -292,24 +304,26 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                     client, self.assets, options, start=part["start"], end=part["end"])
             part["state"] = "submitting"
             checkpoint(provider_id=None, state="submitting", message=f"영상 구간 {index}/{len(parts)} 제출 중")
-            wan_reference_trace(
-                job_id, job.get("source") or {}, reference, path,
-                source_sha256=(metadata.get("sourceIdentity") or {}).get("sha256"), reference_sha256=clip_sha256,
-                camera=metadata.get("cameraReference") or {},
-                image_count=len(segment_images), first_frame_count=0,
-                segment={"index": index, "start": part["start"], "end": part["end"]},
-            )
+            if has_video:
+                wan_reference_trace(
+                    job_id, job.get("source") or {}, reference, path,
+                    source_sha256=(metadata.get("sourceIdentity") or {}).get("sha256"), reference_sha256=clip_sha256,
+                    camera=metadata.get("cameraReference") or {},
+                    image_count=len(segment_images), first_frame_count=0,
+                    segment={"index": index, "start": part["start"], "end": part["end"]},
+                )
+            mode = "video" if has_video else "images" if segment_images else "text"
             task = await client.submit(url, "", max(2, part["end"]-part["start"]),
                                        options["resolution"], options["region"],
-                                       reference_images=segment_images, reference_audio=segment_audio, reference_mode="video",
+                                       reference_images=segment_images, reference_audio=segment_audio, reference_mode=mode,
                                        ratio=metadata["outputRatio"], final_prompt=part["prompt"], **audio_args)
             part.update(taskId=task, state="accepted")
             current = self.store.get(job_id)["metadata"]
             status = "accepted" if all(row.get("taskId") for row in parts) else "partially_accepted"
             update(provider_id=task, state="running", message=f"영상 구간 {index}/{len(parts)} 접수 완료",
-                   metadata={**current, "segmentedDelivery": delivery, "referenceVideoSent": True,
+                   metadata={**current, "segmentedDelivery": delivery, "referenceVideoSent": has_video,
                              "referenceDelivery": {**current["referenceDelivery"],
-                                                   "payloadStatus": status, "referenceVideoSent": True}})
+                                                   "payloadStatus": status, "referenceVideoSent": has_video}})
             logging.getLogger("uvicorn.error").info(
                 "[wan-reference] job=%s · 구간 %d 접수 완료 · taskId=%s", job_id, index, task,
             )

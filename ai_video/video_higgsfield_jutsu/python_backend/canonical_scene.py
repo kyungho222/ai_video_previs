@@ -236,8 +236,8 @@ def normalize_scene(value, *, request=''):
             if normalized != kind:
                 item['kind'] = normalized
                 changes.append({'path':f'subjects[{index}].kind','before':kind,'after':normalized,'reason':'object_type_alias'})
-    from .prop_layout import recover_walkway_dimensions
-    changes.extend(recover_walkway_dimensions(subjects, request))
+    from .prop_layout import recover_environment_dimensions
+    changes.extend(recover_environment_dimensions(subjects, request))
     validate_physical_sizes(subjects)
     from .scene_relations import normalize_initial_ownership
     result, ownership_changes=normalize_initial_ownership(result,request)
@@ -249,6 +249,14 @@ def normalize_scene(value, *, request=''):
         if not isinstance(beat, dict):
             raise CanonicalSceneError('연출 구간은 JSON 객체여야 합니다.')
         _normalize_continuity_wrapper(beat, index, changes)
+        continuity = beat.get('continuity')
+        if isinstance(continuity, dict) and 'continuity' in continuity:
+            alias = continuity['continuity']
+            if alias in ('continue', 'cut', 'reset') and continuity.get('mode', alias) == alias:
+                continuity.setdefault('mode', alias)
+                continuity.pop('continuity')
+                changes.append({'path': f'beats[{index}].continuity.continuity',
+                                'before': alias, 'reason': 'equivalent_continuity_mode'})
         camera = beat.get('camera')
         if isinstance(camera, dict):
             if 'timingEvidence' in camera and camera['timingEvidence'] is None:

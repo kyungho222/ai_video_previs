@@ -467,6 +467,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         except ValueError as error:
             raise VideoError(str(error)) from None
     metadata.pop("excludedCameraReferenceObjects", None)
+    metadata.pop("cameraReferenceFallback", None)
     if separated and sends_video:
         excluded_object_ids = []
         if confirmed and capabilities.provider == "wan":
@@ -489,19 +490,37 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         def save_camera_reference(record):
             metadata["cameraReference"] = record
             update(metadata=metadata)
-        model_reference = await prepare_camera_reference(
+        camera_reference = await prepare_camera_reference(
             self.service.client, project_id, folder / (owner + "-camera-staging.mp4"),
             metadata.get("cameraReference"), save_camera_reference,
             lambda message: update(message=message),
             authentication=getattr(self.service, 'auth', None),
             excluded_object_ids=excluded_object_ids,
+            hide_actor_markers=capabilities.provider == "wan",
         )
-        try:
-            self.service.archive.track("camera-guide-" + job_id + "-" + owner,
-                                       model_reference, created=job["created"])
-        except BaseException:
-            model_reference.unlink(missing_ok=True)
-            raise
+        if camera_reference is None:
+            requested_mode = mode
+            mode = "images" if asset_files else "text"
+            spatial = sends_video = separated = False
+            bundle = None
+            spatial_input = "references"
+            metadata.pop("cameraMp4Input", None)
+            metadata.pop("characterReferenceDelivery", None)
+            metadata["cameraReferenceFallback"] = {
+                "reason": "no_visible_scene_landmarks", "requestedMode": requested_mode,
+                "effectiveMode": mode,
+            }
+            logging.getLogger("uvicorn.error").info(
+                "[wan-reference] job=%s · 화면 기준점 없음 · %s 입력으로 진행", job_id, mode)
+            update(metadata=metadata, message="카메라·배치 정보를 텍스트로 전달합니다.")
+        else:
+            model_reference = camera_reference
+            try:
+                self.service.archive.track("camera-guide-" + job_id + "-" + owner,
+                                           model_reference, created=job["created"])
+            except BaseException:
+                model_reference.unlink(missing_ok=True)
+                raise
     if separated and sends_video and (options.get("cameraMp4Reference") or (
         capabilities.provider == "wan" and max(options["duration"], metadata.get("duration") or 0) <= REFERENCE_CLIP_SECONDS
     )):
@@ -838,7 +857,8 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
         review_images += [{'path':guide_directory/g['name'],'role':'composition','label':'confirmed opening'} for g in bundle['guides']]
     review_lookup = getattr(getattr(self, 'store', None), 'reusable_input_review', None)
     background_request = ((generation_prompt or scene_prompt)
-                          if client.capabilities.provider == 'wan' and mode == 'video' and not spatial else '')
+                          if client.capabilities.provider == 'wan' and not spatial
+                          and (mode == 'video' or metadata.get('cameraReferenceFallback')) else '')
     prompt,input_report=await validate_video_request(request,model=review_model,prompt=delivery['prompt'],
         user_prompt='',scene_prompt='',images=review_images,reference=model_reference if sends_video else None,
         reference_rules=protected,directory=folder/'validation'/owner,prompt_limit=client.capabilities.prompt_limit,

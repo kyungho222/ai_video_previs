@@ -5,7 +5,7 @@ from .resources.scene_props import scene_prop_key, scene_prop_parts, CATALOG
 from .resources.scene_runtime import _scene_view_angles
 from .scene_source_patterns import REAR_WALL_SOURCE as REAR_WALL_SOURCE
 
-# width, depth, height (metres); only used for missing, Python-created props.
+# Width, depth, height (metres) for Python-created or recovered proxy geometry.
 PROFILES = {
     'bed': ([1.48,2.07,.90],[.57,.48,.40]), 'sofa': ([1.92,.72,.83],[.38,.48,.58]),
     'nightstand': ([.46,.46,.56],[.58,.47,.33]), 'pillow': ([.62,.33,.092],[.77,.75,.68]),
@@ -133,29 +133,34 @@ def default_prop_spec(key):
     return list(size), list(color)
 
 
-def recover_walkway_dimensions(subjects, source):
-    """Use the registered walkway profile when inferred dimensions cannot execute."""
-    aliases = '|'.join(re.escape(alias) for alias in CATALOG['walkway'][0])
-    walkway = r'(?:' + aliases + r')'
+def recover_environment_dimensions(subjects, source):
+    """Recover oversized inferred footprints with existing environment profiles."""
+    from .scene_contract import physical_size_maximum
     measurement = r'\d+(?:\.\d+)?\s*(?:(?:mm|cm|m)(?![A-Za-z])|밀리미터|센티미터|미터)'
-    if re.search(walkway + r'[^\n.!?]{0,60}' + measurement + '|' +
-                 measurement + r'[^\n.!?]{0,30}' + walkway, source, re.I):
-        return []
     changes = []
     for index, subject in enumerate(subjects):
         size = subject.get('size')
+        key = scene_prop_key(subject.get('label'))
         if (subject.get('kind') != 'prop' or subject.get('sizeMode') != 'dimensions'
-                or subject.get('geometryLocked') or scene_prop_key(subject.get('label')) != 'walkway'
+                or subject.get('geometryLocked') or key not in ('walkway', 'sand', 'wave_surface', 'water')
                 or not isinstance(size, list) or len(size) != 3 or not all(
                     type(value) in (int, float) and math.isfinite(value) and value > 0 for value in size)
-                or max(size[:2]) <= 20 or size[2] > 20):
+                or all(size[axis] <= physical_size_maximum(subject, axis) for axis in (0, 1))
+                or size[2] > physical_size_maximum(subject, 2)):
             continue
-        profile, _ = default_prop_spec('walkway')
+        aliases = (*CATALOG[key][0], subject['label'])
+        name = '(?:' + '|'.join(re.escape(alias) for alias in dict.fromkeys(aliases)) + ')'
+        if re.search(name + r'[^\n.!?]{0,60}' + measurement + '|' +
+                     measurement + r'[^\n.!?]{0,30}' + name, source, re.I):
+            continue
+        profile, _ = default_prop_spec(key)
         if size[1] > size[0]:
             profile[0], profile[1] = profile[1], profile[0]
+        if key != 'walkway':
+            profile[2] = size[2]
         subject['size'] = profile
         changes.append({'path':f'subjects[{index}].size', 'before':size, 'after':profile[:],
-                        'reason':'inferred_walkway_profile_dimensions'})
+                        'reason':f'inferred_{key}_profile_dimensions'})
     return changes
 
 
