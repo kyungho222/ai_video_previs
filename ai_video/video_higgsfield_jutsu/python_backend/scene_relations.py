@@ -242,6 +242,26 @@ def repair_manipulation_roles(direction, source, *, diagnostics=None):
         for slot,action in enumerate(beat.get('actions', [])):
             prop = action.get('subject'); previous = prior[:]; prior.append(action)
             if objects.get(prop, {}).get('kind') != 'prop' or action.get('action') not in ('hold', 'reach'):continue
+            links = [r for r in result.get('initialOwnership', []) if r.get('prop') == prop]
+            recorded_owner = links[0].get('owner') if len(links) == 1 else None
+            if (isinstance(recorded_owner, str) and recorded_owner in positions
+                    and action.get('action') == 'hold' and action.get('target') is None
+                    and action.get('ownership') in (None, 'keep') and not action.get('motion')
+                    and action.get('hand') in (None, links[0].get('hand'))
+                    and all(action.get(key) is None for key in
+                            ('position', 'handPosition', 'releaseTarget', 'interactionTarget'))
+                    and isinstance((evidence := links[0].get('evidence')), str) and evidence.strip()
+                    and evidence in str(source) and _mentions_entity(evidence,objects[recorded_owner])
+                    and _mentions_entity(evidence,objects[prop])
+                    and not any(r.get('ownership') in ('release','transfer') and prop in (r.get('subject'),r.get('target'))
+                                for r in previous)):
+                # The pre-existing grip already executes a plain keep command.
+                # Retain the ownership, without starting a duplicate hand action.
+                continuity_removed.add(id(action))
+                changes.append({'beat':index,'subject':recorded_owner,'prop':prop,'before':deepcopy(action),
+                                'after':None,'sourceQuote':evidence,'reason':'redundant_owned_prop_hold'})
+                decision('unpaired',slot,'applied','redundant_owned_prop_hold',actor=recorded_owner,objectId=prop)
+                continue
             checks={'targetAbsent':action.get('target') is None,'uniqueSourceActor':len(actors)==1,
                 'literalContext':bool(quote) and quote in str(source),'propMentioned':bool(quote) and _mentions_entity(quote,objects[prop]),
                 'motionAbsent':action.get('motion') is None,
@@ -257,7 +277,6 @@ def repair_manipulation_roles(direction, source, *, diagnostics=None):
                         and a.get('position')==action.get('position') and a.get('hand')==action.get('hand'))
                    for a in beat.get('actions',[]) if a is not action):
                 decision('unpaired',slot,'skipped','unmatched_actor_item_command');continue
-            links = [r for r in result.get('initialOwnership', []) if r.get('prop') == prop]
             reaches = [r for r in previous if r in beat.get('actions', []) and r.get('subject') == owner
                        and r.get('action') in ('reach', 'hold') and r.get('target') == prop]
             if any(r.get('ownership') in ('release', 'transfer') and prop in (r.get('subject'), r.get('target')) for r in previous):
@@ -913,7 +932,8 @@ def recalculate_relative_execution(design,request):
     for t in result['tracks'][:]:
         if t['action'] not in ('walk','run','move'):continue
         motion=t.get('motion')
-        if isinstance(motion,dict) and motion.get('reference')=='absolute':continue
+        if isinstance(motion,dict) and (motion.get('reference')=='absolute' or motion.get('mode')=='dribble'):
+            continue
         if isinstance(motion,dict) and motion.get('reference')=='target' and t.get('target') not in objects:
             candidates={other.get('target') for other in result['tracks']
                 if other['subject']==t['subject'] and other is not t
@@ -1029,6 +1049,18 @@ def recalculate_relative_execution(design,request):
             hold={**deepcopy(t),'action':'idle','start':stop,'end':end,'position':endpoint[:],
                   'channel':'movement','motion':None}
             result['tracks'].append(hold)
+        for later in sorted(result['tracks'], key=lambda row: row['start']):
+            if later['subject'] != t['subject'] or later['start'] < end - 1e-6:
+                continue
+            if later['action'] not in ('idle','jump'):
+                if later.get('channel') in ('movement','posture'):
+                    break
+                continue
+            if (later.get('target') or later.get('motion') or later.get('motionPath')
+                    or later['position'] != before['position']
+                    or source_has_coordinates(request, later['position'], request)):
+                break
+            later['position'] = endpoint[:]
         changes.append({'subject':t['subject'],'target':t['target'],'before':before,'after':deepcopy(t),
                         'clearance':clearance,'reason':'target_relative_destination_and_stop'})
         if amount<1e-6:warnings.append({'stage':'movement','subject':t['subject'],'reason':'no_clear_approach_distance'})

@@ -1628,6 +1628,7 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                     part.keyframe_insert(data_path='location',frame=frame)
             fixture_timing.append({'id':fixture['id'],'kind':role,'openingStartsAt':start,'openAt':end})
     grips, released_props, grip_history = {}, {}, []
+    rebound_tracks = [track for track in plan['tracks'] if (track.get('motion') or {}).get('mode') == 'dribble']
     interaction_report, worn, placement_goals = {}, {}, {}
     placement_ready=set()
     stream=None
@@ -1692,8 +1693,10 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                 _scene_posture_support(plan, posture_subjects, ident, t, sample)
                 if sample.get('leanIssue'):
                     posture_issues.add((ident, sample.get('target') or sample.get('postureTarget') or '', sample['leanIssue']))
+        rebounds = {track['subject']:track for track in rebound_tracks if track['start'] <= t < track['end']}
         for ident in grips:
-            if ident not in released_props and any(x['subject']==ident and x['action'] in ('move','walk','run','fly','jump','fall','turn')
+            if ident not in rebounds and ident not in released_props and any(
+                    x['subject']==ident and x['action'] in ('move','walk','run','fly','jump','fall','turn')
                     and x['start'] <= t < x['end'] for x in plan['tracks']):
                 root = rigs[ident]['root']
                 released_props[ident] = {'position':list(root.location), 'yaw':_scene_math.degrees(root.rotation_euler.z), 'time':t}
@@ -1705,7 +1708,11 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                 track = motions[0]
                 begin = max(track['start'], released['time'])
                 u = min(1., max(0., (t-begin)/max(1e-9,track['end']-begin)))
-                samples[ident]['position'] = _scene_mix(released['position'], track['position'], u*u*(3-2*u))
+                if (track.get('motion') or {}).get('mode') == 'ballistic':
+                    samples[ident]['position'] = list(previs_ballistic_between(
+                        released['position'], track['position'], track['end']-begin, t-begin)['position'])
+                else:
+                    samples[ident]['position'] = _scene_mix(released['position'], track['position'], u*u*(3-2*u))
                 delta = track['yaw']-released['yaw']
                 if abs(track['yaw']) <= 180:
                     delta = (delta+180)%360-180
@@ -2099,7 +2106,15 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                 center=Vector(tuple((min(p[i] for p in points)+max(p[i] for p in points))/2 for i in range(3)))
                 goals=[rigs[owner]['parts']['L_Hand' if grip.get('hand')=='left' else 'R_Hand'].matrix_world.translation+Vector(grip.get('sharedContactOffset',link.get('contactOffset',[0,0,0]))) for owner,grip in link['holders'].items()]
                 if goals:
-                    root.location+=sum(goals,Vector((0,0,0)))/len(goals)-center;_pv_key(root,frame)
+                    root.location+=sum(goals,Vector((0,0,0)))/len(goals)-center
+                    if (rebound := rebounds.get(prop)) and len(goals) == 1 and rebound['target'] in link['holders']:
+                        # Complete every cycle at the hand, including the end of the interval.
+                        span = rebound['end'] - rebound['start']
+                        cycles = max(1, round(span / .62))
+                        phase = ((t-rebound['start']) * cycles / span) % 1
+                        distance = max(0., root.location.z - samples[rebound['target']]['position'][2])
+                        root.location.z -= distance * (1 - (2 * phase - 1) ** 2)
+                    _pv_key(root,frame)
                     if prop in vocal_grip_props and len(link['holders']) == 1:
                         owner, grip = next(iter(link['holders'].items()))
                         side = grip['hand']

@@ -3,6 +3,7 @@
 import re
 import json
 import math
+import unicodedata
 
 
 def resolve_audio_mix_mode(mode=None, prompt=''):
@@ -57,20 +58,59 @@ def resolve_wan_vocal_language(text, registered=None):
 
 def _mark_timed_vocal_overlap(cues, scene_index):
     """Group explicit overlapping windows, preserving each cue and its own timing."""
+    timed = [row for row in cues if 'start' in row and 'end' in row]
     groups = []
-    for cue in sorted((row for row in cues if 'start' in row), key=lambda row: row['start']):
-        if groups and cue['start'] < groups[-1][0] - 1e-6:
-            end, members = groups[-1]
-            members.append(cue)
-            groups[-1] = (max(end, cue['end']), members)
-        else:
-            groups.append((cue['end'], [cue]))
-    for _, group in groups:
-        if len(group) < 2 or len({speaker for row in group for speaker in row['speaker_ids']}) < 2:
+    for index, cue in enumerate(timed):
+        speakers = set(cue['speaker_ids'])
+        peers = {other for other, row in enumerate(timed[:index])
+                 if cue['start'] < row['end'] and row['start'] < cue['end']
+                 and len(speakers | set(row['speaker_ids'])) > 1}
+        if not peers:
             continue
-        group_id = f"scene_{scene_index}_timed_{min(row['order'] for row in group)}"
-        for cue in group:
-            cue.update(delivery='overlap', overlapGroup=group_id)
+        connected = [group for group in groups if group & peers]
+        groups = [group for group in groups if group not in connected]
+        groups.append({index, *peers}.union(*connected))
+    for group in groups:
+        group_id = f"scene_{scene_index}_timed_{min(timed[i]['order'] for i in group)}"
+        for index in group:
+            cue = timed[index]
+            cue.update(delivery='simultaneous' if len(cue['speaker_ids']) > 1 else 'overlap',
+                       overlapGroup=group_id)
+
+
+def resolve_speaker_labels(label, aliases):
+    """Resolve a literal label or a list of distinct, uniquely registered speakers."""
+    def numbered_name(value):
+        value = unicodedata.normalize('NFKC', value).casefold()
+        match = re.fullmatch(r'([^\d()]+?)\s*(\d+)\s*(?:\(([^()]+)\))?', value)
+        return (re.sub(r'\s+', '', match[1]), match[2], (match[3] or '').strip()) if match else None
+
+    def resolve_one(name):
+        if name in aliases:
+            return name if len(aliases[name]) == 1 else None
+        key = numbered_name(name)
+        if key:
+            candidates = []
+            for alias in aliases:
+                candidate = numbered_name(alias)
+                if candidate and candidate[:2] == key[:2] and (not key[2] or key[2] == candidate[2]):
+                    candidates.append(alias)
+            identities = set().union(*(aliases[alias] for alias in candidates))
+            if len(identities) == 1:
+                return candidates[0]
+        return None
+
+    label = label.strip()
+    if alias := resolve_one(label):
+        return [alias]
+    if label in aliases:
+        return []
+    pieces = re.split(r'\s*(?:[·ㆍ・,，]|(?:및|과|와)\s+|\band\b)\s*', label, flags=re.I)
+    names = [resolve_one(piece) for piece in pieces]
+    if len(names) < 2 or any(name is None for name in names):
+        return []
+    identities = {next(iter(aliases[name])) for name in names}
+    return names if len(identities) == len(names) and '__narrator__' not in identities else []
 
 
 def vocal_overlap_contract(cast, request, context, duration, *, source_duration=None, execution_contract=None,
@@ -389,7 +429,8 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 continue
             if delivery_block:
                 named_delivery = named_delivery_pattern.fullmatch(directive_line)
-                speakers = aliases.get(named_delivery[1].strip(), set()) if named_delivery else set()
+                speakers = {next(iter(aliases[name])) for name in
+                            resolve_speaker_labels(named_delivery[1], aliases)} if named_delivery else set()
                 if len(speakers) == 1:
                     matches = [c for c in cues if c.get('sourceScene') == section_index
                                and c.get('order', 0) >= dialogue_start and set(c['speaker_ids']) == speakers]
@@ -460,16 +501,30 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             speaker_label = inline[1].strip() if inline else ''
             timed_label = False
             authored_mode = None
-            if inline and (previs_script or wan_language):
+            timing_qualifier = None
+            if inline and (previs_script or wan_language or preserve_source_overlap):
                 timed = re.fullmatch(r'\s*\(([^()]+)\)\s*(.+)|\s*(.+?)\s*\(([^()]+)\)\s*', speaker_label)
                 if timed and re.match(r'\s*\d', timed[1] or timed[4]):
                     bare_speaker = (timed[2] or timed[3]).strip()
-                    if previs_script or dialogue_field_only or bare_speaker in aliases:
+                    if previs_script or dialogue_field_only or resolve_speaker_labels(bare_speaker, aliases):
                         timing_label = timed[1] or timed[4]
                         cue_interval = _source_time_range(timing_label)
                         qualifier = re.split(r'[,，·]', timing_label, maxsplit=1)
                         if len(qualifier) == 2:
-                            mode, _ = vocal_kind(qualifier[1])
+                            timing_qualifier = qualifier[1].strip()
+                            # A simultaneous partner's mode does not describe this row's speaker.
+                            own_direction = re.split(
+                                r'(?:과|와)\s*동시에?\s*', timing_qualifier, maxsplit=1)[-1]
+                            own_direction = re.split(
+                                r'\b(?:alongside|simultaneously with)\b', own_direction, maxsplit=1, flags=re.I)[0]
+                            mode, issues = vocal_kind(own_direction.replace('가창', '노래'))
+                            if mode == 'vocal' and own_direction != timing_qualifier:
+                                mode, issues = vocal_kind(timing_qualifier.replace('가창', '노래'))
+                            if (mode == 'vocal' and not issues and music_performance
+                                    and not VOCAL_NEGATIVE.search(timing_qualifier)
+                                    and re.search(r'고음|저음|음역|비브라토|\b(?:high|low)\s+(?:note|register)|\bvibrato\b',
+                                                  timing_qualifier, re.I)):
+                                mode = 'singing'
                             if mode in VOCAL_KINDS:
                                 authored_mode = mode
                         speaker_label = bare_speaker
@@ -477,7 +532,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             # A qualified speaker row is explicit even without Markdown bullets.
             standalone_timed = bool(dialogue_field_only and wan_language and timed_label)
             standalone_named = bool(dialogue_field_only and wan_language and inline
-                                    and speaker_label in aliases and section.get('range')
+                                    and resolve_speaker_labels(speaker_label, aliases) and section.get('range')
                                     and re.match(r'^[-*]\s+', line))
             legacy_named_line = (legacy_allowed and inline and re.match(r'^[-*]\s+', line)
                                  and (line_index in legacy_delivery_rows or (
@@ -500,7 +555,8 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 if timed_label and not cue_interval:
                     unresolved.append({'kind': 'vocal_timing_unresolved', 'sourceScene': section_index})
                     continue
-                if standalone_timed and len(aliases.get(label, ())) != 1:
+                resolved_labels = resolve_speaker_labels(label, aliases)
+                if standalone_timed and not resolved_labels:
                     unresolved.append({'kind': 'speaker_unresolved', 'speaker_ids': [label], 'text': words})
                     continue
                 if wan_language:
@@ -510,10 +566,9 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                         line_language = languages.get(qualifier.lower())
                         if line_language:
                             label = tagged[1]
-                if previs_script and label.strip() not in aliases:
-                    names = re.split(r'\s*(?:,|및\s+|과\s+|와\s+|\band\b)\s*', label.strip(), flags=re.I)
-                    if len(names) >= 2 and all(len(aliases.get(name, ())) == 1 for name in names):
-                        label = names
+                if resolved_labels:
+                    label = resolved_labels if len(resolved_labels) > 1 else resolved_labels[0]
+                    inline_context = timing_qualifier
                 elif not previs_script and len(aliases.get(label.strip(),()))!=1:
                     named=described(label)
                     if len(named)==1:

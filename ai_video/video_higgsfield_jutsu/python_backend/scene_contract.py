@@ -99,7 +99,7 @@ SCENE_SCHEMA['properties']['executionConstraints']=obj({'distances':array(obj({
     'subject':TEXT,'target':TEXT,'distance':NUMBER}))})
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['initialPosture'] = {'type': 'boolean'}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['motion']['properties']['mode']={
-    'type':['string','null'],'enum':[None,'approach','follow','alongside','retreat','slow','backward','sideways','detour','stairs_up','stairs_down','ramp','linear','ballistic','bounce','roll']}
+    'type':['string','null'],'enum':[None,'approach','follow','alongside','retreat','slow','backward','sideways','detour','stairs_up','stairs_down','ramp','linear','ballistic','bounce','roll','dribble']}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['motionPath'] = {
     **array({'type':'array','items':{'type':'number','minimum':-50,'maximum':50},'minItems':3,'maxItems':3}),
     'minItems':1,'maxItems':32,
@@ -317,6 +317,9 @@ def validate_scene(value, duration, scene_count=None):
         if mode in ('ballistic','bounce','roll') and (kinds.get(actor)!='prop' or t.get('action') not in ('move','fly')
                 or (t.get('motion') or {}).get('reference')!='absolute' or t.get('motionPath')):
             fail(path+'.motion','object physics requires a prop, absolute endpoints and no intermediate path')
+        if mode=='dribble' and (kinds.get(actor)!='prop' or kinds.get(target)!='human'
+                or t.get('action')!='move' or t['motion'].get('reference')!='target'):
+            fail(path+'.motion','dribble requires a held prop and its registered human owner')
         if mode=='alongside' and (t.get('action') not in ('walk','run','move')
                 or not isinstance(target,str) or kinds.get(target)!='human'
                 or t['motion'].get('reference')!='target'):

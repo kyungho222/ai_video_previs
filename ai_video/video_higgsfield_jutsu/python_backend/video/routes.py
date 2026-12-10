@@ -32,6 +32,7 @@ from ..camera_reference import scene_project_id, source_scene_reference
 from ..work_settings import request_work_metadata, effective_chat_model, DEFAULT_VIDEO_ANALYSIS_MODEL
 from ..usage_registration import prepare_video_usage
 from .models import registered_video_models, validate_video_input
+from .seedance_assembly import uses_seedance_user_template
 from ..previs_timeline import bind_source_identity
 from ..prompt_filter import check_local_terms, filter_user_prompts, PromptFilterError
 from ..openai_accounts import ACCOUNT_DB_FIELD, AccountRoutingError, openai_accounts, request_account_db
@@ -485,10 +486,15 @@ def create_video_router(service):
         ):
             raise HTTPException(400, detail="참고 입력 방식을 확인하세요.")
         mode = mode_aliases.get(requested_mode, requested_mode)
+        user_template = uses_seedance_user_template(
+            capabilities, mode, comparison=requested_mode in ("compare_references", "compare_first_frame"),
+        )
+        if user_template:
+            prompt = options["prompt"] = body["prompt"].strip()
         from ..previs_reference import ensure_video_reference, unreliable_mp4_reason
         reference_scene = source_scene_reference(service, source) or {}
         fallback_reason = None
-        if (mode in ('video', 'spatial_motion') and assets
+        if (not user_template and mode in ('video', 'spatial_motion') and assets
                 and requested_mode not in ('compare_references', 'compare_first_frame')
                 and 'images' in capabilities.reference_modes and len(assets) <= capabilities.reference_image_limit):
             fallback_reason = unreliable_mp4_reason(reference_scene)
@@ -552,7 +558,8 @@ def create_video_router(service):
         elif previous_job and previous_job["options"].get("sceneProjectId"):
             options["sceneProjectId"] = previous_job["options"]["sceneProjectId"]
         original_upload = bool(mode == "video" and source.get("uploadedId") and not options.get("sceneProjectId"))
-        if mode in ("video", "spatial_motion") and character_motion == "independent" and not original_upload:
+        if (not user_template and mode in ("video", "spatial_motion")
+                and character_motion == "independent" and not original_upload):
             try:
                 project_id = scene_project_id(service, source, options.get("sceneProjectId"))
             except VideoError as error:
@@ -643,12 +650,29 @@ def create_video_router(service):
             options["audioAssets"] = audio_assets
         if audio_mode:
             options["audioMode"] = audio_mode
+        if "voiceClips" in body or "voiceClips" in saved_options:
+            from .audio_first import normalize_voice_clips
+
+            if provider != "wan" or mode != "video":
+                raise HTTPException(400, detail="화자별 음원 합성은 WAN의 MP4 참조 방식에서 사용할 수 있습니다.")
+            if body.get("voiceEnabled", True) is not True:
+                raise HTTPException(400, detail="화자별 음원을 사용하려면 음성을 켜세요.")
+            if options.get("musicEnabled") and len(audio_assets) != 1:
+                raise HTTPException(400, detail="화자별 음원에 반주를 섞으려면 반주 에셋을 한 개 선택하세요.")
+            try:
+                options["voiceClips"] = normalize_voice_clips(
+                    body.get("voiceClips", saved_options.get("voiceClips")), duration, manager.assets)
+            except AssetError:
+                raise HTTPException(404, detail="화자별 음원 에셋을 찾을 수 없습니다.") from None
+            except ValueError as error:
+                raise HTTPException(400, detail=str(error)) from None
+            options["voiceEnabled"] = True
         if account_db is not None:
             options[ACCOUNT_DB_FIELD] = account_db
         try:
             async with openai_accounts.scope(account_db):
                 prompt_filter = await filter_user_prompts(
-                    prompt, options["scenePrompt"], model=chat_model,
+                    prompt, "" if user_template else options["scenePrompt"], model=chat_model,
                     content_filter_enabled=body.get("contentFilterEnabled", True), api_key=service.config.get("OPENAI_API_KEY"),
                     transport=getattr(service, "transport", None),
                     cached=(previous_job or {}).get("metadata",{}).get("promptFilter"),

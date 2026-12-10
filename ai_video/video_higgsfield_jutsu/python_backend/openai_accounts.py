@@ -73,6 +73,11 @@ def request_account_db(request, body, config):
         and request.url.hostname in {"localhost", "127.0.0.1", "::1"}
     ):
         db_name = body.get("db_name")
+    if db_name is None and config.get("PREVIS_STORAGE_MODE") == "server":
+        supplied = body.get("db_name")
+        allowed = (config.get("PREVIS_OPENAI_CONSOLE_DB_NAMES") or "").split(",")
+        if isinstance(supplied, str) and supplied.strip() in {name.strip() for name in allowed if name.strip()}:
+            db_name = supplied
     try:
         return normalize_openai_db_name(db_name)
     except AccountRoutingError as error:

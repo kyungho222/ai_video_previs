@@ -174,6 +174,7 @@ def render_camera_staging_reference(excluded_object_ids=()):
         target.publish()
         return {"name": "camera-staging.mp4", "mediaType": "video/mp4",
                 "referenceKind": "camera_staging", "characters": len(characters),
+                "actorMarkers": "low_poly_head_and_torso",
                 "cameraMatrixSha256": camera_hash.hexdigest(),
                 "trajectorySources": ["actor_root_xy"] * len(characters),
                 "fps": scene.render.fps / scene.render.fps_base,

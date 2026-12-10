@@ -217,12 +217,30 @@ async def _wait_for_result(self, job, owner, reference, candidate, folder, updat
             if not isinstance(url, str):
                 raise VideoError("영상 결과 영상 주소가 비어 있습니다.")
             await client.download(url, candidate, max_bytes=500 * 1024 * 1024)
-            if options.get("audioMode") == "bgm":
-                update(message="첨부 음원을 영상에 합성합니다.")
             metadata = self.store.get(job_id)["metadata"]
             voice = metadata.get("voiceContractValidation") or {}
-            audio_delivery = await finish_video_audio(
-                candidate, self.assets, options, voice_expected=bool(voice.get("utterances") or voice.get("performances")))
+            if options.get("voiceClips"):
+                from .audio_first import attach_audio_master, saved_voice_master
+
+                update(message="제출에 사용한 화자 합성 음원을 영상에 입힙니다.")
+                master = await asyncio.to_thread(saved_voice_master, folder, metadata.get("voiceMaster"))
+                await attach_audio_master(candidate, master, candidate)
+                audio_delivery = {
+                    "status": "voice_master_attached",
+                    "voiceEnabled": True,
+                    "musicEnabled": metadata["voiceMaster"]["hasMusic"],
+                    "finalAudioTrack": True,
+                    "referenceAudioReused": True,
+                    "voiceContent": "not_assessed",
+                    "lipSync": "not_assessed",
+                }
+            else:
+                if options.get("audioMode") == "bgm":
+                    update(message="첨부 음원을 영상에 합성합니다.")
+                audio_delivery = await finish_video_audio(
+                    candidate, self.assets, options,
+                    voice_expected=bool(voice.get("utterances") or voice.get("performances")),
+                )
             if audio_delivery:
                 update(metadata={**metadata, "audioDelivery": audio_delivery})
             await self._review_completed_video(job, owner, reference, candidate, folder, update)
@@ -233,8 +251,18 @@ async def _wait_for_result(self, job, owner, reference, candidate, folder, updat
             finalize_video_usage(self, job_id)
             return
         if state in ("FAILED", "CANCELED", "UNKNOWN"):
+            metadata = {**self.store.get(job_id)["metadata"]}
+            if failure := result.get('provider_failure'):
+                failure = dict(failure)
+                delivery = metadata.get('referenceDelivery') or {}
+                images = delivery.get('imageAssets') or []
+                # The vendor's content index is not an index into reference_images.
+                if failure.get('kind') == 'reference_image_privacy' and delivery.get('imageCount') == len(images) == 1:
+                    failure['imageAsset'] = images[0]
+                metadata['providerFailure'] = failure
+                result = {**result, 'provider_failure': failure}
             message = client.failure_message(result)
-            metadata = {**self.store.get(job_id)["metadata"], "providerError": message}
+            metadata['providerError'] = message
             update(state="failed", message=message, metadata=metadata, lease=0)
             finalize_video_usage(self, job_id)
             return

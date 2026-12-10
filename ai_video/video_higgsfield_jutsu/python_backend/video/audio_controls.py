@@ -22,7 +22,7 @@ def music_drives_lip_sync(options):
 def video_audio_rule(provider, options):
     if provider != "wan" or "voiceEnabled" not in options:
         return generated_audio_rule(options.get("audioMode"), options["prompt"])
-    if music_drives_lip_sync(options):
+    if options.get("voiceClips") or music_drives_lip_sync(options):
         return (
             "Audio priority: Audio 1 is the source for lip sync; preserve its language and exact timing. "
             "Sync each visible performer only to their own vocal part, matching phoneme shapes, syllable onsets, "

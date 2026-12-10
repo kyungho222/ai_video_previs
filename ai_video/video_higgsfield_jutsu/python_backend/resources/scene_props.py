@@ -544,6 +544,8 @@ def scene_anchor_definitions(subject):
         anchors={'carry_handle':[0,0,.99]}
     if key=='microphone':
         anchors={'vocal_grip':[0,0,.33]}
+    if key=='basketball_hoop':
+        anchors={'trajectory_target':[0,-.13,.80]}
     if anchors:
         _, base, factors = scene_prop_frame(subject)
         return {k:list(scene_prop_local_point(v,base,factors)) for k,v in anchors.items()}

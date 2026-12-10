@@ -261,6 +261,7 @@ use value=cut. Setting/appearance/dialogue requirements use value=null and remai
 Include all named performers, sequential acts, required props,
 framing and transition instructions. Use [] only when there are no explicit requirements.
 Do not write start/end times; Python assigns contiguous intervals starting at 0.
+Put all camera settings directly in beat.camera. Never add camera as a subject or as an action row.
 camera.focus is the ordered list of stable subject IDs to FILM, independent of action subjects/targets.
 For an individual close-up include ONLY that individual, even during dialogue or interaction.
 For a reaction shot film the reacting subject; the off-camera speaker/action continues unchanged.

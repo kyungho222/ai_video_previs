@@ -95,6 +95,7 @@ def _restore_driving_head_gestures(direction, source):
 def complete_authored_execution_values(direction, *, source='', recover_invalid=False):
     """Resolve absent execution values and recognizable semantic aliases in Python."""
     changes = _restore_driving_head_gestures(direction, source)
+    changes.extend(_restore_explicit_motion_links(direction, source))
     changes.extend(inherit_action_positions(direction, source=source, recover_invalid=recover_invalid))
     subjects, beats = direction.get('subjects'), direction.get('beats')
     if not isinstance(subjects, list) or not isinstance(beats, list):
@@ -211,6 +212,82 @@ def complete_authored_execution_values(direction, *, source='', recover_invalid=
     return changes
 
 
+def _restore_explicit_motion_links(direction, source):
+    """Restore source-confirmed controlled rebounds and pursuit on authored actors."""
+    from .scene_execution_links import _is_clause_subject, _mentions_entity
+    from .scene_intent import source_scene_sections
+    from .resources.scene_props import scene_prop_key
+    from .scenario.contract import scene_directive
+
+    subjects = direction.get('subjects')
+    beats = direction.get('beats')
+    if not isinstance(subjects, list) or not isinstance(beats, list):
+        return []
+    objects = {row['id']: row for row in subjects if isinstance(row, dict)
+               and isinstance(row.get('id'), str) and isinstance(row.get('label'), str)}
+    ownership = {row.get('prop'): row.get('owner') for row in direction.get('initialOwnership') or []
+                 if isinstance(row, dict) and isinstance(row.get('prop'), str)}
+    sections = source_scene_sections(source)
+    changes = []
+    if re.search(r'농구|\bbasketball\b',source,re.I) and not re.search(r'축구|핸드볼|\b(?:soccer|handball)\b',source,re.I):
+        goals = [row for row in objects.values() if row.get('kind')=='prop' and scene_prop_key(row['label'])=='goal']
+        if len(goals) == 1:
+            goal = goals[0]
+            changes.append({'subject':goal['id'], 'before':goal['label'], 'after':'농구 골대',
+                            'reason':'source_specializes_registered_goal'})
+            goal['label'] = '농구 골대'
+            from .scene_relations import source_has_coordinates
+            if not source_has_coordinates(source, goal.get('size'), source):
+                goal.update(size=[1.8, 1.25, 3.8],sizeMode='dimensions')
+    for index, beat in enumerate(beats):
+        if not isinstance(beat, dict) or not isinstance(beat.get('actions'), list):
+            continue
+        card = beat.get('card')
+        if type(card) is not int or not 0 <= card < len(sections):
+            continue
+        lines = [scene_directive(line.strip().removeprefix('- ')) for line in sections[card]['text'].splitlines()]
+        clauses = [clause.strip() for row in lines if row and row[0]=='action'
+                   for clause in re.split(r'(?<=[.!?。])\s+', row[1])]
+        actions = beat['actions']
+        follows = {}
+        for slot, action in enumerate(actions):
+            if not isinstance(action, dict):
+                continue
+            ident, target = action.get('subject'), action.get('target')
+            if not isinstance(ident, str) or not isinstance(target, str) or ident == target:
+                continue
+            actor, partner = objects.get(ident), objects.get(target)
+            if not actor or not partner:
+                continue
+            path = f'beats[{index}].actions[{slot}]'
+            if (action.get('action') == 'move' and not action.get('motion') and index == 0
+                    and ownership.get(ident) == target and scene_prop_key(actor['label']) == 'ball'
+                    and partner.get('kind') == 'human'):
+                quote = next((q for q in clauses if re.search(r'드리블|\bdribbl(?:e|es|ing)\b',q,re.I)
+                              and not re.search(r'드리블.{0,12}(?:않|금지)|\b(?:not|never)\s+dribbl',q,re.I)
+                              and _is_clause_subject(q, partner) and _mentions_entity(q, actor)), None)
+                if quote:
+                    action['motion'] = {'reference':'target', 'mode':'dribble', 'distance':None, 'evidence':quote}
+                    changes.append({'path':path, 'reason':'source_owned_prop_rebound'})
+            if actor.get('kind') != 'human' or partner.get('kind') != 'human':
+                continue
+            quote = next((q for q in clauses if re.search(r'따라붙|뒤를?\s*따라|\bfollows?\b',q,re.I)
+                          and not re.search(r'따라.{0,10}(?:않|금지)|\b(?:not|never)\s+follow',q,re.I)
+                          and _is_clause_subject(q, actor) and _mentions_entity(q, partner)), None)
+            if quote:
+                follows.setdefault(ident, {})[target] = quote
+        for ident, targets in follows.items():
+            if len(targets) != 1 or any(isinstance(row,dict) and row.get('subject') == ident
+                    and action_channel(row.get('action'),row.get('bodyPart')) in ('movement','posture') for row in actions):
+                continue
+            target, quote = next(iter(targets.items()))
+            actions.append({'subject':ident, 'action':'walk', 'target':target, 'role':'performer',
+                            'motion':{'reference':'target', 'mode':'follow', 'distance':None, 'evidence':quote}})
+            changes.append({'path':f'beats[{index}].actions', 'subject':ident,
+                            'after':target, 'reason':'source_pursuit_restored'})
+    return changes
+
+
 def _source_movement_target(action, objects, source):
     from .scene_execution_links import _is_clause_subject, _mentions_entity
     from .scene_intent import source_quote_match
@@ -221,15 +298,27 @@ def _source_movement_target(action, objects, source):
         return None
     if re.search(r'금지|않|\b(?:not|never)\b', quote, re.I):
         return None
-    destination = re.search(r'([^,.;\n]+?)\s*(?:쪽으?로|에게(?:로)?|앞으?로|방향으로)\s*'
-                            r'[^,.;\n]{0,35}(?:다가|이동|걸어|달려|향하)', quote)
+    approach = r'다가|이동|걸어|달려|향하|돌파|날아'
+    destination = re.search(
+        r'([^,.;\n]+?)\s*(?:쪽으?로|에게(?:로)?|앞으?로|방향으로|(?:을|를)\s*향해)\s*'
+        r'[^,.;\n]{0,35}(?:'+approach+r')', quote)
     if not destination:
-        destination = re.search(r'\b(?:approach(?:es)?|(?:walks?|moves?|runs?)\s+towards?)\s+([^,.;\n]+)', quote, re.I)
+        destination = re.search(r'\b(?:approach(?:es)?|(?:walks?|moves?|runs?|flies)\s+towards?)\s+([^,.;\n]+)', quote, re.I)
     if not destination:
         return None
+    # Coordinated clauses may mention a held object before the actual destination.
+    phrase = re.split(r'(?<=하며)\s+|(?<=하고)\s+|(?<=면서)\s+|\b(?:while|and)\b', destination[1])[-1]
     candidates = [ident for ident, row in objects.items() if ident != actor['id']
-                  and _mentions_entity(destination[1], row)]
+                  and _mentions_entity(phrase, row)]
     return candidates[0] if len(candidates) == 1 else None
+
+
+def _explicit_fast_travel(quote, source):
+    from .scene_intent import source_quote_match
+
+    return (source_quote_match(quote, source)
+            and re.search(r'빠르게\s*(?:돌파|달려|뛰어)|전력\s*질주|\b(?:sprint|dash)(?:s|es|ing)?\b', quote, re.I)
+            and not re.search(r'않|금지|\b(?:not|never)\b', quote, re.I))
 
 
 def inherit_action_positions(direction, *, source='', recover_invalid=False):
@@ -276,6 +365,19 @@ def inherit_action_positions(direction, *, source='', recover_invalid=False):
             distance = motion.get('distance')
             directed_motion = (motion.get('mode') in ('backward', 'sideways', 'stairs_up', 'stairs_down', 'ramp')
                                and type(distance) in (int, float) and distance > 0)
+            from .resources.scene_motion import OBJECT_FLIGHT_MODES
+            if (registered_target and objects[actor]['kind'] == 'prop' and name in ('move', 'fly')
+                    and motion.get('mode') in OBJECT_FLIGHT_MODES and motion.get('reference') == 'absolute'):
+                # No world endpoint was supplied. Keep the authored, distinct
+                # target so the object trajectory compiler can resolve it.
+                action['motion'] = motion = {**motion, 'reference': 'target', 'distance': None}
+                changes.append({'path': path + '.motion.reference', 'after': 'target',
+                                'reason': 'object_endpoint_from_registered_target'})
+            if (registered_target and name == 'walk' and motion.get('reference') == 'target'
+                    and _explicit_fast_travel(motion.get('evidence'), source)):
+                action['action'] = name = 'run'
+                action['motion'] = motion = {**motion, 'mode': 'approach'}
+                changes.append({'path': path + '.action', 'after': 'run', 'reason': 'source_fast_travel'})
             can_resolve = (registered_target and motion.get('reference') != 'absolute') or directed_motion
             if name in ('walk', 'run') and registered_target and not motion:
                 action['motion'] = {'reference': 'target', 'mode': 'approach', 'distance': None, 'evidence': None}
@@ -582,7 +684,7 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     terrain=resolve_terrain_paths(execution)
     state['terrain']=terrain
     from .compound_layout import prepare_compound_layout
-    execution, compound_layout = prepare_compound_layout(execution)
+    execution, compound_layout = prepare_compound_layout(execution, effective_request)
     correction['compoundLayout'] = compound_layout
     state['warnings'].extend(compound_layout['issues'])
     state['warnings'].extend(terrain['warnings'])

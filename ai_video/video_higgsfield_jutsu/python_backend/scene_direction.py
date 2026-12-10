@@ -664,7 +664,8 @@ def _resolve_object_actions(tracks, subjects, ownership, adjustments, *, source_
     """Compile object paths and leave controlled placement to the confirmed grip."""
     from .scene_relations import source_has_coordinates
     from .scene_state import _support_contains
-    from .resources.scene_props import scene_support_is_planar
+    from .resources.scene_props import scene_anchor_definitions, scene_support_is_planar
+    from .resources.scene_motion import _scene_rotate_xy
 
     by_id = {row['id']: row for row in subjects}
     redundant = set()
@@ -715,6 +716,19 @@ def _resolve_object_actions(tracks, subjects, ownership, adjustments, *, source_
         destination = linked_root_sample(available, target, row['end'])['position'][:]
         if row['motion']['mode'] in ('bounce', 'roll'):
             destination[2] = origin[2]
+        elif anchor := scene_anchor_definitions(by_id[target]).get('trajectory_target'):
+            heading = linked_root_sample(available, target, row['end'])['yaw']
+            anchor = [a*b for a,b in zip(anchor, by_id[target]['size'])]
+            destination = [a+b for a,b in zip(destination, _scene_rotate_xy(anchor, heading))]
+            destination[2] -= by_id[row['subject']]['size'][2] / 2
+        if row['motion']['mode'] == 'ballistic':
+            impulses = [track for track in tracks if track.get('target') == row['subject']
+                        and track['action'] == 'throw_arm' and track['start'] <= row['start'] < track['end']]
+            if len(impulses) == 1 and row['end'] - row['start'] > 1.5:
+                impulse = impulses[0]
+                launch = row['start'] + min(.5, (impulse['end'] - impulse['start']) / 4)
+                flight = min(1.4, max(.65, math.dist(origin, destination) / 7))
+                row.update(start=launch, end=min(row['end'], launch + flight))
         before = deepcopy(row['motion'])
         stationary = math.dist(origin, destination) <= 1e-6
         row['position'] = destination

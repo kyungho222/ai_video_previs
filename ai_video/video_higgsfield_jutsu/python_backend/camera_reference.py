@@ -131,7 +131,7 @@ async def prepare_camera_reference(client, project_id, target, record, save, pro
     info = inspect_video(target, max_duration=None, min_fps=0, check_dimensions=False)
     details = operation.get("result") or {}
     record = {**record, "state": "ready", "duration": info["duration"],
-              "referenceKind": "camera_staging", "render": details}
+              "referenceKind": "camera_staging", "artifactId": artifact["id"], "render": details}
     try:
         save(record)
     except BaseException:

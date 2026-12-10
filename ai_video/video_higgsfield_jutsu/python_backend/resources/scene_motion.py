@@ -781,7 +781,8 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time, *, plac
     """Maintain confirmed ownership until a matching release or handover."""
     subjects = {s['id']:s for s in plan['subjects']}
     moving = {t['subject'] for t in plan['tracks'] if t['start'] <= time < t['end']
-              and t['action'] in ('move','walk','run','fly','jump','fall','turn')}
+              and t['action'] in ('move','walk','run','fly','jump','fall','turn')
+              and (t.get('motion') or {}).get('mode') != 'dribble'}
     active = {}
     for prop,link in links.items():
         if prop in moving:

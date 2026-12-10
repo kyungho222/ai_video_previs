@@ -4,6 +4,7 @@ import asyncio
 from copy import deepcopy
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
 import subprocess
@@ -15,7 +16,7 @@ from .audio_controls import music_drives_lip_sync
 from ..character_voice import (authored_performance_notes, render_wan_timed_dialogue,
                                spoken_cue_rows, timed_voice_overlaps)
 from ..reference_audio import upload_reference_audio
-from .camera_mp4 import REFERENCE_CLIP_SECONDS, reference_windows, split_reference_mp4
+from .camera_mp4 import REFERENCE_CLIP_SECONDS, reference_windows, split_reference_mp4, wan_reference_trace
 from .errors import PromptLengthError, VideoError
 from .media import inspect_video
 from .policy import (WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CONTEXTUAL_MP4_USE,
@@ -278,7 +279,8 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                             "previousSegment": index - 1,
                         }
             path = directory / part["file"]
-            if part.get("sha256") and await asyncio.to_thread(file_sha256, path) != part["sha256"]:
+            clip_sha256 = part.get("sha256")
+            if clip_sha256 and await asyncio.to_thread(file_sha256, path) != clip_sha256:
                 raise VideoError("보관된 참조 영상 구간이 제출 준비 시점과 다릅니다.")
             url = await client.upload(path, options["region"])
             audio_args = {}
@@ -290,6 +292,13 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                     client, self.assets, options, start=part["start"], end=part["end"])
             part["state"] = "submitting"
             checkpoint(provider_id=None, state="submitting", message=f"영상 구간 {index}/{len(parts)} 제출 중")
+            wan_reference_trace(
+                job_id, job.get("source") or {}, reference, path,
+                source_sha256=(metadata.get("sourceIdentity") or {}).get("sha256"), reference_sha256=clip_sha256,
+                camera=metadata.get("cameraReference") or {},
+                image_count=len(segment_images), first_frame_count=0,
+                segment={"index": index, "start": part["start"], "end": part["end"]},
+            )
             task = await client.submit(url, "", max(2, part["end"]-part["start"]),
                                        options["resolution"], options["region"],
                                        reference_images=segment_images, reference_audio=segment_audio, reference_mode="video",
@@ -301,6 +310,9 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                    metadata={**current, "segmentedDelivery": delivery, "referenceVideoSent": True,
                              "referenceDelivery": {**current["referenceDelivery"],
                                                    "payloadStatus": status, "referenceVideoSent": True}})
+            logging.getLogger("uvicorn.error").info(
+                "[wan-reference] job=%s · 구간 %d 접수 완료 · taskId=%s", job_id, index, task,
+            )
 
         paths.append(result_path)
         if part.get("state") == "downloaded" and result_path.is_file():

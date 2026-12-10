@@ -763,6 +763,69 @@ def _separate_placed_props(result, registry, source, report):
                               releaseTarget=None, interactionTarget=None, motion=None)
 
 
+def _restore_camera_commands(result, object_ids, source):
+    """Move unambiguous virtual-camera commands to the existing beat camera."""
+    from .contract_validation import contract_issues
+    from .scene_direction import DIRECTION_SCHEMA
+    from .scene_intent import _camera_source_lines, source_scene_sections
+
+    fields = DIRECTION_SCHEMA['properties']['beats']['items']['properties']['camera']['properties']
+    movements = fields['movement']['enum']
+    sections = source_scene_sections(_registry_source(source))
+    changes = []
+    for index, beat in enumerate(result.get('beats') or []):
+        if not isinstance(beat, dict) or not isinstance(beat.get('actions'), list):
+            continue
+        virtual = [(slot, row) for slot, row in enumerate(beat['actions']) if isinstance(row, dict)
+                   and isinstance(row.get('subject'), str) and row['subject'] not in object_ids
+                   and row['subject'].strip().casefold() in ('camera', 'active_camera', 'cam_main', '카메라')]
+        if not virtual:
+            continue
+        configs = []
+        for _, row in virtual:
+            nested = row.get('camera')
+            values = {key: row[key] for key in fields if key in row}
+            if isinstance(nested, dict):
+                values.update(nested)
+            values.update({key: row['camera.'+key] for key in fields if 'camera.'+key in row and key not in values})
+            motion = row.get('action')
+            if motion in movements:
+                values.setdefault('movement', motion)
+            if motion == 'cut':
+                values.setdefault('transition', 'cut')
+            target = row.get('target')
+            if target is not None:
+                if not isinstance(target, str) or target not in object_ids:
+                    break
+                values.setdefault('focus', [target])
+            if (not values and motion != 'idle') or any(
+                    key not in fields or contract_issues(value, fields[key]) for key, value in values.items()):
+                break
+            if isinstance(values.get('focus'),list) and any(ident not in object_ids for ident in values['focus']):
+                break
+            configs.append(values)
+        if len(configs) != len(virtual) or any(config != configs[0] for config in configs):
+            continue  # Different commands may encode separate shots.
+        camera = beat.get('camera')
+        camera = dict(camera) if isinstance(camera, dict) else {}
+        for key, value in configs[0].items():
+            if camera.get(key) is None or contract_issues(camera[key], fields[key]):
+                camera[key] = value
+        if not camera:
+            continue
+        card = beat.get('card', index)
+        if type(card) is int and 0 <= card < len(sections) and not camera.get('directionEvidence'):
+            lines = _camera_source_lines(sections[card]['text'])
+            if len(lines) == 1:
+                camera['directionEvidence'] = lines[0]
+        beat['camera'] = camera
+        migrated = {slot for slot, _ in virtual}
+        beat['actions'] = [row for slot, row in enumerate(beat['actions']) if slot not in migrated]
+        changes.append({'path': f'beats[{index}].camera', 'reason': 'virtual_camera_commands_restored',
+                        'actionIndices': sorted(migrated), 'after': deepcopy(camera)})
+    return changes
+
+
 def bind_object_registry(value, registry, source, *, warning_only=False):
     """Authorize source-backed proposals and bind unambiguous legacy aliases."""
     from .scene_contract import KINDS, SceneValidationError
@@ -823,6 +886,9 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
     for row in rows:
         if isinstance(row,dict):row['id']=aliases.get(row.get('id'),row.get('id'))
     bind(result)
+    camera_changes = _restore_camera_commands(result, {row['id'] for row in rows} | known.keys(), source)
+    if camera_changes:
+        report.setdefault('normalizationChanges', []).extend(camera_changes)
     if warning_only:
         _separate_placed_props(result, registry, source, report)
     split_ids = {item['id'] for item in report['candidates']}

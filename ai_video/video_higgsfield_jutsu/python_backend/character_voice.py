@@ -366,6 +366,7 @@ def bind_voice_cues(cast_rows, cast_ids, known_ids, voice_plan=None, vocal_cues=
     bindings = {row['id']: {**deepcopy(row['voice']), 'profileId': row['id']} for row in cast_rows
         if row.get('id') in known_ids and row.get('voice', {}).get('voice_description', '').strip()
         and row['voice'].get('voice_language') not in (None, '', 'none')}
+    cast_by_id = {row['id']: row for row in cast_rows if row.get('id') in known_ids}
     source = vocal_cues or {}
     cues, performances = [], []
     conflicts = deepcopy(source.get('unresolved', []))
@@ -388,9 +389,6 @@ def bind_voice_cues(cast_rows, cast_ids, known_ids, voice_plan=None, vocal_cues=
                 item['speakers'] = [cast_ids.get(i, i if i in known_ids else 'unresolved existing actor') for i in speakers]
             if not item['speakers']:
                 conflicts.append({'kind': 'vocal_speaker_unresolved', 'source': origin, 'index': index})
-            item['voiceRefs'] = [bindings.get(who, {}).get('profileId') for who in item['speakers']]
-            if any(ref is None for ref in item['voiceRefs']):
-                conflicts.append({'kind': 'vocal_voice_binding_unresolved', 'speakers': item['speakers']})
             if 'start' not in item and 'end' not in item and 'sceneInterval' not in item:
                 scene = item.get('sourceScene')
                 if type(scene) is int and 0 <= scene < len(scene_windows):
@@ -439,8 +437,29 @@ def bind_voice_cues(cast_rows, cast_ids, known_ids, voice_plan=None, vocal_cues=
                 [c.get('start'), c.get('end')] == [row.get('start'), row.get('end')]) for c in cues):
             continue
         performances.append({k: deepcopy(row[k]) for k in ('start', 'end', 'mode', 'language', 'explicitJoint') if k in row})
-        performances[-1].update(speakers=[who], voiceRefs=[bindings.get(who, {}).get('profileId')],
+        performances[-1].update(speakers=[who],
             utteranceId='perf_' + hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()[:16])
+    # This binding is a submission instruction for a confirmed actor. It is
+    # never saved as a persistent character or reference audio profile.
+    from .audio_policy import resolve_wan_vocal_language
+    events = cues + performances
+    for row in events:
+        for who in row['speakers']:
+            if who not in cast_by_id or who in bindings:
+                continue
+            profile = deepcopy(cast_by_id[who].get('voice') or {})
+            languages = sorted({event['language'] for event in events if who in event['speakers']
+                                and event.get('language') not in (None, '', 'none', 'unresolved')})
+            language = '/'.join(languages) or resolve_wan_vocal_language(
+                row.get('text', ''), profile.get('voice_language'))
+            profile.update(referenceType='video_model_generated', voice_language=language)
+            if not profile.get('voice_description', '').strip():
+                profile['voice_description'] = (
+                    'Generate a distinct voice for this character. Keep its timbre consistent across their turns.')
+            bindings[who] = {**profile, 'profileId': who}
+        row['voiceRefs'] = [bindings.get(who, {}).get('profileId') for who in row['speakers']]
+        if any(ref is None for ref in row['voiceRefs']):
+            conflicts.append({'kind': 'vocal_voice_binding_unresolved', 'speakers': row['speakers']})
     return {'bindings': bindings, 'cues': cues, 'performances': performances, 'conflicts': conflicts,
             'deduplicated': dedup, 'literals': list(dict.fromkeys(c['text'] for c in cues))}
 
@@ -495,7 +514,10 @@ def validate_vocal_contract(cast_rows, contract, *, duration=None):
             issues.append({'kind': 'invalid_vocal_language', 'utteranceId': row.get('utteranceId')})
     if issues:
         raise VoiceContractError(issues)
+    delegated = sorted(who for who, profile in contract.get('bindings', {}).items()
+                       if profile.get('referenceType') == 'video_model_generated')
     return {'status': 'passed', 'scope': 'submission_input', 'utterances': len(contract.get('cues', [])),
+            **({'videoModelGeneratedVoices': delegated} if delegated else {}),
             'performances': len(contract.get('performances', [])), 'outputAudio': 'not_assessed',
             'outputLipSync': 'not_assessed',
             'voiceReferenceType': 'internal_cast_reference_not_provider_voice_id'}
@@ -519,21 +541,31 @@ def project_voice_profile(actor, profiles, execution_id):
     return voice,conflicts
 
 
-def timed_voice_overlaps(cues):
-    """Find intervals with distinct voices using explicit utterance times only."""
-    timed = [cue for cue in cues if 'start' in cue and 'end' in cue and cue.get('mode') != 'narration']
-    boundaries = sorted({cue[key] for cue in timed for key in ('start', 'end')})
+def timed_voice_overlaps(cues, *, performances=(), ensemble_hints=()):
+    """Intersect exact vocal windows. Use ensemble hints only in wholly untimed intervals."""
+    def exact(rows):
+        return [row for row in rows if 'start' in row and 'end' in row and row.get('mode') != 'narration']
+
+    spoken, performed = exact(cues), exact(performances)
+    timed = spoken + performed
+    events = spoken + [row for row in performed if row.get('explicitJoint')]
+    boundaries = sorted({cue[key] for cue in events for key in ('start', 'end')})
     overlaps = []
     for start, end in zip(boundaries, boundaries[1:]):
-        voices = sorted({voice for cue in timed if cue['start'] < end and start < cue['end']
-                         for voice in cue['voiceRefs']})
+        voices = sorted({voice for cue in events if cue['start'] < end and start < cue['end']
+                         for voice in cue['voiceRefs'] if voice})
         if len(voices) < 2:
             continue
         if overlaps and overlaps[-1]['voices'] == voices and overlaps[-1]['time'][1] == start:
             overlaps[-1]['time'][1] = end
         else:
             overlaps.append({'voices': voices, 'time': [start, end]})
-    return overlaps
+    for hint in ensemble_hints:
+        start, end = hint['time']
+        if start < end and not any(cue['start'] < end and start < cue['end'] for cue in timed):
+            if hint not in overlaps:
+                overlaps.append(deepcopy(hint))
+    return sorted(overlaps, key=lambda row: row['time'])
 
 
 def spoken_cue_rows(cues):
@@ -692,7 +724,29 @@ def verified_spoken_cue_rows(voice, delivery):
         actual, _ = json.JSONDecoder().raw_decode(body)
         if actual != rows:
             raise ValueError('Spoken cues differ')
+    verify_vocal_timeline(voice, delivery)
     return rows
+
+
+def verify_vocal_timeline(voice, delivery):
+    if 'vocalOverlapEnsembleHints' not in delivery:
+        return
+    cues = delivery.get('vocalCueContract', [])
+    performances = delivery.get('vocalPerformances', [])
+    expected = timed_voice_overlaps(cues, performances=performances,
+                                   ensemble_hints=delivery['vocalOverlapEnsembleHints'])
+    sections = re.findall(r'(?m)^SIMULTANEOUS VOCALS:[^\n]*\n([^\n]+)', voice)
+    if len(sections) != bool(expected) or sections and json.loads(sections[0]) != expected:
+        raise ValueError('Simultaneous vocal intervals differ from the vocal cues')
+    silence = delivery.get('noSpeechIntervals', [])
+    sections = re.findall(r'(?m)^NO SPEECH INTERVALS\n([^\n]+)', voice)
+    if (len(sections) != bool(delivery.get('vocalSilenceList'))
+            or sections and json.loads(sections[0]) != silence):
+        raise ValueError('Silence intervals differ from the vocal contract')
+    if any(event['start'] < right and left < event['end']
+           for event in [*cues, *performances] if 'start' in event and 'end' in event
+           for left, right in silence):
+        raise ValueError('A vocal cue overlaps a silence interval')
 
 
 def _explicit_expression_notes(cues):
@@ -825,11 +879,17 @@ def _verify_source_dialogue(source_cues, final_cues, delivery):
                                    'expected': len(source_cues), 'actual': len(final_cues)}])
     identities = {row['characterId']: row['executionId'] for row in delivery.get('voiceIdentityBindings', [])}
     for index, (source, final) in enumerate(zip(source_cues, final_cues), 1):
-        expected = {key: source[key] for key in ('text', 'language', 'start', 'end', 'sourceScene', 'order')
+        fields = ('text', 'language', 'start', 'end', 'sourceScene', 'order')
+        if 'vocalOverlapEnsembleHints' in delivery:
+            fields += ('mode', 'delivery', 'overlapGroup')
+        expected = {key: source[key] for key in fields
                     if key in source}
         expected['speakers'] = (['narrator'] if source.get('authorizedNarration') else
                                 [identities.get(who, who) for who in source.get('speaker_ids', [])])
         changed = [key for key, value in expected.items() if final.get(key) != value]
+        if ('vocalOverlapEnsembleHints' in delivery and (context := source.get('deliveryContext'))
+                and context not in (final.get('deliveryContext') or '')):
+            changed.append('deliveryContext')
         if changed:
             raise VoiceContractError([{'kind': 'source_dialogue_changed', 'cue': index, 'fields': changed}])
 
@@ -886,6 +946,11 @@ def verify_vocal_submission(metadata, prompt, *, duration):
             verified_spoken_cue_rows(voice, delivery)
         except (ValueError, IndexError, KeyError) as error:
             raise VoiceContractError([{'kind':'final_utterance_contract_changed'}]) from error
+    if not contract['cues']:
+        try:
+            verify_vocal_timeline(voice, delivery)
+        except (ValueError, TypeError, KeyError) as error:
+            raise VoiceContractError([{'kind': 'final_vocal_timeline_changed'}]) from error
     if contract['performances']:
         actual,_=json.JSONDecoder().raw_decode(voice.split('VOCAL PERFORMANCES\n',1)[1])
         if actual != contract['performances']:

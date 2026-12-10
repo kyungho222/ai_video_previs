@@ -8,7 +8,7 @@ from copy import deepcopy
 
 import httpx
 from ..creative_policy import KOREAN_ATMOSPHERE_RULE
-from ..audio_policy import schedule_scene_dialogue
+from ..audio_policy import resolve_speaker_labels, schedule_scene_dialogue
 from ..scene_flow import SCENE_FLOW_RULES
 from ..character_voice import (bind_voice_cues, verify_voice_bindings, project_voice_profile,
                                timed_voice_overlaps, spoken_cue_rows, performance_expression_notes, authored_performance_notes,
@@ -71,6 +71,27 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
         # Multiline exact literals are one logical line, not stage directives.
         lines = re.findall(r'[^\n“"]*(?:“[^”]*”|"[^"]*")[^\n]*|[^\n]+|(?m:^[ \t]*$)', section['text'])
         for line in lines:
+            if visual_only_silence and not source_fragment and not re.search(r'["“”]', line):
+                # Explicit timed vocal rests in camera/action/sound prose still
+                # allow ambience and reverb. Keep the original visual direction.
+                for rest in re.finditer(
+                        r'(?<![\d.])(\d+(?:\.\d+)?\s*(?:초|s)?\s*[~～–—-]\s*\d+(?:\.\d+)?\s*(?:초|s))'
+                        r'\s*(?:동안에는|동안|에는|은|는)?\s*(?:가창|발화|대사)\s*(?:없이|없음|없다|하지\s*않)',
+                        line, re.I):
+                    from ..scene_intent import _source_time_range
+                    interval = _source_time_range(rest[1])
+                    if interval is None or interval[1] > span:
+                        continue
+                    left, right = (round(t * duration / span, 6) for t in interval)
+                    events = [c for c in cues if in_scope(c) or 'start' in c] + list(performances)
+                    event_windows = [
+                        [event['start'], event['end']] if 'start' in event and 'end' in event
+                        else event.get('sceneInterval') or [left, right]
+                        for event in events]
+                    if any(begin < right and left < finish for begin, finish in event_windows):
+                        diagnostics.append({'kind': 'explicit_silence_vocal_conflict', 'time': [left, right]})
+                    else:
+                        silence.append([left, right])
             named_line = re.sub(r'^\s*[-*]\s+', '', line).strip()
             if re.fullmatch(r'(?:대사|가사|dialogue|lyrics)\s*[:：]', named_line, re.I):
                 dialogue_cues.clear()
@@ -80,7 +101,8 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
                 continue
             if delivery_block:
                 named = re.fullmatch(r'([^:："“”\n]+)[:：]\s*([^"“”\n]+)', named_line)
-                speakers = aliases.get(named[1].strip(), set()) if named else set()
+                speakers = {next(iter(aliases[name])) for name in
+                            resolve_speaker_labels(named[1], aliases)} if named else set()
                 if len(speakers) == 1:
                     assigned = [c for c in dialogue_cues if in_scope(c) and set(c.get('speakers', [])) == speakers]
                     if len(assigned) == 1 and named[2].strip() in (assigned[0].get('deliveryContext') or '').split('\n'):
@@ -123,15 +145,16 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
             if match:
                 label = match[1].strip(); words = match[2] if match[2] is not None else match[3]
                 from ..scene_intent import _source_time_range
-                timed = re.fullmatch(r'(.+?)\s*\(([^()]+)\)', label)
-                authored = _source_time_range(timed[2]) if timed else None
+                timed = re.fullmatch(r'\(([^()]+)\)\s*(.+)|(.+?)\s*\(([^()]+)\)', label)
+                authored = _source_time_range(timed[1] or timed[4]) if timed else None
                 if authored:
-                    label = timed[1].strip()
+                    label = (timed[2] or timed[3]).strip()
+                speakers = {next(iter(aliases[name])) for name in resolve_speaker_labels(label, aliases)}
                 candidates = [c for c in cues if c['text'] == words
                     and (not authored or [c.get('start'), c.get('end')] ==
                          [round(t * duration / span, 6) for t in authored])
                     and ((not source_fragment and label.lower() in ('대사', '가사', 'dialogue', 'lyrics')) or
-                         aliases.get(label) and aliases[label] == set(c.get('speakers', [])))
+                         speakers and speakers == set(c.get('speakers', [])))
                     and (not window or not c.get('sceneInterval') or c['sceneInterval'] == window)]
                 if len(candidates) == 1:
                     last = candidates[0]
@@ -1086,6 +1109,10 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     from ..scene_intent import source_scene_sections
     speech_source = user_prompt if source_scene_sections(user_prompt) else scene_prompt or user_prompt
     mark_offscreen_dialogue(voice_links['cues'], speech_source, contract['execution']['scenes'])
+    for actor in cast_rows:
+        voice_binding = cue_voices.get(actor.get('id'), {})
+        if voice_binding.get('referenceType') == 'video_model_generated':
+            actor['voice'] = {key: value for key, value in voice_binding.items() if key != 'profileId'}
     if wan_dialogue or scoped_wan_mp4:
         spoken_languages = {}
         for event in voice_links['cues'] + voice_links['performances']:
@@ -1100,8 +1127,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                 voice_links['bindings'][ident]['voice_language'] = language
         for speaker in spoken_languages.keys() & {'narrator'} & voice_links['bindings'].keys():
             voice_links['bindings'][speaker]['voice_language'] = '/'.join(sorted(spoken_languages[speaker]))
-        next(row for row in sections if row['name'] == 'cast_assets')['text'] = (
-            'CAST ASSETS\n' + json.dumps(cast_rows, ensure_ascii=False, separators=(',', ':')))
+    next(row for row in sections if row['name'] == 'cast_assets')['text'] = (
+        'CAST ASSETS\n' + json.dumps(cast_rows, ensure_ascii=False, separators=(',', ':')))
     voice_validation=validate_vocal_contract(cast_rows,voice_links,duration=output_duration)
     cues=voice_links['cues'];cue_voices=voice_links['bindings']
     speech_modes = {cue.get('mode', 'speech') for cue in cues}
@@ -1286,13 +1313,13 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                 'assignedWordsReferenced':True})
         scripts=[]
         dedup.append({'kind':'structured_cue_wording_shared_with_script','count':len(wordings)})
-    ensembles = timed_voice_overlaps(cues)
+    ensemble_hints = []
     for group in (vocal_cues or {}).get('ensembles', []):
-        members = [cast_ids.get(i) for i in group['speaker_ids']]
-        if all(i in known_ids for i in members) and len(set(members)) >= 2:
-            interval = {'voices': sorted(set(members)), 'time': [group['start'], group['end']]}
-            if interval not in ensembles:
-                ensembles.append(interval)
+        members = {cast_ids.get(i) for i in group['speaker_ids']}
+        start, end = group['start'], group['end']
+        if len(members) >= 2 and members <= known_ids and 0 <= start < end <= output_duration:
+            ensemble_hints.append({'voices': sorted(members), 'time': [start, end]})
+    ensembles = timed_voice_overlaps(cues, performances=voice_links['performances'], ensemble_hints=ensemble_hints)
     if ensembles:
         voice+='SIMULTANEOUS VOCALS: layer these CAST voices at the listed times, not alternating; invent no lyrics.\n'+json.dumps(ensembles,ensure_ascii=False,separators=(',',':'))+'\n'
     # Unassigned source text stays in the existing context, never the audio contract.
@@ -1524,6 +1551,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         'vocalVoiceBindings':deepcopy(cue_voices),
         'vocalPerformances':deepcopy(voice_links['performances']),
         'noSpeechIntervals':no_speech,
+        'vocalOverlapEnsembleHints':ensemble_hints,
+        'vocalSilenceList':bool(not audio_driven and no_speech and not wan_timed_dialogue and not full_silence),
         'voiceIdentityBindings':[{'characterId':a['character_id'],'executionId':cast_ids[a['character_id']],
             'internalVoiceProfileId':a.get('voice_profile_id'),'modelCastReference':cast_ids[a['character_id']],
             'providerVoiceId':None,'method':'text_conditioning'} for a in cast],

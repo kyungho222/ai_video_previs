@@ -17,8 +17,9 @@ from ..camera_reference import source_scene_reference
 from .errors import VideoError
 from .policy import (PREVIS_VIDEO_EDIT_RULES, WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE,
                      WAN_CONTEXTUAL_MP4_USE, WAN_LEGACY_MP4_STAGING_USE, WAN_MP4_STAGING_USE)
-from .camera_mp4 import REFERENCE_CLIP_SECONDS
+from .camera_mp4 import REFERENCE_CLIP_SECONDS, wan_reference_trace
 from .segments import prepare_segments
+from .seedance_assembly import uses_seedance_user_template
 
 @dataclass(frozen=True)
 class SubmissionInputs:
@@ -57,8 +58,16 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     capabilities = inputs.capabilities
     generation_prompt = inputs.generation_prompt
     scene_prompt = inputs.scene_prompt
-    contract = metadata.get('executionContract')
-    requested_reference_use = (metadata.get('deliveryDirection') or {}).get('requestedReferenceUse')
+    user_template = uses_seedance_user_template(capabilities, mode, comparison=comparison)
+    if user_template and (
+        not sends_video or model_reference != reference or spatial or bundle is not None
+        or prepared["prompt"] != options["prompt"]
+        or [asset["id"] for asset in asset_files] != [asset["id"] for asset in options.get("assets", [])]
+    ):
+        raise VideoError("Seedance 사용자 템플릿 또는 선택한 참조 자료가 제출 입력과 다릅니다.")
+    contract = None if user_template else metadata.get('executionContract')
+    direction = {} if user_template else metadata.get('deliveryDirection') or {}
+    requested_reference_use = direction.get('requestedReferenceUse')
     scoped_wan = requested_reference_use in (
         WAN_LEGACY_MP4_STAGING_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CAMERA_ACTION_MP4_USE,
         WAN_CONTEXTUAL_MP4_USE, WAN_MP4_STAGING_USE,
@@ -95,11 +104,11 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
                     raise ValueError('최종 입력의 확정 연출 정보가 누락·변경 또는 중복됐습니다.')
         except ValueError as error:
             raise VideoError(str(error)) from None
-    fallback = metadata.get('previsConflictFallback')
+    fallback = None if user_template else metadata.get('previsConflictFallback')
     if fallback and (mode != fallback['usedInput'] or spatial or sends_video != (mode == 'video')
                      or not asset_files or (bundle or {}).get('guides')):
         raise VideoError('시작 구도 충돌로 제외한 가이드를 제출할 수 없습니다.')
-    character_selection = metadata.get('characterReferenceDelivery') or {}
+    character_selection = {} if user_template else metadata.get('characterReferenceDelivery') or {}
     if character_selection.get('action') == 'use_references':
         expected = character_selection.get('referenceImages', [])
         if (not spatial or mode != 'spatial' or spatial_input != 'references' or sends_video
@@ -109,26 +118,42 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
                 or not bundle or len(bundle.get('guides', [])) != 1
                 or bundle['guides'][0].get('time') != 0):
             raise VideoError('캐릭터 참조 이미지와 확정된 전달 순서가 달라 제출을 중단했습니다.')
-    from ..character_voice import verify_vocal_submission, VoiceContractError
-    try:
-        metadata['voiceContractValidation']=verify_vocal_submission(
-            metadata,prepared['prompt'],duration=options['duration'])
-    except VoiceContractError as error:
-        metadata['voiceContractValidation']={'status':'blocked','stage':'submission_boundary',
-            'issues':error.issues,'scenePreserved':True,'outputAudio':'not_assessed'}
-        update(metadata=metadata)
-        raise VideoError(str(error)) from error
-    metadata['voiceProviderControl']={
-        'internalReference':'CAST text reference, not a provider voice ID',
-        'providerVoiceIdSupported':getattr(capabilities,'voice_id_support',False),
-        'referenceAudioSupport':getattr(capabilities,'audio_reference_control','none'),
-        'outputVoiceIdentity':'not_guaranteed_not_assessed'}
+    if user_template:
+        metadata['voiceContractValidation'] = {'status': 'not_assessed', 'reason': 'seedance_user_template'}
+    else:
+        from ..character_voice import verify_vocal_submission, VoiceContractError
+        try:
+            metadata['voiceContractValidation']=verify_vocal_submission(
+                metadata,prepared['prompt'],duration=options['duration'])
+        except VoiceContractError as error:
+            metadata['voiceContractValidation']={'status':'blocked','stage':'submission_boundary',
+                'issues':error.issues,'scenePreserved':True,'outputAudio':'not_assessed'}
+            update(metadata=metadata)
+            raise VideoError(str(error)) from error
+        metadata['voiceProviderControl']={
+            'internalReference':'CAST text reference, not a provider voice ID',
+            'providerVoiceIdSupported':getattr(capabilities,'voice_id_support',False),
+            'referenceAudioSupport':getattr(capabilities,'audio_reference_control','none'),
+            'outputVoiceIdentity':'not_guaranteed_not_assessed'}
     if not prepared["prompt"].strip() or len(prepared["prompt"]) > capabilities.prompt_limit:
         raise PromptLengthError(
             f"통합 프롬프트는 선택 모델 기준 {capabilities.prompt_limit}자 이하여야 합니다."
         )
     segmented = (capabilities.provider == "wan" and mode == "video" and sends_video
                  and max(options["duration"], metadata.get("duration") or 0) > REFERENCE_CLIP_SECONDS)
+    voice_master = None
+    if options.get("voiceClips"):
+        from .audio_first import prepare_voice_master
+
+        if segmented or not sends_video or not contract or not metadata.get("deliveryDirection"):
+            raise VideoError("화자별 음원 합성에는 분할하지 않는 MP4와 확정 발화 계약이 필요합니다.")
+        try:
+            voice_master, metadata["voiceMaster"] = await prepare_voice_master(
+                reference.parent, options["duration"], self.assets, options,
+                metadata["deliveryDirection"]["vocalCueContract"],
+            )
+        except ValueError as error:
+            raise VideoError(str(error)) from None
     ratio = options.get('aspect') or "adaptive"
     if (
         not options.get('aspect')
@@ -161,7 +186,8 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         return await prepare_segments(self, job, update, inputs, ratio)
     reference_url = await client.upload(model_reference, options["region"]) if sends_video else None
     reference_images = []
-    for current in asset_files if not spatial or spatial_input == "references" else []:
+    image_assets = asset_files if not spatial or spatial_input == "references" else []
+    for current in image_assets:
         path = current["path"]
         url = await client.upload(
             path, options["region"], media_type=current.get("mediaType", "image/jpeg")
@@ -175,10 +201,12 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
             )
             guide_frames.append({"url": url, "time": guide["time"]})
     reference_audio = []
-    if capabilities.provider == "wan" and music_drives_lip_sync(options):
+    if voice_master is not None:
+        reference_audio = [await client.upload(voice_master, options["region"], media_type="audio/wav")]
+    elif capabilities.provider == "wan" and music_drives_lip_sync(options):
         reference_audio = await upload_music_reference(
             client, self.assets, options, end=options["duration"])
-    elif options.get("audioMode") != "bgm":
+    elif not user_template and options.get("audioMode") != "bgm":
         reference_audio = await upload_reference_audio(
             client, self.assets, options.get("audioAssets", []), options["region"]
         )
@@ -199,6 +227,13 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
                     referenceVideoKind='camera_staging' if separated else 'original' if sends_video else None,
                     imageCount=sum(t in ('reference_image','first_frame','last_frame') for t in media_types),
                     startingImageCount=media_types.count('first_frame'))
+    if capabilities.provider == 'replicate_video' and image_assets:
+        delivery['imageAssets'] = [
+            {'assetId': asset.get('id'),
+             'stylesheetId': (asset.get('stylesheet') or {}).get('id'),
+             'sourceSha256': asset.get('sourceSha256') or asset.get('sha256')}
+            for asset in image_assets
+        ]
     if scoped_wan:
         delivery['requestedUse'] = requested_reference_use
         if requested_reference_use == WAN_MP4_STAGING_USE:
@@ -218,9 +253,10 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         delivery['modelReferenceSha256'] = (metadata['sourceIdentity'].get('sha256') if model_reference == reference else
             (await asyncio.to_thread(bind_source_identity, job['source'], model_reference))['sha256'])
     metadata['referenceDelivery'] = delivery
-    from ..voice_diagnostics import record_voice_trace
-    record_voice_trace(job_id,options,metadata,prepared['prompt'],stage='submission_boundary',media_types=media_types)
-    if metadata.get('deliveryDirection'):
+    if not user_template:
+        from ..voice_diagnostics import record_voice_trace
+        record_voice_trace(job_id,options,metadata,prepared['prompt'],stage='submission_boundary',media_types=media_types)
+    if direction:
         metadata['deliveryDiagnostics']={**metadata.get('deliveryDiagnostics',{}),
             'actualMedia':{'payloadStatus':'prepared','types':media_types,'referenceVideoSent':delivery['referenceVideoSent'],
                            'imageCount':delivery['imageCount'],'startingImageCount':delivery['startingImageCount']}}
@@ -259,7 +295,28 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     if reference_audio:
         extra["reference_audio"] = reference_audio
     if capabilities.provider == "wan" and "voiceEnabled" in options:
-        extra["generate_audio"] = options["voiceEnabled"]
+        extra["generate_audio"] = voice_master is None and options["voiceEnabled"]
+    if user_template:
+        logging.getLogger("uvicorn.error").info(
+            "[작업 %s] Seedance 사용자 템플릿 · %d/%d자 · MP4 1개 · 이미지 %d장",
+            job_id, len(prepared["prompt"]), capabilities.prompt_limit, delivery["imageCount"],
+        )
+    elif capabilities.prompt_profile == "seedance-v2":
+        projection = direction.get("budgetProjection") or {}
+        if projection.get("profile") == capabilities.prompt_profile:
+            logging.getLogger("uvicorn.error").info(
+                "[작업 %s] Seedance 전용 모듈 재조립 · 버전 %s · 프롬프트 %d/%d자 · 영상 %d · 이미지 %d · 음원 %d",
+                job_id, projection.get("revision", 1), len(prepared["prompt"]), capabilities.prompt_limit,
+                media_types.count("reference_video"), delivery["imageCount"], media_types.count("reference_audio"),
+            )
+    wan_reference_video = capabilities.provider == "wan" and delivery["referenceVideoSent"]
+    if wan_reference_video:
+        wan_reference_trace(
+            job_id, job["source"], reference, model_reference,
+            source_sha256=delivery["sourceSha256"], reference_sha256=delivery["modelReferenceSha256"],
+            camera=metadata.get("cameraReference") or {},
+            image_count=media_types.count("reference_image"), first_frame_count=delivery["startingImageCount"],
+        )
     task_id = await client.submit(
         reference_url,
         generation_prompt,
@@ -275,8 +332,10 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     )
     delivery['payloadStatus'] = 'accepted'
     delivery['acceptedTaskId'] = task_id
-    if metadata.get('deliveryDirection'):
+    if direction:
         metadata['deliveryDiagnostics']['actualMedia']['payloadStatus']='accepted'
     update(provider_id=task_id, state="running", message="영상 생성 중입니다.", metadata={**metadata, 'referenceDelivery': delivery})
+    if wan_reference_video:
+        logging.getLogger("uvicorn.error").info("[wan-reference] job=%s · 접수 완료 · taskId=%s", job_id, task_id)
     job = self.store.get(job_id)
     return job
