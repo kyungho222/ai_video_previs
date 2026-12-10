@@ -5,6 +5,7 @@ from .admission import ScenarioAdmissionCache
 from ..work_settings import request_work_metadata, effective_chat_model
 from .contract import SCENARIO_REQUEST, resolve_scenario_duration
 from .workflow import create_scenario, ScenarioGenerationError
+from ..openai_accounts import AccountRoutingError, openai_accounts, request_account_db
 
 def create_shortform_router(service):
     router = APIRouter(prefix="/api/shortform", tags=["shortform"])
@@ -35,8 +36,12 @@ def create_shortform_router(service):
         except ValueError as error:
             raise HTTPException(400, detail=str(error)) from None
         try:
-            return await create_scenario(service, body, model=model,
-                                         request_id=request.state.pipeline_id, admission_cache=admission_cache)
+            account_db = request_account_db(request, body, service.config)
+            async with openai_accounts.scope(account_db):
+                return await create_scenario(service, body, model=model,
+                                             request_id=request.state.pipeline_id, admission_cache=admission_cache)
+        except AccountRoutingError as error:
+            raise HTTPException(503, detail=str(error)) from None
         except ScenarioGenerationError as error:
             raise HTTPException(error.status_code, detail=str(error)) from None
 

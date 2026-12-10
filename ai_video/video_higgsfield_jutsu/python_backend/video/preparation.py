@@ -44,6 +44,7 @@ from ..media_archive import ArchiveError
 from ..scenario_snapshots import scenario_frames, capture_scenario_snapshots
 from ..scenario.sessions import deduplicate_scenario_echo
 from ..work_settings import video_analysis_model
+from ..openai_accounts import openai_accounts
 from .models import provider_checks_prompt_length, validate_video_input, video_prompt_target
 from .validation import validate_video_request
 from ..previs_timeline import (
@@ -115,7 +116,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
             options[key] = deduplicate_scenario_echo(options[key])
     job = {**job, "options": options}
     scene_flow = options.get("sceneFlowPolicy")
-    api_key = self.service.config.get("OPENAI_API_KEY")
+    analysis_available = bool(self.service.config.get("OPENAI_API_KEY")) or openai_accounts.has_account
     review_model = video_analysis_model(self.service, options)
     presentation = job.get("metadata", {}).get("promptFilter", {}).get("generationRules", "")
 
@@ -398,7 +399,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
 
         compacted = await compact_timeline(
             metadata["previsTranscript"]["plan"], metadata["previsTranscript"]["sourceDuration"],
-            options["duration"], request=optimize_request if api_key else None, model=review_model,
+            options["duration"], request=optimize_request if analysis_available else None, model=review_model,
             max_chars=camera_budget, cached=metadata.get("promptTimeline"), save=save_camera_budget,
             check_owner=direction_owner_check, progress=lambda message: update(message=message),
             scene_flow_policy=scene_flow,
@@ -409,7 +410,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
     character_context = {**(guide_context or {}), "previsTimeline":
                          metadata.get("previsTranscript", {}).get("plan")}
     direction = await prepare_character_direction(
-        optimize_request if api_key else None, store=self.store, cast=cast, model=review_model,
+        optimize_request if analysis_available else None, store=self.store, cast=cast, model=review_model,
         user_prompt=options["prompt"], scene_prompt=scene_prompt, duration=options["duration"],
         source_identity=metadata["sourceIdentity"], context=character_context,
         cached=metadata.get("characterDirection"), save=save_direction,
@@ -477,7 +478,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
                 spatial_input=spatial_input,model_reference=model_reference,scene_prompt=scene_prompt,
                 generation_prompt=generation_prompt,character_context=character_context,
                 presentation=presentation,client=client,review_model=review_model,
-                request=optimize_request if api_key else None,check_owner=direction_owner_check,
+                request=optimize_request if analysis_available else None,check_owner=direction_owner_check,
                 source_scene=scene_reference)
         confirmed = build_execution_contract(scene_reference, metadata['sourceIdentity'], cast=direction['cast'],
                                               object_links=metadata.get('executionObjectLinks'))
@@ -539,7 +540,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
             scene_prompt=scene_prompt,
             duration=options["duration"],
             reference_mode="images" if spatial else mode,
-            request=optimize_request if api_key else None,
+            request=optimize_request if analysis_available else None,
             model=review_model,
             cached=(
                 {**metadata, "submittedPrompt": metadata.get("optimizedBasePrompt", "")}
@@ -583,7 +584,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
             for guide in bundle["guides"]
         ]
     prepared["prompt"], input_report = await validate_video_request(
-        optimize_request if api_key else None,
+        optimize_request if analysis_available else None,
         model=review_model,
         prompt=prepared["prompt"],
         user_prompt=options["prompt"],
@@ -642,7 +643,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
 
     metadata["promptBudget"]["beforeConsolidation"] = len(prepared["prompt"])
     fitted = await fit_video_prompt(
-        prepared["prompt"], request=optimize_request if api_key else None, model=review_model,
+        prepared["prompt"], request=optimize_request if analysis_available else None, model=review_model,
         max_length=capabilities.prompt_limit, required_texts=required_texts,
         context={"characterDirection": prompt_direction,
                  "generationRules": presentation},

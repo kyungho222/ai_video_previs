@@ -117,11 +117,15 @@ def environment_config():
             **dotenv_values(root / 'ai_video/video_higgsfield_jutsu/.env'), **os.environ}
 
 
-def resolve_model(requested, *, config=None, openai_key=None):
+def _model_mapping(model):
+    mappings, _ = _catalog()
+    return next((item for item in mappings.values() if item.get('api_model') == model), {})
+
+
+def resolve_model(requested, *, config=None, openai_key=None, openai_key_override=None):
     original = requested
     requested = canonical_model(requested)
-    mappings, _ = _catalog()
-    mapping = next((item for item in mappings.values() if item.get('api_model') == requested), {})
+    mapping = _model_mapping(requested)
     provider = mapping.get('provider', 'openai')
     config = environment_config() if config is None else config
     key_provider = mapping.get('api_key_name') or provider
@@ -129,8 +133,8 @@ def resolve_model(requested, *, config=None, openai_key=None):
     if names is None:
         raise ValueError('지원하지 않는 AI 공급사입니다: ' + provider)
     key = next((config.get(name) for name in names if config.get(name)), None)
-    if not key and key_provider == 'openai':
-        key = openai_key
+    if key_provider == 'openai':
+        key = openai_key_override if openai_key_override is not None else (key or openai_key)
     if not key and key_provider == 'local':
         key = 'LOCAL_EMPTY'
     if not key:
@@ -279,9 +283,12 @@ def _log_failure(body, route, status, code, *, fallback, response=None):
     )
 
 
-async def routed_post(http, openai_key, path, body, *, config=None, allow_fallback=True):
+async def routed_post(http, openai_key, path, body, *, config=None, allow_fallback=True,
+                      openai_key_resolver=None):
     """Retry the selected chat model once before falling back to GPT."""
     if path != 'responses':
+        if path == 'moderations' and openai_key_resolver is not None:
+            openai_key = await openai_key_resolver(openai_key)
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
             try:
@@ -313,12 +320,22 @@ async def routed_post(http, openai_key, path, body, *, config=None, allow_fallba
     error = None
     code = None
     safety = False
+    async def account_key(model):
+        if openai_key_resolver is None:
+            return None
+        mapping = _model_mapping(canonical_model(model))
+        if mapping.get('provider', 'openai') == 'openai' and mapping.get('api_key_name', 'openai') == 'openai':
+            return await openai_key_resolver(openai_key)
+        return None
+
+    key_override = await account_key(body.get('model'))
     for attempt in range(2):
         response = None
         error = None
         safety = False
         try:
-            route = resolve_model(body.get('model'), config=config, openai_key=openai_key)
+            route = resolve_model(body.get('model'), config=config, openai_key=openai_key,
+                                  openai_key_override=key_override)
             response = await _post_once(http, openai_key, path, body, config=config, route=route)
             code, safety = _response_failure(response, body)
             if code is None:
@@ -344,7 +361,10 @@ async def routed_post(http, openai_key, path, body, *, config=None, allow_fallba
         return response
     fallback_body = {**body, 'model':FALLBACK_MODEL,
                      'max_output_tokens':max(4096,body.get('max_output_tokens') or 0)}
-    fallback_route = resolve_model(FALLBACK_MODEL, config=config, openai_key=openai_key)
+    if key_override is None:
+        key_override = await account_key(FALLBACK_MODEL)
+    fallback_route = resolve_model(FALLBACK_MODEL, config=config, openai_key=openai_key,
+                                   openai_key_override=key_override)
     try:
         result = await _post_once(http, openai_key, path, fallback_body, config=config, route=fallback_route)
     except httpx.TransportError as error:

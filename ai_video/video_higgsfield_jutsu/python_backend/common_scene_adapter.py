@@ -56,9 +56,46 @@ def _named_axes(value):
     return result, changes
 
 
+def _restore_driving_head_gestures(direction, source):
+    from .resources.scene_props import scene_prop_key
+    from .scene_execution_links import _is_clause_subject
+    from .scene_intent import source_scene_sections
+    from .scenario.contract import scene_directive
+
+    objects = {row['id']: row for row in direction.get('subjects', [])}
+    if not any(scene_prop_key(row.get('label')) == 'car' for row in objects.values()):
+        return []
+    sections = source_scene_sections(source)
+    changes = []
+    for beat in direction.get('beats', []):
+        card = beat.get('card')
+        if type(card) is not int or not 0 <= card < len(sections):
+            continue
+        directives = [scene_directive(line.strip().removeprefix('- ')) for line in sections[card]['text'].splitlines()]
+        for action in beat.get('actions', []):
+            actor = objects.get(action.get('subject'))
+            target = objects.get(action.get('target'), {})
+            if not actor or actor['kind'] != 'human' or action.get('action') != 'reach' or not re.search(
+                    r'거울|\bmirror\b', target.get('label', ''), re.I):
+                continue
+            evidence = next((row[1] for row in directives if row and row[0] == 'action'
+                             and _is_clause_subject(row[1], actor) and re.search(
+                                 r'거울을?\s*보며\s*머리(?:카락)?을?\s*(?:매만진|매만지고|정리한|정리한다|쓸어)'
+                                 r'|\b(?:adjust|fix|smooth)\w* (?:his|her|their) hair\b'
+                                 r'|(?:선글라스|안경)를?\s*고쳐\s*쓰', row[1], re.I)
+                             and not re.search(r'거울을?\s*(?:만지|잡)|\btouch\w*\s+the mirror\b',row[1],re.I)), None)
+            if evidence:
+                changes.append({'card': card, 'subject': actor['id'], 'before': action['target'],
+                                'reason': 'source_self_grooming_not_mirror_contact', 'sourceQuote': evidence})
+                action.update(action='touch_head', target=None, tracking=None, ownership=None,
+                              handPosition=None, interactionTarget=None, releaseTarget=None)
+    return changes
+
+
 def complete_authored_execution_values(direction, *, source='', recover_invalid=False):
     """Resolve absent execution values and recognizable semantic aliases in Python."""
-    changes = inherit_action_positions(direction, recover_invalid=recover_invalid)
+    changes = _restore_driving_head_gestures(direction, source)
+    changes.extend(inherit_action_positions(direction, recover_invalid=recover_invalid))
     subjects, beats = direction.get('subjects'), direction.get('beats')
     if not isinstance(subjects, list) or not isinstance(beats, list):
         return changes

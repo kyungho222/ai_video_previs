@@ -5,6 +5,7 @@ import re
 from secrets import choice
 import httpx
 from ..model_client import request_openai
+from ..openai_accounts import openai_accounts
 from ..ai_usage import report_usage
 from ..pipeline_log import logger
 from ..prompt_filter import apply_presentation_rules, filter_user_prompts
@@ -48,14 +49,16 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         usage.append(row)
         report_usage(usage_sink, row)
     logger.info("[요청 %s] 시나리오 프롬프트 검사 시작", request_id)
-    cached_review = admission_cache.get(title, summary, model) if admission_cache is not None else None
+    account_db = openai_accounts.account_db_name
+    cache_model = (model, account_db) if account_db is not None else model
+    cached_review = admission_cache.get(title, summary, cache_model) if admission_cache is not None else None
     review = await filter_user_prompts(
         title, summary, model=model, api_key=api_key, transport=transport, usage_sink=capture,
         allow_fallback=True, combined=True,
         cached=cached_review, content_filter_enabled=content_filter_enabled,
     )
     if admission_cache is not None and review is not cached_review:
-        admission_cache.put(title, summary, model, review)
+        admission_cache.put(title, summary, cache_model, review)
     if cached_review is not None and review is cached_review:
         logger.info("[요청 %s] 동일 입력의 사전검사 재사용 · 유효기간 연장 없음", request_id)
     source = {'title': title, 'summary': summary, 'duration': duration}

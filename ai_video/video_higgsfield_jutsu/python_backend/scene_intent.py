@@ -331,6 +331,13 @@ def _apply_source_camera(result, request, changes, *, sections=None):
                 setup['framing'] = framing
             if focus:
                 setup['focus'] = focus
+            if re.search(r'조수석\s*(?:방향|쪽|측)|\bpassenger[- ]side\b', phase, re.I):
+                names = {s['id'] for s in subjects if s['kind']=='human'}
+                driver_focus = [ident for ident in focus if ident in names]
+                if len(driver_focus) == 1 and _CAMERA_VIEW.search(phase):
+                    setup['focus'] = driver_focus
+                    if setup.get('movement') == 'pan' and movement is None:
+                        setup['movement'] = 'locked'
             if len(phases) > 1:
                 # Continuous target/framing changes already interpolate existing
                 # camera bounds between these shots. Avoid applying a second zoom.

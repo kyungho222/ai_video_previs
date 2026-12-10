@@ -11,6 +11,7 @@ import httpx
 from ai_video.model_gateway import routed_post
 from .ai_usage import report_usage, usage_row
 from .prompt_filter import guard_model_request
+from .openai_accounts import openai_routing_options
 
 
 
@@ -49,7 +50,8 @@ async def request_openai(http, api_key, path, body, emit, *, stage_label=None, s
             delay = float(2**attempt)
             attempt_started = time.monotonic()
             try:
-                response = await routed_post(http, api_key, path, body, allow_fallback=allow_fallback)
+                response = await routed_post(http, api_key, path, body, allow_fallback=allow_fallback,
+                                             **openai_routing_options())
                 route_metadata = response.extensions.get('model_route', route_metadata)
                 if response.status_code in (401, 403):
                     emit('log', '[api-auth] provider=' + str(route_metadata['provider'])

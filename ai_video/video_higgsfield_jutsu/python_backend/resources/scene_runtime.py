@@ -1362,7 +1362,11 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports):
                     if parallel:=gesture.get('parallelHold'):
                         bounds=by_id[parallel['target']].get('worldBounds')
                         palm=obj.get('joints',{}).get('L_Hand' if parallel['hand']=='left' else 'R_Hand')
-                        if bounds and palm:
+                        anchor=next((c for c in obj.get('anchorContacts',()) if c['target']==parallel['target']
+                                     and c['hand']==parallel['hand']),None)
+                        if anchor:
+                            obj.setdefault('contacts',[]).append({**anchor,'evidence':'measured_anchor'})
+                        elif bounds and palm:
                             center=[(a+b)/2 for a,b in zip(bounds['min'],bounds['max'])]
                             obj.setdefault('contacts',[]).append({'target':parallel['target'],'hand':parallel['hand'],
                                 'distance':round(_scene_math.dist(palm,center),5),'evidence':'measured_geometry'})
@@ -1372,6 +1376,10 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports):
                     )):
                         continue
                     hand = rigs[ident]['parts'][hand_key].matrix_world.translation
+                    anchor=next((c for c in obj.get('anchorContacts',()) if c['target']==target_id and c['hand']==side),None)
+                    if anchor:
+                        obj.setdefault('contacts',[]).append({**anchor,'evidence':'measured_anchor'})
+                        continue
                     grip_anchor = rigs[target_id].get('anchors', {}).get('vocal_grip')
                     if action == 'hold' and grip_anchor is not None:
                         point = grip_anchor.matrix_world.translation

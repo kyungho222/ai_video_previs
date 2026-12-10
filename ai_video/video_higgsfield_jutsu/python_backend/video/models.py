@@ -120,7 +120,7 @@ def video_model_adapters(adapters):
 
 
 def registered_video_models(model_adapters):
-    from ai_video.refactor_whoami_final.utils.whoami import get_video_catalog
+    from ..whoami import get_video_catalog
 
     connected = set(model_adapters)
     for adapter in model_adapters.values():

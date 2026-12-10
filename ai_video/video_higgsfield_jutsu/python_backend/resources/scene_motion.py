@@ -319,6 +319,8 @@ def independent_hold_pair(first, second):
 def independent_gesture_pair(first, second):
     if independent_hold_pair(first,second):
         return True
+    if _independent_hold_and_head_touch(first, second):
+        return True
     paired=(*PAIR_ACTIONS,'handshake')
     one_hand=('reach','point','wave','raise_hand','throw_arm','hold')
     return (first.get('target') is not None and second.get('target') is not None
@@ -326,6 +328,13 @@ def independent_gesture_pair(first, second):
             and first['hand']!=second['hand']
             and ((first['action'] in paired and first['action']!='hug' and second['action'] in one_hand)
                  or (second['action'] in paired and second['action']!='hug' and first['action'] in one_hand)))
+
+
+def _independent_hold_and_head_touch(first, second):
+    hold, touch = (first, second) if first.get('action') == 'hold' else (second, first)
+    return (hold.get('action') == 'hold' and touch.get('action') == 'touch_head'
+            and hold.get('ownership') in (None, 'keep') and isinstance(hold.get('target'), str)
+            and {hold.get('hand'), touch.get('hand')} == {'left', 'right'})
 
 
 def sample_track(plan, subject_id, time, *, gaze_observer=None):
@@ -336,6 +345,12 @@ def sample_track(plan, subject_id, time, *, gaze_observer=None):
         channel_tracks = [t for t in tracks if t.get('channel')==channel or (
             channel=='gesture' and 'channel' not in t and t['action'] in ARM_ACTIONS+PROP_ACTIONS)]
         active = [t for t in channel_tracks if t['start'] <= time < t['end']]
+        if channel=='gesture' and len(active)==2 and _independent_hold_and_head_touch(*active):
+            hold=next(t for t in active if t['action']=='hold')
+            primary['parallelHold']={'target':hold['target'],'hand':hold['hand'],
+                'phase':(time-hold['start'])/(hold['end']-hold['start'])}
+            channel_tracks=[t for t in channel_tracks if t is not hold]
+            active=[t for t in active if t is not hold]
         if channel=='gesture' and len(active)==2 and independent_gesture_pair(*active) and not independent_hold_pair(*active):
             paired=next(t for t in active if t['action'] in (*PAIR_ACTIONS,'handshake'))
             channel_tracks=[t for t in channel_tracks if t is not paired]
@@ -778,6 +793,12 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time, *, plac
             if target not in moving and actor not in links.get(target,{}).get('releasedHolders',[]):
                 active.setdefault(target,set()).add(actor)
                 candidates[(target,actor)]=(side,None)
+    for contact in plan.get('executionLinks',{}).get('contacts',[]):
+        if contact['start'] <= time < contact['end']:
+            target, actor = contact['target'], contact['subject']
+            if target not in links and candidates.get((target,actor), (None,))[0] == contact['hand']:
+                candidates.pop((target,actor))
+                active[target].discard(actor)
     result = {}
     for prop, holders in active.items():
         previous = links.get(prop, {}).get('holders', {})

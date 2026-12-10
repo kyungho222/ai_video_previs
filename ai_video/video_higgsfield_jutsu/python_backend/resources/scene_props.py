@@ -532,7 +532,12 @@ def scene_anchor_definitions(subject):
     if key=='car':
         anchors={'seat':[-.22,-.10,.42],'left_contact':[-.255,0,.80],
                  'right_contact':[-.185,0,.80],'camera':[-.22,.32,.86],
+                 'passenger_camera':[.27,-.10,.86],'passenger_camera_low':[.27,-.10,.72],
                  'left_pedal':[-.28,.06,.27],'right_pedal':[-.16,.06,.27]}
+    if key=='steering_wheel':
+        anchors={'left_contact':[-.42,0,.50],'right_contact':[.42,0,.50]}
+    if key=='pedal':
+        anchors={'left_pedal':[0,0,1.],'right_pedal':[0,0,1.]}
     if key=='subway_strap':
         anchors={'grip':[0,0,.14]}
     if key=='bag':

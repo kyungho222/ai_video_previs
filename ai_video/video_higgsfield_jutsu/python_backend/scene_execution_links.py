@@ -68,6 +68,155 @@ def _authored_seat_links(design,relations,objects,duration):
     return links,consumed
 
 
+def _link_driving_controls(plan, relations, objects, request, links, changes):
+    from .scene_intent import _camera_source_lines, source_scene_sections
+
+    tracks = plan['tracks']
+    sections = source_scene_sections(request)
+    if re.search(r'좌표|방위각|\bcoordinates?\b|\d+(?:\.\d+)?\s*(?:m\b|cm\b|미터|센티)', request, re.I):
+        return
+    for pedal_track in [t for t in tracks if t['action'] == 'press_pedal']:
+        actor = objects[pedal_track['subject']]
+        pedal = objects.get(pedal_track.get('target'), {})
+        if scene_prop_key(pedal.get('label')) != 'pedal' or (actor.get('initialState') or {}).get('posture') != 'sitting':
+            continue
+        seats = [objects[r['target']] for r in relations if r['subject'] == actor['id']
+                 and r['kind'] == 'supported_by' and r.get('evidence') and r['evidence'] in request
+                 and scene_prop_key(objects[r['target']].get('label')) == 'driver_seat']
+        if len(seats) != 1:
+            continue
+        seat = seats[0]
+        cars = [objects[r['target']] for r in relations if r['subject'] == seat['id']
+                and r['kind'] in ('inside','attached_to','moves_with') and r.get('evidence') and r['evidence'] in request
+                and scene_prop_key(objects[r['target']].get('label')) == 'car']
+        wheel_tracks = [track for track in tracks if track['subject'] == actor['id'] and track['action'] == 'hold'
+                        and track.get('ownership') in (None,'keep') and track.get('target') in objects
+                        and scene_prop_key(objects[track['target']].get('label')) == 'steering_wheel']
+        wheel_ids = {t['target'] for t in wheel_tracks}
+        if len(cars) != 1 or len(wheel_ids) > 1:
+            continue
+        car = cars[0]
+        wheel = objects[next(iter(wheel_ids))] if wheel_ids else None
+        mirrors = [row for row in objects.values() if row['kind']=='prop'
+                   and re.fullmatch(r'거울|룸미러|백미러|(?:rear[- ]?view )?mirror',row['label'],re.I)]
+        mirror = mirrors[0] if len(mirrors)==1 and re.search(r'거울을?\s*보며|\blooks? in the mirror\b',request,re.I) else None
+        fixtures = [row for row in (seat,pedal,wheel,mirror) if row is not None]
+        fixture_ids = {row['id'] for row in fixtures}
+        if (any(row.get('geometryLocked') for row in [actor, car, *fixtures])
+                or any(l['subject'] in fixture_ids | {actor['id']} and l['parent'] != car['id'] for l in links['attachments'])
+                or any(t['subject'] == actor['id'] and t['action'] in ('walk','run','move','stand_up','sit') for t in tracks)):
+            continue
+        car_anchors = {name:[v*s for v,s in zip(point,car['size'])]
+                       for name,point in scene_anchor_definitions(car).items()}
+        seat_point = car_anchors['seat']
+        seat_point[2] = max(seat_point[2], .51*actor['size'][2]+.001)
+        foot = pedal_track.get('hand') or 'right'
+        targets = [(seat,'seat',seat_point), (pedal,foot+'_pedal',car_anchors[foot+'_pedal'])]
+        if wheel:
+            center = [(left+right)/2 for left,right in zip(car_anchors['left_contact'],car_anchors['right_contact'])]
+            rim = scene_anchor_definitions(wheel)['right_contact']
+            targets.append((wheel,'right_contact',[center[0]+rim[0]*wheel['size'][0],center[1],center[2]]))
+        links['attachments'] = [row for row in links['attachments'] if row['subject'] not in fixture_ids]
+        for fixture, anchor, point in targets:
+            local = scene_anchor_definitions(fixture)[anchor]
+            offset = [v-a*s for v,a,s in zip(point,local,fixture['size'])]
+            links['attachments'].append({'subject':fixture['id'],'parent':car['id'],'offset':offset,
+                                         'yawOffset':0.,'start':0.,'end':links['duration']})
+            fixture['yaw'] = car['yaw']
+        if mirror:
+            windshield = car_anchors['camera']
+            links['attachments'].append({'subject':mirror['id'],'parent':car['id'],
+                                         'offset':[0.,windshield[1],windshield[2]+.10*car['size'][2]],
+                                         'yawOffset':0.,'start':0.,'end':links['duration']})
+            mirror['yaw'] = car['yaw']
+        seat_anchor = [v*s for v,s in zip(scene_anchor_definitions(seat)['seat'],seat['size'])]
+        seat_anchor[2] -= .51*actor['size'][2]
+        links['attachments'].append({'subject':actor['id'],'parent':seat['id'],'offset':seat_anchor,'anchor':'seat',
+                                     'yawOffset':0.,'start':0.,'end':links['duration']})
+        actor['yaw'] = car['yaw']
+        for shot in plan['scenes']:
+            setup = shot['camera']
+            policy = setup.get('directionPolicy') or {}
+            people = [ident for ident in setup['focus'] if objects.get(ident,{}).get('kind')=='human']
+            card = shot.get('sourceCard')
+            if (policy.get('view')=='side' and people==[actor['id']]
+                    and type(card) is int and 0<=card<len(sections)
+                    and any(re.search(r'조수석\s*(?:방향|쪽|측)|\bpassenger[- ]side\b',line,re.I)
+                            for line in _camera_source_lines(sections[card]['text']))):
+                setup['focus'] = [actor['id'],*[ident for ident in setup['focus'] if ident!=actor['id']]]
+                policy['reference'] = 'subject'
+                if not setup.get('interior') and setup['movement']=='locked':
+                    anchor='passenger_camera_low' if setup['elevation']<0 else 'passenger_camera'
+                    setup['interior']={'parent':car['id'],'anchor':anchor}
+        for hold in wheel_tracks:
+            hand=hold.get('hand') or 'right'
+            links['contacts'].append({'subject':actor['id'],'target':wheel['id'],'hand':hand,
+                                      'anchor':hand+'_contact','start':hold['start'],'end':hold['end'],'tolerance':.08})
+        changes.append({'subject':actor['id'],'target':car['id'],'reason':'driver_controls_use_vehicle_frame'})
+        card = pedal_track.get('sourceCard')
+        if (type(card) is int and 0 <= card < len(sections)
+                and re.search(r'(?:차량|자동차|차)(?:이|가|는|은)\s*[^.\n]{0,24}(?:나아간다|나아가며|나아가고|전진한다|전진하며)|\bcar\s+(?:moves?|drives?)\s+forward\b',
+                              sections[card]['text'],re.I)
+                and not any(t['subject']==car['id'] and t['action'] in ('move','walk','run','turn') for t in tracks)):
+            if not any(r['subject']==car['id'] and r['kind'] in ('supported_by','inside','attached_to','rides_with') for r in relations):
+                car['position'] = [*car['position'][:2],0.]
+            distance=1.2*(pedal_track['end']-pedal_track['start'])
+            forward=_scene_rotate_xy([0.,distance,0.],car['yaw'])
+            destination=[a+b for a,b in zip(car['position'],forward)]
+            tracks.append({'subject':car['id'],'action':'move','target':None,'position':destination,'yaw':car['yaw'],
+                           'start':pedal_track['start'],'end':pedal_track['end'],'channel':'movement',
+                           'sourceCard':card,'sourceBeat':pedal_track.get('sourceBeat',card)})
+            changes.append({'subject':car['id'],'reason':'source_pedal_and_vehicle_advance','distance':distance})
+        _restore_driver_gaze(plan, actor, sections, changes, mirror=mirror)
+        break
+
+
+def _restore_driver_gaze(plan, actor, sections, changes, *, mirror=None):
+    from .scenario.contract import scene_directive
+
+    active = plan['tracks']
+    for card, section in enumerate(sections):
+        shots = [s for s in plan['scenes'] if s.get('sourceCard') == card]
+        if not shots:
+            continue
+        action_text = ' '.join(directive[1] for line in section['text'].splitlines()
+                               if (directive := scene_directive(line.strip().removeprefix('- ')))
+                               and directive[0] == 'action' and _is_clause_subject(directive[1],actor))
+        if not action_text:
+            continue
+        start,end=min(s['start'] for s in shots),max(s['end'] for s in shots)
+        if end-start < .75:
+            continue
+        owned = [t for t in active if t['subject']==actor['id'] and t['start']<end and t['end']>start]
+        gaze = [t for t in owned if action_channel(t['action'],t.get('bodyPart'))=='gaze']
+        base={'subject':actor['id'],'target':None,'position':actor['position'][:],'yaw':actor['yaw'],
+              'channel':'gaze','sourceCard':card,'sourceBeat':shots[0].get('sourceBeat',card),'end':end}
+        if re.search(r'(?:전방|정면)을?\s*(?:응시|주시)',action_text) and not gaze:
+            if mirror and re.search(r'거울을?\s*보며|\blooks? in the mirror\b',action_text,re.I):
+                cutoff=start+min(.65,(end-start)/3)
+                active.append({**base,'action':'turn','target':mirror['id'],'bodyPart':'head',
+                               'tracking':'continuous','start':start,'end':cutoff})
+                start=cutoff
+            active.append({**base,'action':'look_forward','start':start})
+        elif re.search(r'창밖을?\s*내다보',action_text) and len(gaze)==1 and gaze[0]['action']=='head_tilt':
+            tilt=gaze[0]
+            cutoff=start+min(.6,(end-start)/3)
+            tilt['start']=cutoff
+            active.append({**base,'action':'avert_gaze','headAngle':40.,'start':start,'end':cutoff})
+        elif re.search(r'(?:잠깐|잠시)[^.\n]{0,18}(?:윙크|바라|응시)[^.\n]{0,24}다시\s*(?:정면|전방)',action_text):
+            looks=[t for t in owned if t['action']=='turn' and t.get('target')=='camera'
+                   and t['start']==start and t['end']==end]
+            if len(looks)!=1 or gaze and gaze!=looks:
+                continue
+            cutoff=start+min(.65,(end-start)/3)
+            looks[0].update(end=cutoff,bodyPart='head',channel='gaze',faceCamera=False,tracking='continuous')
+            active.append({**base,'action':'look_forward','start':cutoff})
+        else:
+            continue
+        changes.append({'subject':actor['id'],'card':card,'reason':'source_driver_gaze_window'})
+    active.sort(key=lambda t:t['start'])
+
+
 def prepare_execution_links(design,*,relations,request,duration,authored_direction=False):
     result=deepcopy(design);report={'changes':[],'issues':[],'aiCalls':0}
     from .scene_relations import prepare_initial_ownership
@@ -181,6 +330,8 @@ def prepare_execution_links(design,*,relations,request,duration,authored_directi
             if shot['camera']['focus']==[a['id']] and re.search(r'내부|inside|interior',section,re.I):
                 if 'camera' in anchors:shot['camera']['interior']={'parent':b['id'],'anchor':'camera'}
                 else:report['issues'].append({'kind':'anchor_unavailable','subject':a['id'],'target':b['id'],'anchor':'camera'})
+    if authored_direction:
+        _link_driving_controls(result,relations,objects,request,links,report['changes'])
     for track in result['tracks']:
         actor=objects[track['subject']]
         if track.get('tracking')=='once' and track.get('target') in objects and any(_mentions_entity(line,actor) and re.search(r'계속.*바라|continuously.*look|keep.*looking',line,re.I) for line in request.splitlines()):

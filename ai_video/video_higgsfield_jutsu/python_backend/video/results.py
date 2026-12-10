@@ -12,6 +12,7 @@ from .validation import validate_video_result
 from ..ai_usage import TERMINAL_VIDEO_STATES, report_usage, usage_row
 from ..usage_registration import record_video_usage
 from ..work_settings import video_analysis_model
+from ..openai_accounts import openai_accounts
 from ..bgm import inspect_native_audio, mix_background_music, remove_native_audio
 from ..camera_reference import source_scene_reference
 from ..previs_timeline import bind_source_identity
@@ -62,7 +63,7 @@ async def finish_video_audio(candidate, assets, options, *, voice_expected=False
 async def _review_completed_video(self, job, owner, reference, candidate, folder, update):
     job_id = job["id"]
     options = job["options"]
-    api_key = self.service.config.get("OPENAI_API_KEY")
+    analysis_available = bool(self.service.config.get("OPENAI_API_KEY")) or openai_accounts.has_account
     review_model = video_analysis_model(self.service, options)
     optimize_request = self._analysis_request
     update(message="생성 영상의 외형·배치·카메라·동작을 표본 검증합니다.")
@@ -97,7 +98,7 @@ async def _review_completed_video(self, job, owner, reference, candidate, folder
         for moment in transcript.get("plan", {}).get("criticalMoments", [])
     ]
     output_report = await validate_video_result(
-        optimize_request if api_key else None,
+        optimize_request if analysis_available else None,
         model=review_model,
         result=candidate,
         reference=reference_path,

@@ -34,6 +34,7 @@ from ..usage_registration import prepare_video_usage
 from .models import registered_video_models, validate_video_input
 from ..previs_timeline import bind_source_identity
 from ..prompt_filter import check_local_terms, filter_user_prompts, PromptFilterError
+from ..openai_accounts import ACCOUNT_DB_FIELD, AccountRoutingError, openai_accounts, request_account_db
 
 
 from .results import TERMINAL
@@ -257,6 +258,10 @@ def create_video_router(service):
         from .request_defaults import inherit_video_request
         body, resolved_source, previous_job, request_defaults = inherit_video_request(
             body, manager, service, read_reference=source_scene_reference)
+        account_db = request_account_db(request, body, service.config)
+        previous_account = previous_job["options"].get(ACCOUNT_DB_FIELD) if previous_job else None
+        if previous_account is not None and previous_account != account_db:
+            raise HTTPException(403, detail="기존 영상 작업과 OpenAI 계정이 일치하지 않습니다.")
         from ..stylesheet_assets import normalize_stylesheet_selection, StylesheetError
         try:
             sheet_selection = normalize_stylesheet_selection(body)
@@ -505,7 +510,7 @@ def create_video_router(service):
         if requested_mode == "text_continuity":
             options["sceneFlowPolicy"] = FIRST_SCENE_CONTINUITY
         if requested_mode in ("compare_references", "compare_first_frame"):
-            if not service.config.get("OPENAI_API_KEY"):
+            if account_db is None and not service.config.get("OPENAI_API_KEY"):
                 raise HTTPException(
                     503, detail="캐릭터 비교에는 서버의 OPENAI_API_KEY 설정이 필요합니다."
                 )
@@ -556,7 +561,7 @@ def create_video_router(service):
                 options["sceneProjectId"] = project_id
         options["referenceMode"] = mode
         if mode in ("spatial", "spatial_motion"):
-            if not service.config.get("OPENAI_API_KEY"):
+            if account_db is None and not service.config.get("OPENAI_API_KEY"):
                 raise HTTPException(
                     503,
                     detail="공간 가이드 생성용 OPENAI_API_KEY가 없습니다. 기존 MP4 방식을 선택하세요.",
@@ -638,13 +643,18 @@ def create_video_router(service):
             options["audioAssets"] = audio_assets
         if audio_mode:
             options["audioMode"] = audio_mode
+        if account_db is not None:
+            options[ACCOUNT_DB_FIELD] = account_db
         try:
-            prompt_filter = await filter_user_prompts(
-                prompt, options["scenePrompt"], model=chat_model,
-                content_filter_enabled=body.get("contentFilterEnabled", True), api_key=service.config.get("OPENAI_API_KEY"),
-                transport=getattr(service, "transport", None),
-                cached=(previous_job or {}).get("metadata",{}).get("promptFilter"),
-            )
+            async with openai_accounts.scope(account_db):
+                prompt_filter = await filter_user_prompts(
+                    prompt, options["scenePrompt"], model=chat_model,
+                    content_filter_enabled=body.get("contentFilterEnabled", True), api_key=service.config.get("OPENAI_API_KEY"),
+                    transport=getattr(service, "transport", None),
+                    cached=(previous_job or {}).get("metadata",{}).get("promptFilter"),
+                )
+        except AccountRoutingError as error:
+            raise HTTPException(503, detail=str(error)) from None
         except PromptFilterError as error:
             raise HTTPException(error.status_code, detail=str(error)) from None
         try:
@@ -658,6 +668,8 @@ def create_video_router(service):
             job, created = manager.store.create(request_id, source, options, initial_metadata=initial_metadata)
         except (ValueError, VideoError) as error:
             raise HTTPException(409, detail=str(error)) from None
+        if job["options"].get(ACCOUNT_DB_FIELD) != account_db:
+            raise HTTPException(403, detail="기존 영상 작업과 OpenAI 계정이 일치하지 않습니다.")
         selected_key = body.get("requestedVideoModelKey")
         if created and provider == "wan" and isinstance(selected_key, str) and selected_key:
             catalog_rows, _ = await central_video_catalog()

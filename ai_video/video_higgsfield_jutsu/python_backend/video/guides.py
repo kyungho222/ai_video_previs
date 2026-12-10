@@ -81,7 +81,9 @@ async def _prepare_spatial_guides(
     confirmed = metadata.get('executionContract')
     if confirmed and spatial_input == 'first_last':
         spatial_input = 'first_frame'
-    api_key = self.service.config.get("OPENAI_API_KEY")
+    from ..openai_accounts import openai_accounts
+
+    api_key = await openai_accounts.resolve_openai_key(self.service.config.get("OPENAI_API_KEY"))
     capabilities = self.adapter_for(options).capabilities
     presentation = metadata.get("promptFilter", {}).get("generationRules", "")
 
