@@ -55,6 +55,24 @@ def resolve_wan_vocal_language(text, registered=None):
     return registered if registered not in (None, '', 'none', 'unresolved') else 'ko'
 
 
+def _mark_timed_vocal_overlap(cues, scene_index):
+    """Group explicit overlapping windows, preserving each cue and its own timing."""
+    groups = []
+    for cue in sorted((row for row in cues if 'start' in row), key=lambda row: row['start']):
+        if groups and cue['start'] < groups[-1][0] - 1e-6:
+            end, members = groups[-1]
+            members.append(cue)
+            groups[-1] = (max(end, cue['end']), members)
+        else:
+            groups.append((cue['end'], [cue]))
+    for _, group in groups:
+        if len(group) < 2 or len({speaker for row in group for speaker in row['speaker_ids']}) < 2:
+            continue
+        group_id = f"scene_{scene_index}_timed_{min(row['order'] for row in group)}"
+        for cue in group:
+            cue.update(delivery='overlap', overlapGroup=group_id)
+
+
 def vocal_overlap_contract(cast, request, context, duration, *, source_duration=None, execution_contract=None,
                            source_prompt=None, dialogue_field_only=False, previs_script=False, preserve_source_overlap=False,
                            wan_language=False):
@@ -263,6 +281,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
         delivery_block = False
         dialogue_start = 1
         dialogue_payload = False
+        lyrics_block = False
         last_spoken=[]
         lines=re.sub(r'([”"])[ \t]+(?=[^:："“”\n]{1,80}[:：]\s*[“"])',r'\1\n',section['text'])
         # Logical lines retain embedded line breaks inside a quoted performance.
@@ -374,13 +393,9 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 if len(speakers) == 1:
                     matches = [c for c in cues if c.get('sourceScene') == section_index
                                and c.get('order', 0) >= dialogue_start and set(c['speaker_ids']) == speakers]
-                    if len(matches) == 1:
-                        cue = matches[0]
-                        body = named_delivery[2].strip()
+                    body = named_delivery[2].strip()
+                    for cue in matches:
                         cue['deliveryContext'] = '\n'.join(dict.fromkeys(filter(None, (cue.get('deliveryContext'), body))))
-                    elif len(matches) > 1:
-                        unresolved.append({'kind': 'delivery_context_unresolved', 'sourceScene': section_index,
-                                           'reason': 'named_delivery_utterance_not_unique'})
                     continue
                 if (previs_script or (wan_language and dialogue_field_only)) and re.fullmatch(r'[^:：\n]+[:：]\s*[“"].*[”"]', directive_line, re.S):
                     continue
@@ -421,11 +436,11 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                     active=None;in_dialogue=False;joint_members=set();joint_group=None
                     delivery_context=None;context_speakers=set();pending_delivery=None
                     continue
-            marker = (re.fullmatch(r'(대사|dialogue)\s*[:：]\s*(.*)', directive_line, re.S | re.I) if dialogue_field_only
-                      else re.match(r'^(대사|가사|dialogue|lyrics)\s*[:：]\s*(.*)', line, re.I))
+            marker = re.fullmatch(r'(대사|가사|dialogue|lyrics)\s*[:：]\s*(.*)', directive_line, re.S | re.I)
             if marker:
                 if not in_dialogue:
                     dialogue_start = order + 1
+                lyrics_block = marker[1].casefold() in ('가사', 'lyrics')
                 in_dialogue=True;active=None;joint_members=set();joint_group=None
                 delivery_context=None;context_speakers=set()
                 line=marker[2].strip()
@@ -444,12 +459,19 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             cue_interval = None
             speaker_label = inline[1].strip() if inline else ''
             timed_label = False
+            authored_mode = None
             if inline and (previs_script or wan_language):
                 timed = re.fullmatch(r'\s*\(([^()]+)\)\s*(.+)|\s*(.+?)\s*\(([^()]+)\)\s*', speaker_label)
                 if timed and re.match(r'\s*\d', timed[1] or timed[4]):
                     bare_speaker = (timed[2] or timed[3]).strip()
                     if previs_script or dialogue_field_only or bare_speaker in aliases:
-                        cue_interval = _source_time_range(timed[1] or timed[4])
+                        timing_label = timed[1] or timed[4]
+                        cue_interval = _source_time_range(timing_label)
+                        qualifier = re.split(r'[,，·]', timing_label, maxsplit=1)
+                        if len(qualifier) == 2:
+                            mode, _ = vocal_kind(qualifier[1])
+                            if mode in VOCAL_KINDS:
+                                authored_mode = mode
                         speaker_label = bare_speaker
                         timed_label = True
             # A qualified speaker row is explicit even without Markdown bullets.
@@ -549,8 +571,11 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 joint_group=None;joint_members=set()
             identity=next(iter(aliases.get(speakers[0],[])),'?')
             actor_text=scoped(section['text'],identity)
-            mode,issues=vocal_kind(actor_text,scoped(preamble,identity))
-            unresolved.extend(issues)
+            if authored_mode or (lyrics_block and in_dialogue):
+                mode = authored_mode or 'singing'
+            else:
+                mode, issues = vocal_kind(actor_text, scoped(preamble, identity))
+                unresolved.extend(issues)
             language=next((a.get('voice_language') for a in cast if aliases.get(speakers[0])=={a['character_id']}),None)
             chosen = ({line_language} if line_language else
                       (explicit_language(inline_context or '') if wan_language else set())
@@ -581,8 +606,9 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
         if dialogue_field_only and dialogue_payload and len(cues) == cue_start:
             unresolved.append({'kind': 'source_dialogue_unresolved', 'sourceScene': section_index,
                                'reason': 'explicit_dialogue_field_has_no_resolved_utterance'})
+        placed = cues[cue_start:]
+        _mark_timed_vocal_overlap(placed, section_index)
         if verify_source_vocals or preserve_source_overlap:
-            placed = cues[cue_start:]
             if previs_script and source_silence:
                 silent_scenes.append(section_index)
             if source_silence and placed:
@@ -594,7 +620,6 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                     for cue in placed:
                         cue.update(delivery='simultaneous', overlapGroup=f'scene_{section_index}_joint')
                 elif verify_source_vocals:
-                    del cues[cue_start:]
                     unresolved.append({'kind': 'previs_dialogue_overlap_unresolved', 'sourceScene': section_index})
     performances,ensembles,suppressed=[],[],[]
     if execution_contract:

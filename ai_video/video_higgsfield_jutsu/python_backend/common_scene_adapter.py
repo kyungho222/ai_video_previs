@@ -95,7 +95,7 @@ def _restore_driving_head_gestures(direction, source):
 def complete_authored_execution_values(direction, *, source='', recover_invalid=False):
     """Resolve absent execution values and recognizable semantic aliases in Python."""
     changes = _restore_driving_head_gestures(direction, source)
-    changes.extend(inherit_action_positions(direction, recover_invalid=recover_invalid))
+    changes.extend(inherit_action_positions(direction, source=source, recover_invalid=recover_invalid))
     subjects, beats = direction.get('subjects'), direction.get('beats')
     if not isinstance(subjects, list) or not isinstance(beats, list):
         return changes
@@ -211,7 +211,28 @@ def complete_authored_execution_values(direction, *, source='', recover_invalid=
     return changes
 
 
-def inherit_action_positions(direction, *, recover_invalid=False):
+def _source_movement_target(action, objects, source):
+    from .scene_execution_links import _is_clause_subject, _mentions_entity
+    from .scene_intent import source_quote_match
+
+    actor = objects.get(action.get('subject'))
+    quote = (action.get('motion') or {}).get('evidence')
+    if not actor or not source_quote_match(quote, source) or not _is_clause_subject(quote, actor):
+        return None
+    if re.search(r'금지|않|\b(?:not|never)\b', quote, re.I):
+        return None
+    destination = re.search(r'([^,.;\n]+?)\s*(?:쪽으?로|에게(?:로)?|앞으?로|방향으로)\s*'
+                            r'[^,.;\n]{0,35}(?:다가|이동|걸어|달려|향하)', quote)
+    if not destination:
+        destination = re.search(r'\b(?:approach(?:es)?|(?:walks?|moves?|runs?)\s+towards?)\s+([^,.;\n]+)', quote, re.I)
+    if not destination:
+        return None
+    candidates = [ident for ident, row in objects.items() if ident != actor['id']
+                  and _mentions_entity(destination[1], row)]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def inherit_action_positions(direction, *, source='', recover_invalid=False):
     """Supply root coordinates before relationship code reads action positions."""
     subjects = direction.get('subjects')
     beats = direction.get('beats')
@@ -220,6 +241,7 @@ def inherit_action_positions(direction, *, recover_invalid=False):
     positions = {row['id']: row['position'] for row in subjects
                  if isinstance(row, dict) and isinstance(row.get('id'), str)
                  and not contract_issues(row.get('position'), VECTOR)}
+    objects = {row['id']: row for row in subjects if isinstance(row, dict) and isinstance(row.get('id'), str) and row['id'] in positions}
     travel_actions = {'walk', 'run', 'move', 'fly'}
     changes = []
     for index, beat in enumerate(beats):
@@ -235,6 +257,14 @@ def inherit_action_positions(direction, *, recover_invalid=False):
             channel = action_channel(name, action.get('bodyPart'))
             motion = action.get('motion') if isinstance(action.get('motion'), dict) else {}
             position = action.get('position')
+            path = f'beats[{index}].actions[{slot}]'
+            if (isinstance(name, str) and name in travel_actions and action.get('target') is None
+                    and motion.get('reference') == 'target'):
+                target = _source_movement_target(action, objects, source)
+                if target:
+                    action['target'] = target
+                    changes.append({'path': path + '.target', 'after': target,
+                                    'reason': 'source_movement_target_resolved'})
             missing = position is None or recover_invalid and bool(contract_issues(position, VECTOR))
             if not missing:
                 if (channel in ('movement', 'posture') and motion.get('reference') != 'target'
@@ -250,7 +280,6 @@ def inherit_action_positions(direction, *, recover_invalid=False):
             if name in ('walk', 'run') and registered_target and not motion:
                 action['motion'] = {'reference': 'target', 'mode': 'approach', 'distance': None, 'evidence': None}
             fallback = positions[actor] if channel in ('movement', 'posture') else beat_start[actor]
-            path = f'beats[{index}].actions[{slot}]'
             if isinstance(name, str) and name in travel_actions and not can_resolve:
                 original = deepcopy(action)
                 replacement = {key: action[key] for key in ('subject', 'yaw', 'role') if key in action}

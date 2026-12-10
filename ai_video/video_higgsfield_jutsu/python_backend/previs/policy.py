@@ -150,7 +150,7 @@ the registered terrain prop as target and an endpoint on or beyond it. Use a sep
 specified hold after arrival. Preserve explicit destinations and timing.
 Use null when neither is specified. Never turn following a moving leader into approach to its old location.
 For actor travel, use absolute only for a source-specified world destination; copy its evidence.
-Use target when approaching an object;
+Use target when approaching an object. Set the action target to that registered object ID;
 Python resolves its actual position and clearance. Use distance only for a source-specified amount (one ordinary step .6m);
 otherwise null. For qualitative travel along a surface, retain its registered identity, travel direction and a short in-bounds
 blocking endpoint. Never convert a qualitative route into an arbitrary measured distance. Do not cross the target.

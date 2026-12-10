@@ -1743,14 +1743,16 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
             for link in plan.get('initialOwnership',[]):
                 owner,prop,hand=link['owner'],link['prop'],link['hand']
                 actor=rigs[owner]['root'];root=rigs[prop]['root']
-                goal=actor.matrix_world @ Vector((-.32 if hand=='left' else .32,.18,1.22-human_pose(samples[owner])['crouch']))
+                two_handed = {row['hand'] for row in initial_owners[prop] if row['owner'] == owner} == {'left', 'right'}
+                side = 0 if two_handed else -.32 if hand == 'left' else .32
+                goal=actor.matrix_world @ Vector((side,.34 if two_handed else .18,1.22-human_pose(samples[owner])['crouch']))
                 points=_scene_bounds([root],scene,'full')
                 center=Vector(tuple((min(p[i] for p in points)+max(p[i] for p in points))/2 for i in range(3)))
                 handle = rigs[prop]['anchors'].get('vocal_grip')
                 if handle is None and prop in backpack_targets:
                     handle = rigs[prop]['anchors'].get('carry_handle')
                 grip_point=handle.matrix_world.translation if handle else center
-                shared=len(initial_owners[prop])>1
+                shared=len({row['owner'] for row in initial_owners[prop]})>1
                 holder_offset=None
                 if shared:
                     toward=actor.matrix_world.translation-center
@@ -1760,13 +1762,13 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                         reach=min(.48*(max(v[i] for v in points)-min(v[i] for v in points))/abs(axis[i])
                                   for i in (0,1) if abs(axis[i])>1e-6)
                         holder_offset=list(-axis*reach)
-                else:
+                elif owner not in grips.get(prop, {}).get('holders', {}):
                     root.location+=goal-grip_point
                     samples[prop]['position']=list(root.location)
                 offset=[a-b for a,b in zip(root.location,actor.location)]
                 holder={'offset':_scene_rotate_xy(offset,-samples[owner]['yaw']),
                     'yawOffset':samples[prop]['yaw']-samples[owner]['yaw'],
-                    'crouch':human_pose(samples[owner])['crouch'],'hand':hand}
+                    'crouch':human_pose(samples[owner])['crouch'],'hand':'right' if two_handed else hand}
                 if holder_offset is not None:
                     holder['sharedContactOffset']=holder_offset
                 grips.setdefault(prop,{'initial':True,'holders':{}})['holders'][owner]=holder
@@ -1926,6 +1928,9 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                             wrist=[a-b for a,b in zip(goal,offset)]
                             weight=_prop_ease(sample.get('gesture_phase',1))
                             sample['heldHands'][hand]=_scene_mix(origin,wrist,weight)
+                            parallel = sample.get('parallelHold')
+                            if parallel and parallel['target'] == target_id:
+                                parallel['goal'] = sample['heldHands'][hand]
                             sample['targetResolution']='supported_placement_goal'
                             placement_goals[(target_id,s['id'])]=(goal,hand,sample.get('gesture_phase',1))
                 if s['id'] in pair_goals:

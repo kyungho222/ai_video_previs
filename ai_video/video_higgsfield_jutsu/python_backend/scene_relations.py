@@ -441,7 +441,9 @@ def repair_authored_destinations(direction, source):
                     changes.append({'beat':index,'subject':actor,'before':before,'after':deepcopy(action),
                         'sourceQuote':evidence,'reason':'unique_source_movement_target'})
             target=action.get('target')
-            if (action.get('action') in ('walk','run','move') and not motion
+            if (action.get('action') in ('walk','run','move')
+                    and (not motion or motion.get('reference') == 'target'
+                         and motion.get('mode') in (None, 'approach', 'slow') and not evidence)
                     and target in objects and target!=actor and actor in objects and position==origins.get(actor)):
                 quotes=[]
                 for line in action_lines:
@@ -449,7 +451,7 @@ def repair_authored_destinations(direction, source):
                             or re.search(r'않|금지|\b(?:not|never)\b',line,re.I)
                             or not re.search(r'걷|걸어|달려|이동|\b(?:walk|run|move)\w*\b',line,re.I)):
                         continue
-                    phrases=re.findall(r'([^\s.!?]+?)(?:을|를)\s*향해',line)
+                    phrases=re.findall(r'([^\s.!?]+?)\s*(?:(?:을|를)\s*향해|쪽으로\s*(?:걸어|걷|달려|이동))',line)
                     phrases+=re.findall(r'\btowards?\s+(?:the\s+)?([^.!?]+)',line,re.I)
                     if any(_mentions_entity(phrase,objects[target]) for phrase in phrases):
                         quotes.append(line)
@@ -459,7 +461,7 @@ def repair_authored_destinations(direction, source):
                     if len(amount)<=1:
                         before=deepcopy(action)
                         distance=float(amount[0]) if amount else .6 if re.search(r'한\s*걸음|\bone\s+step\b',quote,re.I) else None
-                        action['motion']={'reference':'target','distance':distance,'evidence':quote,'mode':'approach'}
+                        action['motion']={'reference':'target','distance':distance,'evidence':quote,'mode':motion.get('mode') or 'approach'}
                         changes.append({'beat':index,'subject':actor,'before':before,'after':deepcopy(action),
                                         'sourceQuote':quote,'reason':'source_named_target_replaces_noop_walk'})
             if (action.get('action') not in ('walk','run','move') or motion.get('reference')!='absolute'

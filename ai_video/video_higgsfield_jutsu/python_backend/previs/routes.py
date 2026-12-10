@@ -386,6 +386,8 @@ def create_previs_router(service):
                 "requestCompliance",
                 "pipeline",
                 "designValidation",
+                "executionPreflight",
+                "sceneRenderGate",
                 "projectCreation",
                 "workerDrafts",
                 "directorAttempts",

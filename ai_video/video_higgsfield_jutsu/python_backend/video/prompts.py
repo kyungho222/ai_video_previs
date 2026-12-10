@@ -644,7 +644,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                           spatial_input='references', presentation='', audio_rule='', vocal_cues=None,
                           supports_reference_edit=False, camera_staging=False, requirements=(), object_links=None, asset_bindings=None,
                           max_length=None, opening_conflicts=(), wan_dialogue=False, compact_profile="",
-                          scoped_wan_mp4=False, excluded_camera_objects=(), audio_driven=False):
+                          scoped_wan_mp4=False, excluded_camera_objects=(), audio_driven=False,
+                          replicate_prompt_limit=None):
     """Assemble selected direction once; all integrity/provenance stays internal."""
     from ..previs_reference import select_video_direction, _contract_json, continuous_shot_groups
     from ..character_direction import resolve_scene_appearance
@@ -1688,7 +1689,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     verify_delivery_prompt(contract,record,record['prompt'])
     if max_length is not None and len(record['prompt']) > max_length:
         record = compact_delivery_for_budget(record, max_length, profile=compact_profile,
-                                             mp4_samples=contract['samples'] if full_mp4 else ())
+                                             mp4_samples=contract['samples'] if full_mp4 else (),
+                                             replicate_prompt_limit=replicate_prompt_limit)
         verify_delivery_prompt(contract, record, record['prompt'])
     return record
 
@@ -1837,12 +1839,17 @@ def _compact_wan_timed_direction(delivery):
     return result
 
 
-def compact_delivery_for_budget(delivery, target, *, profile="", mp4_samples=()):
+def compact_delivery_for_budget(delivery, target, *, profile="", mp4_samples=(), replicate_prompt_limit=None):
     from ..previs_reference import _contract_json
 
     revision = 5
     sections = compact_delivery_sections(delivery['sections'], profile=profile, revision=revision, mp4_samples=mp4_samples)
     prompt = '\n\n'.join(row['text'] for row in sections)
+    if replicate_prompt_limit is not None and mp4_samples and len(prompt) > replicate_prompt_limit:
+        candidate = compact_delivery_sections(delivery['sections'], profile=profile, revision=6, mp4_samples=mp4_samples)
+        smaller = '\n\n'.join(row['text'] for row in candidate)
+        if len(smaller) < len(prompt):
+            revision, sections, prompt = 6, candidate, smaller
     if len(prompt) >= len(delivery['prompt']):
         return delivery
     result = {**delivery, 'sections': sections, 'prompt': prompt}
@@ -2042,7 +2049,7 @@ def verify_delivery_prompt(contract, delivery, prompt):
 
 async def fit_video_prompt(prompt, *, request, model, max_length, required_texts=(),
                            context=None, cached=None, save=None, check_owner=None, progress=None,
-                           protected_sections=(), minimal_context=False, provider_length_check=False):
+                           protected_sections=(), minimal_context=False):
     """Apply the provider limit after all scene and reference sections are assembled."""
     fingerprint = hashlib.sha256(json.dumps({
         "prompt": prompt, "model": model, "limit": max_length,
@@ -2053,9 +2060,6 @@ async def fit_video_prompt(prompt, *, request, model, max_length, required_texts
     }
     if len(prompt) <= max_length:
         return {**record, "status": "ready", "prompt": prompt}
-    if provider_length_check:
-        return {**record, 'status': 'provider_length_check', 'prompt': prompt, 'limit': max_length,
-                'promptCharacters': len(prompt), 'excessCharacters': len(prompt) - max_length}
     if record.get("status") == "ready":
         return record
     fixed_sections = [section for section in (MOTION_RULES, INDEPENDENT_REACTION_RULES,

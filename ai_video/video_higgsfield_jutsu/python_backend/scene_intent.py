@@ -39,7 +39,8 @@ def source_scene_sections(request):
                       lambda m: re.sub(r'[^\r\n]', ' ', m[0]), text)
     headings = list(re.finditer(r'(?im)^[ \t]*(?:#{1,6}[ \t]*)?(?:장면|씬|scene|shot)[ \t]*(\d+)[^\r\n]*', unquoted))
     from .scenario.contract import COMMON_HEADINGS, GUIDE_HEADING, SCENE_TIME_LINE
-    footer = re.compile(r'(?m)^##[ \t]+(?:' + '|'.join(COMMON_HEADINGS) + r')[ \t]*\r?$')
+    shared_headings = (*COMMON_HEADINGS, r'공통\s*설정', r'common\s+settings')
+    footer = re.compile(r'(?im)^##[ \t]+(?:' + '|'.join(shared_headings) + r')[ \t]*\r?$')
     headings = [m for m in headings if not GUIDE_HEADING.fullmatch(re.sub(r'^\s*#+\s*', '', m[0]).strip())]
     if not headings:
         return []
@@ -200,7 +201,10 @@ _CAMERA_FRAMINGS = (
 _CAMERA_PHASE_BOUNDARY = re.compile(
     r'\s*(?:→|->|[,，]?\s*(?:그다음|그\s*후|이어서|이후|다음에|then\b))\s*'
     r'|(?:에서|으로|로)\s*시작(?:하여|해서|한\s*뒤|해|하고)\s*'
-    r'|(?<=[샷업])(?:에서|부터)\s*', re.I)
+    r'|(?<=[샷업])(?:에서|부터)\s*'
+    r'|(?:잡고|담고|비추고|촬영하고|잡은\s*뒤|담은\s*뒤|비춘\s*뒤|촬영한\s*뒤)[,，]\s*', re.I)
+_CAMERA_ALTERNATION = re.compile(r'교차(?:\s*편집|한다|하며)|\balternat(?:e|es|ing)\b', re.I)
+_CAMERA_ALTERNATE_PAIR = re.compile(r'(?<=[샷업])(?:과|와)\s*|\s+and\s+', re.I)
 _CAMERA_VIEW = re.compile(r'정면|옆모습|측면|후면|뒷모습|front\s+view|side\s+view|rear\s+view|profile', re.I)
 _CAMERA_GROUP = re.compile(r'전체|(?:두|세|네|다섯|여섯|\d+)\s*(?:사람|명)|투\s*샷|그룹|모두|\bboth\b|\bgroup\b|two[- ]shot', re.I)
 _TWO_SHOT = re.compile(r'투\s*샷|\btwo[- ]shot\b', re.I)
@@ -297,9 +301,15 @@ def _apply_source_camera(result, request, changes, *, sections=None):
         section = sections[card]['text']
         lines = _camera_source_lines(section)
         reaction_targets = []
+        alternating = False
         if len(lines) == 1:
             line = lines[0]
             phases = [phase.strip(' ,.') for phase in _CAMERA_PHASE_BOUNDARY.split(line) if phase.strip(' ,.')]
+            if len(phases) == 1 and _CAMERA_ALTERNATION.search(line):
+                pair = _CAMERA_ALTERNATE_PAIR.split(line, maxsplit=1)
+                if len(pair) == 2 and all(_source_camera_framing(phase, inferred_two_shot=True) for phase in pair):
+                    phases = pair
+                    alternating = True
             reaction = re.match(r'^([^.!?]+?)\s*(?:의\s*)?얼굴(?:에서|부터)\s*([^.!?]+?)\s*(?:의\s*)?얼굴(?:로|까지)\s*(?:이어지\w*\s*)?(?:리액션|반응)\s*샷', line)
             if reaction:
                 pair = [_source_camera_focus(phrase, section, subjects) for phrase in reaction.groups()]
@@ -355,7 +365,7 @@ def _apply_source_camera(result, request, changes, *, sections=None):
                     # Fit the moving head, not the union of seated and upright poses.
                     setup['movement'] = 'track'
                 if phase_index:
-                    setup['transition'] = 'cut' if reaction_targets else _source_transition(phase) or 'continuous'
+                    setup['transition'] = 'cut' if reaction_targets or alternating else _source_transition(phase) or 'continuous'
             elif movement:
                 setup['movement'] = movement
             if (len(phases) > 1 or framing or focus or movement or _CAMERA_VIEW.search(phase)):

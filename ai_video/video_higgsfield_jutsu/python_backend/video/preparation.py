@@ -45,7 +45,7 @@ from ..scenario_snapshots import scenario_frames, capture_scenario_snapshots
 from ..scenario.sessions import deduplicate_scenario_echo
 from ..work_settings import video_analysis_model
 from ..openai_accounts import openai_accounts
-from .models import provider_checks_prompt_length, validate_video_input, video_prompt_target
+from .models import validate_video_input, video_prompt_target
 from .validation import validate_video_request
 from ..previs_timeline import (
     describe_previs,
@@ -77,7 +77,8 @@ def selected_delivery_preflight(contract, options, source_scene, presentation, c
         supports_reference_edit=supports_video_edit(client, options),
         camera_staging=bool(options.get('cameraMp4Reference')),
         max_length=video_prompt_target(capabilities.prompt_limit, capabilities.prompt_target),
-        compact_profile=capabilities.prompt_profile, audio_rule=video_audio_rule(capabilities.provider, options))
+        compact_profile=capabilities.prompt_profile, audio_rule=video_audio_rule(capabilities.provider, options),
+        replicate_prompt_limit=capabilities.prompt_limit if capabilities.provider == 'replicate_video' else None)
     if capabilities.provider == 'wan':
         args.update(scoped_wan_mp4=True, asset_files=options.get('assets') or ())
     if capabilities.prompt_profile != 'seedance-v2':
@@ -189,9 +190,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
             'characters':len(early_delivery['prompt']),
             'sections':{s['name']:len(s['text']) for s in early_delivery['sections']},
             'castAndVoice': 'estimated' if capabilities.prompt_profile == 'seedance-v2' else 'not_bound'}
-        if provider_checks_prompt_length(capabilities, mode):
-            metadata['deliveryPreflight']['lengthPolicy'] = 'provider_validation_after_media_binding'
-        elif len(early_prompt) > capabilities.prompt_limit:
+        if len(early_prompt) > capabilities.prompt_limit:
             def save_early_budget(record):
                 metadata['promptConsolidation'] = record
                 update(metadata=metadata)
@@ -742,7 +741,9 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
             scoped_wan_mp4=client.capabilities.provider == 'wan',
             excluded_camera_objects=metadata.get('excludedCameraReferenceObjects', ()),
             max_length=video_prompt_target(client.capabilities.prompt_limit, client.capabilities.prompt_target),
-            compact_profile=client.capabilities.prompt_profile)
+            compact_profile=client.capabilities.prompt_profile,
+            replicate_prompt_limit=(client.capabilities.prompt_limit
+                                    if client.capabilities.provider == 'replicate_video' else None))
     except VoiceContractError as error:
         metadata['voiceContractValidation']={'status':'blocked','stage':'video_preparation',
             'issues':error.issues,'scenePreserved':True,'additionalAiCalls':0}
@@ -892,8 +893,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
                                (('userRequest', generation_prompt), ('scenePrompt', scene_prompt))},
             'boundAssetCount': len(metadata.get('executionAssetBindings') or ()),
         }
-    provider_length_check = provider_checks_prompt_length(client.capabilities, mode)
-    if len(prompt)>client.capabilities.prompt_limit and not provider_length_check:
+    if len(prompt)>client.capabilities.prompt_limit:
         save({'status':'selected_delivery_exceeds_limit','promptCharacters':len(prompt),
             'limit':client.capabilities.prompt_limit,'excessCharacters':len(prompt)-client.capabilities.prompt_limit,
             'attempts':[],'sectionCharacters':diagnostics['sectionCharacters']})
@@ -902,8 +902,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
     fitted=await fit_video_prompt(prompt,request=None,model=review_model,
         max_length=client.capabilities.prompt_limit,required_texts=delivery['requiredLiterals'],
         protected_sections=protected,minimal_context=True,cached=metadata.get('promptConsolidation'),
-        save=save,check_owner=check_owner,progress=lambda message:update(message=message),
-        provider_length_check=provider_length_check)
+        save=save,check_owner=check_owner,progress=lambda message:update(message=message))
     verify_delivery_prompt(contract,delivery,fitted['prompt'])
     prepared={'prompt':fitted['prompt'],'optimization':{'status':'python_selected_direction','aiCalls':0}}
     input_report['resolvedPrompt']=prepared['prompt']
@@ -915,7 +914,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
     metadata['promptBudget']={'limit':client.capabilities.prompt_limit,'target':video_prompt_target(client.capabilities.prompt_limit, client.capabilities.prompt_target),
         'scope':'selected_delivery',
         'sections':diagnostics['sectionCharacters'],'final':len(prepared['prompt']),
-        'validation': 'provider' if provider_length_check else 'local',
+        'validation': 'local',
         'excessCharacters':max(0,len(prepared['prompt'])-client.capabilities.prompt_limit),
         'beforeCompression':metadata['promptBudget']['beforeCompression']}
     try:

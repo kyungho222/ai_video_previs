@@ -54,6 +54,18 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
     subjects, tracks = result['subjects'], result['tracks']
     actors = [row for row in subjects if row['kind'] == 'human']
     tables = [row for row in subjects if row['kind'] == 'prop' and scene_prop_key(row['label']) == 'table']
+    initial_source = request
+    clauses = ()
+    if authored_seating_only:
+        from .scene_intent import source_scene_sections
+        sections = source_scene_sections(request)
+        initial_source = sections[0]['text'] if sections else request
+        clauses = tuple(dict.fromkeys(
+            clause.strip() for clause in re.split(r'(?<=[.!?。])\s+|[\r\n]+', initial_source)
+            if SEATED_AT_TABLE.search(clause) or OPPOSITE_AT_TABLE.search(clause)
+        ))
+        if not clauses:
+            return design, relations, report
     if len(tables) != 1 or len(actors) != count:
         report['issues'].append({'kind': 'meeting_layout_basis_unresolved',
                                  'expectedPeople': count, 'actualPeople': len(actors), 'tables': len(tables)})
@@ -63,13 +75,6 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
     table = tables[0]
     authored_supports = {}
     if authored_seating_only:
-        from .scene_intent import source_scene_sections
-        sections = source_scene_sections(request)
-        initial_source = sections[0]['text'] if sections else request
-        clauses = tuple(dict.fromkeys(
-            clause.strip() for clause in re.split(r'(?<=[.!?。])\s+|[\r\n]+', initial_source)
-            if SEATED_AT_TABLE.search(clause) or OPPOSITE_AT_TABLE.search(clause)
-        ))
         for row in links:
             evidence = row.get('evidence')
             if (row.get('kind') != 'supported_by' or row.get('target') != table['id']

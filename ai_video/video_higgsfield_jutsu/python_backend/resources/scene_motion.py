@@ -316,8 +316,19 @@ def independent_hold_pair(first, second):
             and first['hand']!=second['hand'] and first['target']!=second['target'])
 
 
+def bimanual_hold_pair(first, second):
+    return ({first.get('hand'), second.get('hand')} == {'left', 'right'}
+            and first.get('action') == second.get('action') == 'hold'
+            and isinstance(first.get('target'), str)
+            and all(first.get(key) == second.get(key) for key in (
+                'subject', 'target', 'start', 'end', 'position', 'yaw', 'motion',
+                'ownership', 'releaseTarget', 'handPosition', 'interactionTarget', 'bodyPart'))
+            and (first.get('ownership') in (None, 'keep')
+                 or first.get('ownership') == 'release' and bool(first.get('releaseTarget'))))
+
+
 def independent_gesture_pair(first, second):
-    if independent_hold_pair(first,second):
+    if independent_hold_pair(first,second) or bimanual_hold_pair(first, second):
         return True
     if _independent_hold_and_head_touch(first, second):
         return True
@@ -351,13 +362,20 @@ def sample_track(plan, subject_id, time, *, gaze_observer=None):
                 'phase':(time-hold['start'])/(hold['end']-hold['start'])}
             channel_tracks=[t for t in channel_tracks if t is not hold]
             active=[t for t in active if t is not hold]
-        if channel=='gesture' and len(active)==2 and independent_gesture_pair(*active) and not independent_hold_pair(*active):
+        bimanual = channel == 'gesture' and len(active) == 2 and bimanual_hold_pair(*active)
+        if bimanual:
+            active.sort(key=lambda track: track['hand'] != 'right')
+        parallel_holds = bimanual or (
+            channel == 'gesture' and len(active) == 2 and independent_hold_pair(*active))
+        if channel=='gesture' and len(active)==2 and independent_gesture_pair(*active) and not parallel_holds:
             paired=next(t for t in active if t['action'] in (*PAIR_ACTIONS,'handshake'))
             channel_tracks=[t for t in channel_tracks if t is not paired]
             active=[t for t in active if t is not paired]
         if channel_tracks and time >= channel_tracks[0]['start']:
             sample = _sample_single_track({**plan, 'tracks': channel_tracks}, subject_id, time)
-            persistent = channel=='gesture' and sample['action'] in _ARM_HELD
+            last = active[0] if active else next(t for t in reversed(channel_tracks) if t['start'] <= time)
+            persistent = (channel == 'gesture' and sample['action'] in _ARM_HELD
+                          and last.get('ownership') != 'release')
             if not active and not persistent:
                 continue
             primary[channel + '_action'] = sample['action']
@@ -365,7 +383,7 @@ def sample_track(plan, subject_id, time, *, gaze_observer=None):
             primary[channel + '_seconds'] = sample['seconds']
             if channel == 'gesture':
                 primary['gesture_target'] = sample['target']
-                current=active[0] if active else [t for t in channel_tracks if t['start']<=time][-1]
+                current=last
                 primary['gesture_hand']=current.get('hand') or 'right'
                 primary['gesture_hand_specified']=current.get('hand')
                 primary['handPosition']=current.get('handPosition')
@@ -379,7 +397,7 @@ def sample_track(plan, subject_id, time, *, gaze_observer=None):
                     primary['gesture_seconds']=primary['gesture_duration']
                 primary['ownership']=current.get('ownership')
                 primary['releaseTarget']=current.get('releaseTarget')
-                if len(active)==2 and independent_hold_pair(*active):
+                if parallel_holds:
                     second=active[1]
                     primary['parallelHold']={'target':second['target'],'hand':second['hand'],
                         'phase':(time-second['start'])/(second['end']-second['start'])}
@@ -790,7 +808,9 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time, *, plac
             candidates[(target,actor)]=(sample.get('gesture_hand') or 'right',sample.get('ownership'))
         if parallel:=sample.get('parallelHold'):
             target,side=parallel['target'],parallel['hand']
-            if target not in moving and actor not in links.get(target,{}).get('releasedHolders',[]):
+            # A second hand on the same prop guides the pose. The primary
+            # hand owns the prop and controls acquisition and release.
+            if target != action_target(sample) and target not in moving and actor not in links.get(target,{}).get('releasedHolders',[]):
                 active.setdefault(target,set()).add(actor)
                 candidates[(target,actor)]=(side,None)
     for contact in plan.get('executionLinks',{}).get('contacts',[]):

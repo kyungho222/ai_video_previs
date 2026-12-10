@@ -11,7 +11,7 @@ from ..previs_timeline import bind_source_identity
 from .results import LostLease
 from dataclasses import dataclass
 from pathlib import Path
-from .models import VideoCapabilities, provider_checks_prompt_length
+from .models import VideoCapabilities
 from ..previs_reference import verify_execution_contract, verify_execution_source, execution_contract_prompt
 from ..camera_reference import source_scene_reference
 from .errors import VideoError
@@ -123,9 +123,7 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         'providerVoiceIdSupported':getattr(capabilities,'voice_id_support',False),
         'referenceAudioSupport':getattr(capabilities,'audio_reference_control','none'),
         'outputVoiceIdentity':'not_guaranteed_not_assessed'}
-    if not prepared["prompt"].strip() or (
-        len(prepared["prompt"]) > capabilities.prompt_limit and not provider_checks_prompt_length(capabilities, mode)
-    ):
+    if not prepared["prompt"].strip() or len(prepared["prompt"]) > capabilities.prompt_limit:
         raise PromptLengthError(
             f"통합 프롬프트는 선택 모델 기준 {capabilities.prompt_limit}자 이하여야 합니다."
         )

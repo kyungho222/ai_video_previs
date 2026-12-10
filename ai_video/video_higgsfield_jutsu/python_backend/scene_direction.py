@@ -5,7 +5,7 @@ import re
 from .contract_validation import contract_issues
 
 from .scene_contract import SCENE_SCHEMA, CAMERA, SceneValidationError, obj, array, validate_scene, action_channel
-from .resources.scene_motion import OBJECT_FLIGHT_MODES, independent_gesture_pair, linked_root_sample
+from .resources.scene_motion import OBJECT_FLIGHT_MODES, bimanual_hold_pair, independent_gesture_pair, linked_root_sample
 from .resources.scene_props import SWING_TOOL_KEYS, is_display_prop, scene_prop_key
 
 
@@ -232,11 +232,16 @@ def ordered_mixed_phases(beat):
         channels = {i: action_channel(row.get('action'), row.get('bodyPart'))
                     for i, row in enumerate(actions) if isinstance(row, dict) and row.get('subject') == actor}
         roots = [i for i, channel in channels.items() if channel in ('movement', 'posture')]
-        if not any(roots[0] < i < roots[-1] and channel == 'gesture' for i, channel in channels.items()):
+        trailing_reaches = {i for i, channel in channels.items()
+                            if i > roots[-1] and channel == 'gesture'
+                            and actions[i].get('action') == 'reach' and actions[i].get('target')
+                            and channels[roots[-1]] == 'movement' and actions[roots[-1]].get('target')}
+        if not trailing_reaches and not any(
+                roots[0] < i < roots[-1] and channel == 'gesture' for i, channel in channels.items()):
             continue
         result[actor] = [i for i, channel in channels.items() if i in roots or channel == 'gesture' and (
             roots[0] < i < roots[-1] or actions[i].get('ownership') == 'release'
-            or i > roots[-1] and actions[i].get('target') == 'camera'
+            or i in trailing_reaches or i > roots[-1] and actions[i].get('target') == 'camera'
         )]
     return result
 
@@ -300,8 +305,8 @@ def compile_direction(value, duration, titles=(), *, adjustments=None, source=No
                 root = (action.get('position'), action.get('yaw'))
                 ordered_root = actor in sequential and channel in ('movement', 'posture')
                 ordered_phase = ordered_root or row in mixed.get(actor, ())
-                if channel=='gaze':
-                    pass  # Head yaw is not a root heading or translation command.
+                if channel in ('gaze', 'expression', 'vocal'):
+                    pass  # These channels do not author a root transform.
                 elif actor in actor_roots and root != actor_roots[actor] and not ordered_phase:
                     fail(p + '.position', 'simultaneous channels require the same root position and yaw')
                 else:
@@ -501,8 +506,10 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
                 if adjustments is not None:adjustments.append({'beat':index,'reason':'transfer_on_receiving_holder',
                     'prop':prop,'receiver':receiver['subject'],'before':before,'after':deepcopy([donor,receiver])})
         expanded=[]
-        for action in actions:
+        for action_index, action in enumerate(actions):
             pair=(action.get('subject'),action.get('target'))
+            paired_release_follows = action.get('ownership') == 'release' and any(
+                bimanual_hold_pair(action, later) for later in actions[action_index + 1:])
             if (action.get('action')=='hold' and action.get('ownership')=='release'
                     and action.get('releaseTarget') in object_ids and pair not in possessed):
                 # Proxy prerequisites do not teleport the prop or prove contact.
@@ -515,8 +522,11 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
                     'validation':'requires_measured_grip_and_release_support'})
             expanded.append(action)
             if action.get('action')=='hold':
-                if action.get('ownership')=='release':possessed.discard(pair)
-                else:possessed.add(pair)
+                if action.get('ownership') == 'release':
+                    if not paired_release_follows:
+                        possessed.discard(pair)
+                else:
+                    possessed.add(pair)
         actions=expanded
         gesture_slots=sequential_grasp_actions({**beat,'actions':actions},source=source_text,subjects=subjects)
         primary = [a for a in actions if action_channel(a.get('action'))!='expression' and (
