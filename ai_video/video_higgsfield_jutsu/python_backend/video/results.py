@@ -205,10 +205,12 @@ async def _wait_for_result(self, job, owner, reference, candidate, folder, updat
     while True:
         result = await client.poll(job["provider_id"], options["region"])
         state = result.get("task_status")
-        if state in TERMINAL_VIDEO_STATES and client.capabilities.provider == "wan":
+        if state in TERMINAL_VIDEO_STATES:
+            provider = client.capabilities.provider
             report_usage(save_usage, usage_row(
-                "dashscope", client.capabilities.model, {"usage": result.get("_usage")},
-                job_id=job_id, provider_request_id=result.get("_request_id"),
+                "dashscope" if provider == "wan" else provider, client.capabilities.model,
+                {"usage": result.get("_usage")}, video=True,
+                job_id=job_id, provider_request_id=result.get("_request_id") or job["provider_id"],
                 status=state.lower(), error_code=result.get("code"),
             ))
         if state == "SUCCEEDED":

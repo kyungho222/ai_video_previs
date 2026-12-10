@@ -905,8 +905,8 @@ def verify_vocal_submission(metadata, prompt, *, duration):
     sections = delivery['sections']
     projection = delivery.get('budgetProjection') or {}
     profile = projection.get('profile')
-    if profile == 'seedance-v2':
-        from .video.prompt_sections import compact_delivery_sections
+    from .video.prompt_sections import WAN_OPENING_TEXT_REVISION, compact_delivery_sections
+    if profile == 'seedance-v2' or projection.get('revision') == WAN_OPENING_TEXT_REVISION:
 
         # Verify the outbound representation before reading its structured source.
         try:
@@ -919,9 +919,11 @@ def verify_vocal_submission(metadata, prompt, *, duration):
             else:
                 projected = compact_delivery_sections(original_sections, profile=profile, revision=projection.get('revision', 1))
                 if projected != sections or prompt != '\n\n'.join(section['text'] for section in projected):
-                    raise ValueError('Seedance delivery projection differs')
+                    raise ValueError('Final vocal delivery projection differs')
         except (ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
-            raise VoiceContractError([{'kind': 'final_seedance_voice_projection_changed'}]) from error
+            kind = ('final_seedance_voice_projection_changed' if profile == 'seedance-v2'
+                    else 'final_utterance_contract_changed')
+            raise VoiceContractError([{'kind': kind}]) from error
         sections = original_sections
 
     cast_section = next((s['text'] for s in sections if s['name']=='cast_assets'), None)

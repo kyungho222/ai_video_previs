@@ -9,6 +9,7 @@ from .seedance_assembly import (
 )
 
 
+WAN_OPENING_TEXT_REVISION = 7
 _PROMPT_ASSEMBLERS = dict.fromkeys(SEEDANCE_PROFILES, assemble_seedance_sections)
 
 
@@ -515,6 +516,39 @@ def compact_delivery_sections(sections, *, profile="", revision=2, mp4_samples=(
         next(row for row in compact if row['name'] == 'references')['text'] += (
             '\nIn columns/rows tables, each row value matches its column in order.')
 
+    if revision == WAN_OPENING_TEXT_REVISION:
+        # Seedance and WAN MP4 have independent representations. This projection
+        # only runs for the WAN opening-image text budget.
+        voice = next((row for row in compact if row['name'] == 'voice_dialogue'), None)
+        notes = next((row for row in compact if row['name'] == 'performance_notes'), None)
+        if voice and 'ASSIGNED CUES\n[{' in voice['text']:
+            prefix, tail = voice['text'].split('ASSIGNED CUES\n', 1)
+            cues, end = json.JSONDecoder().raw_decode(tail)
+            visible_cues = []
+            for cue in cues:
+                row = {key: value for key, value in cue.items()
+                       if key not in ('sourceScene', 'order', 'utteranceId')}
+                if row.get('voiceRefs') == row.get('speakers'):
+                    row.pop('voiceRefs', None)
+                if 'start' in row and 'end' in row:
+                    row.pop('sceneInterval', None)
+                visible_cues.append(row)
+            cue_table = pack(visible_cues)
+            voice['text'] = prefix + 'ASSIGNED CUES\n' + encode(cue_table) + tail[end:]
+            if isinstance(cue_table, dict) and not uses_tables:
+                voice['text'] = voice['text'].replace(
+                    'ASSIGNED CUES\n', 'Cue rows follow the column order.\nASSIGNED CUES\n', 1)
+            if notes:
+                header, _, body = notes['text'].rpartition('\n')
+                entries = json.loads(body)
+                for note in entries:
+                    index = note.get('cue')
+                    if type(index) is int and 1 <= index <= len(cues):
+                        cue = cues[index - 1]
+                        for field in ('utteranceId', 'speakers'):
+                            if note.get(field) == cue.get(field):
+                                note.pop(field, None)
+                notes['text'] = header + '\n' + encode(pack(entries))
     if assembler is not None:
         return assembler(compact, profile=profile, revision=revision, has_mp4=bool(mp4_samples))
     return compact

@@ -46,7 +46,7 @@ from ..scenario.sessions import deduplicate_scenario_echo
 from ..work_settings import video_analysis_model
 from ..openai_accounts import openai_accounts
 from .models import validate_video_input, video_prompt_target
-from .validation import validate_video_request
+from .validation import confirmed_background_conflicts, validate_video_request
 from ..previs_timeline import (
     describe_previs,
     timeline_prompt,
@@ -837,19 +837,33 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
     if spatial:
         review_images += [{'path':guide_directory/g['name'],'role':'composition','label':'confirmed opening'} for g in bundle['guides']]
     review_lookup = getattr(getattr(self, 'store', None), 'reusable_input_review', None)
+    background_request = ((generation_prompt or scene_prompt)
+                          if client.capabilities.provider == 'wan' and mode == 'video' and not spatial else '')
     prompt,input_report=await validate_video_request(request,model=review_model,prompt=delivery['prompt'],
         user_prompt='',scene_prompt='',images=review_images,reference=model_reference if sends_video else None,
         reference_rules=protected,directory=folder/'validation'/owner,prompt_limit=client.capabilities.prompt_limit,
         defer_length_check=True,assembled_delivery=True,cached=metadata.get('inputValidation'),
         cache_lookup=(lambda fingerprint,version:review_lookup(job['source'],fingerprint,version)) if review_lookup else None,
-        appearance_timeline=delivery.get('appearanceTimeline'), progress=lambda message:update(message=message))
+        appearance_timeline=delivery.get('appearanceTimeline'), progress=lambda message:update(message=message),
+        background_request=background_request)
+    conflicts = confirmed_background_conflicts(input_report.get('backgroundConflicts'), review_images, background_request)
+    metadata.pop('backgroundReferenceCorrection', None)
+    if conflicts:
+        metadata['backgroundReferenceCorrection'] = {
+            'status': 'asset_priority_retained',
+            'retained': [{**row, 'assetId': review_images[row['imageIndex'] - 1].get('id')} for row in conflicts],
+        }
+        logging.getLogger('uvicorn.error').info(
+            '[video-background] job=%s · 요청 장소와 다름 · 배경 에셋 우선 유지 · 이미지 %s',
+            job['id'], sorted(row['imageIndex'] for row in conflicts))
     if spatial and bundle and input_report.get('imageCorrections'):
         from .guides import guide_appearance_repairs, opening_conflict_fallback, use_opening_conflict_fallback
         findings = guide_appearance_repairs(input_report, review_images, bundle, delivery.get('appearanceTimeline'),
                                             time_scale=options['duration']/contract['duration'])
         if any(finding['index'] == 0 for finding in findings):
             fallback = opening_conflict_fallback(contract, bundle, asset_files, client.capabilities,
-                                                 comparison=None, mode=mode, reviewed_appearance=True)
+                                                 comparison=None, mode=mode, spatial_input=spatial_input,
+                                                 reviewed_appearance=True)
             if fallback:
                 metadata['openingConflictReview'] = input_report
                 bundle, mode, spatial_input = use_opening_conflict_fallback(metadata, fallback, bundle, job['id'], update)

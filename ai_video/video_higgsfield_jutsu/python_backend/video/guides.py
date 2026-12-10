@@ -32,7 +32,9 @@ def verified_guide_inputs(mode, spatial_input, guides, asset_count, image_limit)
 
 
 def opening_conflict_fallback(contract, bundle, assets, capabilities, *, comparison, mode='spatial',
-                              reviewed_appearance=False):
+                              spatial_input='references', reviewed_appearance=False):
+    if mode == 'spatial' and spatial_input == 'first_frame':
+        return None
     fallback_mode = 'video' if mode == 'spatial_motion' else 'images'
     if (not contract or comparison or not assets or fallback_mode not in capabilities.reference_modes
             or len(assets) > capabilities.reference_image_limit):
@@ -236,11 +238,14 @@ async def _prepare_spatial_guides(
         raise GuideError('공간 가이드가 생성되지 않아 영상 생성을 중단했습니다.')
     force_guides = options.get('allowUnverifiedGuides') is True
     fallback = opening_conflict_fallback(confirmed, bundle, asset_files, capabilities,
-                                         comparison=options.get('identityComparison'), mode=mode)
+                                         comparison=options.get('identityComparison'), mode=mode,
+                                         spatial_input=requested_spatial_input)
+    opening_only = mode == 'spatial' and requested_spatial_input == 'first_frame'
     decisions, gate_records = [], []
     for guide in bundle['guides']:
         image_available = bool(guide.get('name')) and (guide_directory / guide['name']).is_file()
-        decision = guide_decision(guide, force=force_guides, image_available=image_available)
+        decision = guide_decision(guide, force=force_guides, image_available=image_available,
+                                  opening_only=opening_only and guide.get('index') == 0 and guide.get('time') == 0)
         if fallback and guide.get('index') in fallback['excludedGuideIndices']:
             decision = {'action': 'delegate', 'reason': ', '.join(fallback['fields'])}
         decisions.append((guide, decision))

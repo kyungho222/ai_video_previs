@@ -132,6 +132,9 @@ def record_video_usage(manager, job_id):
                    'job_id': options.get('usageJobId') or source.get('usageJobId') or source_id or job_id,
                    'execution_job_id': job_id, 'source_job_id': source_id,
                    'session_id': options.get('usageSessionId') or source.get('sessionId'), 'request_id': options.get('usageRequestId'), 'job_type': VIDEO}
+        if options.get('model'):
+            provider = options.get('provider', 'wan')
+            context['videoModel'] = ('dashscope' if provider == 'wan' else provider, options['model'])
         if 'usageMemberId' in options:
             context['usageMemberId'] = options['usageMemberId']
         elif 'usageMemberId' in source:

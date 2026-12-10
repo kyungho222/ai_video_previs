@@ -577,9 +577,12 @@ def action_target(sample):
     return sample.get('target')
 
 
+_SHOT_BOUNDARY_EPSILON = 1e-6
+
+
 def execution_shot_index(plan, time):
     """Use the same actual frame time for camera keys and measurement labels."""
-    return next((i for i, shot in enumerate(plan['scenes']) if time < shot['end']-1e-6),
+    return next((i for i, shot in enumerate(plan['scenes']) if time < shot['end'] - _SHOT_BOUNDARY_EPSILON),
                 len(plan['scenes']) - 1)
 
 
@@ -597,6 +600,19 @@ def camera_lock_intervals(plan,index):
     while last+1<len(scenes) and scenes[last+1]['camera'].get('transition')!='cut' and signature(last+1)==key:
         last+=1
     return list(range(first,last+1))
+
+
+def camera_lock_frames(plan, interval_indices, first_frame, last_frame):
+    """Use exactly the frames keyed to this continuous camera setup."""
+    scenes = plan['scenes']
+    first_shot, last_shot = interval_indices[0], interval_indices[-1]
+
+    def boundary(end):
+        return _scene_math.ceil((end - _SHOT_BOUNDARY_EPSILON) * 24) + 1
+
+    start = boundary(scenes[first_shot - 1]['end']) if first_shot else first_frame
+    stop = boundary(scenes[last_shot]['end']) if last_shot < len(scenes) - 1 else last_frame + 1
+    return range(max(first_frame, start), min(last_frame + 1, stop))
 
 
 def execution_sample_frames(plan, first, last, fps=24):

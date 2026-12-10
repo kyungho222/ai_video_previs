@@ -14,7 +14,8 @@ from ..character_voice import (bind_voice_cues, verify_voice_bindings, project_v
                                timed_voice_overlaps, spoken_cue_rows, performance_expression_notes, authored_performance_notes,
                                validate_vocal_contract, render_wan_timed_dialogue, verified_spoken_cue_rows,
                                mark_offscreen_dialogue, render_wan_natural_dialogue, WAN_NATURAL_DIALOGUE, WAN_SYNCHRONIZED_DIALOGUE)
-from .prompt_sections import normalize_sections, cast_reference_summary, project_direction_owners, compact_delivery_sections
+from .prompt_sections import (WAN_OPENING_TEXT_REVISION, normalize_sections, cast_reference_summary,
+                              project_direction_owners, compact_delivery_sections)
 from .policy import (WAN_ASSET_RULE, delivery_common_policies, delivery_voice_rules,
                      wan_common_policies, wan_silent_audio, wan_spoken_language, wan_voice_rules)
 
@@ -25,12 +26,13 @@ from .policy import (
     INDEPENDENT_REACTION_RULES,
     ASSET_REBUILD_RULES,
     ASSET_AUTHORITY_RULES,
+    ASSET_DELIVERY_AUTHORITY_RULES,
     CONTINUITY_RULES,
     MOTION_RULES,
     SPEECH_LANGUAGE_RULES,
 )
 
-PROMPT_POLICY_VERSION = "previs-compact-python-v43-user-directed-reference"
+PROMPT_POLICY_VERSION = "previs-compact-python-v44-shot-framing-reference"
 
 
 def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_duration, performances=(),
@@ -645,10 +647,12 @@ def _previs_correction_directions(contract, output_duration):
     tasks = []
     for row in rows:
         kind = row['kind']
+        if row.get('phase') == 'transition' and kind in ('too_small', 'too_large'):
+            # A change of shot size is expected while reframing. Keep the
+            # measurement in diagnostics without commanding a mid-move jump.
+            continue
         if kind == 'too_small':
-            instruction = ('ease into the requested {framing}; avoid undersizing during the move.'
-                           if row.get('phase') == 'transition' else
-                           'tighten to the requested {framing} framing.')
+            instruction = 'tighten to the requested {framing} framing.'
         else:
             instruction = directions[kind]
         task = {'time': [round(t * scale, 4) for t in row['time']], 'subjects': row['subjects'],
@@ -656,6 +660,8 @@ def _previs_correction_directions(contract, output_duration):
         if row.get('target'):
             task['target'] = row['target']
         tasks.append(task)
+    if not tasks:
+        return ''
     header = ('PREVIS CORRECTIONS — Apply only at these times and targets. Follow the latest user direction, '
               'including intended offscreen subjects and cuts. Preserve other timing, actions and assets. '
               'Never speak or display these notes.')
@@ -738,6 +744,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     references=[]
     if scoped_wan_mp4:
         references.append(WAN_MP4_STAGING_RULE)
+        references.append('Only requested performers may appear on stage; do not add a band, backing singers or extras. '
+                          'Honor the requested starting framing of each scene, even when it reverses or restarts a camera move.')
     elif sends_video and camera_staging:
         from .camera_mp4 import CAMERA_MP4_RULE
         references.append(CAMERA_MP4_RULE)
@@ -772,6 +780,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             conflicts.append({'kind':'opening_guide_not_single_time_zero'})
         if spatial_input=='references':
             references.append(f'Image {len(asset_files)+1} is the opening composition only; retain its visibility, pose and framing. Do not repeat it as a later reset.')
+        elif reference_mode == 'spatial' and spatial_input == 'first_frame':
+            references.append('Use the starting image for the first frame only. Keep visual continuity in the same setting. '
+                              'Follow the text for later cast, arrivals, actions and camera; opening headcount does not limit later shots.')
         else:references.append('The starting image fixes the opening and connected setting: continue its actors and architecture, never fade it into a rebuilt duplicate scene. Weather alone does not relocate it; explicit moves/location changes remain allowed.')
     references.append(f'Output {output_duration}s; times are output seconds, already scaled.')
     if asset_images and asset_files and not scoped_wan_mp4:
@@ -1482,6 +1493,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             asset_roles={item.get('role', 'other') for item in asset_files}, presentation=presentation,
             audio_rule=audio_rule, owns_audio=True)
     else:
+        if any(a.get('role') not in (None, 'character', 'audio', 'composition', 'continuity', 'other') for a in asset_files):
+            asset_rules = asset_rules.replace(ASSET_AUTHORITY_RULES, ASSET_DELIVERY_AUTHORITY_RULES)
         policies = delivery_common_policies(asset_rules=asset_rules, presentation=presentation,
             audio_rule=audio_rule, reference_edit=sends_video and supports_reference_edit)
     add('common_policies', '\n'.join(policies))
@@ -1719,7 +1732,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     if max_length is not None and len(record['prompt']) > max_length:
         record = compact_delivery_for_budget(record, max_length, profile=compact_profile,
                                              mp4_samples=contract['samples'] if full_mp4 else (),
-                                             replicate_prompt_limit=replicate_prompt_limit)
+                                             replicate_prompt_limit=replicate_prompt_limit,
+                                             opening_text=wan_dialogue and reference_mode == 'spatial'
+                                             and spatial_input == 'first_frame')
         verify_delivery_prompt(contract, record, record['prompt'])
     return record
 
@@ -1868,10 +1883,11 @@ def _compact_wan_timed_direction(delivery):
     return result
 
 
-def compact_delivery_for_budget(delivery, target, *, profile="", mp4_samples=(), replicate_prompt_limit=None):
+def compact_delivery_for_budget(delivery, target, *, profile="", mp4_samples=(),
+                                replicate_prompt_limit=None, opening_text=False):
     from ..previs_reference import _contract_json
 
-    revision = 5
+    revision = WAN_OPENING_TEXT_REVISION if opening_text else 5
     sections = compact_delivery_sections(delivery['sections'], profile=profile, revision=revision, mp4_samples=mp4_samples)
     prompt = '\n\n'.join(row['text'] for row in sections)
     if replicate_prompt_limit is not None and mp4_samples and len(prompt) > replicate_prompt_limit:

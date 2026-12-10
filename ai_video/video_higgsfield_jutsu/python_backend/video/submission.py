@@ -58,6 +58,10 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     capabilities = inputs.capabilities
     generation_prompt = inputs.generation_prompt
     scene_prompt = inputs.scene_prompt
+    if (capabilities.provider == 'wan' and options.get('referenceMode') == 'spatial'
+            and options.get('spatialInput') == 'first_frame'
+            and (mode != 'spatial' or not spatial or spatial_input != 'first_frame' or sends_video)):
+        raise VideoError('시작 이미지와 텍스트를 선택한 작업은 다른 참조 방식으로 제출할 수 없습니다.')
     user_template = uses_seedance_user_template(capabilities, mode, comparison=comparison)
     if user_template and (
         not sends_video or model_reference != reference or spatial or bundle is not None

@@ -1018,9 +1018,7 @@ def _scene_build_camera(scene, rigs, plan):
                 # Fit the entire interval's moving envelope once; a fixed shot stays fixed.
                 # Identical locked setups across scenario cards are one continuous shot.
                 envelope = []
-                intervals = [setups[i] for i in interval_indices]
-                frames = [f for s in intervals for f in range(
-                    max(1, int(s['start'] * 24) + 1), min(scene.frame_end, int(s['end'] * 24)) + 1)]
+                frames = list(camera_lock_frames(plan, interval_indices, scene.frame_start, scene.frame_end))
                 for f in frames:
                     scene.frame_set(f)
                     envelope.extend(_scene_bounds(roots, scene, setup['framing'],precise=focus_core))

@@ -303,6 +303,28 @@ class RuntimeCleanup:
             return {'filesDeleted':len(removed), 'bytesDeleted':byte_count,
                     'emptyDirectoriesDeleted':directories_removed}
 
+    def delete_generated_videos(self, video_ids):
+        """Remove selected final MP4s, keeping their source records and usage."""
+        deleted, failed = [], []
+        with LIFECYCLE_LOCK:
+            for video_id in dict.fromkeys(video_ids):
+                video = self.manager.store.get(video_id)
+                if video is None or video['state'] != 'completed':
+                    failed.append({'id': video_id, 'detail': '완료된 영상 작업을 찾을 수 없습니다.'})
+                    continue
+                relative = Path('wan') / video_id / 'wan.mp4'
+                try:
+                    self._safe(relative).unlink(missing_ok=True)
+                    self.service.archive.forget_paths(['runtime/' + relative.as_posix()])
+                except (OSError, ValueError):
+                    failed.append({'id': video_id, 'detail': '영상 파일을 삭제하지 못했습니다. 다시 시도하세요.'})
+                    continue
+                metadata = video['metadata']
+                if not metadata.get('outputDeleted'):
+                    self.manager.store.update(video_id, metadata={**metadata, 'outputDeleted': True})
+                deleted.append(video_id)
+        return {'deletedIds': deleted, 'failures': failed}
+
     def delete_history(self, job_id):
         with LIFECYCLE_LOCK:
             result = self.apply(self.plan(delete_job_id=job_id))

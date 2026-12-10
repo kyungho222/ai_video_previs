@@ -819,9 +819,21 @@ def prepare_initial_ownership(design,relations,request):
     # A source-confirmed hand owner drives the prop through grip execution.
     # Neither end of that pair may simultaneously drive the other's root.
     owned={frozenset((link['owner'],link['prop'])) for link in links}
+    owner_supports={(r.get('subject'),r.get('target')) for r in remaining if r.get('kind')=='supported_by'}
+    release_targets={t.get('target') for t in result['tracks'] if t.get('ownership') in ('release','transfer')}
     retained=[]
     for relation in remaining:
-        if (relation.get('kind') in ('attached_to','moves_with') and
+        evidence=relation.get('evidence') or ''
+        held=next((link for link in links if link['prop']==relation.get('subject')
+                   and (link['owner'],relation.get('target')) in owner_supports
+                   and link['evidence'] in evidence),None)
+        if (relation.get('kind')=='supported_by' and held and relation.get('scope')=='entire'
+                and evidence in request and not _PLACEMENT_RELEASE.search(evidence)
+                and held['prop'] not in release_targets
+                and not re.search(r'위에\s*(?:있|올려|둔|놓)|닿|기대|지탱|\b(?:resting|supported|against)\b', evidence,re.I)):
+            changes.append({'before':deepcopy(relation),'after':None,
+                            'reason':'held_prop_inherits_owner_location_without_surface_support'})
+        elif (relation.get('kind') in ('attached_to','moves_with') and
                 frozenset((relation.get('subject'),relation.get('target'))) in owned):
             changes.append({'before':deepcopy(relation),'after':None,
                             'reason':'hand_ownership_supersedes_root_attachment'})

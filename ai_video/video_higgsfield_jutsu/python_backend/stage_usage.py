@@ -35,6 +35,9 @@ def aggregate_stage_usage(rows, context, *, state):
     groups = {}
     for (signature, _), value in unique.items():
         groups.setdefault(signature, []).append(value)
+    # Record the execution model even when no provider metering was returned.
+    if context.get('videoModel') and not any(signature[2] == 'video' for signature in groups):
+        groups[(*context['videoModel'], 'video', 'second')] = []
     # Even a stage without metering can have an outcome record; unknown is not zero usage.
     if not groups:
         groups[('unknown', 'unknown', 'text', 'token')] = []

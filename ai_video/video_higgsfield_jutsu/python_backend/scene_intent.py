@@ -202,6 +202,7 @@ _CAMERA_PHASE_BOUNDARY = re.compile(
     r'\s*(?:→|->|[,，]?\s*(?:그다음|그\s*후|이어서|이후|다음에|then\b))\s*'
     r'|(?:에서|으로|로)\s*시작(?:하여|해서|한\s*뒤|해|하고)\s*'
     r'|(?<=[샷업])(?:에서|부터)\s*'
+    r'|(?<=클로즈업)하(?:며|고)\s*(?=(?:서서히\s*)?(?:뒤로\s*물러|멀어|줌\s*아웃))'
     r'|(?:잡고|담고|비추고|촬영하고|잡은\s*뒤|담은\s*뒤|비춘\s*뒤|촬영한\s*뒤)[,，]\s*', re.I)
 _CAMERA_ALTERNATION = re.compile(r'교차(?:\s*편집|한다|하며)|\balternat(?:e|es|ing)\b', re.I)
 _CAMERA_ALTERNATE_PAIR = re.compile(r'(?<=[샷업])(?:과|와)\s*|\s+and\s+', re.I)
@@ -236,8 +237,14 @@ def _source_camera_framing(text, *, inferred_two_shot=False):
     values = {value for pattern, value in _CAMERA_FRAMINGS if re.search(pattern, text, re.I)}
     if not values and inferred_two_shot and _TWO_SHOT.search(text):
         return 'medium'
-    if not values and inferred_two_shot and re.search(r'얼굴|\bfaces?\b', text, re.I) and _source_camera_movement(text)=='push':
-        return 'close'
+    if not values and inferred_two_shot:
+        movement = _source_camera_movement(text)
+        if re.search(r'얼굴|\bfaces?\b', text, re.I) and movement in (None, 'push'):
+            return 'close'
+        if movement == 'pull' and re.search(r'상반신|\bupper body\b', text, re.I):
+            return 'medium'
+        if movement == 'pull' and re.search(r'(?:무대|공간|장소)\s*전체|\b(?:entire|whole)\s+(?:stage|space)\b', text, re.I):
+            return 'wide'
     return next(iter(values)) if len(values) == 1 else None
 
 
@@ -340,6 +347,9 @@ def _apply_source_camera(result, request, changes, *, sections=None):
             if framing:
                 setup['framing'] = framing
             if focus:
+                if (phase_index and framing == 'wide' and movement == 'pull'
+                        and not re.search(r'제외|빼고|말고|without|only', phase, re.I)):
+                    focus = list(dict.fromkeys([*setups[-1]['focus'], *focus]))
                 setup['focus'] = focus
             if re.search(r'조수석\s*(?:방향|쪽|측)|\bpassenger[- ]side\b', phase, re.I):
                 names = {s['id'] for s in subjects if s['kind']=='human'}

@@ -629,7 +629,8 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             if authored_mode or (lyrics_block and in_dialogue):
                 mode = authored_mode or 'singing'
             else:
-                mode, issues = vocal_kind(actor_text, scoped(preamble, identity))
+                mode, issues = vocal_kind(actor_text, scoped(preamble, identity),
+                                          inherit_performance=len(cast) == 1)
                 unresolved.extend(issues)
             language=next((a.get('voice_language') for a in cast if aliases.get(speakers[0])=={a['character_id']}),None)
             chosen = ({line_language} if line_language else
@@ -738,7 +739,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             text=timed[0]['text'] if len(timed)==1 else blocks[beat] if aligned else (authored if source_sections else request or authored or '')
             actor_text=scoped(text,owners[0]['character_id'])
             global_text=scoped(preamble,owners[0]['character_id'])
-            mode,mode_issues=vocal_kind(actor_text,global_text)
+            mode,mode_issues=vocal_kind(actor_text,global_text,inherit_performance=len(cast)==1)
             if not dialogue_field_only:
                 unresolved.extend({**issue,'subject':track['subject'],'sourceBeat':beat} for issue in mode_issues)
                 if mode=='none':unresolved.append({'kind':'forbidden_vocal_track','subject':track['subject'],'sourceBeat':beat})
@@ -1006,7 +1007,7 @@ VOCAL_KINDS = {'rap':r'랩|\brap(?:s|ping)?\b',
     'speech':r'대화|대사|말(?:한|하|을)|\bspeak(?:s|ing)?\b|\btalk(?:s|ing)?\b|\bdialogue\b'}
 
 
-def vocal_kind(text, global_text=''):
+def vocal_kind(text, global_text='', *, inherit_performance=False):
     """Bounded source meaning, not a priority list of isolated music keywords."""
     positive,blocked=set(),set()
     def observe(value, global_only=False):
@@ -1036,6 +1037,12 @@ def vocal_kind(text, global_text=''):
                     if neg:blocked.add(kind)
                     elif not global_only:positive.add(kind)
     observe(text);observe(global_text,True)
+    if not positive and inherit_performance and 'speech' not in blocked:
+        unquoted = re.sub(r'“[^”]*”|"[^"\n]*"', '', global_text or '')
+        explicit_song = re.search(r'노래\s*(?:를\s*부(?:르|른|릅)|한다|하며|하고)|\b(?:sings|is singing|will sing)\b',
+                                  unquoted, re.I)
+        if explicit_song and vocal_kind(unquoted)[0] == 'singing' and 'singing' not in blocked:
+            positive.add('singing')
     if positive & blocked:return 'unresolved',[{'kind':'vocal_mode_conflict','modes':sorted(positive & blocked)}]
     if len(positive)>1:return 'unresolved',[{'kind':'vocal_mode_sequence_unresolved','modes':sorted(positive)}]
     return (next(iter(positive)) if positive else 'none' if 'speech' in blocked else 'vocal'),[]

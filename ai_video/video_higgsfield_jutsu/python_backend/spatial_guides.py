@@ -29,7 +29,7 @@ from .asset_analysis_contract import build_asset_analysis_contract, asset_mappin
 from .asset_object_bindings import (asset_key, binding_scope as make_binding_scope, explicit_bindings,
     capture_bindings, mapping_from_bindings, apply_confirmed_links)
 from .character_asset_policy import SINGLE_CHARACTER_RULE, single_character_parts
-from .video.policy import ASSET_AUTHORITY_RULES
+from .video.policy import ASSET_DELIVERY_AUTHORITY_RULES
 
 
 # Compatibility exports: existing callers retain the spatial_guides interface.
@@ -1377,7 +1377,7 @@ class SpatialGuideBuilder:
             casting_scope=casting_scope, casting_order=casting_order,
             execution_contract=execution_contract, reuse_lookup=reuse_lookup,
             implementation_digest=guide_implementation_digest(), guide_version=GUIDE_VERSION,
-            asset_authority_rules=ASSET_AUTHORITY_RULES, activity_space_rules=ACTIVITY_SPACE_RULES,
+            asset_authority_rules=ASSET_DELIVERY_AUTHORITY_RULES, activity_space_rules=ACTIVITY_SPACE_RULES,
             single_character_rule=SINGLE_CHARACTER_RULE, reuse_guide_bundle=reuse_guide_bundle)
 
         def save():

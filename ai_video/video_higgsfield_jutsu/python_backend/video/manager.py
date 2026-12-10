@@ -366,6 +366,8 @@ class VideoManager:
                                          download=download, artifactRef=reference)
 
     def result_asset(self, job):
+        if job["metadata"].get("outputDeleted"):
+            return None
         key = "wan-" + job["id"]
         record = self.service.archive.record(key)
         path = self.root / "runtime/wan" / job["id"] / "wan.mp4"
