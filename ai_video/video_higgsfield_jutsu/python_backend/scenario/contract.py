@@ -195,7 +195,7 @@ def use_demographic_cast_labels(scenes):
 
 
 def number_scenario_cast(scenes):
-    """Normalize declared character aliases without touching quoted speech."""
+    """Give legacy demographic aliases neutral role numbers outside quoted speech."""
     from itertools import count
 
     row = re.compile(r'(?m)^[ \t]*[-*][ \t]+([^:\r\n：]+)[ \t]*[:：]')
@@ -206,20 +206,21 @@ def number_scenario_cast(scenes):
     declarations = dict.fromkeys(match[1].strip() for scene in scenes
         for heading, body in scenario_sections(scene['prompt']) if heading in ('캐릭터', '씬별 캐릭터')
         for match in row.finditer(mask_dialogue(body)))
-    labels, descriptions, used = {}, {}, {'여성': set(), '남성': set()}
+    reserved = {int(match[1]) for label in declarations if (match := re.fullmatch(r'배역[ \t]*(\d+)', label))}
+    available = (f'배역{index}' for index in count(1) if index not in reserved)
+    labels, descriptions, numbered_aliases = {}, {}, {}
     for label in declarations:
         if match := numbered.fullmatch(label):
-            role, index = gender[match[1]], int(match[2])
-            used[role].add(index)
-            labels[label] = f'{role}{index}'
-    for label in declarations:
-        if match := demographic.fullmatch(label):
+            role = gender[match[1]]
+            key = (role, int(match[2]))
+            if key not in numbered_aliases:
+                numbered_aliases[key] = next(available)
+            labels[label] = numbered_aliases[key]
+            descriptions[labels[label]] = role
+        elif match := demographic.fullmatch(label):
             role = gender[match[2]]
-            index = next(i for i in count(1) if i not in used[role])
-            used[role].add(index)
-            labels[label] = f'{role}{index}'
-            if match[1]:
-                descriptions[labels[label]] = match[1].strip() + ' ' + role
+            labels[label] = next(available)
+            descriptions[labels[label]] = (match[1] or '') + role
     if not labels:
         return scenes
     choices = '|'.join(re.escape(label) for label in sorted(labels, key=len, reverse=True))
@@ -233,20 +234,20 @@ def number_scenario_cast(scenes):
 
     def rewrite_prompt(prompt):
         sections = []
-        prompt = rewrite(prompt)
-        if not descriptions:
-            return prompt
         for heading, body in scenario_sections(prompt):
             if heading in ('캐릭터', '씬별 캐릭터'):
                 for match in reversed(list(row.finditer(mask_dialogue(body)))):
-                    description = descriptions.get(match[1].strip())
-                    tail = body[match.end():]
-                    content = tail.lstrip(' \t')
-                    if description and not content.startswith(description):
-                        addition = ' ' + description
-                        if content and not content.startswith(('\r', '\n')):
-                            addition += ', '
-                        body = body[:match.end()] + addition + content
+                    label = labels.get(match[1].strip())
+                    if label is None:
+                        continue
+                    tail = body[match.end():].lstrip(' \t')
+                    description = descriptions[label]
+                    if not tail.startswith(description):
+                        separator = ', ' if tail and not tail.startswith(('\r', '\n')) else ''
+                        tail = description + separator + tail
+                    body = body[:match.start(1)] + label + ': ' + tail
+            else:
+                body = rewrite(body)
             sections.append((f'## {heading}' if heading else '') + body)
         return ''.join(sections)
 
@@ -268,13 +269,28 @@ def _scenario_seconds(raw):
 def resolve_scenario_duration(body, text):
     """Honor explicit total length and otherwise use the scenario default."""
     unquoted = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”', '', text or '')
-    patterns = (
-        r'(?:전체\s*(?:영상\s*)?|영상\s*)(?:길이|시간|분량)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*초',
-        r'(\d+(?:\.\d+)?)\s*초\s*(?:분량(?:의)?(?:\s*영상)?|(?:짜리\s*)?(?:영상|숏폼|시나리오))',
+    korean_time = r'(?:(\d+(?:\.\d+)?)\s*분(?:\s*(\d+(?:\.\d+)?)\s*초)?|(\d+(?:\.\d+)?)\s*초)'
+    video_type = r'(?:뮤직\s*비디오|영상|숏폼|시나리오)'
+    korean_patterns = (
+        r'(?:전체\s*(?:영상\s*)?|영상\s*)(?:길이|시간|분량)\s*[:=]?\s*' + korean_time,
+        korean_time + rf'\s*(?:분량(?:의)?(?:\s*{video_type})?|(?:짜리\s*)?{video_type})',
+        r'(?m)^[ \t]*(?:[-*][ \t]+)?(?:영상(?:은|을)?[ \t]+)?' + korean_time + r'(?:으로|로)?[ \t]*[.!]?[ \t]*$',
+    )
+    second_patterns = (
         r'\b(?:video|total)\s+(?:duration|length)\s*(?:is|=|:)?\s*(\d+(?:\.\d+)?)\s*(?:seconds?|s)\b',
         r'(?m)^\s*(?:#{1,6}\s*)?(?:TIMELINE|타임라인)\s*[—–:\-]?\s*(\d+(?:\.\d+)?)\s*(?:초|s(?:ec(?:onds)?)?\b)',
     )
-    declared = {_scenario_seconds(match[1]) for pattern in patterns for match in re.finditer(pattern, unquoted, re.I)}
+    declared = {_scenario_seconds(match[1]) for pattern in second_patterns for match in re.finditer(pattern, unquoted, re.I)}
+    korean_matches = [match for pattern in korean_patterns for match in re.findall(pattern, unquoted)]
+    for clause in re.split(r'\n|(?<=[.!?])\s+', unquoted):
+        for match in re.finditer(r'(?<![\d.~～–—-])' + korean_time +
+                r'(?:으로|로)[ \t]*(?=만들|제작|생성|작성|구성|설정|맞추|줄여|늘려|해\s*(?:줘|주)|부탁)', clause):
+            if re.search(r'(?:씬|장면|구간)\s*(?:\d+|[은는을를이의])|(?:대사|발화|전주|카메라)\s*[은는을를이의]',
+                         clause[:match.start()]):
+                continue
+            korean_matches.append(match.groups())
+    declared.update(_scenario_seconds(60 * float(minutes or 0) + float(minute_seconds or seconds or 0))
+                    for minutes, minute_seconds, seconds in korean_matches)
     selected = _scenario_seconds(body['duration']) if body.get('duration') is not None else None
     if len(declared) > 1 or (selected is not None and declared and selected not in declared):
         raise ValueError('duration과 요청문의 전체 영상 길이가 다릅니다. 동일한 시간으로 지정하세요.')
@@ -282,12 +298,17 @@ def resolve_scenario_duration(body, text):
 
 
 def scenario_time_issues(scenes, duration, source):
+    return scenario_timing(scenes, duration, source)['issues']
+
+
+def scenario_timing(scenes, duration, source):
     """Inspect authored windows without rescaling, inventing time or changing words."""
     from ..scene_intent import _source_time_range, source_scene_sections
     source = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”', '', source or '')
     authored = {tuple(interval) for line in source.splitlines()
                 if (interval := _source_time_range(line)) is not None}
     issues, windows = [], []
+    report = {'duration': duration, 'sceneRanges': [None] * len(scenes), 'issues': issues}
     for index, scene in enumerate(scenes):
         interval = _source_time_range(scene['title'])
         blocks = [(heading, body) for heading, body in scenario_sections(scene['prompt'])
@@ -307,10 +328,12 @@ def scenario_time_issues(scenes, duration, source):
             issues.append({'kind':'missing_range', 'scene':index})
             continue
         windows.append((*interval, index))
+        report['sceneRanges'][index] = interval
     if duration is None:
         if not windows:
-            return issues
+            return report
         duration = max(end for _, end, _ in windows)
+        report['duration'] = duration
     declarations = [float(match[1]) for scene in scenes
                     for heading, body in scenario_sections(scene['prompt']) if heading in ('기본 설정', '씬별 기본 설정')
                     for match in re.finditer(r'(?m)^[ \t]*(?:[-*][ \t]+)?영상[ \t]*길이[ \t]*[:：][ \t]*(\d+(?:\.\d+)?)\s*초',
@@ -326,12 +349,13 @@ def scenario_time_issues(scenes, duration, source):
     authored_scenes = source_scene_sections(source)
     if authored_scenes and all(row['range'] is not None for row in authored_scenes):
         actual = {index:[start,end] for start,end,index in windows}
-        if len(authored_scenes) != len(scenes):
-            issues.append({'kind':'authored_scene_count_changed', 'expected':len(authored_scenes), 'actual':len(scenes)})
-        for index, row in enumerate(authored_scenes):
-            if actual.get(index) != row['range']:
+        expected = [row['range'] for row in authored_scenes]
+        if len(expected) != len(scenes):
+            issues.append({'kind':'authored_scene_count_changed', 'expected':len(expected), 'actual':len(scenes)})
+        for index, interval in enumerate(expected):
+            if actual.get(index) != interval:
                 issues.append({'kind':'authored_range_changed', 'scene':index,
-                               'expected':row['range'], 'actual':actual.get(index)})
+                               'expected':interval, 'actual':actual.get(index)})
     covered = 0
     for position, (start,end,index) in enumerate(sorted(windows)):
         if start > covered + 1e-6:
@@ -342,7 +366,7 @@ def scenario_time_issues(scenes, duration, source):
         covered = max(covered,end)
     if covered < duration - 1e-6:
         issues.append({'kind':'gap', 'range':[covered,duration]})
-    return issues
+    return report
 
 
 def move_scene_title_time_to_body(scene):
@@ -420,6 +444,7 @@ SCENARIO_FORMAT = {
         "required": ["scenes"],
     },
 }
+
 
 OUTPUT_SETTING = re.compile(
     r"화면\s*비율\s*[:：]?\s*\d{1,2}\s*[:：]\s*\d{1,2}\b"

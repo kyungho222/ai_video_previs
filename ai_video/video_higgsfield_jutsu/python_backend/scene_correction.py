@@ -45,7 +45,7 @@ def correct_scene(design, *, request=None):
     linked.update(a.get('subject') for a in result.get('executionLinks',{}).get('attachments',[]))
     linked.update(a.get('prop') for a in result.get('initialOwnership',[]))
     floor_objects = {'table', 'chair', 'bench', 'sofa', 'bed', 'tree', 'streetlight',
-                     'wall', 'door', 'fence', 'shelf', 'stage', 'partition', 'drawer', 'flower'}
+                     'wall', 'door', 'fence', 'shelf', 'stage', 'partition', 'drawer'}
     wall_objects = {'window', 'blackboard'}
     floor_to_ceiling = bool(re.search(r'통유리|바닥부터|floor.to.ceiling', request or '', re.I))
     animated = {track['subject'] for track in result['tracks'] if track.get('action') != 'idle'}

@@ -17,16 +17,16 @@ TERMINAL_VIDEO_STATES = {"SUCCEEDED", "FAILED", "CANCELED", "UNKNOWN"}
 
 
 def usage_row(provider, model, response, *, job_id=None, session_id=None,
-              provider_request_id=None, status=None, error_code=None, latency_ms=None):
+              provider_request_id=None, status=None, error_code=None, latency_ms=None, video=False):
     """Return a JSON-safe row, omitting unavailable columns."""
     try:
         return _usage_row(provider, model, response, job_id, session_id,
-                          provider_request_id, status, error_code, latency_ms)
+                          provider_request_id, status, error_code, latency_ms, video)
     except Exception:
         return None
 
 
-def _usage_row(provider, model, response, job_id, session_id, request_id, status, error_code, latency_ms):
+def _usage_row(provider, model, response, job_id, session_id, request_id, status, error_code, latency_ms, video):
     response = response if isinstance(response, dict) else {}
     raw = response.get("usage")
     usage = raw if isinstance(raw, dict) else {}
@@ -34,7 +34,7 @@ def _usage_row(provider, model, response, job_id, session_id, request_id, status
         json.dumps(usage, allow_nan=False)
     except (TypeError, ValueError, OverflowError):
         raw = None
-    video = provider == "dashscope"
+    video = video or provider == "dashscope"
     details = usage.get("input_tokens_details")
     cached = details.get("cached_tokens") if isinstance(details, dict) else None
     identifier = uuid5(NAMESPACE_URL, f"ai-usage:{provider}:{job_id}") if video and job_id else uuid4()

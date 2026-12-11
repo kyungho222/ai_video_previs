@@ -27,7 +27,13 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
   bulkDelete.type = 'button';
   bulkDelete.disabled = true;
   bulkDelete.textContent = '선택 삭제';
-  hiddenView.after(selectLabel, bulkDelete);
+  const deleteVideos = document.createElement('button');
+  deleteVideos.type = 'button';
+  hiddenView.after(selectLabel, bulkDelete, deleteVideos);
+
+  function videoSelections() {
+    return [...records.querySelectorAll('input[data-history-video]')];
+  }
 
   function selections() {
     return [...records.querySelectorAll('input[data-history-job]')];
@@ -50,6 +56,16 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
     selectAll.disabled = deleting || loading || available.length === 0;
     bulkDelete.disabled = deleting || loading || count === 0;
     bulkDelete.textContent = deleting ? '삭제 요청 중…' : count ? '선택 삭제 (' + count + ')' : '선택 삭제';
+    const videos = videoSelections();
+    for (const input of videos) {
+      const recordJobId = input.closest('article').querySelector('[data-history-job]').dataset.historyJob;
+      const recordDeleting = pending.has(recordJobId);
+      input.disabled = deleting || loading || recordDeleting;
+      if (recordDeleting) input.checked = false;
+    }
+    const videoCount = videos.filter(input => input.checked && !input.disabled).length;
+    deleteVideos.disabled = videoCount === 0;
+    deleteVideos.textContent = videoCount ? '선택 영상 삭제 (' + videoCount + ')' : '선택 영상 삭제';
   }
 
   selectAll.addEventListener('change', () => {
@@ -133,6 +149,38 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
     const selected = selections().filter(input => input.checked && !input.disabled);
     if (!selected.length || !window.confirm('선택한 ' + selected.length + '개 사용기록과 응답 JSON을 삭제할까요?\n연결된 원본·생성 영상과 전용 파일도 삭제됩니다. 다른 기록에서 공유하는 파일은 유지됩니다.')) return;
     void submitDeletion(selected);
+  });
+  deleteVideos.addEventListener('click', async () => {
+    const selected = videoSelections().filter(input => input.checked && !input.disabled);
+    if (!selected.length || !window.confirm('선택한 생성 영상 ' + selected.length + '개를 삭제할까요?')) return;
+    deleting = true;
+    updateSelection();
+    try {
+      for (const input of selected) input.closest('.usage-history-video').querySelector('video')?.pause();
+      const {deletedIds, failures} = await request('/api/usage-history/videos/delete', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({jobIds: selected.map(input => input.dataset.historyVideo)})
+      });
+      const removed = new Set(deletedIds);
+      for (const input of selected) {
+        if (!removed.has(input.dataset.historyVideo)) continue;
+        const entry = input.closest('.usage-history-video');
+        const section = entry.parentElement;
+        entry.remove();
+        if (!section.querySelector('.usage-history-video')) {
+          section.append(element('p', '완료된 생성 영상이 없습니다.'));
+        }
+      }
+      const messages = [];
+      if (removed.size) messages.push(removed.size + '개 영상 삭제 완료');
+      if (failures.length) messages.push(failures.length + '개 삭제 실패 · ' + failures[0].detail);
+      status.textContent = messages.join(' · ');
+    } catch (error) {
+      status.textContent = '영상을 삭제하지 못했습니다. ' + error.message;
+    } finally {
+      deleting = false;
+      updateSelection();
+    }
   });
   updateSelection();
   scheduleDeletionPoll();
@@ -230,13 +278,22 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
     const completedVideos = item.videos.filter(job => job.state === 'completed');
     if (!completedVideos.length) generated.append(element('p', '완료된 생성 영상이 없습니다.'));
     for (const job of completedVideos) {
-      generated.append(element('p', '영상 Job ' + job.id, 'usage-history-video-id'));
-      generated.append(element('span', stateLabels[job.state] || job.state));
+      const entry = element('div', undefined, 'usage-history-video');
+      const label = element('label', undefined, 'usage-history-video-id');
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.dataset.historyVideo = job.id;
+      checkbox.setAttribute('aria-label', '생성 영상 Job ' + job.id + ' 선택');
+      checkbox.addEventListener('change', updateSelection);
+      label.append(checkbox, document.createTextNode(' 영상 Job ' + job.id));
+      entry.append(label, element('p', stateLabels[job.state] || job.state));
       if (job.videoUrl) {
-        generated.append(video(job.videoUrl, '생성 영상 ' + job.id));
-        if (job.expiresAt === null) generated.append(element('small', '영구 보관'));
+        entry.append(video(job.videoUrl, '생성 영상 ' + job.id));
+        if (job.expiresAt === null) entry.append(element('small', '영구 보관'));
+      } else {
+        entry.append(element('p', '영상 보관기간이 만료됐거나 파일이 없습니다.'));
       }
-      else if (job.state === 'completed') generated.append(element('p', '영상 보관기간이 만료됐거나 파일이 없습니다.'));
+      generated.append(entry);
     }
     grid.append(previs, prompts, generated);
     const detailsButton = element('button', '응답 JSON 보기');

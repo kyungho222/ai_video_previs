@@ -271,7 +271,7 @@ def _sample_single_track(plan, subject_id, time, release=None):
             terrain_target=None
         if last_action == 'sit_up':
             posture, posture_target, floor_seat = 'sit', last_target, False
-        elif last_action in _HELD_POSTURES and not (last_action == 'lean' and posture == 'sit'):
+        elif last_action in _HELD_POSTURES:
             posture, posture_target = last_action, last_target
             floor_seat = last_action == 'sit' and last_target is None
         elif last_action in ('stand_up', 'move', 'walk', 'run', 'jump', 'fly'):
@@ -316,17 +316,36 @@ def independent_hold_pair(first, second):
             and first['hand']!=second['hand'] and first['target']!=second['target'])
 
 
+def bimanual_hold_pair(first, second):
+    return ({first.get('hand'), second.get('hand')} == {'left', 'right'}
+            and first.get('action') == second.get('action') == 'hold'
+            and isinstance(first.get('target'), str)
+            and all(first.get(key) == second.get(key) for key in (
+                'subject', 'target', 'start', 'end', 'position', 'yaw', 'motion',
+                'ownership', 'releaseTarget', 'handPosition', 'interactionTarget', 'bodyPart'))
+            and (first.get('ownership') in (None, 'keep')
+                 or first.get('ownership') == 'release' and bool(first.get('releaseTarget'))))
+
+
 def independent_gesture_pair(first, second):
-    if independent_hold_pair(first,second):
+    if independent_hold_pair(first,second) or bimanual_hold_pair(first, second):
+        return True
+    if _independent_hold_and_head_touch(first, second):
         return True
     paired=(*PAIR_ACTIONS,'handshake')
     one_hand=('reach','point','wave','raise_hand','throw_arm','hold')
-    return ((first.get('target') is not None or first.get('action') == 'point')
-            and (second.get('target') is not None or second.get('action') == 'point')
+    return (first.get('target') is not None and second.get('target') is not None
             and first.get('hand') in ('left','right') and second.get('hand') in ('left','right')
             and first['hand']!=second['hand']
             and ((first['action'] in paired and first['action']!='hug' and second['action'] in one_hand)
                  or (second['action'] in paired and second['action']!='hug' and first['action'] in one_hand)))
+
+
+def _independent_hold_and_head_touch(first, second):
+    hold, touch = (first, second) if first.get('action') == 'hold' else (second, first)
+    return (hold.get('action') == 'hold' and touch.get('action') == 'touch_head'
+            and hold.get('ownership') in (None, 'keep') and isinstance(hold.get('target'), str)
+            and {hold.get('hand'), touch.get('hand')} == {'left', 'right'})
 
 
 def sample_track(plan, subject_id, time, *, gaze_observer=None):
@@ -337,13 +356,26 @@ def sample_track(plan, subject_id, time, *, gaze_observer=None):
         channel_tracks = [t for t in tracks if t.get('channel')==channel or (
             channel=='gesture' and 'channel' not in t and t['action'] in ARM_ACTIONS+PROP_ACTIONS)]
         active = [t for t in channel_tracks if t['start'] <= time < t['end']]
-        if channel=='gesture' and len(active)==2 and independent_gesture_pair(*active) and not independent_hold_pair(*active):
+        if channel=='gesture' and len(active)==2 and _independent_hold_and_head_touch(*active):
+            hold=next(t for t in active if t['action']=='hold')
+            primary['parallelHold']={'target':hold['target'],'hand':hold['hand'],
+                'phase':(time-hold['start'])/(hold['end']-hold['start'])}
+            channel_tracks=[t for t in channel_tracks if t is not hold]
+            active=[t for t in active if t is not hold]
+        bimanual = channel == 'gesture' and len(active) == 2 and bimanual_hold_pair(*active)
+        if bimanual:
+            active.sort(key=lambda track: track['hand'] != 'right')
+        parallel_holds = bimanual or (
+            channel == 'gesture' and len(active) == 2 and independent_hold_pair(*active))
+        if channel=='gesture' and len(active)==2 and independent_gesture_pair(*active) and not parallel_holds:
             paired=next(t for t in active if t['action'] in (*PAIR_ACTIONS,'handshake'))
             channel_tracks=[t for t in channel_tracks if t is not paired]
             active=[t for t in active if t is not paired]
         if channel_tracks and time >= channel_tracks[0]['start']:
             sample = _sample_single_track({**plan, 'tracks': channel_tracks}, subject_id, time)
-            persistent = channel=='gesture' and sample['action'] in _ARM_HELD
+            last = active[0] if active else next(t for t in reversed(channel_tracks) if t['start'] <= time)
+            persistent = (channel == 'gesture' and sample['action'] in _ARM_HELD
+                          and last.get('ownership') != 'release')
             if not active and not persistent:
                 continue
             primary[channel + '_action'] = sample['action']
@@ -351,7 +383,7 @@ def sample_track(plan, subject_id, time, *, gaze_observer=None):
             primary[channel + '_seconds'] = sample['seconds']
             if channel == 'gesture':
                 primary['gesture_target'] = sample['target']
-                current=active[0] if active else [t for t in channel_tracks if t['start']<=time][-1]
+                current=last
                 primary['gesture_hand']=current.get('hand') or 'right'
                 primary['gesture_hand_specified']=current.get('hand')
                 primary['handPosition']=current.get('handPosition')
@@ -365,7 +397,7 @@ def sample_track(plan, subject_id, time, *, gaze_observer=None):
                     primary['gesture_seconds']=primary['gesture_duration']
                 primary['ownership']=current.get('ownership')
                 primary['releaseTarget']=current.get('releaseTarget')
-                if len(active)==2 and independent_hold_pair(*active):
+                if parallel_holds:
                     second=active[1]
                     primary['parallelHold']={'target':second['target'],'hand':second['hand'],
                         'phase':(time-second['start'])/(second['end']-second['start'])}
@@ -545,9 +577,12 @@ def action_target(sample):
     return sample.get('target')
 
 
+_SHOT_BOUNDARY_EPSILON = 1e-6
+
+
 def execution_shot_index(plan, time):
     """Use the same actual frame time for camera keys and measurement labels."""
-    return next((i for i, shot in enumerate(plan['scenes']) if time < shot['end']-1e-6),
+    return next((i for i, shot in enumerate(plan['scenes']) if time < shot['end'] - _SHOT_BOUNDARY_EPSILON),
                 len(plan['scenes']) - 1)
 
 
@@ -565,6 +600,19 @@ def camera_lock_intervals(plan,index):
     while last+1<len(scenes) and scenes[last+1]['camera'].get('transition')!='cut' and signature(last+1)==key:
         last+=1
     return list(range(first,last+1))
+
+
+def camera_lock_frames(plan, interval_indices, first_frame, last_frame):
+    """Use exactly the frames keyed to this continuous camera setup."""
+    scenes = plan['scenes']
+    first_shot, last_shot = interval_indices[0], interval_indices[-1]
+
+    def boundary(end):
+        return _scene_math.ceil((end - _SHOT_BOUNDARY_EPSILON) * 24) + 1
+
+    start = boundary(scenes[first_shot - 1]['end']) if first_shot else first_frame
+    stop = boundary(scenes[last_shot]['end']) if last_shot < len(scenes) - 1 else last_frame + 1
+    return range(max(first_frame, start), min(last_frame + 1, stop))
 
 
 def execution_sample_frames(plan, first, last, fps=24):
@@ -749,7 +797,8 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time, *, plac
     """Maintain confirmed ownership until a matching release or handover."""
     subjects = {s['id']:s for s in plan['subjects']}
     moving = {t['subject'] for t in plan['tracks'] if t['start'] <= time < t['end']
-              and t['action'] in ('move','walk','run','fly','jump','fall','turn')}
+              and t['action'] in ('move','walk','run','fly','jump','fall','turn')
+              and (t.get('motion') or {}).get('mode') != 'dribble'}
     active = {}
     for prop,link in links.items():
         if prop in moving:
@@ -776,9 +825,17 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time, *, plac
             candidates[(target,actor)]=(sample.get('gesture_hand') or 'right',sample.get('ownership'))
         if parallel:=sample.get('parallelHold'):
             target,side=parallel['target'],parallel['hand']
-            if target not in moving and actor not in links.get(target,{}).get('releasedHolders',[]):
+            # A second hand on the same prop guides the pose. The primary
+            # hand owns the prop and controls acquisition and release.
+            if target != action_target(sample) and target not in moving and actor not in links.get(target,{}).get('releasedHolders',[]):
                 active.setdefault(target,set()).add(actor)
                 candidates[(target,actor)]=(side,None)
+    for contact in plan.get('executionLinks',{}).get('contacts',[]):
+        if contact['start'] <= time < contact['end']:
+            target, actor = contact['target'], contact['subject']
+            if target not in links and candidates.get((target,actor), (None,))[0] == contact['hand']:
+                candidates.pop((target,actor))
+                active[target].discard(actor)
     result = {}
     for prop, holders in active.items():
         previous = links.get(prop, {}).get('holders', {})
@@ -1009,7 +1066,7 @@ _HEAD_HAND_OFFSETS={'touch_head':(.188,.025,.040),
 
 def scene_arm_uses_side(action,side,sample):
     selected='L' if sample.get('gesture_hand')=='left' else 'R'
-    if action in ('raise_hand','wave','touch_head','rest_chin','point','reach','hold','throw_arm'):
+    if action in ('raise_hand','wave','touch_head','rest_chin','point','reach','throw_arm'):
         return side==selected
     if action in ('hands_in_pockets','cover_face','hands_on_hips','gesture','lower_arms'):
         return not sample.get('gesture_hand_specified') or side==selected
@@ -1081,8 +1138,7 @@ def human_pose(sample):
     if sample.get('treadmill'):
         gait*=max(0.,_scene_math.sin(_scene_math.pi*u))**.3
     previous = sample.get('posture')
-    seated_lean = action == 'lean' and previous == 'sit'
-    if action == 'sit_up' or seated_lean:
+    if action == 'sit_up':
         current = 'sit'
     elif action in _HELD_POSTURES:
         current = action
@@ -1120,7 +1176,7 @@ def human_pose(sample):
     floor_sitting = before * (previous == 'sit' and prior_seat < .15) + after * (current == 'sit' and seat < .15)
     kneeling = before * (previous == 'kneel') + after * (current == 'kneel')
     seated = before * (previous == 'sit' and 'previousSeatHeight' in sample and prior_seat >= .15)
-    seated += after * (current == 'sit' and ('seatHeight' in sample or seated_lean and prior_contact) and seat >= .15)
+    seated += after * (current == 'sit' and 'seatHeight' in sample and seat >= .15)
     neutral = before * (previous is None) + after * (current is None)
     hip_back = -.16 * (before * (previous == 'crouch') + after * (current == 'crouch'))
     shift = sample.get('locomotionShift', .018 * neutral if action in (
@@ -1129,11 +1185,14 @@ def human_pose(sample):
         if action in ('idle','walk','run','move','turn',*_HELD_POSTURES) else None) or action
     arm_u = sample.get('gesture_phase', sample.get('vocal_phase', u))
     arm_seconds = sample.get('gesture_seconds', sample.get('vocal_seconds', seconds))
-    bow = .55 * max(0., _scene_math.sin(_scene_math.pi * arm_u)) if arm_action == 'bow' else 0.
+    bow_arc = max(0., _scene_math.sin(_scene_math.pi * arm_u)) if arm_action == 'bow' else 0.
+    # A standing greeting uses a shallow bend; a bow from a kneeling pose
+    # lowers the torso far enough to read as a distinct action from the front.
+    bow = (.55 + .65 * kneeling) * bow_arc
+    if arm_action == 'bow' and kneeling:
+        crouch += .16 * kneeling * bow_arc
     angles = {'bend': .78, 'crouch': .26, 'lean': sample.get('leanAngle', 0.)}
     bow += before * angles.get(previous, 0.) + after * angles.get(current, 0.) + sample.get('locomotionLean',0.)
-    if seated_lean:
-        bow += angles['lean'] * (u * u * (3 - 2 * u))
     if rising:
         bow += .32 * _scene_math.sin(_scene_math.pi * u ** .72)
     horizontal = {'lie_down': 1., 'lie_prone': -1., 'fall': 1.}
@@ -1154,12 +1213,13 @@ def human_pose(sample):
         joints[side + '_Foot'] = [sign * .13, step, .08 + max(0, step) * .6]
         if seated:
             joints[side + '_Foot'][1] += .38 * seated
-        if floor_sitting:
-            joints[side + '_Foot'] = _scene_mix(joints[side + '_Foot'], [sign * .17, .44, .08], floor_sitting)
-            joints[side + '_Knee'] = [sign * .38, .25, .15]
-        if kneeling:
-            joints[side + '_Foot'] = _scene_mix(joints[side + '_Foot'], [sign * .13, -.45, .08], kneeling)
-            joints[side + '_Knee'] = [sign * .13, .08, .075]
+        floor_pose = floor_sitting + kneeling
+        if floor_pose:
+            kneel_weight = kneeling / floor_pose
+            knee = _scene_mix([sign * .38, .25, .15], [sign * .13, .08, .075], kneel_weight)
+            floor_foot = _scene_mix([sign * .17, .44, .08], [sign * .13, -.45, .08], kneel_weight)
+            joints[side + '_Knee'] = knee
+            joints[side + '_Foot'] = _scene_mix(joints[side + '_Foot'], floor_foot, floor_pose)
         if sample.get('locomotionFeet') and not sample.get('treadmill'):
             joints[side + '_Foot'] = sample['locomotionFeet'][side]
         if side == 'R' and action in ('kick', 'stomp'):
@@ -1227,7 +1287,7 @@ def human_pose(sample):
     support_progress = after * (current in ('lie_down','lie_prone')) + before * (previous in ('lie_down','lie_prone'))
     return {'joints': joints, 'crouch': crouch,'pelvisShift':shift,'pelvisBack':hip_back,'legLength':.4255, 'bow':bow,
             'jump':jump,
-            'fall':fall, 'pitch':pitch, 'rootLift':root_lift, 'kneeBlend':max(floor_sitting,kneeling),
+            'fall':fall, 'pitch':pitch, 'rootLift':root_lift, 'kneeBlend':floor_sitting+kneeling,
             'supportProgress':support_progress}
 
 

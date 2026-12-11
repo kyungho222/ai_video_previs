@@ -193,6 +193,8 @@ def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _e
     expression_preview = _expression_preview and not actions.isdisjoint(EXPRESSION_ACTIONS)
     if expression_preview:
         sources.append(_runtime_source(resources / 'scene_expression.py'))
+    if any(subject['kind'] in ('quadruped', 'bird') for subject in plan['subjects']):
+        sources.append(_runtime_source(resources / 'scene_animals.py'))
     sources.append(_runtime_source(resources / 'scene_runtime.py'))
     source = '\n'.join(sources)
     # Scene data is always parsed as JSON; the remote tool receives reviewed Python source.

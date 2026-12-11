@@ -18,6 +18,7 @@ from ..usage_registration import prepare_previs_usage
 from ..repositories import runtime_base
 from ..pipeline_log import log_request, logger as pipeline_logger
 from ..prompt_filter import filter_user_prompts, PromptFilterError
+from ..openai_accounts import ACCOUNT_DB_FIELD, AccountRoutingError, openai_accounts, request_account_db
 from ..scenario.sessions import deduplicate_scenario_echo, scenario_previs_input
 from ..work_settings import request_work_metadata, effective_chat_model
 from ..media_archive import MediaExpired, ArchiveError
@@ -203,9 +204,9 @@ def create_previs_router(service):
             from ..video.errors import AssetError
             manager = service.video_manager
             try:
-                selection = [row for row in normalize_stylesheet_selection(body) if row['type'] == 'character']
+                selection = [row for row in normalize_stylesheet_selection(body) if row['type'] in ('character', 'object', 'background')]
                 assets = [asset for asset in manager.assets.resolve(body.get('assets', []))
-                          if asset['role'] == 'character']
+                          if asset['role'] in ('character', 'object', 'background')]
                 if selection:
                     if len(assets) + len(selection) > manager.assets.max_images:
                         raise StylesheetError('참고 이미지와 디자인시트의 합계가 제한을 초과했습니다.')
@@ -231,6 +232,7 @@ def create_previs_router(service):
                     re.I,
                 )
             )
+            account_db = request_account_db(request, body, service.config)
             reuse_settings={
                 'message':message,'aspect':aspect,'duration':body.get('duration'),
                 'model':canonical_model(model),'sourceJobId':body.get('sourceJobId'),
@@ -239,6 +241,8 @@ def create_previs_router(service):
                 'assets':[(asset.get('sha256') or asset.get('id'),asset.get('role')) for asset in assets],
                 'selectedAssets':('assets' in body or 'category' in body),
             }
+            if account_db is not None:
+                reuse_settings[ACCOUNT_DB_FIELD] = account_db
             fingerprint=None if new_scene else sha256(json.dumps(
                 reuse_settings,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
             if fingerprint and (reused:=_reusable_submission(service,session_id,fingerprint)):
@@ -267,11 +271,12 @@ def create_previs_router(service):
                                  request.state.pipeline_id, duration,
                                  (revision_base or {}).get('duration', '-'))
             pipeline_logger.info("[요청 %s] 프리비즈 프롬프트 검사 시작", request.state.pipeline_id)
-            prompt_filter = await filter_user_prompts(
-                baseline_prompt, message, model=model,
-                content_filter_enabled=body.get("contentFilterEnabled", True), api_key=service.config.get("OPENAI_API_KEY"),
-                transport=service.transport, usage_sink=inspection_usage.append, allow_fallback=True, combined=True,
-            )
+            async with openai_accounts.scope(account_db):
+                prompt_filter = await filter_user_prompts(
+                    baseline_prompt, message, model=model,
+                    content_filter_enabled=body.get("contentFilterEnabled", True), api_key=service.config.get("OPENAI_API_KEY"),
+                    transport=service.transport, usage_sink=inspection_usage.append, allow_fallback=True, combined=True,
+                )
             # The scenario is already in the completed baseline; persist only the
             # new correction so it stays distinct and receives priority.
             store_message = (message_value
@@ -286,6 +291,8 @@ def create_previs_router(service):
                 baseline=revision_base,
                 **({'request_fingerprint':fingerprint} if fingerprint else {}),
             )
+        except AccountRoutingError as error:
+            raise HTTPException(503, detail=str(error)) from None
         except PromptFilterError as error:
             raise HTTPException(error.status_code, detail=str(error)) from None
         except ValueError as exc:
@@ -294,6 +301,8 @@ def create_previs_router(service):
             from ..scenario.sessions import scenario_source_cards
             job["scenarioSourceCards"] = scenario_source_cards(scenario)
         job["chatModel"] = model
+        if account_db is not None:
+            job[ACCOUNT_DB_FIELD] = account_db
         job["sessionId"] = session
         if assets or 'assets' in body or 'category' in body:
             job['previsCharacterAssets'] = assets
@@ -377,6 +386,8 @@ def create_previs_router(service):
                 "requestCompliance",
                 "pipeline",
                 "designValidation",
+                "executionPreflight",
+                "sceneRenderGate",
                 "projectCreation",
                 "workerDrafts",
                 "directorAttempts",

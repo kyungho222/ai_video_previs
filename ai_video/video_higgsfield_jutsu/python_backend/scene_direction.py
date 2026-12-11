@@ -5,7 +5,7 @@ import re
 from .contract_validation import contract_issues
 
 from .scene_contract import SCENE_SCHEMA, CAMERA, SceneValidationError, obj, array, validate_scene, action_channel
-from .resources.scene_motion import OBJECT_FLIGHT_MODES, independent_gesture_pair, linked_root_sample
+from .resources.scene_motion import OBJECT_FLIGHT_MODES, bimanual_hold_pair, independent_gesture_pair, linked_root_sample
 from .resources.scene_props import SWING_TOOL_KEYS, is_display_prop, scene_prop_key
 
 
@@ -40,7 +40,7 @@ DIRECTION_SCHEMA = obj({
         'intent': {'type': 'string'},
         'weight': {'type': 'number', 'minimum': .001, 'maximum': 100},
         'seconds': {'type': ['number', 'null'], 'minimum': 1 / 24},
-        'actions': {**array(_action), 'minItems': 1, 'maxItems': 24},
+        'actions': {**array(_action), 'maxItems': 24},
         'camera': _camera,
     })), 'minItems': 1, 'maxItems': 40},
 })
@@ -86,7 +86,7 @@ DIRECTION_SCHEMA['properties']['beats']['items']['properties']['cameraShots'] = 
     'minItems':2,'maxItems':4}
 
 
-def direction_wire_schema(*,source=None,object_registry=None,sections=None):
+def direction_wire_schema(*,source=None,object_registry=None,sections=None,assets=()):
     # Shared Python schema fragments are separate JSON fields on the wire.
     # deepcopy preserves aliases, so field-specific enums could restrict labels.
     def detach(value):
@@ -97,10 +97,12 @@ def direction_wire_schema(*,source=None,object_registry=None,sections=None):
     # Keep provider-facing numeric ranges aligned with the execution validator.
     # Homogeneous vectors remain provider compatible: per-axis ground checks and
     # cross-field actor/ownership rules still run in Python after normalization.
+    from .scene_contract import MAX_SAND_FOOTPRINT
+
     def execution_ranges(schema):
         for key,child in schema.get('properties',{}).items():
             if key in ('size','color','background','position','handPosition') and child.get('items',{}).get('type')=='number':
-                bounds=({'exclusiveMinimum':0,'maximum':20} if key=='size' else
+                bounds=({'exclusiveMinimum':0,'maximum':MAX_SAND_FOOTPRINT} if key=='size' else
                         {'minimum':0,'maximum':1} if key in ('color','background') else
                         {'minimum':-50,'maximum':50})
                 child['items'].update(bounds)
@@ -142,6 +144,15 @@ def direction_wire_schema(*,source=None,object_registry=None,sections=None):
                 restrict(child)
             if isinstance(schema.get('items'),dict):restrict(schema['items'])
         restrict(result)
+    if assets and object_registry is not None:
+        result['properties']['assetBindings'] = array(obj({
+            'assetId': {'type': 'string', 'enum': [asset['id'] for asset in assets]},
+            'objectId': {'type': ['string', 'null'], 'enum': [*ids, None]},
+            'purpose': {'type': 'string', 'enum': ['cast', 'prop', 'wear', 'environment']},
+            'evidence': {'type': 'string'},
+        }))
+        result['properties']['assetBindings']['maxItems'] = 48
+
     def require_all(schema):
         types = schema.get('type', [])
         types = [types] if isinstance(types, str) else types
@@ -232,17 +243,16 @@ def ordered_mixed_phases(beat):
         channels = {i: action_channel(row.get('action'), row.get('bodyPart'))
                     for i, row in enumerate(actions) if isinstance(row, dict) and row.get('subject') == actor}
         roots = [i for i, channel in channels.items() if channel in ('movement', 'posture')]
-        def between_roots(index, channel):
-            return (roots[0] < index < roots[-1] and channel == 'gesture'
-                    and not (actions[index].get('action') == 'hold_hands'
-                             and actions[roots[0]].get('action') == 'stand_up'
-                             and actions[roots[-1]].get('action') in ('walk', 'run')))
-
-        if not any(between_roots(i, channel) for i, channel in channels.items()):
+        trailing_reaches = {i for i, channel in channels.items()
+                            if i > roots[-1] and channel == 'gesture'
+                            and actions[i].get('action') == 'reach' and actions[i].get('target')
+                            and channels[roots[-1]] == 'movement' and actions[roots[-1]].get('target')}
+        if not trailing_reaches and not any(
+                roots[0] < i < roots[-1] and channel == 'gesture' for i, channel in channels.items()):
             continue
         result[actor] = [i for i, channel in channels.items() if i in roots or channel == 'gesture' and (
-            between_roots(i, channel) or actions[i].get('ownership') == 'release'
-            or i > roots[-1] and actions[i].get('target') == 'camera'
+            roots[0] < i < roots[-1] or actions[i].get('ownership') == 'release'
+            or i in trailing_reaches or i > roots[-1] and actions[i].get('target') == 'camera'
         )]
     return result
 
@@ -305,13 +315,9 @@ def compile_direction(value, duration, titles=(), *, adjustments=None, source=No
                 channel = action_channel(action.get('action'),action.get('bodyPart'))
                 root = (action.get('position'), action.get('yaw'))
                 ordered_root = actor in sequential and channel in ('movement', 'posture')
-                walking_handhold = action.get('action') == 'hold_hands' and actor in sequential and any(
-                    later.get('subject') == actor and later.get('action') in ('walk', 'run')
-                    and (later.get('position'), later.get('yaw')) == root
-                    for later in actions[row + 1:] if isinstance(later, dict))
-                ordered_phase = ordered_root or walking_handhold or row in mixed.get(actor, ())
-                if channel=='gaze':
-                    pass  # Head yaw is not a root heading or translation command.
+                ordered_phase = ordered_root or row in mixed.get(actor, ())
+                if channel in ('gaze', 'expression', 'vocal'):
+                    pass  # These channels do not author a root transform.
                 elif actor in actor_roots and root != actor_roots[actor] and not ordered_phase:
                     fail(p + '.position', 'simultaneous channels require the same root position and yaw')
                 else:
@@ -511,8 +517,10 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
                 if adjustments is not None:adjustments.append({'beat':index,'reason':'transfer_on_receiving_holder',
                     'prop':prop,'receiver':receiver['subject'],'before':before,'after':deepcopy([donor,receiver])})
         expanded=[]
-        for action in actions:
+        for action_index, action in enumerate(actions):
             pair=(action.get('subject'),action.get('target'))
+            paired_release_follows = action.get('ownership') == 'release' and any(
+                bimanual_hold_pair(action, later) for later in actions[action_index + 1:])
             if (action.get('action')=='hold' and action.get('ownership')=='release'
                     and action.get('releaseTarget') in object_ids and pair not in possessed):
                 # Proxy prerequisites do not teleport the prop or prove contact.
@@ -525,8 +533,11 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
                     'validation':'requires_measured_grip_and_release_support'})
             expanded.append(action)
             if action.get('action')=='hold':
-                if action.get('ownership')=='release':possessed.discard(pair)
-                else:possessed.add(pair)
+                if action.get('ownership') == 'release':
+                    if not paired_release_follows:
+                        possessed.discard(pair)
+                else:
+                    possessed.add(pair)
         actions=expanded
         gesture_slots=sequential_grasp_actions({**beat,'actions':actions},source=source_text,subjects=subjects)
         primary = [a for a in actions if action_channel(a.get('action'))!='expression' and (
@@ -566,7 +577,6 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
         for action_index,action in enumerate(actions):
             if action_channel(action.get('action'))=='expression':
                 expression_slots.setdefault(action['subject'],[]).append(action_index)
-        beat_track_start = len(tracks)
         for action_index,action in enumerate(actions):
             start, finish = cursor, end
             actor = action.get('subject')
@@ -598,26 +608,6 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
                 owners[action.get('target')]=actor;held_hands[action.get('target')]=action.get('hand') or 'right'
             elif action.get('ownership')=='release' and owners.get(action.get('target'))==actor:
                 owners.pop(action['target'],None);held_hands.pop(action['target'],None)
-        beat_tracks = tracks[beat_track_start:]
-        rise_ends = {track['subject']: track['end'] for track in beat_tracks if track['action'] == 'stand_up'}
-        walkers = {track['subject'] for track in beat_tracks if track['action'] in ('walk', 'run')}
-        for pair in beat_tracks:
-            if pair['action'] != 'hold_hands':
-                continue
-            participants = {pair['subject'], pair.get('target')}
-            if not participants <= walkers or not participants <= rise_ends.keys():
-                continue
-            begin = max(rise_ends[actor] for actor in participants)
-            if pair['start'] < begin <= pair['end'] - 1 / 24:
-                before = pair['start']
-                pair['start'] = begin
-                for point in beat_tracks:
-                    if (point['subject'] == pair['subject'] and point['action'] == 'point'
-                            and point['start'] == before and independent_gesture_pair(pair, point)):
-                        point['start'] = begin
-                if adjustments is not None:
-                    adjustments.append({'beat': source_index, 'subject': pair['subject'],
-                                        'reason': 'walking_contact_after_rise', 'before': before, 'after': begin})
         camera = {k: deepcopy(v) for k, v in raw_camera.items() if k in CAMERA['properties'] and k != 'focus'}
         camera['focus'] = focus
         camera['directionPolicy'] = camera_execution_policy(raw_camera, focus)
@@ -685,7 +675,8 @@ def _resolve_object_actions(tracks, subjects, ownership, adjustments, *, source_
     """Compile object paths and leave controlled placement to the confirmed grip."""
     from .scene_relations import source_has_coordinates
     from .scene_state import _support_contains
-    from .resources.scene_props import scene_support_is_planar
+    from .resources.scene_props import scene_anchor_definitions, scene_support_is_planar
+    from .resources.scene_motion import _scene_rotate_xy
 
     by_id = {row['id']: row for row in subjects}
     redundant = set()
@@ -736,6 +727,19 @@ def _resolve_object_actions(tracks, subjects, ownership, adjustments, *, source_
         destination = linked_root_sample(available, target, row['end'])['position'][:]
         if row['motion']['mode'] in ('bounce', 'roll'):
             destination[2] = origin[2]
+        elif anchor := scene_anchor_definitions(by_id[target]).get('trajectory_target'):
+            heading = linked_root_sample(available, target, row['end'])['yaw']
+            anchor = [a*b for a,b in zip(anchor, by_id[target]['size'])]
+            destination = [a+b for a,b in zip(destination, _scene_rotate_xy(anchor, heading))]
+            destination[2] -= by_id[row['subject']]['size'][2] / 2
+        if row['motion']['mode'] == 'ballistic':
+            impulses = [track for track in tracks if track.get('target') == row['subject']
+                        and track['action'] == 'throw_arm' and track['start'] <= row['start'] < track['end']]
+            if len(impulses) == 1 and row['end'] - row['start'] > 1.5:
+                impulse = impulses[0]
+                launch = row['start'] + min(.5, (impulse['end'] - impulse['start']) / 4)
+                flight = min(1.4, max(.65, math.dist(origin, destination) / 7))
+                row.update(start=launch, end=min(row['end'], launch + flight))
         before = deepcopy(row['motion'])
         stationary = math.dist(origin, destination) <= 1e-6
         row['position'] = destination
@@ -796,7 +800,7 @@ def camera_execution_policy(camera, focus):
     occlusion = bool(re.search(r'의도.*가림|가려.*촬영|어깨\s*너머|over.the.shoulder|deliberate\s+occlusion|intentionally\s+occlud', evidence, re.I))
     numeric = bool(re.search(r'방위각|azimuth|월드|world|(?:-?\d+(?:\.\d+)?)\s*(?:도|degrees?|°)', evidence, re.I))
     views=[]
-    for view,pattern in [('front',r'정면|front\s+view'),('back',r'후면|뒷모습|뒤통수|등\s*뒤|뒤에서\s*(?:따라|추적)|rear\s+view|back\s+view|from\s+behind'),
+    for view,pattern in [('front',r'정면|front\s+view'),('back',r'후면|뒷모습|뒤통수|등\s*뒤|rear\s+view|back\s+view|from\s+behind'),
                          ('side',r'측면|옆모습|side\s+view|profile')]:
         for match in re.finditer(pattern,evidence,re.I):
             following=evidence[match.end():match.end()+14]

@@ -12,6 +12,16 @@ BACKGROUND_REFERENCE_RULES = 'BACKGROUND REFERENCE: Background assets guide sett
 
 ASSET_AUTHORITY_RULES = 'CHARACTER REFERENCES: Linked assets define face, apparent age, gender and other physical traits over story labels and previs proxies. Apply resolved wardrobe and hairstyle at their stated times. Default personas yield to the requested role and acting. Unbound roles follow prompt appearance. Follow user direction for actions, speech, timing, props and camera. Preserve current appearance across cuts.' + ' ' + BACKGROUND_REFERENCE_RULES
 
+NON_CHARACTER_ASSET_PRIORITY_RULES = (
+    'Non-character assets take priority where an assigned asset and the brief specify the same attribute. '
+    'Use the background asset for setting identity and look, and matching prop or other non-character assets '
+    'for their type, appearance and materials. Carry the resolved setting and props across shots. '
+    'Build a coherent 3D environment around the requested staging, matching perspective, scale and support. '
+    'Use the brief for unassigned objects, actions, camera and timing. Preserve the image composition only '
+    'when explicitly requested.'
+)
+ASSET_DELIVERY_AUTHORITY_RULES = ASSET_AUTHORITY_RULES.replace(BACKGROUND_REFERENCE_RULES, NON_CHARACTER_ASSET_PRIORITY_RULES)
+
 ASSET_REBUILD_BASE_RULES = 'Replace proxy characters and props completely with their matching assets. Keep identity, object count and resolved appearance through all viewpoints; no mixed proxy shapes.'
 ASSET_REBUILD_RULES = ASSET_REBUILD_BASE_RULES
 ASSET_REBUILD_RULES += ' '+SINGLE_CHARACTER_RULE
@@ -80,7 +90,8 @@ def wan_mp4_reference_rule(delivery):
 
 WAN_ASSET_RULE = (
     'Each character image shows views of one person for appearance only. Use its face, apparent age and body; '
-    'keep its styling unless explicitly changed. Never reproduce reference images, layouts, split panels, '
+    'when CAST ASSETS or APPEARANCE TIMELINE resolves different clothing or hair, use that styling over the image. '
+    'Keep the same resolved garment across shots until explicitly changed. Never reproduce reference images, layouts, split panels, '
     'headless bodies or mannequins.'
 )
 WAN_AUDIO_SCOPE = 'Preserve requested or supplied music, ambience and effects. Add no unrequested audio.'
@@ -142,10 +153,8 @@ def wan_common_policies(*, human_count, asset_roles, presentation, audio_rule, o
         rules.append('Keep consistent anatomy, proportions and connected limbs through turns and occlusion.')
     if human_count > 1:
         rules.append(INDEPENDENT_REACTION_RULES)
-    if asset_roles & {'background', 'environment'}:
-        rules.append(BACKGROUND_REFERENCE_RULES)
-    if asset_roles - {'background', 'environment', 'character'}:
-        rules.append('Use linked prop assets for their appearance and preserve object count.')
+    if asset_roles - {'character', 'audio', 'composition', 'continuity', 'other'}:
+        rules.append(NON_CHARACTER_ASSET_PRIORITY_RULES)
     rules.extend((KOREAN_ATMOSPHERE_RULE, presentation))
     if audio_rule and (not owns_audio or not audio_rule.startswith('Audio: generate only the requested voices,')):
         rules.append(audio_rule)

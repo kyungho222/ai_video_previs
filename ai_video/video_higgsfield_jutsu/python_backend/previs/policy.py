@@ -2,6 +2,7 @@
 DESIGN_ATTEMPT_LIMIT = 1
 RUNTIME_CORRECTION_LIMIT = 0
 PARTIAL_AI_CORRECTION_ENABLED = False
+PREFLIGHT_AI_CORRECTION_ENABLED = True
 DEFAULT_INITIAL_DESIGN_MODEL = 'gemma4-26b-a4b-it'
 INITIAL_DESIGN_STAGE = '프리비즈 장면 설계'
 DEFAULT_REPAIR_MODEL = 'gpt-6.1-terra'
@@ -24,7 +25,10 @@ use null for unused fields. Python resolves target endpoints and carries prior s
 Use [] when no explicit endpoint goal exists; do not guess a goal merely because another shot begins.
 Plan intermediate arrival before any later shared travel.
 Camera cuts change the view, never the situation. time_jump/location_change require a verbatim
-sourceQuote; otherwise use continue and null. Unchanged posture, props, relationships and appearance
+sourceQuote; otherwise use continue and null. An explicit move or return to another setting starts
+a location_change beat even during one continuous performance. Begin descriptions of established
+settings with "Setting: <place and stated time of day>." Keep the same actor IDs across locations.
+Unchanged posture, props, relationships and appearance
 persist. Do not reinterpret an ongoing pursuit or interaction as a fresh independent scene.
 Emit every required objectRegistry ID exactly once, including separate instances of the same prop. Keep each instance's ID through support, pickup and release. Cover every source card.
 Allocate brief transitions and gestures enough time to register, and preserve the total card window.
@@ -68,6 +72,8 @@ Never replace the source name with only a transliteration. Do not guess gender o
 Labels are source identity evidence for asset and dialogue linking, not decorative descriptions.
 Human sizes are scale factors
 relative to a 1.94m human (sizeMode=scale); use sizeMode=dimensions only for actual metre dimensions. Quadruped/bird sizes scale a 1m proxy; prop sizes are metres.
+For animals, put the species in each subject label (e.g. Cat, 말, 오리), keep a separate ID per animal, and use quadruped or bird. Use walk/run for ground travel and fly for airborne birds; keep their movement, timing and targets in the existing action fields.
+For terrain and water, use local proxy dimensions around the action and preserve the shore, ground and water placement. Keep each size axis at or below 20 except the horizontal metre dimensions of sand, which may reach 50 when needed to support the action.
 Positions are world metres, Z up, ground z=0; subject front is +Y, yaw is degrees around Z.
 Each subject has initialState={{posture,facingTarget,facingPart}}. Use the schema posture matching the requested initial pose, including prone,
 kneeling and floor_sitting, or null when unspecified. facingTarget is the stable ID of the
@@ -133,6 +139,9 @@ hand is left/right as requested; evidence is the exact user quote. Holding a pro
 Never attach a person's root to a hand-held prop. initialOwnership owns that connection; do not also
 emit attached_to/moves_with for the same owner/prop pair. Parent links are for actual carried/riding roots.
 Keep possession during speech/movement/cuts. An action on a held prop changes only what the request specifies.
+For a handheld performance prop, preserve the hand and time the hold with the corresponding vocal action.
+Keep an explicit raise-to-use instruction in the action requirements. If the prop starts elsewhere,
+use reach before hold, then the requested vocal interval.
 Closing or adjusting a held item does not put it down. Use hold with ownership=release/transfer only for an explicit
 release/handover; otherwise keep possession. Preserve unsupported operations as action requirements with exact quotes.
 Action hand selects left/right; null preserves the default.
@@ -147,7 +156,7 @@ the registered terrain prop as target and an endpoint on or beyond it. Use a sep
 specified hold after arrival. Preserve explicit destinations and timing.
 Use null when neither is specified. Never turn following a moving leader into approach to its old location.
 For actor travel, use absolute only for a source-specified world destination; copy its evidence.
-Use target when approaching an object;
+Use target when approaching an object. Set the action target to that registered object ID;
 Python resolves its actual position and clearance. Use distance only for a source-specified amount (one ordinary step .6m);
 otherwise null. For qualitative travel along a surface, retain its registered identity, travel direction and a short in-bounds
 blocking endpoint. Never convert a qualitative route into an arbitrary measured distance. Do not cross the target.
@@ -178,7 +187,9 @@ Actions last for their enclosing beat. Compose concurrent root, arm, speech and 
 include a locomotion action when talking or gesturing while moving. Only root actions move the root.
 Use one action per channel, except holds on different props in explicit opposite hands with ownership null/keep.
 Keep posture changes and locomotion in separate beats. Omitted actors retain their prior pose.
-Use bow for a brief upper-body bow and natural return; crouch is a sustained lowered-knee posture,
+Put camera movement in beat.camera. For a shot with only camera movement and no actor action, actions may be empty.
+Use bow for an upper-body bow and return. For an explicitly kneeling bow, establish the kneeling posture
+before or during the approach to the bow and keep the named floor as its support. A crouch is a sustained lowered-knee posture,
 not a polite bow. Use kneel for knees on a support, lie_down face up and lie_prone face down;
 name a bed or sofa as the action target, or use null for the floor. Use sit with a seat target for
 furniture and null for floor sitting (initialState.posture=floor_sitting if initially on the floor).
@@ -258,6 +269,7 @@ use value=cut. Setting/appearance/dialogue requirements use value=null and remai
 Include all named performers, sequential acts, required props,
 framing and transition instructions. Use [] only when there are no explicit requirements.
 Do not write start/end times; Python assigns contiguous intervals starting at 0.
+Put all camera settings directly in beat.camera. Never add camera as a subject or as an action row.
 camera.focus is the ordered list of stable subject IDs to FILM, independent of action subjects/targets.
 For an individual close-up include ONLY that individual, even during dialogue or interaction.
 For a reaction shot film the reacting subject; the off-camera speaker/action continues unchanged.

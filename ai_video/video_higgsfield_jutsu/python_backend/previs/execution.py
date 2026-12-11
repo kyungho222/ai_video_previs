@@ -135,7 +135,18 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         design = prepare_execution(design, job, emit)
     if review_request is not None:
         design = await review_prepared_execution(review_request, job, design, emit)
-    if job.get('previsCharacterAssets'):
+    if job.get('previsAssetBindingVersion'):
+        from ..asset_object_bindings import resolve_scene_asset_bindings
+        from ..character_direction import previs_asset_appearance
+        from ..scene_contract import validate_scene
+        bindings, issues = resolve_scene_asset_bindings(job.get('previsCharacterAssets', ()), design['subjects'],
+                                                        saved=job.get('previsAssetBindings', ()), match_labels=False)
+        job['previsAssetBindings'] = bindings
+        job.setdefault('previsCastingReport', []).extend(issues)
+        story = job.get('scenePrompt') or job.get('request', '')
+        cast_bindings = [row for row in bindings if row['purpose'] == 'cast']
+        design = validate_scene(previs_asset_appearance(design, story, cast_bindings), job['duration'])
+    elif job.get('previsCharacterAssets'):
         from ..character_direction import previs_asset_appearance, previs_character_cast
         from ..scene_contract import validate_scene
         story = job.get('scenePrompt') or job.get('request', '')

@@ -13,6 +13,7 @@ from ..remote_tools import (
     settle_operation,
 )
 from ..model_client import request_openai
+from ..openai_accounts import openai_accounts
 from .rendering import (
     SCENE_REVIEW_LIMIT,
     CAMERA_QUALITY_REPORT_CODE,
@@ -47,7 +48,7 @@ class JutsuAgent:
             await self.authentication.require_ready()
         finally:
             emit("log", f"[previs-timing] Higgsfield 연결 확인: {time.monotonic() - started:.2f}초")
-        if not self.api_key:
+        if not self.api_key and not openai_accounts.has_account:
             raise RuntimeError("OPENAI_API_KEY가 설정되지 않았습니다. .env를 확인하세요.")
         job["workflowInstructions"] = await load_workflow_instructions(self.client, emit)
         emit("checkpoint", None)

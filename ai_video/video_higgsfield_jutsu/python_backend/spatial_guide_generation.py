@@ -12,7 +12,7 @@ from PIL import Image
 from .video.errors import GuideError
 from .prompt_filter import MODEL_INPUT_GUARD, attach_presentation_rules
 from .character_asset_policy import SINGLE_CHARACTER_RULE
-from .video.policy import ASSET_AUTHORITY_RULES
+from .video.policy import ASSET_DELIVERY_AUTHORITY_RULES
 from .previs_reference import scene_brief_for_frame
 from .spatial_guide_verification import geometry_warning_summary, guide_verification_diagnostic
 
@@ -375,7 +375,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     appearance_request = {'source': 'sceneBrief'}
                 prompt = (
                     (SINGLE_CHARACTER_RULE+' ' if self.character_layout=='single' else '') +
-                    ASSET_AUTHORITY_RULES + ' ' + ACTIVITY_SPACE_RULES +
+                    ASSET_DELIVERY_AUTHORITY_RULES + ' ' + ACTIVITY_SPACE_RULES +
                     "Edit Image 1 as an exact camera-layout reconstruction at this SINGLE instant. "
                     "Resolve input conflicts by these separate authorities, before considering scene descriptions: "
                     "1. APPEARANCE: Preserve each linked character's face from its assigned asset image. Apply the resolved wardrobe and hairstyle in requestedAppearance from this frame; use the asset for other features. Unbound subjects follow the prompt. "
@@ -387,10 +387,11 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     "2. LAYOUT GEOMETRY: Image 1 alone is authoritative for camera viewpoint, framing, facing direction, subject centers, "
                     "approximate bounding-box scale, poses, supports, contact and occlusion. "
                     "Never copy the asset images' subject scale, position or pose. "
-                    "Use background references for atmosphere, time, lighting and palette; reconstruct the setting for the scene, "
-                    "not as a pasted photo or copied source layout. Keep a coherent support surface, human scale, perspective "
+                    "Reconstruct the assigned background setting around this scene's staging, without pasting its photo. "
+                    "Keep a coherent support surface, human scale, perspective "
                     "and contact lighting around the established actors. Preserve Image 1's front/side/back view. "
-                    "3. SCENE STATE: Use sceneBrief for location and action at this timestamp. Do not execute later actions early. "
+                    "3. SCENE STATE: Use sceneBrief for unassigned surroundings and action at this timestamp. "
+                    "Do not execute later actions early. "
                     "Keep animals perched as shown and preserve the composition. "
                     "Maintain connected indoor/outdoor geography and persistent doorway, wall and prop structures across endpoints. "
                     "An exterior appearance reference can establish the adjacent building while the current layout remains indoors. "
@@ -498,7 +499,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                         max_sheets=2-int(previous_path is not None))
                     verification, verification_attempts = await verify_guide_response(
                         self.analyze,
-                        ACTIVITY_SPACE_RULES + ASSET_AUTHORITY_RULES + " " +
+                        ACTIVITY_SPACE_RULES + ASSET_DELIVERY_AUTHORITY_RULES + " " +
                         "Verify the edited guide: first image=rough layout, next "
                         + str(len(verify_sheets))
                         + "=numbered asset contact sheets, then an optional previous-scene reference, final image=generated spatial guide. "
@@ -510,7 +511,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                         "For unbound roles and other entities, check their resolved requestedAppearance where supplied and use the scenario for the remaining attributes. "
                         "Check only entities expected visible in this frame; preserve hidden/offscreen state. Judge asset identity/proportions/materials, camera composition/positions, removal of proxy geometry, and intended cast count. "
                         "Use registered character references and requestedAppearance for assigned role appearance; use source layout for geometry/camera, not character identity. "
-                        "For backgrounds judge atmosphere compatibility, not exact landmarks or source framing, unless exact reproduction is explicitly requested. "
+                        "For assigned backgrounds check setting and atmosphere; source photo framing only matters for explicit exact reproduction. "
                         "Check environmental perspective, human scale, support/contact and lighting together with actor staging; report observed contradictions in sceneStatePreserved and issues. "
                         + "Use mapping appearance as a default where requestedAppearance has no resolved state. Check facial identity against the asset and wardrobe and hairstyle against requestedAppearance when provided. "
                         +

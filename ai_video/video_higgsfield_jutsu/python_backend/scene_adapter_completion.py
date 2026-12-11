@@ -7,7 +7,8 @@ from copy import deepcopy
 from .contract_validation import contract_issues
 from .scene_response_adapter import extract_scene_object
 from .previs.policy import (DEFAULT_REPAIR_MODEL, PARTIAL_AI_CORRECTION_ENABLED,
-                            PARTIAL_REPAIR_STAGE, PREFLIGHT_REPAIR_STAGE)
+                            PARTIAL_REPAIR_STAGE, PREFLIGHT_AI_CORRECTION_ENABLED,
+                            PREFLIGHT_REPAIR_STAGE)
 
 MAX_FIELDS, MAX_INPUT_CHARS, MAX_OUTPUT_TOKENS = 6, 6000, 1200
 
@@ -23,7 +24,8 @@ async def request_missing_fields(request, job, items, audit, *, preflight=False)
         return {}
     if not items or records.get(record_key, {}).get('used', 0):
         return {}
-    if not PARTIAL_AI_CORRECTION_ENABLED:
+    enabled = PREFLIGHT_AI_CORRECTION_ENABLED if preflight else PARTIAL_AI_CORRECTION_ENABLED
+    if not enabled:
         record = records.setdefault(record_key, {'used': 0, 'status': 'disabled', 'paths': [], 'applied': []})
         record['paths'] = list(dict.fromkeys([*record['paths'], *(item['path'] for item in items)]))
         return {}

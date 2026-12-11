@@ -3,6 +3,7 @@
 import json
 import re
 from ..scenario.contract import COMMON_HEADINGS, GUIDE_HEADING, SCENE_TIME_SUFFIX
+from .camera_mp4 import REFERENCE_CLIP_FPS
 from .policy import (WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CONTEXTUAL_MP4_USE,
                      WAN_MP4_STAGING_USE)
 
@@ -115,53 +116,66 @@ def scoped_context(text, cards, windows=None, *, keep_unassigned=False):
 
 
 def screen_presence_section(contract, duration, *, start=0, end=None):
-    """Describe the clip's measured opening and first appearances."""
+    """Describe framing from the shot plan; projection samples describe the opening only."""
     end = duration if end is None else end
     scale = duration / contract["duration"]
-    labels = {row["id"]: " ".join(row["label"].split()) for row in contract["execution"]["subjects"]
-              if row["kind"] != "human"}
+    execution = contract["execution"]
+    subjects = {row["id"]: row for row in execution["subjects"]}
 
     def ref(ident):
-        return f"{ident} ({labels[ident]})" if labels.get(ident) else ident
+        subject = subjects[ident]
+        label = " ".join(subject.get("label", "").split())
+        return f"{ident} ({label})" if label and subject["kind"] != "human" else ident
 
-    opening, absent, appearances = [], {}, {}
-    for sample in contract["samples"]:
-        time = round(sample["time"] * scale, 6)
-        if time < start or time >= end:
+    # Preserve shot targets through segmenting. The latest user direction
+    # remains authoritative when it differs from the reference shot plan.
+    windows = []
+    for shot in execution.get("scenes", []):
+        left = round(max(start, shot["start"] * scale), 6)
+        right = round(min(end, shot["end"] * scale), 6)
+        if left >= right:
             continue
-        for obj in sample["subjects"]:
+        focus = tuple(dict.fromkeys(ident for ident in (shot.get("camera", {}).get("focus") or ())
+                                    if ident in subjects))
+        if not focus:
+            continue
+        if windows and windows[-1][1] == left and windows[-1][2] == focus:
+            windows[-1] = (windows[-1][0], right, focus)
+        else:
+            windows.append((left, right, focus))
+    opening_focus = set(windows[0][2]) if windows and windows[0][0] == start else set()
+    opening = []
+    first_sample = next((sample for sample in contract["samples"]
+                         if round(sample["time"] * scale, 6) == start), None)
+    if first_sample:
+        for obj in first_sample["subjects"]:
             ident = obj["id"]
-            presence = "hidden" if obj.get("rendered") is False else obj.get("projectionPresence")
-            if presence == "in_frame":
-                if time == start:
-                    box = obj.get("bbox")
-                    opening.append(((box[0] + box[2]) / 2 if box else None, ident))
-                elif ident in absent:
-                    appearances[ident] = (absent.pop(ident), time)
-            elif time == start and presence in ("offscreen", "hidden"):
-                absent[ident] = time
-            elif ident in absent and presence in ("offscreen", "hidden"):
-                absent[ident] = time
+            if (ident not in subjects or (opening_focus and ident not in opening_focus)
+                    or obj.get("rendered") is False or obj.get("projectionPresence") != "in_frame"):
+                continue
+            box = obj.get("bbox")
+            opening.append(((box[0] + box[2]) / 2 if box else None, ident))
+
     lines = []
+    if windows:
+        lines.append("Use these shot targets as a framing reference wherever they agree with the latest request.")
+        lines.extend(f"{left-start:.6g}–{right-start:.6g}s camera focus: "
+                     + ", ".join(map(ref, focus)) + "." for left, right, focus in windows)
     if opening:
         placed = sorted((x, ident) for x, ident in opening if x is not None)
         if len(placed) > 1:
-            lines.append("First frame, left to right: " + ", ".join(ref(ident) for _, ident in placed) + ".")
+            lines.append("First-frame framing reference, left to right: "
+                         + ", ".join(ref(ident) for _, ident in placed) + ".")
         elif placed:
             x, ident = placed[0]
             side = "left" if x < .33 else "right" if x > .67 else "center"
-            lines.append(f"First frame: {ref(ident)} at screen {side}.")
+            lines.append(f"First-frame framing reference: {ref(ident)} at screen {side}.")
         if unplaced := [ref(ident) for x, ident in opening if x is None]:
-            lines.append("First frame also includes: " + ", ".join(unplaced) + ".")
-        lines.append("Show these objects from frame one. Do not delay or fade them in.")
-    if appearances or absent:
-        lines.append("Keep offscreen or hidden at the start: " + ", ".join(map(ref, (*appearances, *absent))) + ".")
-    for ident, (left, right) in appearances.items():
-        lines.append(f"{ref(ident)} first comes into view after {left-start:.6g}s and by {right-start:.6g}s.")
+            lines.append("First-frame framing reference also includes: " + ", ".join(unplaced) + ".")
     if not lines:
         return ""
-    lines.append("Honor explicitly directed entrances, exits, cuts and fades. Background images define the environment's look only."
-                 + (" Do not substitute a background-only opening for this composition." if opening else ""))
+    lines.append("Changes in camera focus do not imply entrances, exits, cuts or fades. "
+                 "Use the latest request for those events and keep subjects in the same space across reframing.")
     return "SCREEN PRESENCE\n" + "\n".join(lines)
 
 
@@ -171,7 +185,13 @@ def segment_visual_sections(delivery, execution, start, end, duration):
         scale = duration / execution["duration"]
         for scene in execution["execution"]["scenes"]:
             card = scene.get("sourceCard")
-            left, right = max(start, scene["start"] * scale), min(end, scene["end"] * scale)
+            scene_start, scene_end = scene['start'] * scale, scene['end'] * scale
+            # An authored boundary within half a frame is the same clip boundary.
+            if abs(scene_end - start) <= .5 / REFERENCE_CLIP_FPS:
+                scene_end = start
+            if abs(scene_start - end) <= .5 / REFERENCE_CLIP_FPS:
+                scene_start = end
+            left, right = max(start, scene_start), min(end, scene_end)
             if type(card) is int and left < right:
                 previous = card_windows.get(card, (left-start, right-start))
                 card_windows[card] = (min(previous[0], left-start), max(previous[1], right-start))

@@ -29,11 +29,10 @@
 # Local console adapters and persistent state
 /local_support/
 /start-local.ps1
+/restart-local.ps1
 **/local-state/
-/ai_video/refactor_whoami_final/*
-!/ai_video/refactor_whoami_final/utils/
-/ai_video/refactor_whoami_final/utils/*
-!/ai_video/refactor_whoami_final/utils/whoami.py
+/ai_video/refactor_whoami_final/
+/ai_video/openai_account_router_module/
 /ai_video/temp_assets/
 /job-transfer-*/
 /job-transfer-*.zip

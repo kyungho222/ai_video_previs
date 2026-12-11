@@ -140,7 +140,15 @@ def record_voice_trace(job_id, options, metadata, final_prompt, *, stage, media_
         marker='ASSIGNED CUES\n'
         if marker in final_prompt:
             try:
-                if delivery.get('wanTimedDialogue'):
+                from .video.prompt_sections import WAN_OPENING_TEXT_REVISION
+                projection = delivery.get('budgetProjection') or {}
+                if projection.get('revision') == WAN_OPENING_TEXT_REVISION:
+                    from .video.prompts import verify_delivery_prompt
+                    verify_delivery_prompt(contract, delivery, final_prompt)
+                    source_voice = next(row['text'] for row in projection['sourceSections']
+                                        if row['name'] == 'voice_dialogue')
+                    parsed = verified_spoken_cue_rows(source_voice, delivery)
+                elif delivery.get('wanTimedDialogue'):
                     parsed = verified_spoken_cue_rows(final_prompt, delivery)
                 else:
                     parsed,_=json.JSONDecoder().raw_decode(final_prompt.split(marker,1)[1])

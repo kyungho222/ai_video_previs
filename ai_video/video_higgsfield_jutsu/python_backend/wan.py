@@ -174,50 +174,63 @@ class WanClient:
             limit = 0
         if not 0 < path.stat().st_size <= limit:
             raise WanError("참고 MP4는 100MB, 이미지는 20MB, 음원은 10MB 이하여야 합니다.")
-        try:
-            async with self.http() as http:
-                response = await http.get(
-                    base + "/api/v1/uploads",
-                    params={"action": "getPolicy", "model": MODEL},
-                    headers={"Authorization": "Bearer " + self.api_key},
+        logger = logging.getLogger("uvicorn.error")
+        for attempt in (1, 2):
+            stage = "policy"
+            try:
+                async with self.http() as http:
+                    response = await http.get(
+                        base + "/api/v1/uploads",
+                        params={"action": "getPolicy", "model": MODEL},
+                        headers={"Authorization": "Bearer " + self.api_key},
+                    )
+                    policy = self.check(response, "업로드 권한 조회").get("data", {})
+                    host = policy.get("upload_host", "")
+                    parsed = await public_https(host)
+                    if not parsed.hostname.endswith(".aliyuncs.com"):
+                        raise WanError("공식 Alibaba 업로드 저장소 주소가 아닙니다.")
+                    required = (
+                        "upload_dir",
+                        "oss_access_key_id",
+                        "signature",
+                        "policy",
+                        "x_oss_object_acl",
+                        "x_oss_forbid_overwrite",
+                    )
+                    if not all(isinstance(policy.get(k), str) and policy[k] for k in required):
+                        raise WanError("Wan 임시 업로드 권한 정보가 비어 있습니다.")
+                    key = policy["upload_dir"].rstrip("/") + "/" + path.name
+                    form = {
+                        "OSSAccessKeyId": policy["oss_access_key_id"],
+                        "Signature": policy["signature"],
+                        "policy": policy["policy"],
+                        "x-oss-object-acl": policy["x_oss_object_acl"],
+                        "x-oss-forbid-overwrite": policy["x_oss_forbid_overwrite"],
+                        "key": key,
+                        "success_action_status": "200",
+                    }
+                    stage = "storage"
+                    with path.open("rb") as source:
+                        async with self.http(public=True) as storage:
+                            response = await storage.post(
+                                host, data=form, files={"file": (path.name, source, media_type)}
+                            )
+                    if not response.is_success:
+                        raise WanError(f"참고 자료 업로드 실패 (HTTP {response.status_code}).")
+                    return "oss://" + key
+            except httpx.RequestError as error:
+                retrying = attempt == 1 and isinstance(
+                    error, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError)
                 )
-                policy = self.check(response, "업로드 권한 조회").get("data", {})
-                host = policy.get("upload_host", "")
-                parsed = await public_https(host)
-                if not parsed.hostname.endswith(".aliyuncs.com"):
-                    raise WanError("공식 Alibaba 업로드 저장소 주소가 아닙니다.")
-                required = (
-                    "upload_dir",
-                    "oss_access_key_id",
-                    "signature",
-                    "policy",
-                    "x_oss_object_acl",
-                    "x_oss_forbid_overwrite",
+                logger.warning(
+                    "[wan-upload] stage=%s region=%s error=%s attempt=%d/2 action=%s",
+                    stage, region, type(error).__name__, attempt, "retry" if retrying else "stop",
                 )
-                if not all(isinstance(policy.get(k), str) and policy[k] for k in required):
-                    raise WanError("Wan 임시 업로드 권한 정보가 비어 있습니다.")
-                key = policy["upload_dir"].rstrip("/") + "/" + path.name
-                form = {
-                    "OSSAccessKeyId": policy["oss_access_key_id"],
-                    "Signature": policy["signature"],
-                    "policy": policy["policy"],
-                    "x-oss-object-acl": policy["x_oss_object_acl"],
-                    "x-oss-forbid-overwrite": policy["x_oss_forbid_overwrite"],
-                    "key": key,
-                    "success_action_status": "200",
-                }
-                with path.open("rb") as source:
-                    async with self.http(public=True) as storage:
-                        response = await storage.post(
-                            host, data=form, files={"file": (path.name, source, media_type)}
-                        )
-                if not response.is_success:
-                    raise WanError(f"참고 자료 업로드 실패 (HTTP {response.status_code}).")
-                return "oss://" + key
-        except httpx.RequestError:
-            raise WanError(
-                "Wan 참고 자료 업로드 연결에 실패했습니다. 리전과 네트워크를 확인하세요."
-            ) from None
+                if not retrying:
+                    raise WanError(
+                        "Wan 참고 자료 업로드 연결에 실패했습니다. 리전과 네트워크를 확인하세요."
+                    ) from None
+                await asyncio.sleep(1)
 
     async def submit(
         self,
@@ -238,7 +251,7 @@ class WanClient:
         generate_audio=True,
     ):
         base = self.base(region)
-        if reference_mode not in ("video", "images", "spatial", "spatial_motion") or (
+        if reference_mode not in ("video", "images", "spatial", "spatial_motion", "text") or (
             reference_mode == "video" and not reference
         ):
             raise WanError("참고 입력 방식을 확인하세요.")
@@ -280,7 +293,7 @@ class WanClient:
             prompt = final_prompt
         body = {
             "model": MODEL,
-            "input": {"prompt": prompt, "media": media},
+            "input": {"prompt": prompt, **({"media": media} if media else {})},
             "parameters": {
                 "duration": duration,
                 "resolution": resolution,
@@ -290,7 +303,7 @@ class WanClient:
             },
         }
         logger = logging.getLogger('uvicorn.error')
-        media_types = [item['type'] for item in body['input']['media']]
+        media_types = [item['type'] for item in media]
         if logger.isEnabledFor(logging.DEBUG):
             # Use the actual HTTP body, with neither prompt text nor media URLs in the log.
             prompt_bytes = body['input']['prompt'].encode('utf-8')

@@ -54,6 +54,18 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
     subjects, tracks = result['subjects'], result['tracks']
     actors = [row for row in subjects if row['kind'] == 'human']
     tables = [row for row in subjects if row['kind'] == 'prop' and scene_prop_key(row['label']) == 'table']
+    initial_source = request
+    clauses = ()
+    if authored_seating_only:
+        from .scene_intent import source_scene_sections
+        sections = source_scene_sections(request)
+        initial_source = sections[0]['text'] if sections else request
+        clauses = tuple(dict.fromkeys(
+            clause.strip() for clause in re.split(r'(?<=[.!?。])\s+|[\r\n]+', initial_source)
+            if SEATED_AT_TABLE.search(clause) or OPPOSITE_AT_TABLE.search(clause)
+        ))
+        if not clauses:
+            return design, relations, report
     if len(tables) != 1 or len(actors) != count:
         report['issues'].append({'kind': 'meeting_layout_basis_unresolved',
                                  'expectedPeople': count, 'actualPeople': len(actors), 'tables': len(tables)})
@@ -63,13 +75,6 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
     table = tables[0]
     authored_supports = {}
     if authored_seating_only:
-        from .scene_intent import source_scene_sections
-        sections = source_scene_sections(request)
-        initial_source = sections[0]['text'] if sections else request
-        clauses = tuple(dict.fromkeys(
-            clause.strip() for clause in re.split(r'(?<=[.!?。])\s+|[\r\n]+', initial_source)
-            if SEATED_AT_TABLE.search(clause) or OPPOSITE_AT_TABLE.search(clause)
-        ))
         for row in links:
             evidence = row.get('evidence')
             if (row.get('kind') != 'supported_by' or row.get('target') != table['id']
@@ -84,16 +89,6 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
             if row['scope'] == 'entire' and not OPPOSITE_AT_TABLE.search(row['evidence']):
                 continue
             authored_supports[row['subject']] = row
-        if registered_chair and len(actors) == 2:
-            from .scene_execution_links import _is_clause_subject
-            opposite = [clause for clause in clauses if OPPOSITE_AT_TABLE.search(clause)
-                        and all(_is_clause_subject(clause, actor) for actor in actors)]
-            if len(opposite) == 1:
-                for actor in actors:
-                    ident = actor['id']
-                    if ((actor.get('initialState') or {}).get('posture') == 'sitting'
-                            and not any(row.get('subject') == ident and row.get('kind') == 'supported_by' for row in links)):
-                        authored_supports[ident] = {'evidence': opposite[0]}
         if not authored_supports:
             return design, relations, report
     tx, ty, tz = table['position']
@@ -194,26 +189,12 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
                         and not any(math.dist(c['position'][:2],xy)<.55 for xy in occupied_seats)]
             seat=min(candidates,key=lambda c:math.dist(c['position'][:2],seat_xy),default=None)
             yaw=face_camera_yaw(seat_xy,table['position'],actor['yaw'])
-            if seat is None and ident in opposite_positions:
-                # Keep a distinct chair already placed beside this actor, even
-                # when its initial center overlaps the edge of the table.
-                candidates = [c for c in chairs if c['id'] not in used and not c.get('geometryLocked')
-                              and math.dist(c['position'][:2], actor['position'][:2]) <= .65
-                              and all(other is actor or math.dist(c['position'][:2], other['position'][:2])
-                                      >= math.dist(c['position'][:2], actor['position'][:2]) + .15
-                                      for other in actors)]
-                if len(candidates) == 1:
-                    seat = candidates[0]
-                    before = seat['position'][:]
-                    seat.update(position=[*seat_xy, actor['position'][2]], yaw=yaw)
-                    report['changes'].append({'id':seat['id'], 'before':before, 'after':seat['position'][:],
-                                              'reason':'table_overlap_chair_repositioned'})
             if seat is None:
                 seat=next((c for c in chairs if c['id'] not in used and c['id'] in generated),None)
                 if seat:
                     seat.update(position=[*seat_xy,tz],yaw=yaw)
                 else:
-                    seat=add('chair',[*seat_xy,actor['position'][2] if ident in opposite_positions else tz],yaw)
+                    seat=add('chair',[*seat_xy,tz],yaw)
             if not seat:
                 continue
             used.add(seat['id'])
@@ -225,14 +206,10 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
                           'evidence':authored_supports[ident]['evidence'] if authored_seating_only else request})
         if authored_seating_only:
             for track in tracks:
-                if track['subject'] != ident or track['start'] != 0:
-                    continue
-                before = deepcopy(track)
-                if track['action'] == 'sit' and track.get('target') in (None, table['id']):
+                if (track['subject'] == ident and track['action'] == 'sit' and track['start'] == 0
+                        and track.get('target') in (None, table['id'])):
+                    before = deepcopy(track)
                     track['target'] = seat['id']
-                elif track['action'] == 'lean' and track.get('target') == seat['id']:
-                    track['position'] = [*seat['position'][:2], track['position'][2]]
-                if track != before:
                     report['changes'].append({'subject':ident,'field':'target','before':before,
                         'after':deepcopy(track),'sourceQuote':authored_supports[ident]['evidence'],
                         'reason':'table_seating_uses_chair_support'})

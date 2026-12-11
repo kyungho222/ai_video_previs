@@ -224,6 +224,13 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
         return await asyncio.to_thread(service.usage_history.list_records, service, video_router.manager,
                                        offset=offset, limit=limit, hidden=hidden)
 
+    @router.post('/api/usage-history/videos/delete')
+    async def delete_generated_videos(body: HistoryDeleteRequest):
+        if not body.jobIds or any(not IDENTIFIER.fullmatch(video_id) for video_id in body.jobIds):
+            raise HTTPException(400, detail='삭제할 영상 작업 ID를 올바르게 입력하세요.')
+        worker = RuntimeCleanup(service, video_router.manager)
+        return await asyncio.to_thread(worker.delete_generated_videos, body.jobIds)
+
     @router.post('/api/usage-history/deletion-batches', status_code=202)
     async def enqueue_history_deletion(body: HistoryDeleteRequest):
         if not body.jobIds or any(not IDENTIFIER.fullmatch(job_id) for job_id in body.jobIds):

@@ -39,7 +39,8 @@ def source_scene_sections(request):
                       lambda m: re.sub(r'[^\r\n]', ' ', m[0]), text)
     headings = list(re.finditer(r'(?im)^[ \t]*(?:#{1,6}[ \t]*)?(?:장면|씬|scene|shot)[ \t]*(\d+)[^\r\n]*', unquoted))
     from .scenario.contract import COMMON_HEADINGS, GUIDE_HEADING, SCENE_TIME_LINE
-    footer = re.compile(r'(?m)^##[ \t]+(?:' + '|'.join(COMMON_HEADINGS) + r')[ \t]*\r?$')
+    shared_headings = (*COMMON_HEADINGS, r'공통\s*설정', r'common\s+settings')
+    footer = re.compile(r'(?im)^##[ \t]+(?:' + '|'.join(shared_headings) + r')[ \t]*\r?$')
     headings = [m for m in headings if not GUIDE_HEADING.fullmatch(re.sub(r'^\s*#+\s*', '', m[0]).strip())]
     if not headings:
         return []
@@ -200,7 +201,11 @@ _CAMERA_FRAMINGS = (
 _CAMERA_PHASE_BOUNDARY = re.compile(
     r'\s*(?:→|->|[,，]?\s*(?:그다음|그\s*후|이어서|이후|다음에|then\b))\s*'
     r'|(?:에서|으로|로)\s*시작(?:하여|해서|한\s*뒤|해|하고)\s*'
-    r'|(?<=[샷업])(?:에서|부터)\s*', re.I)
+    r'|(?<=[샷업])(?:에서|부터)\s*'
+    r'|(?<=클로즈업)하(?:며|고)\s*(?=(?:서서히\s*)?(?:뒤로\s*물러|멀어|줌\s*아웃))'
+    r'|(?:잡고|담고|비추고|촬영하고|잡은\s*뒤|담은\s*뒤|비춘\s*뒤|촬영한\s*뒤)[,，]\s*', re.I)
+_CAMERA_ALTERNATION = re.compile(r'교차(?:\s*편집|한다|하며)|\balternat(?:e|es|ing)\b', re.I)
+_CAMERA_ALTERNATE_PAIR = re.compile(r'(?<=[샷업])(?:과|와)\s*|\s+and\s+', re.I)
 _CAMERA_VIEW = re.compile(r'정면|옆모습|측면|후면|뒷모습|front\s+view|side\s+view|rear\s+view|profile', re.I)
 _CAMERA_GROUP = re.compile(r'전체|(?:두|세|네|다섯|여섯|\d+)\s*(?:사람|명)|투\s*샷|그룹|모두|\bboth\b|\bgroup\b|two[- ]shot', re.I)
 _TWO_SHOT = re.compile(r'투\s*샷|\btwo[- ]shot\b', re.I)
@@ -232,8 +237,14 @@ def _source_camera_framing(text, *, inferred_two_shot=False):
     values = {value for pattern, value in _CAMERA_FRAMINGS if re.search(pattern, text, re.I)}
     if not values and inferred_two_shot and _TWO_SHOT.search(text):
         return 'medium'
-    if not values and inferred_two_shot and re.search(r'얼굴|\bfaces?\b', text, re.I) and _source_camera_movement(text)=='push':
-        return 'close'
+    if not values and inferred_two_shot:
+        movement = _source_camera_movement(text)
+        if re.search(r'얼굴|\bfaces?\b', text, re.I) and movement in (None, 'push'):
+            return 'close'
+        if movement == 'pull' and re.search(r'상반신|\bupper body\b', text, re.I):
+            return 'medium'
+        if movement == 'pull' and re.search(r'(?:무대|공간|장소)\s*전체|\b(?:entire|whole)\s+(?:stage|space)\b', text, re.I):
+            return 'wide'
     return next(iter(values)) if len(values) == 1 else None
 
 
@@ -266,7 +277,6 @@ def _source_camera_movement(text):
         ('locked', r'고정|움직이지\s*않|\blocked\b|\bstatic\b'),
         ('orbit', r'오빗|공전|\borbit\b|주위를?\s*돈'),
         ('pull', r'멀어|뒤로\s*(?:이동|물러)|(?:줌|돌리)\s*아웃|pull[- ]?back|dolly[- ]?out'),
-        ('track', r'(?:옆모습|측면|옆에서|뒤에서).*?(?:따라가|따라오는)|\b(?:track|follow)\w*\s+from\s+(?:the\s+side|behind)\b'),
         ('pan', r'\bpan\b|패닝|팬\s*(?:\(|하|을|으)'),
         ('push', r'접근|다가|(?:줌|돌리)\s*인|push[- ]?in|dolly[- ]?in'),
         ('track', r'추적|트래킹|따라가|따라\s*이동|tracking'),
@@ -298,9 +308,15 @@ def _apply_source_camera(result, request, changes, *, sections=None):
         section = sections[card]['text']
         lines = _camera_source_lines(section)
         reaction_targets = []
+        alternating = False
         if len(lines) == 1:
             line = lines[0]
             phases = [phase.strip(' ,.') for phase in _CAMERA_PHASE_BOUNDARY.split(line) if phase.strip(' ,.')]
+            if len(phases) == 1 and _CAMERA_ALTERNATION.search(line):
+                pair = _CAMERA_ALTERNATE_PAIR.split(line, maxsplit=1)
+                if len(pair) == 2 and all(_source_camera_framing(phase, inferred_two_shot=True) for phase in pair):
+                    phases = pair
+                    alternating = True
             reaction = re.match(r'^([^.!?]+?)\s*(?:의\s*)?얼굴(?:에서|부터)\s*([^.!?]+?)\s*(?:의\s*)?얼굴(?:로|까지)\s*(?:이어지\w*\s*)?(?:리액션|반응)\s*샷', line)
             if reaction:
                 pair = [_source_camera_focus(phrase, section, subjects) for phrase in reaction.groups()]
@@ -331,7 +347,17 @@ def _apply_source_camera(result, request, changes, *, sections=None):
             if framing:
                 setup['framing'] = framing
             if focus:
+                if (phase_index and framing == 'wide' and movement == 'pull'
+                        and not re.search(r'제외|빼고|말고|without|only', phase, re.I)):
+                    focus = list(dict.fromkeys([*setups[-1]['focus'], *focus]))
                 setup['focus'] = focus
+            if re.search(r'조수석\s*(?:방향|쪽|측)|\bpassenger[- ]side\b', phase, re.I):
+                names = {s['id'] for s in subjects if s['kind']=='human'}
+                driver_focus = [ident for ident in focus if ident in names]
+                if len(driver_focus) == 1 and _CAMERA_VIEW.search(phase):
+                    setup['focus'] = driver_focus
+                    if setup.get('movement') == 'pan' and movement is None:
+                        setup['movement'] = 'locked'
             if len(phases) > 1:
                 # Continuous target/framing changes already interpolate existing
                 # camera bounds between these shots. Avoid applying a second zoom.
@@ -349,7 +375,7 @@ def _apply_source_camera(result, request, changes, *, sections=None):
                     # Fit the moving head, not the union of seated and upright poses.
                     setup['movement'] = 'track'
                 if phase_index:
-                    setup['transition'] = 'cut' if reaction_targets else _source_transition(phase) or 'continuous'
+                    setup['transition'] = 'cut' if reaction_targets or alternating else _source_transition(phase) or 'continuous'
             elif movement:
                 setup['movement'] = movement
             if (len(phases) > 1 or framing or focus or movement or _CAMERA_VIEW.search(phase)):

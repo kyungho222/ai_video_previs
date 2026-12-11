@@ -9,6 +9,7 @@ from . import results as video_results
 from .results import LostLease
 from .segments import run_segments
 from ..stage_usage import STAGE_USAGE_SINK as VIDEO_USAGE_SINK
+from ..openai_accounts import ACCOUNT_DB_FIELD, openai_accounts
 
 async def run(self, job_id, owner):
     def update(**values):
@@ -50,7 +51,7 @@ async def run(self, job_id, owner):
         client = self.adapter_for(options)
         folder.mkdir(parents=True, exist_ok=True)
         logger.info("[작업 %s] 영상 실행 슬롯 대기", job_id)
-        async with self.service.slots:
+        async with self.service.slots, openai_accounts.scope(options.get(ACCOUNT_DB_FIELD)):
             if not job["provider_id"] and not job["metadata"].get("segmentedDelivery"):
                 job = await self._prepare_submission(job, owner, reference, folder, update)
             else:
@@ -71,6 +72,7 @@ async def run(self, job_id, owner):
         if isinstance(error, VoiceContractError):
             labels = {
                 'speaker_unresolved': '발화자 미연결',
+                'source_dialogue_unresolved': '대사·가사에서 발화 원문을 추출하지 못함',
                 'vocal_speaker_unresolved': '발화자 미연결',
                 'vocal_voice_binding_unresolved': '음성 참조 미연결',
                 'invalid_voice_binding': '음성 참조 불일치',

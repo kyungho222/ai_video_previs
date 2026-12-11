@@ -97,7 +97,7 @@ async def prepare_guide_bundle(builder, *, source, assets, directory, brief, inp
         "castingPolicy": "compatible-order-v1" if casting_scope else None,
         "castingScope": casting_scope,
         "castingOrder": casting_order,
-        "castingExplicit": [a.get("sourceObjectId") for a in assets],
+        "castingExplicit": [a.get("sourceObjectIds") or a.get("sourceObjectId") for a in assets],
         "openingState": opening_state,
         "executionContract": execution_contract.get('sha256') if execution_contract else None,
         "mappingRequest": mapping_request,

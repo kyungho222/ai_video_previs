@@ -466,7 +466,7 @@ async def review_prepared_execution(request, job, design, emit):
         })), 'maxItems': 10},
     })
     execution = {key: design[key] for key in (
-        'scenes', 'tracks', 'initialOwnership', 'spatialContext',
+        'scenes', 'tracks', 'initialOwnership', 'spatialContext', 'appearanceDefaults',
     ) if key in design}
     if 'subjects' in design:
         execution['subjects'] = [
@@ -489,6 +489,10 @@ async def review_prepared_execution(request, job, design, emit):
             'Use the supplied Python findings for physical issues rather than repeating their calculations. '
             'Use dialogue.cues to verify exact words, speaker, time and delivery. Vocal execution tracks '
             'represent timing and motion, so absence of spoken text in a track is not a missing cue. '
+            'The Blender proxy does not output soundtrack, synthesized vocals or fine facial acting; '
+            'its mannequin also does not render authored wardrobe. Check clothing in appearanceDefaults and '
+            'scene appearance changes. Still check vocal windows, coarse reactions and gaze, '
+            'and actual ownership. Held vocal props with a vocal grip follow the vocal track at runtime. '
             'Distinguish missing intent from ordinary proxy rendering limits. Each issue must cite a verbatim '
             'source excerpt. For an incorrect existing field give its exact path in authoredFieldIndex; '
             'use an empty path for omissions or ambiguity. Return findings only, with no new design or coordinates. '

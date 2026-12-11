@@ -26,7 +26,7 @@ def array(items):
 
 TEXT = {'type': 'string'}
 NUMBER = {'type': 'number'}
-CAMERA_ELEVATION = {**NUMBER, 'minimum': -45, 'maximum': 70}
+CAMERA_ELEVATION = {**NUMBER, 'minimum': -45, 'maximum': 89}
 VECTOR = {**array(NUMBER), 'minItems': 3, 'maxItems': 3}
 CAMERA = obj({'focus': array(TEXT), 'framing': {'type': 'string', 'enum': list(FRAMINGS)},
               'movement': {'type': 'string', 'enum': list(MOVEMENTS)},
@@ -99,7 +99,7 @@ SCENE_SCHEMA['properties']['executionConstraints']=obj({'distances':array(obj({
     'subject':TEXT,'target':TEXT,'distance':NUMBER}))})
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['initialPosture'] = {'type': 'boolean'}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['motion']['properties']['mode']={
-    'type':['string','null'],'enum':[None,'approach','follow','alongside','retreat','slow','backward','sideways','detour','stairs_up','stairs_down','ramp','linear','ballistic','bounce','roll']}
+    'type':['string','null'],'enum':[None,'approach','follow','alongside','retreat','slow','backward','sideways','detour','stairs_up','stairs_down','ramp','linear','ballistic','bounce','roll','dribble']}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['motionPath'] = {
     **array({'type':'array','items':{'type':'number','minimum':-50,'maximum':50},'minItems':3,'maxItems':3}),
     'minItems':1,'maxItems':32,
@@ -175,6 +175,24 @@ class SceneValidationError(ValueError):
             f"{index}. {issue['path']}: {issue['message']}" for index, issue in enumerate(issues, 1)))
 
 
+MAX_PHYSICAL_SIZE = 20
+MAX_SAND_FOOTPRINT = 50
+
+
+def physical_size_maximum(subject, axis):
+    if axis < 2 and subject.get('kind') == 'prop' and subject.get('sizeMode') == 'dimensions':
+        from .resources.scene_props import scene_environment_type, scene_prop_key
+        label = subject.get('label')
+        if scene_prop_key(label) == 'sand':
+            return MAX_SAND_FOOTPRINT
+        size = subject.get('size')
+        if (subject.get('shape') == 'box' and isinstance(size, list) and len(size) == 3
+                and type(size[2]) in (int, float) and 0 < size[2] <= .5
+                and scene_environment_type(label) in ('floor', 'road', 'terrain')):
+            return MAX_SAND_FOOTPRINT
+    return MAX_PHYSICAL_SIZE
+
+
 def physical_size_issues(subjects):
     """Dimensions and rig scales must be positive; thin props are not 5cm thick."""
     issues = []
@@ -185,13 +203,14 @@ def physical_size_issues(subjects):
         if not isinstance(size, list) or len(size) != 3:
             continue  # The structural contract handles missing/malformed vectors.
         for axis, value in enumerate(size):
-            if type(value) in (int, float) and math.isfinite(value) and 0 < value <= 20:
+            maximum = physical_size_maximum(subject, axis)
+            if type(value) in (int, float) and math.isfinite(value) and 0 < value <= maximum:
                 continue
             ident, label = subject.get('id'), subject.get('label')
             issues.append({'path':f'subjects[{index}].size[{axis}]', 'kind':'invalid_physical_size',
                 'subjectId':ident, 'label':label, 'value':value, 'sizeMode':subject.get('sizeMode'),
-                'expected':{'exclusiveMinimum':0,'maximum':20},
-                'message':f'physical size must be finite and 0 < size <= 20; object={ident} ({label}), value={value}; cannot infer geometry or group membership'})
+                'expected':{'exclusiveMinimum':0,'maximum':maximum},
+                'message':f'physical size must be finite and 0 < size <= {maximum}; object={ident} ({label}), value={value}; cannot infer geometry or group membership'})
     return issues
 
 def validate_physical_sizes(subjects):
@@ -317,6 +336,9 @@ def validate_scene(value, duration, scene_count=None):
         if mode in ('ballistic','bounce','roll') and (kinds.get(actor)!='prop' or t.get('action') not in ('move','fly')
                 or (t.get('motion') or {}).get('reference')!='absolute' or t.get('motionPath')):
             fail(path+'.motion','object physics requires a prop, absolute endpoints and no intermediate path')
+        if mode=='dribble' and (kinds.get(actor)!='prop' or kinds.get(target)!='human'
+                or t.get('action')!='move' or t['motion'].get('reference')!='target'):
+            fail(path+'.motion','dribble requires a held prop and its registered human owner')
         if mode=='alongside' and (t.get('action') not in ('walk','run','move')
                 or not isinstance(target,str) or kinds.get(target)!='human'
                 or t['motion'].get('reference')!='target'):
@@ -518,7 +540,8 @@ def execution_scene(value, duration, *, titles=(), request=''):
             'kind': subject.get('kind') if subject.get('kind') in KINDS else 'human',
             'shape': subject.get('shape') if subject.get('shape') in ('box', 'sphere', 'cylinder') else 'box',
             'color': vector(subject.get('color'), 0, 1, [.4, .5, .7]),
-            'size': vector(subject.get('size'), math.nextafter(0, 1), 20, [1, 1, 1]),
+            'size': subject['size'][:] if isinstance(subject.get('size'), list) and len(subject['size']) == 3
+                    else vector(subject.get('size'), math.nextafter(0, 1), MAX_PHYSICAL_SIZE, [1, 1, 1]),
             'position': vector(subject.get('position'), -50, 50, [0, 0, 0], ground=True),
             'yaw': number(subject.get('yaw'), -720, 720)})
         initial = subject.get('initialState')
@@ -555,7 +578,7 @@ def execution_scene(value, duration, *, titles=(), request=''):
         target = reference(track.get('target'))
         target = target if (target in ids and target != subject) or target == 'camera' else None
         previous_end = previous.get(key, 0)
-        if channel=='gesture' and kinds.get(target)=='prop':
+        if channel=='gesture' and (kinds.get(target)=='prop' or action=='touch_head'):
             candidate={**track,'action':action,'target':target}
             previous_end=max((row['end'] for row in normalized_tracks if row['subject']==subject
                               and row.get('channel')=='gesture' and

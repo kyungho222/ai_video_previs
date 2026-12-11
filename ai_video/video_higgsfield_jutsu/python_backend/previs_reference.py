@@ -100,7 +100,7 @@ def verify_execution_source(contract, source, source_identity):
     if not current or any(current[key] != contract[key] for key in
                           ('sourceIdentity', 'sourceRevision', 'execution', 'duration', 'samples', 'deferred', 'contactValidation')) or (
         'previsCorrections' in contract and current.get('previsCorrections') != contract['previsCorrections']
-    ):
+    ) or ('assetBindings' in contract and current.get('assetBindings') != contract['assetBindings']):
         raise ValueError('선택한 프리비즈의 실행 데이터가 확정 이후 변경됐습니다.')
     return contract
 
@@ -447,6 +447,8 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
                 'conventions': {'world':'Blender XYZ; +Z up', 'screenBBox':'normalized xyxy; viewer top-left; unclamped',
                                 'yaw':'degrees about +Z; local +Y is front', 'time':'source logical seconds'},
                 'execution': design, 'samples': measured, 'initialState': initial, 'bindings': bindings,
+                **({'assetBindings': deepcopy(source.get('previsAssetBindings', []))}
+                   if source.get('previsAssetBindingVersion') else {}),
                 'sampleCorrections':sample_corrections,
                 'deferred': deferred, 'status': 'measured' if measured else 'unverified',
                 'limitations': ['Projection is not proof of visibility or contact.',
@@ -1085,6 +1087,13 @@ def opening_contract_prompt(contract, *, source_text=None):
                                     if r.get('kind')=='supported_by']}))
 
 
+def valid_result_bbox(box, visible):
+    """Result observations use clipped, normalized xyxy coordinates."""
+    return (type(visible) is bool and isinstance(box, list) and len(box) == 4
+            and all(type(value) in (int, float) and 0 <= value <= 1 for value in box)
+            and (box[0] < box[2] and box[1] < box[3] if visible else not any(box)))
+
+
 def compare_execution_observations(contract, observations, *, output_duration, sampled_times):
     """Compare source-linked visual observations; never turn empty coverage into success."""
     if not contract:
@@ -1126,12 +1135,8 @@ def compare_execution_observations(contract, observations, *, output_duration, s
                 break
             box = obj.get('bbox')
             if (not isinstance(obj.get('id'),str) or obj.get('id') not in ids or obj.get('id') in actual or
-                    type(obj.get('visible')) is not bool or
                     type(obj.get('confidence')) not in (int, float) or not 0 <= obj['confidence'] <= 1 or
-                    not isinstance(box, list) or len(box) != 4 or
-                    any(type(x) not in (int, float) or not math.isfinite(x) for x in box) or
-                    (obj.get('visible') and not (box[0] < box[2] and box[1] < box[3])) or
-                    (obj.get('visible') is False and any(v != 0 for v in box))):
+                    not valid_result_bbox(box, obj.get('visible'))):
                 invalid = True
                 break
             actual[obj['id']] = obj

@@ -450,7 +450,7 @@ def scene_environment_type(label):
         return key if key in ('stage','wall','stairs','ramp','window','door','fence','sliding_door') else None
     text=str(label or '').casefold()
     for kind,pattern in (
-        ('floor',r'\bfloor\b|\bground\b|바닥|지면'),
+        ('floor',r'\bfloor\b|\bground\b|바닥|지면|대청마루|목재\s*마루'),
         ('road',r'\broad(?:way)?\b|\bstreet\b|도로|차도'),
         ('ceiling',r'\bceiling\b|\broof\b|천장|지붕'),
         ('terrain',r'\bterrain\b|지형'),
@@ -532,11 +532,20 @@ def scene_anchor_definitions(subject):
     if key=='car':
         anchors={'seat':[-.22,-.10,.42],'left_contact':[-.255,0,.80],
                  'right_contact':[-.185,0,.80],'camera':[-.22,.32,.86],
+                 'passenger_camera':[.27,-.10,.86],'passenger_camera_low':[.27,-.10,.72],
                  'left_pedal':[-.28,.06,.27],'right_pedal':[-.16,.06,.27]}
+    if key=='steering_wheel':
+        anchors={'left_contact':[-.42,0,.50],'right_contact':[.42,0,.50]}
+    if key=='pedal':
+        anchors={'left_pedal':[0,0,1.],'right_pedal':[0,0,1.]}
     if key=='subway_strap':
         anchors={'grip':[0,0,.14]}
     if key=='bag':
         anchors={'carry_handle':[0,0,.99]}
+    if key=='microphone':
+        anchors={'vocal_grip':[0,0,.33]}
+    if key=='basketball_hoop':
+        anchors={'trajectory_target':[0,-.13,.80]}
     if anchors:
         _, base, factors = scene_prop_frame(subject)
         return {k:list(scene_prop_local_point(v,base,factors)) for k,v in anchors.items()}

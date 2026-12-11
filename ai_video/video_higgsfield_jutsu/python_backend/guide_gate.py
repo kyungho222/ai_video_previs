@@ -2,7 +2,7 @@
 
 import re
 
-GATE_POLICY_VERSION = 'guide-gate-v4-assets-on-conflict'
+GATE_POLICY_VERSION = 'guide-gate-v5-opening-count-advisory'
 _CHECKS = ('castCountPreserved', 'assetIdentityPreserved', 'cameraCompositionPreserved',
            'sceneStatePreserved', 'locationContinuityPreserved', 'proxyShapesRemoved')
 _USABLE = ('generated', 'invalid', 'excluded', 'verified', 'unverified')
@@ -81,7 +81,7 @@ def confirmed_guide_conflicts(guide):
     return flags
 
 
-def guide_decision(guide, *, force=False, image_available=None):
+def guide_decision(guide, *, force=False, image_available=None, opening_only=False):
     verification = guide.get('verification')
     verification = verification if isinstance(verification, dict) else {}
     geometry = verification.get('geometryReview')
@@ -111,6 +111,10 @@ def guide_decision(guide, *, force=False, image_available=None):
     if any(isinstance(issue, str) and 'APPEARANCE_CONFLICT' in issue
            for issue in (issues if isinstance(issues, list) else [])):
         critical.append('APPEARANCE_CONFLICT')
+    if opening_only and 'castCountPreserved' in critical:
+        critical.remove('castCountPreserved')
+        if failed == ['castCountPreserved'] and not critical and not missing and not invalid:
+            return {'action': 'override', 'reason': 'opening_cast_count_advisory'}
     if critical:
         return {'action': 'override' if force is True else 'block', 'reason': ', '.join(critical)}
     reason = (diagnostic.get('code') or ', '.join(failed) or ('missing_fields: ' + ', '.join(missing) if missing else '')

@@ -10,6 +10,7 @@ import unicodedata
 
 import httpx
 from ai_video.model_gateway import routed_post
+from .openai_accounts import AccountRoutingError, openai_routing_options
 from .ai_usage import report_usage, usage_row
 from .scenario_admission import admission_body
 
@@ -305,12 +306,13 @@ async def filter_user_prompts(*texts, model, api_key=None, transport=None, reque
             if stage:
                 actual_models[stage] = route.get('model', model)
             return data
-        if not api_key:
+        routing = openai_routing_options()
+        if not api_key and not routing:
             raise PromptFilterError(unavailable=True)
         async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=10), transport=transport,
                                      follow_redirects=False, trust_env=False) as client:
             started = time.monotonic()
-            response = await routed_post(client, api_key, path, body, allow_fallback=allow_fallback)
+            response = await routed_post(client, api_key, path, body, allow_fallback=allow_fallback, **routing)
             response.raise_for_status()
             data = response.json()
             route = response.extensions.get('model_route', {'provider':'openai','model':body.get('model')})
@@ -438,6 +440,9 @@ async def filter_user_prompts(*texts, model, api_key=None, transport=None, reque
             send('moderations', {'model': 'omni-moderation-latest', 'input': text}),
             return_exceptions=True,
         )
+    for result in (inspection, graded, moderated):
+        if isinstance(result, AccountRoutingError):
+            raise result
     errors = []
     if isinstance(inspection, BaseException):
         errors.append(inspection)

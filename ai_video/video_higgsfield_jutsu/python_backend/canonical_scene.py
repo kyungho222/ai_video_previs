@@ -9,7 +9,7 @@ from .scene_contract import ACTIONS, HEAD_ACTIONS, KINDS, CAMERA, action_channel
 class CanonicalSceneError(ValueError):
     pass
 
-_ACTIONS = {'look_up':'head_up', 'look_down':'head_down', 'walking':'walk', 'running':'run', 'sprint':'run', 'jog':'run', 'leap':'jump', 'speaking':'speak', 'talking':'speak',
+_ACTIONS = {'walking':'walk', 'running':'run', 'sprint':'run', 'jog':'run', 'leap':'jump', 'speaking':'speak', 'talking':'speak',
             'sitting':'sit', 'crouching':'crouch', 'standing_up':'stand_up', 'stand up':'stand_up',
             'open_book':'read_book', 'flip_page':'turn_page', 'typing':'type_keyboard',
             'answer_call':'answer_phone', 'press':'press_button', 'put_on_bag':'wear_bag', 'lower_arm':'lower_arms', 'lower_hand':'lower_arms', 'gesticulate':'gesture',
@@ -28,8 +28,6 @@ def _normalize_continuity_wrapper(beat, index, changes):
     outer = beat.get('continuity')
     inner = outer.get('continuity') if isinstance(outer, dict) else None
     fields = CONTINUITY['properties']
-    if isinstance(inner, str) and inner in fields['mode']['enum']:
-        inner = {'mode': inner}
     if not isinstance(inner, dict) or not inner or set(inner) - fields.keys():
         return
     before = deepcopy(outer)
@@ -238,8 +236,8 @@ def normalize_scene(value, *, request=''):
             if normalized != kind:
                 item['kind'] = normalized
                 changes.append({'path':f'subjects[{index}].kind','before':kind,'after':normalized,'reason':'object_type_alias'})
-    from .prop_layout import recover_walkway_dimensions
-    changes.extend(recover_walkway_dimensions(subjects, request))
+    from .prop_layout import recover_environment_dimensions
+    changes.extend(recover_environment_dimensions(subjects, request))
     validate_physical_sizes(subjects)
     from .scene_relations import normalize_initial_ownership
     result, ownership_changes=normalize_initial_ownership(result,request)
@@ -251,6 +249,14 @@ def normalize_scene(value, *, request=''):
         if not isinstance(beat, dict):
             raise CanonicalSceneError('연출 구간은 JSON 객체여야 합니다.')
         _normalize_continuity_wrapper(beat, index, changes)
+        continuity = beat.get('continuity')
+        if isinstance(continuity, dict) and 'continuity' in continuity:
+            alias = continuity['continuity']
+            if alias in ('continue', 'cut', 'reset') and continuity.get('mode', alias) == alias:
+                continuity.setdefault('mode', alias)
+                continuity.pop('continuity')
+                changes.append({'path': f'beats[{index}].continuity.continuity',
+                                'before': alias, 'reason': 'equivalent_continuity_mode'})
         camera = beat.get('camera')
         if isinstance(camera, dict):
             if 'timingEvidence' in camera and camera['timingEvidence'] is None:

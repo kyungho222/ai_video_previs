@@ -12,10 +12,6 @@ def video_prompt_target(prompt_limit, target=None):
     return min(VIDEO_PROMPT_TARGET if target is None else target, prompt_limit)
 
 
-def provider_checks_prompt_length(capabilities, mode):
-    return getattr(capabilities, 'prompt_profile', '') == 'seedance-v2' and mode == 'video'
-
-
 @dataclass(frozen=True)
 class VideoCapabilities:
     provider: str
@@ -119,8 +115,36 @@ def video_model_adapters(adapters):
     return models
 
 
+def resolve_video_model(model_adapters, default_adapter, provider, model):
+    """Resolve a public model ID to a configured execution adapter."""
+    requested_provider = provider if isinstance(provider, str) and 0 < len(provider) <= 64 else None
+    requested_model = model if isinstance(model, str) and 0 < len(model) <= 128 else None
+    if model is None or model == "":
+        reason = "model_missing"
+    elif requested_model is None or (provider is not None and requested_provider is None):
+        reason = "model_invalid"
+    else:
+        matches = [
+            adapter for key, adapter in model_adapters.items()
+            if any(
+                name == requested_model and (provider is None or vendor == requested_provider)
+                for vendor, name in (key, *adapter.capabilities.catalog_aliases)
+            )
+        ]
+        if len(matches) == 1 and matches[0].configured:
+            return matches[0], {
+                "requestedProvider": requested_provider, "requestedModel": requested_model,
+                "fallbackReason": None,
+            }
+        reason = "adapter_unconfigured" if len(matches) == 1 else "model_unavailable"
+    return default_adapter, {
+        "requestedProvider": requested_provider, "requestedModel": requested_model,
+        "fallbackReason": reason,
+    }
+
+
 def registered_video_models(model_adapters):
-    from ai_video.refactor_whoami_final.utils.whoami import get_video_catalog
+    from ..whoami import get_video_catalog
 
     connected = set(model_adapters)
     for adapter in model_adapters.values():

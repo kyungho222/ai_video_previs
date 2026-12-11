@@ -4,18 +4,21 @@ import asyncio
 from copy import deepcopy
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
 import subprocess
 import time
 
 from ..ai_usage import report_usage, usage_row
-from ..bgm import upload_music_reference
+from ..audio_policy import is_music_performance
+from ..bgm import extract_music_reference, upload_music_reference
 from .audio_controls import music_drives_lip_sync
 from ..character_voice import (authored_performance_notes, render_wan_timed_dialogue,
                                spoken_cue_rows, timed_voice_overlaps)
 from ..reference_audio import upload_reference_audio
-from .camera_mp4 import REFERENCE_CLIP_SECONDS, reference_windows, split_reference_mp4
+from .camera_mp4 import (REFERENCE_CLIP_FPS, REFERENCE_CLIP_SECONDS, reference_windows,
+                         scene_reference_windows, split_reference_mp4, wan_reference_trace)
 from .errors import PromptLengthError, VideoError
 from .media import inspect_video
 from .policy import (WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CONTEXTUAL_MP4_USE,
@@ -29,9 +32,71 @@ def file_sha256(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def segment_prompt(delivery, full_prompt, start, end, duration, *, execution=None):
+def scene_setting(scene):
+    """Read explicit setting transitions, including legacy designs marked continue."""
+    continuity = scene.get("continuity") or {}
+    mode = continuity.get("mode")
+    description = (scene.get("description") or "").strip()
+    declared = re.match(r"^Setting:\s*([^.!?\n]+)", description, re.I)
+    if declared:
+        return (mode if mode in ("location_change", "time_jump") else None), declared[1].strip()
+    transition = re.match(
+        r"^(?:the\s+)?(?:location|setting|scene)\s+(?:changes?|shifts?|cuts?|returns?)\s+"
+        r"(?:back\s+)?to\s+([^.!?\n]+)", description, re.I)
+    if transition:
+        return "location_change", transition[1].strip()
+    if mode in ("location_change", "time_jump"):
+        return mode, continuity.get("sourceQuote") or ""
+    if scene.get("start") == 0:
+        opening = re.split(r"[,;.!?\n]", description, maxsplit=1)[0]
+        place = re.search(r"\b(?:on|in|at) (?:a|an|the) ([^:\"“”]+)$", opening, re.I)
+        return None, place[1] if place else ""
+    return None, ""
+
+
+def boundary_transition(contract, start, duration):
+    if not start or not contract:
+        return None
+    scale = duration / (contract.get("duration") or duration)
+    for scene in contract.get("execution", {}).get("scenes", [])[1:]:
+        if abs(scene["start"] * scale - start) <= .5 / REFERENCE_CLIP_FPS:
+            return scene_setting(scene)[0]
+    return None
+
+
+def sequence_context(contract, delivery, duration):
+    """Describe every shot on the global clock without importing other vocal cues."""
+    contract = contract or {}
+    timeline = contract.get("execution", {})
+    scale = duration / (contract.get("duration") or duration)
+    words = [cue["text"] for cue in delivery.get("vocalCueContract", []) if cue.get("text")]
+    rows = []
+    for scene in timeline.get("scenes", []):
+        start, end = scene["start"], scene["end"]
+        title = scene.get("title") or ""
+        if any(line in title for line in words):
+            title = ""
+        actions = dict.fromkeys(
+            track["action"] for track in timeline.get("tracks", [])
+            if track.get("action") and track.get("start", end) < end and track.get("end", start) > start
+        )
+        camera = scene.get("camera") or {}
+        details = [title, ", ".join(actions), camera.get("framing"), camera.get("movement")]
+        mode, setting = scene_setting(scene)
+        if mode:
+            details.append(mode)
+        if setting and not any(line in setting for line in words) and not re.search(r'["“”]', setting):
+            details.append(setting)
+        rows.append(f"{start * scale:g}–{end * scale:g}s " + " / ".join(filter(None, details)))
+    return " → ".join(rows)
+
+
+def segment_prompt(delivery, full_prompt, start, end, duration, *, execution=None, has_video=True, windows=None):
     """Use clip-local direction and spoken cues."""
-    windows = reference_windows(duration)
+    clip_length = round(end - start, 6)
+    source_range = f'{round(start, 6)}–{round(end, 6)}'
+    if windows is None:
+        windows = reference_windows(duration)
     cues = []
     for original in delivery.get("vocalCueContract", []):
         exact = "start" in original and "end" in original
@@ -61,16 +126,16 @@ def segment_prompt(delivery, full_prompt, start, end, duration, *, execution=Non
     if references := sections.get("references"):
         local_references, replacements = re.subn(
             r"(?m)^Output \d+(?:\.\d+)?s; times (?:are output seconds, already scaled|in seconds)\.$",
-            f"Output {end-start}s. All event times are local to this clip.",
+            f"Output {clip_length}s. All event times are local to this clip.",
             references,
         )
         if not replacements:
-            local_references += f"\nOutput {end-start}s. All event times are local to this clip."
+            local_references += f"\nOutput {clip_length}s. All event times are local to this clip."
         prompt = prompt.replace(references, local_references, 1)
     spoken, _ = spoken_cue_rows(cues)
     voice = (
         render_wan_timed_dialogue(spoken, silence, synchronized=True) if spoken
-        else (wan_silent_audio(end-start) if scoped and delivery.get("confirmedNoVocal") else "")
+        else (wan_silent_audio(clip_length) if scoped and delivery.get("confirmedNoVocal") else "")
     )
     performances = [
         {**row, "start": max(row["start"], start)-start, "end": min(row["end"], end)-start}
@@ -113,15 +178,36 @@ def segment_prompt(delivery, full_prompt, start, end, duration, *, execution=Non
     if scoped:
         opening = ""
     elif reference_use == WAN_CONTEXTUAL_MP4_USE:
-        opening = f"Generate {end-start}s following the authored brief and the reference role above. "
+        opening = f"Generate {clip_length}s following the authored brief and the reference role above. "
     elif reference_use == WAN_CAMERA_ACTION_MP4_USE:
-        opening = f"Generate {end-start}s following the clip's camera and character actions from frame one. "
+        opening = f"Generate {clip_length}s following the clip's camera and character actions from frame one. "
     elif reference_use == WAN_CAMERA_ONLY_MP4_USE:
-        opening = f"Generate {end-start}s following the clip's camera from frame one. "
+        opening = f"Generate {clip_length}s following the clip's camera from frame one. "
     else:
-        opening = f"Generate {end-start}s starting at Video 1 frame one and continue its existing state. "
-    return (f"Video 1 is the already-trimmed reference for source seconds {start}–{end}. "
-            f"{opening}"
+        opening = f"Generate {clip_length}s starting at Video 1 frame one and continue its existing state. "
+    intro = (f"Video 1 is the already-trimmed reference for source seconds {source_range}. {opening}"
+             if has_video else f"Generate the {clip_length}s clip covering source seconds {source_range} using the timed text and any supplied asset images. ")
+    part_number = windows.index((start, end)) + 1
+    arc = sequence_context(execution, delivery, duration)
+    sequence = (
+        f"Part {part_number}/{len(windows)} of one {duration:g}s sequence. "
+        "Use the full arc to pace this excerpt. Render only its assigned interval. "
+        "Carry movement, emotional momentum and any requested soundtrack across cuts; preserve pulse, "
+        "instrumentation and vocal character through authored changes. Start or resolve the performance "
+        "only where the story calls for it.\n"
+    )
+    if arc:
+        sequence += f"Whole sequence (global seconds, unspoken context only): {arc}\n"
+    if boundary_transition(execution, start, duration):
+        sequence += ("Open in this scene's specified setting and time of day, with its authored framing. "
+                     "Carry character identity and musical phrasing across the transition.\n")
+    cast = delivery.get("diagnostics", {}).get("castNormalization", {})
+    if (cast.get("registeredCharacters") == 1 and cast.get("executionHumanCandidates") == 1
+            and cast.get("unboundExecutionHumans") == []):
+        sequence += ("Only one person exists throughout this sequence. Assign every on-screen performance "
+                     "and prop action to that same person. Wider views reveal the setting, never additional "
+                     "performers. Disregard extra people in continuity frames.\n")
+    return (f"{sequence}{intro}"
             f"Visual events and audio cues count from zero in this clip.\n\n"
             f"{prompt.strip()}\n\nCLIP AUDIO\n{voice}")
 
@@ -130,23 +216,35 @@ async def prepare_segments(self, job, update, inputs, ratio):
     options, metadata = job["options"], inputs.metadata
     duration = options["duration"]
     directory = inputs.model_reference.parent / "segments"
-    clips = await asyncio.to_thread(split_reference_mp4, inputs.model_reference, directory, duration=duration)
+    directory.mkdir(parents=True, exist_ok=True)
+    execution = metadata.get('executionContract')
+    direction = metadata.get('deliveryDirection') or {}
+    windows = scene_reference_windows(duration, execution, direction.get('vocalCueContract', []))
+    clips = (await asyncio.to_thread(split_reference_mp4, inputs.model_reference, directory,
+                                    duration=duration, windows=windows)
+             if inputs.sends_video else [])
+    clip_paths = {(clip.start, clip.end): clip.path for clip in clips}
     parts = []
-    for clip in clips:
-        prompt = segment_prompt(metadata.get("deliveryDirection") or {}, inputs.prepared["prompt"],
-                                clip.start, clip.end, duration, execution=metadata.get("executionContract"))
+    for start, end in windows:
+        path = clip_paths.get((start, end))
+        prompt = segment_prompt(direction, inputs.prepared['prompt'], start, end, duration,
+                                execution=execution, has_video=path is not None, windows=windows)
         if len(prompt) > inputs.capabilities.prompt_limit:
-            raise PromptLengthError(f"{clip.start}–{clip.end}초 구간의 영상 프롬프트가 한도를 초과합니다.")
-        parts.append({"start": clip.start, "end": clip.end, "file": clip.path.name, "prompt": prompt,
-                      "sha256": await asyncio.to_thread(file_sha256, clip.path)})
+            raise PromptLengthError(f"{start}–{end}초 구간의 영상 프롬프트가 한도를 초과합니다.")
+        part = {"start": start, "end": end, "prompt": prompt}
+        if path is not None:
+            part.update(file=path.name, sha256=await asyncio.to_thread(file_sha256, path))
+        parts.append(part)
     assets = [{"path": str(Path(a["path"]).resolve().relative_to(self.root.resolve())),
                "role": a["role"], "mediaType": a.get("mediaType", "image/jpeg")} for a in inputs.asset_files]
     delivery = metadata["referenceDelivery"]
-    delivery.update(payloadStatus="prepared", referenceVideoKind="segmented",
-                    referenceVideoSent=False, referenceClipSeconds=REFERENCE_CLIP_SECONDS)
+    reference_kind = "segmented" if inputs.sends_video else None
+    delivery.update(payloadStatus="prepared", referenceVideoKind=reference_kind,
+                    referenceVideoSent=False, referenceClipSeconds=REFERENCE_CLIP_SECONDS,
+                    segmentBoundaries=[end for _, end in windows[:-1]])
     update(metadata={
         **metadata, "referenceMode": inputs.mode, "referenceVideoSent": False,
-        "referenceVideoKind": "segmented", "outputRatio": ratio,
+        "referenceVideoKind": reference_kind, "outputRatio": ratio,
         "submittedPrompt": inputs.prepared["prompt"],
         "segmentedDelivery": {"parts": parts, "assets": assets},
     })
@@ -167,9 +265,10 @@ def join_segments(paths, parts, output):
     include_audio = any(audio_streams)
     args, filters, streams = [], [], []
     for index, (path, part, audio) in enumerate(zip(paths, parts, audio_streams, strict=True)):
-        length = part["end"] - part["start"]
+        frames = round((part['end'] - part['start']) * REFERENCE_CLIP_FPS)
+        length = frames / REFERENCE_CLIP_FPS
         args += ["-i", str(path)]
-        filters.append(f"[{index}:v]fps=30,trim=duration={length},setpts=PTS-STARTPTS,setsar=1[v{index}]")
+        filters.append(f"[{index}:v]fps={REFERENCE_CLIP_FPS},trim=end_frame={frames},setpts=PTS-STARTPTS,setsar=1[v{index}]")
         if include_audio:
             if audio:
                 filters.append(f"[{index}:a]aresample=48000,aformat=channel_layouts=stereo,"
@@ -188,19 +287,20 @@ def join_segments(paths, parts, output):
             "-movflags", "+faststart", str(output),
         ], check=True, capture_output=True, timeout=180)
     except (OSError, subprocess.SubprocessError) as error:
-        raise VideoError("생성된 15초 구간을 하나의 MP4로 연결하지 못했습니다.") from error
-    if abs(inspect_video(output)["duration"] - parts[-1]["end"]) > 1 / 30:
+        raise VideoError("생성된 구간을 하나의 MP4로 연결하지 못했습니다.") from error
+    if abs(inspect_video(output)["duration"] - parts[-1]["end"]) > 1 / REFERENCE_CLIP_FPS:
         raise VideoError("연결된 영상의 길이가 요청 길이와 다릅니다.")
 
 
 def extract_boundary_frame(previous, length, output):
     """Extract the last picture inside the same trimmed interval used by the join."""
-    first_candidate = max(0, length * 30 - 15)
+    frames = round(length * REFERENCE_CLIP_FPS)
+    first_candidate = max(0, frames - 15)
     try:
         output.unlink(missing_ok=True)
         subprocess.run([
             "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(previous),
-            "-an", "-vf", f"fps=30,trim=duration={length},select=gte(n\\,{first_candidate})",
+            "-an", "-vf", f"fps={REFERENCE_CLIP_FPS},trim=end_frame={frames},select=gte(n\\,{first_candidate})",
             "-fps_mode", "vfr", "-q:v", "2", "-update", "1", str(output),
         ], check=True, capture_output=True, timeout=60)
         if not output.is_file():
@@ -229,6 +329,11 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
 
     images = None
     audio = []
+    share_music = (options.get("audioMode") == "generated" and options.get("voiceEnabled", True)
+                   and not options.get("audioAssets") and not options.get("voiceClips")
+                   and is_music_performance(options.get("prompt")))
+    music_url = None
+    reference_index = 0
     paths = []
     for index, part in enumerate(parts, 1):
         result_path = directory / f"result-{index:03d}.mp4"
@@ -242,19 +347,23 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                 if options.get("audioMode") != "bgm":
                     audio = await upload_reference_audio(client, self.assets, options.get("audioAssets", []), options["region"])
             segment_images = images
-            if paths:
+            has_video = bool(part.get("file"))
+            transition = boundary_transition(metadata.get("executionContract"), part["start"], options["duration"])
+            if paths and transition:
+                part["continuityReference"] = {"status": "omitted", "reason": transition}
+            elif paths:
                 image_number = len(images) + 1
                 next_direction = (
                     "Direct subsequent action and cuts from the user brief. Carry over the seat, contact and props only where consistent with it. "
-                    if reference_use in (WAN_CONTEXTUAL_MP4_USE, WAN_MP4_STAGING_USE)
+                    if not has_video or reference_use in (WAN_CONTEXTUAL_MP4_USE, WAN_MP4_STAGING_USE)
                     else "Follow Video 1 and the timeline for subsequent action and any prescribed cut or change. "
                 )
                 hint = (
                     f"\n\nSEGMENT CONTINUITY\nImage {image_number} shows the final frame of the preceding generated "
                     "segment. For a shot that continues across the boundary, carry its framing, placement, "
                     "wardrobe, props and lighting into the opening. "
-                    f"{next_direction}The image is visual continuity "
-                    "reference only."
+                    f"{next_direction}Match returning people to the established cast. Ignore incidental "
+                    "people absent from the cast; this frame cannot introduce new cast members."
                 )
                 if image_number > client.capabilities.reference_image_limit:
                     part["continuityReference"] = {"status": "omitted", "reason": "image_limit"}
@@ -277,10 +386,13 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                             "status": "included", "imageIndex": image_number, "file": frame.name,
                             "previousSegment": index - 1,
                         }
-            path = directory / part["file"]
-            if part.get("sha256") and await asyncio.to_thread(file_sha256, path) != part["sha256"]:
-                raise VideoError("보관된 참조 영상 구간이 제출 준비 시점과 다릅니다.")
-            url = await client.upload(path, options["region"])
+            url = None
+            if has_video:
+                path = directory / part["file"]
+                clip_sha256 = part.get("sha256")
+                if clip_sha256 and await asyncio.to_thread(file_sha256, path) != clip_sha256:
+                    raise VideoError("보관된 참조 영상 구간이 제출 준비 시점과 다릅니다.")
+                url = await client.upload(path, options["region"])
             audio_args = {}
             if "voiceEnabled" in options:
                 audio_args["generate_audio"] = options["voiceEnabled"]
@@ -288,19 +400,54 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
             if music_drives_lip_sync(options):
                 segment_audio = await upload_music_reference(
                     client, self.assets, options, start=part["start"], end=part["end"])
+            elif share_music and paths:
+                # Reuse the first available performance throughout the song, including after a resume.
+                while music_url is None and reference_index < len(paths):
+                    earlier = parts[reference_index]
+                    sample = directory / "music-reference.wav"
+                    available = await extract_music_reference(
+                        paths[reference_index], earlier["end"] - earlier["start"], sample)
+                    reference_index += 1
+                    if available:
+                        music_url = await client.upload(sample, options["region"], media_type="audio/wav")
+                if music_url:
+                    hint = ("\nAudio 1 is the musical reference for the whole performance. Continue its melodic "
+                            "motif, tempo, meter and groove at this excerpt's global position. Follow authored "
+                            "musical changes and sing only the lyrics assigned to this excerpt.")
+                    if len(part["prompt"]) + len(hint) > client.capabilities.prompt_limit:
+                        raise PromptLengthError("구간 음악 참조 지시를 포함한 WAN 프롬프트가 한도를 초과합니다.")
+                    segment_audio = [music_url]
+                    part["prompt"] += hint
+                    part["musicReference"] = {"sourceSegment": reference_index, "role": "melody_and_beat"}
+                else:
+                    part["musicReference"] = {"status": "omitted", "reason": "no_prior_audio_track"}
             part["state"] = "submitting"
             checkpoint(provider_id=None, state="submitting", message=f"영상 구간 {index}/{len(parts)} 제출 중")
-            task = await client.submit(url, "", max(2, part["end"]-part["start"]),
+            if has_video:
+                wan_reference_trace(
+                    job_id, job.get("source") or {}, reference, path,
+                    source_sha256=(metadata.get("sourceIdentity") or {}).get("sha256"), reference_sha256=clip_sha256,
+                    camera=metadata.get("cameraReference") or {},
+                    image_count=len(segment_images), first_frame_count=0,
+                    segment={"index": index, "start": part["start"], "end": part["end"]},
+                )
+            mode = "video" if has_video else "images" if segment_images else "text"
+            frames = round((part['end'] - part['start']) * REFERENCE_CLIP_FPS)
+            provider_seconds = max(2, (frames + REFERENCE_CLIP_FPS - 1) // REFERENCE_CLIP_FPS)
+            task = await client.submit(url, "", provider_seconds,
                                        options["resolution"], options["region"],
-                                       reference_images=segment_images, reference_audio=segment_audio, reference_mode="video",
+                                       reference_images=segment_images, reference_audio=segment_audio, reference_mode=mode,
                                        ratio=metadata["outputRatio"], final_prompt=part["prompt"], **audio_args)
             part.update(taskId=task, state="accepted")
             current = self.store.get(job_id)["metadata"]
             status = "accepted" if all(row.get("taskId") for row in parts) else "partially_accepted"
             update(provider_id=task, state="running", message=f"영상 구간 {index}/{len(parts)} 접수 완료",
-                   metadata={**current, "segmentedDelivery": delivery, "referenceVideoSent": True,
+                   metadata={**current, "segmentedDelivery": delivery, "referenceVideoSent": has_video,
                              "referenceDelivery": {**current["referenceDelivery"],
-                                                   "payloadStatus": status, "referenceVideoSent": True}})
+                                                   "payloadStatus": status, "referenceVideoSent": has_video}})
+            logging.getLogger("uvicorn.error").info(
+                "[wan-reference] job=%s · 구간 %d 접수 완료 · taskId=%s", job_id, index, task,
+            )
 
         paths.append(result_path)
         if part.get("state") == "downloaded" and result_path.is_file():

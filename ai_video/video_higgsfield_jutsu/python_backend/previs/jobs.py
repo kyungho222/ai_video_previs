@@ -9,6 +9,7 @@ from ..previs_diagnostics import build_previs_diagnostics
 from ..usage_registration import record_previs_usage
 from ..pipeline_log import log_message
 from ..media_archive import ArchiveError
+from ..openai_accounts import ACCOUNT_DB_FIELD, openai_accounts
 
 
 async def execute_job(self, job, history):
@@ -45,7 +46,7 @@ async def execute_job(self, job, history):
 
     pulse = asyncio.create_task(heartbeat())
     try:
-        async with self.slots:
+        async with self.slots, openai_accounts.scope(job.get(ACCOUNT_DB_FIELD)):
             timing("실행 슬롯 대기", time.monotonic() - started)
 
             def emit(kind, value):

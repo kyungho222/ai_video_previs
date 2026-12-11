@@ -31,9 +31,11 @@ from .prompts import DEFAULT_VIDEO_PROMPT, PROMPT_POLICY_VERSION
 from ..camera_reference import scene_project_id, source_scene_reference
 from ..work_settings import request_work_metadata, effective_chat_model, DEFAULT_VIDEO_ANALYSIS_MODEL
 from ..usage_registration import prepare_video_usage
-from .models import registered_video_models, validate_video_input
+from .models import registered_video_models, resolve_video_model, validate_video_input
+from .seedance_assembly import uses_seedance_user_template
 from ..previs_timeline import bind_source_identity
 from ..prompt_filter import check_local_terms, filter_user_prompts, PromptFilterError
+from ..openai_accounts import ACCOUNT_DB_FIELD, AccountRoutingError, openai_accounts, request_account_db
 
 
 from .results import TERMINAL
@@ -105,7 +107,7 @@ def create_video_router(service):
                     wan = manager.adapters.get("wan")
                     catalog = [
                         {**row, "fallbackProvider": "wan", "fallbackModel": wan.capabilities.model}
-                        if wan is not None and not row["model"].startswith(("bytedance/seedance-", "seedance-"))
+                        if wan is not None
                         else row
                         for row in rows
                     ]
@@ -118,18 +120,20 @@ def create_video_router(service):
 
     @router.get("/api/video/config")
     async def config(provider: str | None = None, model: str | None = None):
-        identifier = provider or default_video_provider
-        try:
-            adapter = manager.adapter_for({"provider": identifier, "model": model})
-        except VideoError as error:
-            raise HTTPException(400, detail=str(error)) from None
+        if model is None and provider in manager.adapters:
+            # Keep older provider-only configuration clients working.
+            model = manager.adapters[provider].capabilities.model
+        adapter, selection = resolve_video_model(
+            manager.model_adapters, manager.adapters[default_video_provider], provider, model,
+        )
         capabilities = adapter.capabilities
         registry_models, registry_status = await central_video_catalog()
         return {
             "configured": adapter.configured,
             "registryModels": registry_models,
             "registryStatus": registry_status,
-            "provider": identifier,
+            "provider": capabilities.provider,
+            "videoModelSelection": selection,
             "model": capabilities.model,
             "models": [
                 {
@@ -257,6 +261,10 @@ def create_video_router(service):
         from .request_defaults import inherit_video_request
         body, resolved_source, previous_job, request_defaults = inherit_video_request(
             body, manager, service, read_reference=source_scene_reference)
+        account_db = request_account_db(request, body, service.config)
+        previous_account = previous_job["options"].get(ACCOUNT_DB_FIELD) if previous_job else None
+        if previous_account is not None and previous_account != account_db:
+            raise HTTPException(403, detail="기존 영상 작업과 OpenAI 계정이 일치하지 않습니다.")
         from ..stylesheet_assets import normalize_stylesheet_selection, StylesheetError
         try:
             sheet_selection = normalize_stylesheet_selection(body)
@@ -307,31 +315,45 @@ def create_video_router(service):
             work_settings = {**work_settings, "model": chat_model}
         if not isinstance(chat_model, str) or chat_model not in getattr(service, "chat_models", [default_chat_model]):
             raise HTTPException(400, detail="허용된 채팅 모델을 선택하세요.")
-        provider = body.get(
-            "provider",
-            (
-                previous_job["options"].get("provider", "wan")
-                if previous_job
-                else default_video_provider
-            ),
-        )
-        if not isinstance(provider, str) or provider not in manager.adapters:
-            raise HTTPException(400, detail="등록된 영상모델을 선택하세요.")
-        if previous_job and provider != previous_job["options"].get("provider", "wan"):
-            raise HTTPException(409, detail="기존 요청 ID의 영상모델은 변경할 수 없습니다.")
-        previous_model = previous_job["options"].get("model") if previous_job else None
-        selected_model = body.get("model", previous_model)
-        if "model" in body and not isinstance(selected_model, str):
-            raise HTTPException(400, detail="영상모델 값을 확인하세요.")
-        if previous_model is not None and selected_model != previous_model:
-            raise HTTPException(409, detail="기존 요청 ID의 영상모델은 변경할 수 없습니다.")
-        try:
-            adapter = manager.adapter_for({"provider": provider, "model": selected_model})
-        except VideoError as error:
-            raise HTTPException(400, detail=str(error)) from None
+        previous_options = previous_job["options"] if previous_job else {}
+        default_adapter = manager.adapters[default_video_provider]
+        if previous_job:
+            provider = previous_options.get("provider", default_video_provider)
+            selected_model = previous_options.get("model")
+            selection = previous_job.get("metadata", {}).get("videoModelSelection")
+            original = selection or {"requestedProvider": provider, "requestedModel": selected_model}
+            if any(
+                field in body and body[field] not in (original[key], effective)
+                for field, key, effective in (
+                    ("provider", "requestedProvider", provider), ("model", "requestedModel", selected_model)
+                )
+            ):
+                raise HTTPException(409, detail="기존 요청 ID의 영상모델은 변경할 수 없습니다.")
+            try:
+                adapter = manager.adapter_for({"provider": provider, "model": selected_model})
+            except VideoError as error:
+                raise HTTPException(400, detail=str(error)) from None
+        else:
+            model_adapters = getattr(manager, "model_adapters", None)
+            if model_adapters is None:
+                model_adapters = {(name, item.capabilities.model): item for name, item in manager.adapters.items()}
+            adapter, selection = resolve_video_model(
+                model_adapters, default_adapter, body.get("provider"), body.get("model"),
+            )
+            if adapter is not default_adapter and default_adapter.configured:
+                def supports_output(limits):
+                    return (resolution in limits.resolutions and duration >= limits.min_duration
+                            and (limits.max_duration is None or duration <= limits.max_duration))
+
+                if not supports_output(adapter.capabilities) and supports_output(default_adapter.capabilities):
+                    adapter = default_adapter
+                    selection["fallbackReason"] = "model_output_options_unsupported"
         capabilities = adapter.capabilities
-        saved_region = previous_job["options"].get("region") if previous_job else None
+        provider = capabilities.provider
+        saved_region = previous_options.get("region")
         region = body.get("region", saved_region or default_region(capabilities))
+        if selection and selection.get("fallbackReason") and region not in capabilities.regions:
+            region = default_region(capabilities)
         if not adapter.configured:
             raise HTTPException(503, detail="선택한 영상모델의 API 인증이 필요합니다.")
         try:
@@ -397,7 +419,7 @@ def create_video_router(service):
                                   or "voiceEnabled" in body or "musicEnabled" in body):
             from .audio_controls import wan_audio_options
             try:
-                audio_options = wan_audio_options(body, saved_options, has_music=bool(audio_assets))
+                audio_options = wan_audio_options(body, saved_options, has_music=bool(audio_assets), prompt=prompt)
             except ValueError as error:
                 raise HTTPException(400, detail=str(error)) from None
             audio_mode = "bgm" if audio_options["musicEnabled"] else "generated"
@@ -480,10 +502,15 @@ def create_video_router(service):
         ):
             raise HTTPException(400, detail="참고 입력 방식을 확인하세요.")
         mode = mode_aliases.get(requested_mode, requested_mode)
+        user_template = uses_seedance_user_template(
+            capabilities, mode, comparison=requested_mode in ("compare_references", "compare_first_frame"),
+        )
+        if user_template:
+            prompt = options["prompt"] = body["prompt"].strip()
         from ..previs_reference import ensure_video_reference, unreliable_mp4_reason
         reference_scene = source_scene_reference(service, source) or {}
         fallback_reason = None
-        if (mode in ('video', 'spatial_motion') and assets
+        if (not user_template and mode in ('video', 'spatial_motion') and assets
                 and requested_mode not in ('compare_references', 'compare_first_frame')
                 and 'images' in capabilities.reference_modes and len(assets) <= capabilities.reference_image_limit):
             fallback_reason = unreliable_mp4_reason(reference_scene)
@@ -505,7 +532,7 @@ def create_video_router(service):
         if requested_mode == "text_continuity":
             options["sceneFlowPolicy"] = FIRST_SCENE_CONTINUITY
         if requested_mode in ("compare_references", "compare_first_frame"):
-            if not service.config.get("OPENAI_API_KEY"):
+            if account_db is None and not service.config.get("OPENAI_API_KEY"):
                 raise HTTPException(
                     503, detail="캐릭터 비교에는 서버의 OPENAI_API_KEY 설정이 필요합니다."
                 )
@@ -547,7 +574,8 @@ def create_video_router(service):
         elif previous_job and previous_job["options"].get("sceneProjectId"):
             options["sceneProjectId"] = previous_job["options"]["sceneProjectId"]
         original_upload = bool(mode == "video" and source.get("uploadedId") and not options.get("sceneProjectId"))
-        if mode in ("video", "spatial_motion") and character_motion == "independent" and not original_upload:
+        if (not user_template and mode in ("video", "spatial_motion")
+                and character_motion == "independent" and not original_upload):
             try:
                 project_id = scene_project_id(service, source, options.get("sceneProjectId"))
             except VideoError as error:
@@ -556,7 +584,7 @@ def create_video_router(service):
                 options["sceneProjectId"] = project_id
         options["referenceMode"] = mode
         if mode in ("spatial", "spatial_motion"):
-            if not service.config.get("OPENAI_API_KEY"):
+            if account_db is None and not service.config.get("OPENAI_API_KEY"):
                 raise HTTPException(
                     503,
                     detail="공간 가이드 생성용 OPENAI_API_KEY가 없습니다. 기존 MP4 방식을 선택하세요.",
@@ -638,19 +666,42 @@ def create_video_router(service):
             options["audioAssets"] = audio_assets
         if audio_mode:
             options["audioMode"] = audio_mode
+        if "voiceClips" in body or "voiceClips" in saved_options:
+            from .audio_first import normalize_voice_clips
+
+            if provider != "wan" or mode != "video":
+                raise HTTPException(400, detail="화자별 음원 합성은 WAN의 MP4 참조 방식에서 사용할 수 있습니다.")
+            if body.get("voiceEnabled", True) is not True:
+                raise HTTPException(400, detail="화자별 음원을 사용하려면 음성을 켜세요.")
+            if options.get("musicEnabled") and len(audio_assets) != 1:
+                raise HTTPException(400, detail="화자별 음원에 반주를 섞으려면 반주 에셋을 한 개 선택하세요.")
+            try:
+                options["voiceClips"] = normalize_voice_clips(
+                    body.get("voiceClips", saved_options.get("voiceClips")), duration, manager.assets)
+            except AssetError:
+                raise HTTPException(404, detail="화자별 음원 에셋을 찾을 수 없습니다.") from None
+            except ValueError as error:
+                raise HTTPException(400, detail=str(error)) from None
+            options["voiceEnabled"] = True
+        if account_db is not None:
+            options[ACCOUNT_DB_FIELD] = account_db
         try:
-            prompt_filter = await filter_user_prompts(
-                prompt, options["scenePrompt"], model=chat_model,
-                content_filter_enabled=body.get("contentFilterEnabled", True), api_key=service.config.get("OPENAI_API_KEY"),
-                transport=getattr(service, "transport", None),
-                cached=(previous_job or {}).get("metadata",{}).get("promptFilter"),
-            )
+            async with openai_accounts.scope(account_db):
+                prompt_filter = await filter_user_prompts(
+                    prompt, "" if user_template else options["scenePrompt"], model=chat_model,
+                    content_filter_enabled=body.get("contentFilterEnabled", True), api_key=service.config.get("OPENAI_API_KEY"),
+                    transport=getattr(service, "transport", None),
+                    cached=(previous_job or {}).get("metadata",{}).get("promptFilter"),
+                )
+        except AccountRoutingError as error:
+            raise HTTPException(503, detail=str(error)) from None
         except PromptFilterError as error:
             raise HTTPException(error.status_code, detail=str(error)) from None
         try:
             initial_metadata = {"ai_usage":prompt_filter.get("ai_usage",[])}
             if previous_job is None:
                 initial_metadata['requestDefaults'] = request_defaults
+                initial_metadata['videoModelSelection'] = selection
                 initial_metadata["promptFilter"] = prompt_filter
                 initial_metadata["sourceIdentity"] = await asyncio.to_thread(
                     bind_source_identity, source, resolved_source.get("path"),
@@ -658,16 +709,11 @@ def create_video_router(service):
             job, created = manager.store.create(request_id, source, options, initial_metadata=initial_metadata)
         except (ValueError, VideoError) as error:
             raise HTTPException(409, detail=str(error)) from None
-        selected_key = body.get("requestedVideoModelKey")
-        if created and provider == "wan" and isinstance(selected_key, str) and selected_key:
-            catalog_rows, _ = await central_video_catalog()
-            fallback = next((row for row in catalog_rows
-                             if row["modelKey"] == selected_key
-                             and row.get("fallbackProvider") == provider
-                             and row.get("fallbackModel") == capabilities.model), None)
-            if fallback:
-                logger.info("[video-model] job=%s · 어댑터 연결 대기 · 요청=%s/%s · 실행=%s/%s",
-                            job["id"], fallback["provider"], fallback["model"], provider, capabilities.model)
+        if job["options"].get(ACCOUNT_DB_FIELD) != account_db:
+            raise HTTPException(403, detail="기존 영상 작업과 OpenAI 계정이 일치하지 않습니다.")
+        if created and selection and selection["fallbackReason"]:
+            logger.info("[video-model] job=%s · 기본 모델 적용 · 사유=%s · 실행=%s/%s",
+                        job["id"], selection["fallbackReason"], provider, capabilities.model)
         manager.ensure(job)
         logger.info("[요청 %s] [작업 %s] 영상 생성 요청 처리 완료 · 상태 %s",
                     request.state.pipeline_id, job["id"], job["state"])

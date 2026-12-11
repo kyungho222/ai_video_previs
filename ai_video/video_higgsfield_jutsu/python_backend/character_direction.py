@@ -528,7 +528,7 @@ def project_cast_appearance(design, objects, output_duration, *, identity_refere
     return rows, timeline, notes
 
 
-def previs_character_cast(assets, subjects, request):
+def previs_character_cast(assets, subjects, request, *, auto_assign=True, exact_only=False):
     """Assign registered images to scene roles using the existing casting rules."""
     from .asset_object_bindings import resolve_character_links, character_role_terms
     actors = []
@@ -537,11 +537,13 @@ def previs_character_cast(assets, subjects, request):
         description = asset.get('appearance') or ''
         actors.append({
             'character_id': asset['id'], 'label': label, 'identity_description': description,
+            'aliases': list(asset.get('aliases') or ()),
             'source_object_ids': [asset['sourceObjectId']] if asset.get('sourceObjectId') else [],
             'appearance_authority': 'registered_asset', 'casting_kind': 'human',
             'casting_roles': sorted(character_role_terms(label + ' ' + str(description))),
         })
-    linked, report = resolve_character_links(actors, subjects, request=request, auto_assign=True)
+    linked, report = resolve_character_links(actors, subjects, request=request,
+                                             auto_assign=auto_assign, exact_only=exact_only)
     return [{'assetId': actor['character_id'], 'objectId': actor['source_object_ids'][0]}
             for actor in linked if len(actor['source_object_ids']) == 1], report
 
@@ -575,6 +577,28 @@ def character_records(assets, bundle=None, *, parts=None):
                      "appearance": "Use the referenced character asset.", "frames": [],
                      "sourceObjectIds": [object_id] if (object_id := assets[part["sourceIndex"] - 1].get('sourceObjectId')) else []}
                     for index, part in enumerate(parts, 1)]
+    # Fixed links take precedence over a guide's interpretation of these images.
+    fixed_parts = {}
+    for index, part in enumerate(parts, 1):
+        asset = assets[part['sourceIndex'] - 1]
+        if asset['role'] != 'character':
+            continue
+        targets = asset.get('sourceObjectIds') or ([asset['sourceObjectId']] if asset.get('sourceObjectId') else [])
+        if not targets:
+            continue
+        # A guide can identify individual sheet members; do not bind all panels to a whole-sheet target.
+        if 'bbox' not in part and (len(targets) > 1 or asset.get('confirmedSceneBinding')):
+            existing = [entity for entity in entities if index in entity['assetIndices']]
+            if len(targets) > 1 or len(existing) != 1 or existing[0].get('sourceObjectIds') != targets:
+                fixed_parts[index] = targets
+    if fixed_parts:
+        entities = [{**entity, 'assetIndices': [index for index in entity['assetIndices'] if index not in fixed_parts]}
+                    for entity in entities]
+        entities.extend({'id': f'asset-{index}', 'assetIndices': [index], 'sourceObjectIds': [target],
+                         'label': assets[parts[index - 1]['sourceIndex'] - 1].get('label') or target,
+                         'appearance': 'Use the registered character asset.', 'frames': [],
+                         'sharedAssetInstance': target if len(targets) > 1 else None}
+                        for index, targets in fixed_parts.items() for target in targets)
     records = {}
     for entity in entities:
         references = []
@@ -596,6 +620,8 @@ def character_records(assets, bundle=None, *, parts=None):
         if not identity:
             continue
         key = json.dumps(sorted(identity, key=lambda item: json.dumps(item, sort_keys=True)), sort_keys=True)
+        if instance := entity.get('sharedAssetInstance'):
+            key = json.dumps({'assets': json.loads(key), 'objectId': instance}, sort_keys=True)
         identifier = uuid5(NAMESPACE_URL, "previs-character:" + key).hex
         character_id = "char_" + identifier
         if character_id in records:

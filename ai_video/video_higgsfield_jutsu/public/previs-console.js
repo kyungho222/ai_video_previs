@@ -49,13 +49,22 @@ export function createPrevisTasks(storage, key) {
   };
 }
 
-export function videoModelTarget(model) {
-  if (!model) return null;
-  if (model.status !== 'adapter_pending') return {provider: model.provider, model: model.model};
-  if (model.fallbackProvider && model.fallbackModel) {
-    return {provider: model.fallbackProvider, model: model.fallbackModel, requestedKey: model.modelKey};
-  }
-  return null;
+export function videoModelTarget(choice) {
+  const requested = choice ?? {provider: 'wan', model: 'wan3.0-video'};
+  const fallback = requested.status === 'adapter_pending' || requested.configured === false;
+  return {
+    provider: fallback ? requested.fallbackProvider ?? 'wan' : requested.provider,
+    model: fallback ? requested.fallbackModel ?? 'wan3.0-video' : requested.model,
+    request: {provider: requested.provider, model: requested.model}
+  };
+}
+
+export function videoJobTitle(job) {
+  const executed = job.ai_usage?.find(row => row.job_type === 'video_generation' && row.model
+    && ['succeeded', 'completed'].includes(row.call_status));
+  const model = executed?.model || job.options.model;
+  const modelLabel = model ? '모델 ' + model : '모델 기록 없음';
+  return ['영상 작업 ' + job.id.slice(0, 8), modelLabel, job.options.duration + '초', job.options.resolution].join(' · ');
 }
 
 export function scenarioOnlyRequirements(requirements, scenario) {
@@ -969,10 +978,10 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     ]);
     const providerSelect = select([...modelChoices].map(([key, model]) => [
       key,
-      model.label + (model.status === 'adapter_pending' && !videoModelTarget(model) ? ' · 어댑터 연결 대기' :
-        model.configured === false ? ' · API 인증 필요' : '')
+      model.label + (model.status === 'adapter_pending' || model.configured === false ? ' · WAN 대체' : '')
     ]));
     providerSelect.value = config.model ? modelKey(config) : 'wan:wan3.0-video';
+    let loadedModelChoice = providerSelect.value;
     const referenceMode = select([
       ['text_endpoints', '시작 이미지 고정 + 카메라·마무리 텍스트'],
       ['text_continuity', '첫 씬 기준 · 후속 씬 연속 연결 (테스트)'],
@@ -1246,35 +1255,32 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       duration.readOnly = Boolean(fullPrevis);
       if (spatial && !cameraMp4 && spatialInput.value === 'references') note.textContent += ' AI가 씬·카메라·등장·배치 변화와 최종 구도를 선택합니다. 에셋 ' + countAssets(false) + '장 기준 가이드는 최대 ' + Math.max(0, (config.referenceImageLimit ?? 10) - countAssets(false)) + '장입니다. 이미지 생성 수에 따라 요금과 시간이 늘어납니다.';
       if (spatial && spatialInput.value !== 'references') note.textContent += ' 시작·종료 방식은 별도 에셋 이미지를 보내지 않으므로, 해당 프레임 밖 캐릭터의 외형 유지가 약해질 수 있습니다.';
-      const target = videoModelTarget(modelChoices.get(providerSelect.value));
-      if (!target) {
-        submit.disabled = true;
-        note.textContent = '중앙 설정에 등록된 모델입니다. 영상 생성은 어댑터 연결 후 가능합니다.';
-      } else if (target.provider !== config.provider || target.model !== config.model) {
-        submit.disabled = true;
+      if (loadedModelChoice !== providerSelect.value) submit.disabled = true;
+      const {request: selected} = videoModelTarget(modelChoices.get(providerSelect.value));
+      if (loadedModelChoice === providerSelect.value && selected.model !== config.model) {
+        note.textContent += ' 선택 모델을 사용할 수 없어 ' + config.model + ' 모델로 생성합니다.';
       }
     }
     providerSelect.onchange = async () => {
       feedback.textContent = '';
-      const target = videoModelTarget(modelChoices.get(providerSelect.value));
-      if (!target || (target.provider === config.provider && target.model === config.model)) {
+      const key = providerSelect.value;
+      const target = videoModelTarget(modelChoices.get(key));
+      if (target.provider === config.provider && target.model === config.model) {
+        loadedModelChoice = key;
         updatePanel();
         return;
       }
       panelBusy = true;
       updatePanel();
       try {
-        const nextConfig = await request('/api/video/config?' + new URLSearchParams({provider: target.provider, model: target.model}));
-        if (nextConfig.provider !== target.provider || nextConfig.model !== target.model) {
-          throw new Error('선택한 영상모델 설정과 서버 응답이 일치하지 않습니다.');
-        }
-        config = nextConfig;
+        config = await request('/api/video/config?' + new URLSearchParams(target.request));
+        loadedModelChoice = key;
         duration.min = String(Math.max(2, config.minDuration ?? 2));
         duration.max = String(config.maxDuration ?? 30);
         resolution.replaceChildren(...config.resolutions.map(value => new Option(value.toLowerCase(), value)));
         resolution.value = config.resolutions.includes('480P') ? '480P' : config.resolutions[0];
       } catch (error) {
-        providerSelect.value = config.model ? modelKey(config) : 'wan:wan3.0-video';
+        providerSelect.value = loadedModelChoice;
         feedback.textContent = error.message;
       } finally {
         panelBusy = false;
@@ -1301,8 +1307,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     panel.onsubmit = async event => {
       event.preventDefault();
       const target = videoModelTarget(modelChoices.get(providerSelect.value));
-      if (panelLocked() || submit.disabled || !target
-          || target.provider !== config.provider || target.model !== config.model) return;
+      if (panelLocked() || submit.disabled || loadedModelChoice !== providerSelect.value) return;
       if ((effectiveMode() === 'images' || effectiveMode().startsWith('compare_')) && !['character', 'background'].every(role => selectedAssets.some(asset => asset.role === role))) {
         feedback.textContent = '에셋 전용 생성에는 캐릭터와 배경 이미지를 각각 추가하세요.';
         return;
@@ -1327,9 +1332,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
           prompt: prompt.value.trim(),
           duration: Number(duration.value),
           resolution: resolution.value,
-          provider: target.provider,
-          model: target.model,
-          requestedVideoModelKey: target.requestedKey,
+          ...target.request,
           chatModel: chatModel || undefined,
           db_name,
           chatbotid,
@@ -1339,7 +1342,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
           spatialInput: spatialInput.value,
           spatialGuideCount: guideCount.value === 'auto' ? 'auto' : Number(guideCount.value)
         };
-        if (target.provider === 'wan') {
+        if (config.provider === 'wan') {
           body.voiceEnabled = voiceEnabled.checked;
           body.musicEnabled = musicEnabled.checked;
         }
@@ -1443,8 +1446,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   function renderWanJob(job, outputTarget) {
     let card = wanCards.get(job.id);
     if (!card) {
-      const title = '영상 작업 ' + job.id.slice(0,8) + ' · ' + job.options.duration + '초 · ' + job.options.resolution;
-      const container = message(title, 'wan-result');
+      const title = document.createElement('div');
+      const container = message('', 'wan-result');
       if (outputTarget?.isConnected) outputTarget.append(container);
       const label = document.createElement('small');
       label.textContent = '참고 프리비즈: ' + (job.source.jobId ?? job.source.recoveredId ?? job.source.uploadedId).slice(0, 8);
@@ -1465,14 +1468,16 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       } [job.options.referenceMode] ?? 'MP4 참조'));
       const state = document.createElement('p');
       state.setAttribute('role', 'status');
-      container.append(label, state);
+      container.append(title, label, state);
       card = {
         container,
+        title,
         state,
         hasVideo: false
       };
       wanCards.set(job.id, card);
     }
+    card.title.textContent = videoJobTitle(job);
     card.state.textContent = job.expired ? '보관기간이 만료되었습니다.' : job.message;
     card.state.classList.toggle('error', job.state === 'failed' || job.expired);
 

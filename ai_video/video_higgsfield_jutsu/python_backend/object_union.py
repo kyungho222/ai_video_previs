@@ -190,36 +190,7 @@ def _registry_source(source):
                 continue
             line=tail
         lines.append(line)
-    lines.extend(noun for _, _, noun, _ in _pointed_scene_props(source))
     return '\n'.join(lines)
-
-
-def _pointed_scene_props(source):
-    """Identify a catalog prop from a gesture and a deictic line in the same scene."""
-    from .scene_intent import source_scene_sections
-    from .scenario.contract import scene_directive
-    for card, section in enumerate(source_scene_sections(source)):
-        local = section['text']
-        actions = [directive[1] for line in local.splitlines()
-                   if (directive := scene_directive(re.sub(r'^\s*[-*]\s+', '', line)))
-                   and directive[0] == 'action']
-        if not any(re.search(r'가리킨|가리키|\bpoint(?:s|ing|ed)?\b', action, re.I)
-                   and not re.search(r'가리키지\s*않|\b(?:never|does not|do not)\s+point', action, re.I)
-                   for action in actions):
-            continue
-        candidates = {}
-        for line in local.splitlines():
-            spoken = re.fullmatch(r'\s*[-*]?\s*[^:：]+[:：]\s*["“]([^"”]+)["”]\s*', line)
-            if not spoken:
-                continue
-            label = re.match(r'\s*(?:저기|저쪽(?:에 있는)?|저|저기 있는|look at (?:that|the))\s+(.+)',
-                             spoken[1], re.I)
-            if label:
-                for role, noun in _mentions(label[1]):
-                    candidates[role] = (noun, spoken[1])
-        if len(candidates) == 1:
-            role, (noun, quote) = next(iter(candidates.items()))
-            yield card, role, noun, quote
 
 
 def _neutral_person(text):
@@ -427,7 +398,7 @@ def build_object_registry(source, *, baseline=None, assets=()):
     return registry
 
 
-def _registry_instance_limit(label, kind, source):
+def _registry_instance_limit(label, kind, source, *, default=1):
     numbers={'한':1,'두':2,'세':3,'네':4,'다섯':5,'여섯':6,'일곱':7,'여덟':8,'아홉':9,'열':10}
     count=r'(\d+|'+ '|'.join(numbers) +r')'
     unit=r'(?:명|인)' if kind=='human' else r'(?:마리)' if kind in ('quadruped','bird') else r'(?:개|권|대|장|채|그루|잔)'
@@ -440,7 +411,7 @@ def _registry_instance_limit(label, kind, source):
                 continue
             value=numbers.get(m[1],int(m[1]) if m[1].isdigit() else 1)
             if 1<=value<=24:found.append(value)
-    return max(found,default=1)
+    return max(found,default=default)
 
 
 def _restore_missing_reach_targets(result, registry, source):
@@ -792,6 +763,103 @@ def _separate_placed_props(result, registry, source, report):
                               releaseTarget=None, interactionTarget=None, motion=None)
 
 
+def _restore_camera_commands(result, object_ids, source):
+    """Move unambiguous virtual-camera commands to the existing beat camera."""
+    from .contract_validation import contract_issues
+    from .scene_direction import DIRECTION_SCHEMA
+    from .scene_intent import _camera_source_lines, source_quote_match, source_scene_sections
+
+    fields = DIRECTION_SCHEMA['properties']['beats']['items']['properties']['camera']['properties']
+    movements = fields['movement']['enum']
+    request = _registry_source(source)
+    sections = source_scene_sections(request)
+    aliases = ('camera', 'active_camera', 'cam_main', '카메라')
+
+    def is_virtual_camera(value):
+        return isinstance(value, str) and value not in object_ids and value.strip().casefold() in aliases
+
+    changes = []
+    for index, beat in enumerate(result.get('beats') or []):
+        if not isinstance(beat, dict) or not isinstance(beat.get('actions'), list):
+            continue
+        virtual = [(slot, row) for slot, row in enumerate(beat['actions']) if isinstance(row, dict)
+                   and is_virtual_camera(row.get('subject'))]
+        if not virtual:
+            continue
+        authored_camera = beat.get('camera') or {}
+        card = beat.get('card', index)
+        local_source = sections[card]['text'] if type(card) is int and 0 <= card < len(sections) else request
+        configs = []
+        for _, row in virtual:
+            nested = row.get('camera')
+            values = {key: row[key] for key in fields if key in row}
+            if isinstance(nested, dict):
+                values.update(nested)
+            values.update({key: row['camera.'+key] for key in fields if 'camera.'+key in row and key not in values})
+            motion = row.get('action')
+            detail = row.get('motion')
+            if motion in movements:
+                values.setdefault('movement', motion)
+            elif (motion == 'move' and isinstance(authored_camera, dict)
+                  and authored_camera.get('movement') in movements and authored_camera['movement'] != 'locked'
+                  and isinstance(detail, dict) and source_quote_match(detail.get('evidence'), local_source)):
+                # The beat already specifies the shot type; a generic camera move
+                # is redundant, while its source evidence remains useful.
+                values.setdefault('movement', authored_camera['movement'])
+            if motion == 'cut':
+                values.setdefault('transition', 'cut')
+            target = row.get('target')
+            if target is not None:
+                if not isinstance(target, str) or target not in object_ids:
+                    break
+                values.setdefault('focus', [target])
+            if (not values and motion != 'idle') or any(
+                    key not in fields or contract_issues(value, fields[key]) for key, value in values.items()):
+                break
+            if isinstance(values.get('focus'),list) and any(ident not in object_ids for ident in values['focus']):
+                break
+            configs.append(values)
+        if len(configs) != len(virtual) or any(config != configs[0] for config in configs):
+            continue  # Different commands may encode separate shots.
+        camera = beat.get('camera')
+        camera = dict(camera) if isinstance(camera, dict) else {}
+        for key, value in configs[0].items():
+            if camera.get(key) is None or contract_issues(camera[key], fields[key]):
+                camera[key] = value
+        if not camera:
+            continue
+        card = beat.get('card', index)
+        if type(card) is int and 0 <= card < len(sections) and not camera.get('directionEvidence'):
+            lines = _camera_source_lines(sections[card]['text'])
+            if len(lines) == 1:
+                camera['directionEvidence'] = lines[0]
+        beat['camera'] = camera
+        migrated = {slot for slot, _ in virtual}
+        beat['actions'] = [row for slot, row in enumerate(beat['actions']) if slot not in migrated]
+        change = {'path': f'beats[{index}].camera', 'reason': 'virtual_camera_commands_restored',
+                  'actionIndices': sorted(migrated), 'after': deepcopy(camera)}
+        continuity = beat.get('continuity')
+        if isinstance(continuity, dict) and isinstance(continuity.get('endStates'), list):
+            end_states = continuity['endStates']
+            camera_states = [row for row in end_states if isinstance(row, dict) and is_virtual_camera(row.get('subject'))]
+            if camera_states:
+                change['cameraEndStates'] = deepcopy(camera_states)
+                continuity['endStates'] = [row for row in end_states if row not in camera_states]
+        changes.append(change)
+        for requirement in result.get('requirements') or []:
+            if (not isinstance(requirement, dict) or requirement.get('kind') != 'camera'
+                    or not isinstance(requirement.get('beats'), list) or index not in requirement['beats']
+                    or not isinstance(requirement.get('subjects'), list)
+                    or not source_quote_match(requirement.get('sourceQuote'), request)):
+                continue
+            subjects = requirement['subjects']
+            if any(is_virtual_camera(ident) for ident in subjects):
+                requirement['subjects'] = list(dict.fromkeys(
+                    [ident for ident in subjects if not is_virtual_camera(ident)]
+                    + [ident for ident in camera.get('focus') or [] if ident in object_ids]))
+    return changes
+
+
 def bind_object_registry(value, registry, source, *, warning_only=False):
     """Authorize source-backed proposals and bind unambiguous legacy aliases."""
     from .scene_contract import KINDS, SceneValidationError
@@ -852,6 +920,9 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
     for row in rows:
         if isinstance(row,dict):row['id']=aliases.get(row.get('id'),row.get('id'))
     bind(result)
+    camera_changes = _restore_camera_commands(result, {row['id'] for row in rows} | known.keys(), source)
+    if camera_changes:
+        report.setdefault('normalizationChanges', []).extend(camera_changes)
     if warning_only:
         _separate_placed_props(result, registry, source, report)
     split_ids = {item['id'] for item in report['candidates']}
@@ -865,6 +936,10 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
         report.setdefault('normalizationChanges', []).extend(personal_changes + initial_changes + target_changes)
     ids = [row.get('id') for row in rows if isinstance(row,dict)]
     kinds = {row.get('id'):row.get('kind') for row in rows if isinstance(row,dict)}
+    crowd_role = re.compile(r'(?:crowd(?: person| member)?|pedestrian|군중|보행자|행인)\s*#?\d+', re.I)
+    visual_source = _visual_inventory_source(_registry_source(source))
+    crowd_allowed = not re.search(r'(?:군중|인파)\s*(?:은|는|이|가|을|를)?\s*(?:없이|없|제외|금지)|'
+                                  r'\b(?:no|without)\s+(?:a\s+)?(?:crowds?|pedestrians)\b', visual_source, re.I)
     for i,row in enumerate(rows):
         if not isinstance(row,dict):continue
         ident = row.get('id');label = row.get('label','')
@@ -888,7 +963,6 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
             # Requirements are not an obligatory duplicate object inventory.
             # Accept a literal visual-source object only when an existing actor
             # action or a source-backed relation also connects it to the scene.
-            visual_source=_visual_inventory_source(_registry_source(source))
             literal=[line.strip() for line in visual_source.splitlines()
                 if any(not NEGATION.match(line[m.end():m.end()+35])
                     for m in re.finditer(re.escape(label),line,re.I))]
@@ -921,9 +995,14 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
                     if any(entry['kind']=='prop' and _mentions_entity(sentence,entry) for entry in known.values()):
                         placement_evidence.append(sentence.strip())
         from .resources.scene_props import scene_environment_type
+        crowd_evidence = []
+        if crowd_allowed and row.get('kind') == 'human' and isinstance(label, str) and crowd_role.fullmatch(label.strip()):
+            crowd_evidence = [line.strip() for line in visual_source.splitlines()
+                              if re.search(r'군중|인파|사람들\s*사이|\bcrowd\b|\bpedestrians\b', line, re.I)
+                              and not re.search(r'없(?:는|이|어|다)|제외|금지|\b(?:no|without)\b', line, re.I)]
         ground_evidence=[]
         if (row.get('kind')=='prop' and scene_environment_type(label)=='floor'
-                and re.search(r'(?:\b(?:floor|ground)|바닥|지면)$',str(label).strip(),re.I)
+                and re.search(r'(?:\b(?:floor|ground)|바닥|지면|대청마루|목재\s*마루)$', str(label).strip(), re.I)
                 and sum(scene_environment_type(other.get('label'))=='floor' for other in rows)==1
                 and not re.search(r'(?:바닥|지면)\s*(?:이|은|을|는)?\s*(?:없이|없|제외|제거)|\bfloorless\b|\b(?:no|without(?:\s+(?:a|any|the))?)\s+(?:floor|ground)\b',str(source),re.I)):
             # A source-backed support relation to an existing object may use the
@@ -933,7 +1012,7 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
                 and relation.get('target')==ident and relation.get('subject') in known
                 and isinstance(relation.get('evidence'),str) and relation['evidence'].strip()
                 and relation['evidence'] in _registry_source(source)]
-        accepted = ident in registry['candidateIds'] and row.get('kind') in KINDS and (evidence or linked_evidence or placement_evidence or ground_evidence) and label.casefold() not in MATERIAL_MODIFIERS
+        accepted = ident in registry['candidateIds'] and row.get('kind') in KINDS and (evidence or linked_evidence or placement_evidence or ground_evidence or crowd_evidence) and label.casefold() not in MATERIAL_MODIFIERS
         kind_compatible=None;instance_count=None;instance_limit=None
         if accepted:
             from .scene_execution_links import _mentions_entity
@@ -949,11 +1028,17 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
                         and (other.get('label','').casefold()==label.casefold() or
                              _registry_role(row) is not None and _registry_role(other)==_registry_role(row))]
             instance_count=len(equivalent);instance_limit=_registry_instance_limit(label,row['kind'],_registry_source(source))
+            if crowd_evidence:
+                instance_count = sum(other.get('kind') == 'human' and other.get('id') in registry['candidateIds']
+                                     and bool(crowd_role.fullmatch(str(other.get('label') or '').strip())) for other in rows)
+                named_limit = max(_registry_instance_limit(name, 'human', visual_source, default=0)
+                                  for name in ('군중', '인파', '보행자', '행인', 'crowd', 'pedestrians'))
+                instance_limit = named_limit or 4
             if instance_count>instance_limit:
                 accepted=False
         report['candidates'].append({'id':ident,'label':label,'kind':row.get('kind'),
-            'status':'source_evidence_checked' if accepted else 'unresolved','sourceQuotes':evidence or linked_evidence or placement_evidence or ground_evidence,
-            'evidenceKind':'literal_object_mention' if evidence else 'canonical_source_and_execution_link' if linked_evidence and canonical_literal else 'literal_source_and_execution_link' if linked_evidence else 'source_backed_static_placement' if placement_evidence else 'source_backed_default_support' if ground_evidence else 'missing',
+            'status':'source_evidence_checked' if accepted else 'unresolved','sourceQuotes':evidence or linked_evidence or placement_evidence or ground_evidence or crowd_evidence,
+            'evidenceKind':'literal_object_mention' if evidence else 'canonical_source_and_execution_link' if linked_evidence and canonical_literal else 'literal_source_and_execution_link' if linked_evidence else 'source_backed_static_placement' if placement_evidence else 'source_backed_default_support' if ground_evidence else 'requested_crowd' if crowd_evidence else 'missing',
             'validationChecks':{'reservedId':ident in registry['candidateIds'],'supportedKind':row.get('kind') in KINDS,
                 'literalVisualMention':bool(literal),'requirementEvidence':bool(evidence),'linkedEvidence':bool(linked_evidence),
                 'canonicalVisualMention':bool(canonical_literal),
@@ -1094,33 +1179,6 @@ def recover_registered_objects(value, registry, source, *, diagnostics=None):
                and isinstance(s.get('position'),list) and len(s['position'])==3 for s in rows):
         record_recovery_decision(diagnostics,{'phase':'passive_environment','status':'skipped','reason':'registered_actor_basis_missing'})
         return result,changes
-    for card, role, noun, quote in _pointed_scene_props(source):
-        entries = [entry for entry in registry['objects'] if entry.get('role') == role and entry.get('required')]
-        points = [a for beat in result.get('beats', []) if beat.get('card') == card
-                  for a in beat.get('actions', []) if isinstance(a, dict)
-                  and a.get('action') == 'point' and not a.get('target')]
-        if len(entries) != 1 or len(points) != 1:
-            continue
-        entry, point = entries[0], points[0]
-        ident = entry['id']
-        existing = next((row for row in rows if row.get('id') == ident), None)
-        if existing is not None and existing.get('kind') != 'prop':
-            continue
-        if existing is None:
-            if len(rows) >= 24:
-                continue
-            bases = [{'camera': (result.get('beats') or [{}])[0].get('camera') or {}}]
-            candidate, _ = merge_requested_props(noun, {'subjects': rows, 'tracks': [], 'scenes': bases})
-            matching = [item for item in candidate['subjects'] if item['id'] not in ids and _registry_role(item) == role]
-            if len(matching) != 1:
-                continue
-            added = matching[0]
-            added['id'] = ident
-            rows.append(added)
-            ids.add(ident)
-        point['target'] = ident
-        changes.append({'path': 'subjects', 'objectId': ident, 'sourceCard': card, 'sourceQuote': quote,
-                        'reason': 'deictic_point_target_resolved', 'status': 'approximated'})
     visual=_visual_inventory_source(_registry_source(source))
     for entry in registry['objects']:
         ident,role=entry['id'],entry.get('role')

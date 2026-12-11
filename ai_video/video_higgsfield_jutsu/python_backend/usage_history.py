@@ -232,7 +232,9 @@ class UsageHistory:
             plan = record.pop('plan',None)
             record['appliedPrompt'] = plan.get('prompt_markdown') if isinstance(plan,dict) else None
             record['previs'] = self.media(record,service,manager)
-            record['videos'] = [self.video_summary(v,service) for v in videos if self.source_id(v)==record['jobId'] and v['state']=='completed']
+            record['videos'] = [self.video_summary(v, service) for v in videos
+                                if self.source_id(v) == record['jobId'] and v['state'] == 'completed'
+                                and not v['metadata'].get('outputDeleted')]
             items.append(record)
         return {'items':items,'nextOffset':offset+limit if len(rows)>limit else None}
 

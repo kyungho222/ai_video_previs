@@ -1,15 +1,23 @@
 """Replicate transport for the official Seedance video models."""
 
 import asyncio
+from base64 import b64encode
 from dataclasses import replace
+from io import BytesIO
+import json
+import math
 from pathlib import Path
 import re
+import subprocess
+from tempfile import TemporaryDirectory
 
 import httpx
+from PIL import Image, ImageOps
 
+from ..store import redact
 from .errors import MAX_REFERENCE_BYTES, PromptLengthError, VideoError
 from .media import download_video, inspect_video
-from .models import VideoCapabilities, provider_checks_prompt_length, validate_video_input
+from .models import VideoCapabilities, validate_video_input
 
 
 API = "https://api.replicate.com/v1"
@@ -21,6 +29,9 @@ SEEDANCE_VARIANTS = {
     "bytedance/seedance-2.5": ("Seedance 2.5", 30, ("480P", "720P", "1080P", "4K"), 30, 10),
 }
 ASPECTS = ("adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
+INLINE_IMAGE_BYTES = 256_000
+REFERENCE_VIDEO_MIN_PIXELS = {"bytedance/seedance-2.0": 407_696}
+IMAGE_PRIVACY_CODE = 'InputImageSensitiveContentDetected.PrivacyInformation'
 PREDICTION_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 STATES = {
     "starting": "PENDING",
@@ -30,6 +41,88 @@ STATES = {
     "canceled": "CANCELED",
     "aborted": "CANCELED",
 }
+
+
+def _image_data_uri(path, min_side):
+    """Give Seedance typed image bytes without using a file metadata URL."""
+    try:
+        with Image.open(path) as original:
+            native_mime = {'PNG': 'image/png', 'JPEG': 'image/jpeg'}.get(original.format)
+            if (native_mime and not getattr(original, 'is_animated', False)
+                    and original.getexif().get(274, 1) == 1 and path.stat().st_size <= INLINE_IMAGE_BYTES):
+                original.load()
+                return f'data:{native_mime};base64,' + b64encode(path.read_bytes()).decode('ascii')
+            image = ImageOps.exif_transpose(original)
+            transparent = 'A' in image.getbands() or 'transparency' in image.info
+            image = image.convert('RGBA' if transparent else 'RGB')
+    except (OSError, ValueError, Image.DecompressionBombError):
+        raise VideoError('Seedance 참고 이미지를 읽을 수 없습니다.') from None
+
+    # Preserve the full composition and alpha. Reduce only the submission copy.
+    short_side, long_side = sorted(image.size)
+    max_side = max(1536, round(long_side * min(min_side, short_side) / short_side))
+    image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    image_format, mime_type = ('PNG', 'image/png') if transparent else ('JPEG', 'image/jpeg')
+    while True:
+        settings = ({'optimize': True},) if transparent else (
+            {'quality': 90, 'optimize': True}, {'quality': 80, 'optimize': True})
+        for options in settings:
+            with BytesIO() as buffer:
+                image.save(buffer, image_format, **options)
+                if buffer.tell() <= INLINE_IMAGE_BYTES:
+                    return f'data:{mime_type};base64,' + b64encode(buffer.getvalue()).decode('ascii')
+        short_side = min(image.size)
+        if short_side <= min_side:
+            break
+        scale = max(.8, min_side / short_side)
+        image = image.resize(tuple(max(1, round(side * scale)) for side in image.size), Image.Resampling.LANCZOS)
+    raise VideoError('Seedance 참고 이미지를 인라인 전송 크기 256KB 이내로 준비할 수 없습니다.')
+
+
+def _upscale_reference_video(source, target, info, min_pixels, max_duration):
+    width, height = info['width'], info['height']
+    scale = math.sqrt(min_pixels / (width * height))
+    # H.264 yuv420p needs even dimensions. FFmpeg preserves the display ratio via SAR.
+    scaled_width, scaled_height = (2 * math.ceil(side * scale / 2) for side in (width, height))
+    try:
+        subprocess.run([
+            'ffmpeg', '-nostdin', '-v', 'error', '-i', str(source),
+            '-map', '0:v:0', '-map', '0:a:0?', '-vf', f'scale={scaled_width}:{scaled_height}:flags=lanczos',
+            '-fps_mode', 'passthrough', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+            '-c:a', 'copy', '-movflags', '+faststart', str(target),
+        ], check=True, capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        raise VideoError('Seedance 참고 MP4를 공급사 최소 해상도로 변환하지 못했습니다.') from None
+    prepared = inspect_video(target, max_duration=max_duration)
+    if prepared['width'] * prepared['height'] < min_pixels:
+        raise VideoError(f'Seedance 참고 MP4는 {min_pixels:,}픽셀 이상이어야 합니다.')
+    if (abs(prepared['fps'] - info['fps']) > .001
+            or abs(prepared['duration'] - info['duration']) > .5 / info['fps']):
+        raise VideoError('Seedance 참고 MP4 변환 후 프레임 속도 또는 재생 길이가 달라졌습니다.')
+
+
+def _privacy_failure(error):
+    _, marker, payload = error.partition('Failed to generate video:')
+    if not marker:
+        return None
+    try:
+        body, _ = json.JSONDecoder().raw_decode(payload.lstrip())
+    except ValueError:
+        return None
+    record = body.get('error') if isinstance(body, dict) else None
+    if not isinstance(record, dict) or record.get('code') != IMAGE_PRIVACY_CODE:
+        return None
+    failure = {'kind': 'reference_image_privacy', 'code': IMAGE_PRIVACY_CODE, 'retryable': False}
+    if '(E005)' in error:
+        failure['outerCode'] = 'E005'
+    param = record.get('param')
+    if isinstance(param, str) and re.fullmatch(r'content\[\d{1,3}\]', param):
+        failure['param'] = param
+    message = record.get('message')
+    request_id = re.search(r'\bRequest id:\s*([A-Za-z0-9_-]{8,128})\b', message, re.I) if isinstance(message, str) else None
+    if request_id:
+        failure['requestId'] = request_id[1]
+    return failure
 
 
 class SeedanceAdapter:
@@ -99,8 +192,22 @@ class SeedanceAdapter:
         path = Path(path)
         if path.stat().st_size > MAX_REFERENCE_BYTES:
             raise VideoError("Replicate 로컬 참고 파일은 100MB 이하여야 합니다.")
+        if media_type.startswith('image/'):
+            return await asyncio.to_thread(_image_data_uri, path, self.capabilities.image_min_side)
         if media_type.startswith("video/"):
-            await asyncio.to_thread(inspect_video, path, max_duration=self.capabilities.max_duration)
+            max_duration = self.capabilities.max_duration
+            info = await asyncio.to_thread(inspect_video, path, max_duration=max_duration)
+            min_pixels = REFERENCE_VIDEO_MIN_PIXELS.get(self.capabilities.model, 0)
+            if info['width'] * info['height'] < min_pixels:
+                with TemporaryDirectory(prefix='seedance-reference-', dir=path.parent) as folder:
+                    prepared = Path(folder) / 'reference.mp4'
+                    await asyncio.to_thread(_upscale_reference_video, path, prepared, info, min_pixels, max_duration)
+                    return await self._upload_file(prepared, media_type)
+        return await self._upload_file(path, media_type)
+
+    async def _upload_file(self, path, media_type):
+        if path.stat().st_size > MAX_REFERENCE_BYTES:
+            raise VideoError("Replicate 로컬 참고 파일은 100MB 이하여야 합니다.")
         with path.open("rb") as content:
             result = await self._request("POST", "/files", "참고 파일 업로드",
                                          files={"content": (path.name, content, media_type)})
@@ -141,11 +248,12 @@ class SeedanceAdapter:
                      reference_mode="video", ratio="adaptive", final_prompt=None,
                      guide_frames=None, spatial_input="references"):
         prompt = final_prompt if final_prompt is not None else prompt
-        if not isinstance(prompt, str) or not prompt.strip() or (
-            len(prompt) > self.capabilities.prompt_limit
-            and not provider_checks_prompt_length(self.capabilities, reference_mode)
-        ):
-            raise PromptLengthError("Seedance 최종 영상 프롬프트의 내용과 4,000자 제한을 확인하세요.")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise PromptLengthError("Seedance 최종 영상 프롬프트가 비어 있습니다.")
+        limit = self.capabilities.prompt_limit
+        if len(prompt) > limit:
+            raise PromptLengthError(f"Seedance 최종 프롬프트 {len(prompt):,}자 · 한도 {limit:,}자 · "
+                                    f"초과 {len(prompt) - limit:,}자")
         assets = reference_images or []
         audio = reference_audio or []
         spatial = reference_mode in ("spatial", "spatial_motion")
@@ -208,6 +316,18 @@ class SeedanceAdapter:
             if not isinstance(url, str):
                 raise VideoError("Seedance 결과 영상 주소를 확인할 수 없습니다.")
             result["video_url"] = url
+        elif result['task_status'] in ('FAILED', 'CANCELED') and isinstance(data.get('error'), str):
+            if result['task_status'] == 'FAILED' and (failure := _privacy_failure(data['error'])):
+                result['provider_failure'] = {**failure, 'provider': self.capabilities.provider,
+                                              'model': self.capabilities.model}
+                return result
+            detail = redact(data['error'])
+            detail = re.sub(r'(?:https?://|data:)[^\s"<>]+', '[주소 숨김]', detail)
+            detail = re.sub(r'(?<!\w)(?:/tmp/|/var/tmp/)[^\s"<>]+', '[임시 파일]', detail)
+            detail = re.sub(r'\br8_[\w-]+', '[인증정보 숨김]', detail)
+            if self.token:
+                detail = detail.replace(self.token, '[인증정보 숨김]')
+            result['error_detail'] = ' '.join(detail.split())[:500].rstrip()
         return result
 
     async def download(self, url, target, *, max_bytes=MAX_REFERENCE_BYTES):
@@ -222,6 +342,15 @@ class SeedanceAdapter:
 
     @staticmethod
     def failure_message(result):
+        failure = result.get('provider_failure') or {}
+        if failure.get('kind') == 'reference_image_privacy':
+            stylesheet = (failure.get('imageAsset') or {}).get('stylesheetId')
+            asset = f'디자인시트 {stylesheet}번 참조 이미지' if type(stylesheet) is int else '참조 이미지'
+            return (f'Seedance가 {asset}를 실존 인물 가능성으로 차단했습니다. '
+                    '같은 요청을 다시 보내기 전에 에셋 또는 영상 모델을 확인하세요.')
+        detail = result.get('error_detail')
         if result.get("task_status") == "CANCELED":
-            return "Seedance 영상 작업이 취소되었습니다."
+            return "Seedance 영상 작업이 취소되었습니다." + (f' {detail}' if detail else '')
+        if detail:
+            return f'Seedance 영상 작업 실패 · {detail}'
         return "Seedance 영상 작업을 완료하지 못했습니다. Replicate 작업 내역을 확인하세요."

@@ -1,6 +1,8 @@
 """Camera and staging MP4 delivery policy and clip preparation."""
 
 from dataclasses import dataclass
+import json
+import logging
 from pathlib import Path
 import subprocess
 
@@ -9,6 +11,7 @@ from .media import inspect_video
 
 CAMERA_MP4_MODE = "camera_mp4"
 REFERENCE_CLIP_SECONDS = 15
+REFERENCE_CLIP_FPS = 30
 CAMERA_MP4_RULE = (
     "Use the reference video for camera framing, camera path, subject placement, "
     "travel direction and shot timing. Use the opening guide and asset images for "
@@ -35,10 +38,33 @@ def inspect_camera_mp4(path, provider):
     return inspect_video(path, max_duration=REFERENCE_CLIP_SECONDS)
 
 
+def wan_reference_trace(job_id, source, original, submitted, *, source_sha256, reference_sha256,
+                        camera, image_count, first_frame_count, segment=None):
+    """Log the exact local MP4 attachment without exposing signed media URLs."""
+    render = camera.get("render") or {}
+    trace = {
+        "originalPrevis": {"jobId": source.get("jobId"), "mediaIndex": source.get("mediaIndex"),
+                           "file": original.name if original is not None else None, "sha256": source_sha256},
+        "submittedVideo": {
+            "file": submitted.name, "sha256": reference_sha256,
+            "kind": "camera_staging_segment" if segment is not None else "camera_staging",
+            "cameraOperationId": camera.get("operationId"), "cameraArtifactId": camera.get("artifactId"),
+            "actorMarkers": render.get("actorMarkers"), "markerActors": render.get("characters"),
+        },
+        "referenceImageCount": image_count,
+        "firstFrameCount": first_frame_count,
+    }
+    if segment is not None:
+        trace["segment"] = segment
+    logging.getLogger("uvicorn.error").info("[wan-reference] job=%s · %s · %s", job_id, "제출 직전",
+                                           json.dumps(trace, ensure_ascii=False))
+    return trace
+
+
 @dataclass(frozen=True)
 class ReferenceClip:
-    start: int
-    end: int
+    start: int | float
+    end: int | float
     path: Path
 
 
@@ -49,22 +75,76 @@ def reference_windows(duration):
             for start in range(0, duration, REFERENCE_CLIP_SECONDS)]
 
 
-def split_reference_mp4(source, directory, *, duration):
+def scene_reference_windows(duration, contract, cues=()):
+    """Prefer scene boundaries without cutting a vocal cue, then minimize submissions."""
+    fixed = reference_windows(duration)
+    if not contract or len(fixed) == 1:
+        return fixed
+    scale = duration / contract['duration']
+    fps = REFERENCE_CLIP_FPS
+    total, limit = duration * fps, REFERENCE_CLIP_SECONDS * fps
+    scenes = contract['execution']['scenes']
+    boundaries = {0, total}
+    for previous, current in zip(scenes, scenes[1:]):
+        # Prefer scenario scenes over camera sub-shots within the same scene.
+        old_scene = previous.get('sourceCard', previous.get('sourceBeat'))
+        new_scene = current.get('sourceCard', current.get('sourceBeat'))
+        if old_scene is not None and old_scene == new_scene:
+            continue
+        frame = round(current['start'] * scale * fps)
+        if 0 < frame < total:
+            boundaries.add(frame)
+    natural = sorted(boundaries)
+    forced = {frame for left, right in zip(natural, natural[1:])
+              for frame in range(left + limit, right, limit)}
+    points = sorted(boundaries | forced)
+    speech = [(cue['start'], cue['end']) if 'start' in cue and 'end' in cue else cue['sceneInterval']
+              for cue in cues]
+    actions = [(track['start'] * scale, track['end'] * scale)
+               for track in contract['execution'].get('tracks', [])
+               if track.get('action') not in ('idle', 'speak') and track.get('channel') != 'expression']
+
+    def crossing(intervals, frame):
+        return sum(start < frame / fps - 1e-6 and frame / fps + 1e-6 < end for start, end in intervals)
+
+    costs, next_point = {total: (0, 0, 0, 0)}, {}
+    for index in range(len(points) - 2, -1, -1):
+        start = points[index]
+        candidates = []
+        for end in points[index + 1:]:
+            if end - start > limit:
+                break
+            cuts, voice, count, motion = costs[end]
+            candidates.append((cuts + (end in forced), voice + crossing(speech, end), count + 1,
+                               motion + crossing(actions, end), -end))
+        result = min(candidates)
+        costs[start], next_point[start] = result[:4], -result[4]
+    windows = []
+    start = 0
+    while start < total:
+        end = next_point[start]
+        windows.append(tuple(frame // fps if frame % fps == 0 else frame / fps for frame in (start, end)))
+        start = end
+    return windows
+
+
+def split_reference_mp4(source, directory, *, duration, windows=None):
     """Create independently decodable reference clips while preserving the source."""
     info = inspect_video(source, min_fps=16, check_dimensions=True)
     if type(duration) is not int or duration < 1 or abs(info["duration"] - duration) > 1 / info["fps"]:
         raise VideoError("프리비즈 원본 길이와 분할 기준 시간이 일치하지 않습니다.")
     directory.mkdir(parents=True, exist_ok=True)
     clips = []
-    for start, end in reference_windows(duration):
-        path = directory / f"reference-{start:03d}-{end:03d}.mp4"
+    for start, end in reference_windows(duration) if windows is None else windows:
+        path = directory / (f"reference-{start:03d}-{end:03d}.mp4" if type(start) is int and type(end) is int
+                            else f"reference-frames-{round(start * REFERENCE_CLIP_FPS):05d}-{round(end * REFERENCE_CLIP_FPS):05d}.mp4")
         partial = path.with_suffix(".partial.mp4")
         try:
             subprocess.run([
                 "ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", str(start),
                 "-i", str(source), "-t", str(end - start), "-map", "0:v:0",
                 "-map", "0:a:0?", "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                "-r", "30", "-c:a", "aac", "-movflags", "+faststart", str(partial),
+                "-r", str(REFERENCE_CLIP_FPS), "-c:a", "aac", "-movflags", "+faststart", str(partial),
             ], check=True, capture_output=True, timeout=120)
             encoded = inspect_camera_mp4(partial, "wan")
             if abs(encoded["duration"] - (end - start)) > 1 / encoded["fps"]:
