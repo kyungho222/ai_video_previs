@@ -25,7 +25,10 @@ use null for unused fields. Python resolves target endpoints and carries prior s
 Use [] when no explicit endpoint goal exists; do not guess a goal merely because another shot begins.
 Plan intermediate arrival before any later shared travel.
 Camera cuts change the view, never the situation. time_jump/location_change require a verbatim
-sourceQuote; otherwise use continue and null. Unchanged posture, props, relationships and appearance
+sourceQuote; otherwise use continue and null. An explicit move or return to another setting starts
+a location_change beat even during one continuous performance. Begin descriptions of established
+settings with "Setting: <place and stated time of day>." Keep the same actor IDs across locations.
+Unchanged posture, props, relationships and appearance
 persist. Do not reinterpret an ongoing pursuit or interaction as a fresh independent scene.
 Emit every required objectRegistry ID exactly once, including separate instances of the same prop. Keep each instance's ID through support, pickup and release. Cover every source card.
 Allocate brief transitions and gestures enough time to register, and preserve the total card window.
@@ -69,6 +72,7 @@ Never replace the source name with only a transliteration. Do not guess gender o
 Labels are source identity evidence for asset and dialogue linking, not decorative descriptions.
 Human sizes are scale factors
 relative to a 1.94m human (sizeMode=scale); use sizeMode=dimensions only for actual metre dimensions. Quadruped/bird sizes scale a 1m proxy; prop sizes are metres.
+For animals, put the species in each subject label (e.g. Cat, 말, 오리), keep a separate ID per animal, and use quadruped or bird. Use walk/run for ground travel and fly for airborne birds; keep their movement, timing and targets in the existing action fields.
 For terrain and water, use local proxy dimensions around the action and preserve the shore, ground and water placement. Keep each size axis at or below 20 except the horizontal metre dimensions of sand, which may reach 50 when needed to support the action.
 Positions are world metres, Z up, ground z=0; subject front is +Y, yaw is degrees around Z.
 Each subject has initialState={{posture,facingTarget,facingPart}}. Use the schema posture matching the requested initial pose, including prone,

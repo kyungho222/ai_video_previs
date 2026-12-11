@@ -169,6 +169,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
     # An otherwise unnamed line has a deterministic owner only with a sole cast member.
     if len(cast) == 1:
         aliases.setdefault(SCENARIO_SPEAKER_PLACEHOLDER, {cast[0]['character_id']})
+        aliases.setdefault('배역1', {cast[0]['character_id']})
     cues, unresolved = [], []
     silent_scenes = []
 
@@ -510,6 +511,12 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 active=None;in_dialogue=False;joint_members=set();joint_group=None
                 delivery_context=None;context_speakers=set();continue
             inline = inline_pattern.fullmatch(line)
+            if not inline and in_dialogue and lyrics_block:
+                # A generated lyrics field may contain an unquoted speaker row.
+                # Keep prose and stage directions outside the vocal contract.
+                lyric = named_delivery_pattern.fullmatch(re.sub(r'^[-*]\s+', '', line))
+                if lyric and resolve_speaker_labels(lyric[1], aliases):
+                    inline = lyric
             cue_interval = None
             speaker_label = inline[1].strip() if inline else ''
             timed_label = False

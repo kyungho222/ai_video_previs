@@ -86,7 +86,7 @@ DIRECTION_SCHEMA['properties']['beats']['items']['properties']['cameraShots'] = 
     'minItems':2,'maxItems':4}
 
 
-def direction_wire_schema(*,source=None,object_registry=None,sections=None):
+def direction_wire_schema(*,source=None,object_registry=None,sections=None,assets=()):
     # Shared Python schema fragments are separate JSON fields on the wire.
     # deepcopy preserves aliases, so field-specific enums could restrict labels.
     def detach(value):
@@ -144,6 +144,15 @@ def direction_wire_schema(*,source=None,object_registry=None,sections=None):
                 restrict(child)
             if isinstance(schema.get('items'),dict):restrict(schema['items'])
         restrict(result)
+    if assets and object_registry is not None:
+        result['properties']['assetBindings'] = array(obj({
+            'assetId': {'type': 'string', 'enum': [asset['id'] for asset in assets]},
+            'objectId': {'type': ['string', 'null'], 'enum': [*ids, None]},
+            'purpose': {'type': 'string', 'enum': ['cast', 'prop', 'wear', 'environment']},
+            'evidence': {'type': 'string'},
+        }))
+        result['properties']['assetBindings']['maxItems'] = 48
+
     def require_all(schema):
         types = schema.get('type', [])
         types = [types] if isinstance(types, str) else types

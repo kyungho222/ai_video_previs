@@ -753,7 +753,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             references.append('Video 1 may show scenery without performers. Use the written staging, timing and '
                               'cast references to place and move each performer. Keep the scene populated as requested.')
         references.append('Only requested performers may appear on stage; do not add a band, backing singers or extras. '
-                          'Honor the requested starting framing of each scene, even when it reverses or restarts a camera move.')
+                          'Honor each requested framing change at its scene boundary. When the shot continues, ease from '
+                          'the preceding framing without a sudden zoom jump; preserve explicit cuts.')
     elif sends_video and camera_staging:
         from .camera_mp4 import CAMERA_MP4_RULE
         references.append(CAMERA_MP4_RULE)
@@ -852,6 +853,33 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         if presence := screen_presence_section(contract, output_duration):
             sections.append({'name': 'screen_presence', 'text': presence, 'protected': True})
     known_ids={s['id'] for s in contract['execution']['subjects']}
+    subjects_by_id = {row['id']: row for row in contract['execution']['subjects']}
+    scene_bindings = list(contract.get('assetBindings', ()))
+    bound_pairs = {(row['assetId'], row['objectId']) for row in scene_bindings}
+    for asset in asset_files:
+        asset_id, target = asset.get('id'), asset.get('sourceObjectId')
+        if (asset_id and canonical_asset_role(asset.get('role')) in ('object','background')
+                and subjects_by_id.get(target, {}).get('kind') == 'prop' and (asset_id, target) not in bound_pairs):
+            purpose = 'environment' if canonical_asset_role(asset.get('role')) == 'background' else 'prop'
+            scene_bindings.append({'assetId': asset_id, 'objectId': target, 'purpose': purpose})
+            bound_pairs.add((asset_id, target))
+    for binding in scene_bindings:
+        object_id = binding.get('objectId')
+        if binding.get('purpose') == 'cast' or object_id not in known_ids:
+            continue
+        matches = [index for index, asset in enumerate(asset_files, 1)
+                   if asset.get('id') == binding['assetId']
+                   and (not asset.get('sourceObjectId') or asset['sourceObjectId'] == object_id)]
+        if len(matches) != 1:
+            continue
+        row = next((item for item in cast_rows if item.get('id') == object_id), None)
+        if row is None:
+            row = {'id': object_id, 'label': subjects_by_id[object_id].get('label', object_id)}
+            cast_rows.append(row)
+        if asset_images:
+            row.setdefault('images', []).append(matches[0])
+        row['referenceUse'] = binding['purpose']
+        used_assets.add(binding['assetId'])
     for entity in (bundle or {}).get('mapping',{}).get('entities',[]):
         roots=list(dict.fromkeys((object_links or {}).get(i,i) for i in entity.get('sourceObjectIds',[])))
         if len(roots)!=1 or roots[0] not in known_ids or any(c.get('id')==roots[0] for c in cast_rows):continue
@@ -880,7 +908,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     starting_guide = bool(bundle and any(guide.get('index') == 0 and guide.get('time') == 0
                                       for guide in bundle.get('guides', [])))
     for row in cast_rows:
-        if row.get('images'):
+        if row.get('images') and row.get('referenceUse') in ('prop', 'wear', 'environment'):
+            identity_references[row['id']] = 'supplied Image ' + ', '.join(str(i) for i in row['images']) + '; use as ' + row['referenceUse'] + ' reference'
+        elif row.get('images'):
             identity_references[row['id']] = 'supplied Image ' + ', '.join(str(i) for i in row['images']) + '; preserve facial identity and unmodified features'
         elif starting_guide and row.get('id') in opening_ids:
             identity_references[row['id']] = 'the same person/object in the supplied starting image; preserve facial identity and unmodified features'

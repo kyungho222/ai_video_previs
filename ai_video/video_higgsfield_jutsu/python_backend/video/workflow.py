@@ -72,6 +72,7 @@ async def run(self, job_id, owner):
         if isinstance(error, VoiceContractError):
             labels = {
                 'speaker_unresolved': '발화자 미연결',
+                'source_dialogue_unresolved': '대사·가사에서 발화 원문을 추출하지 못함',
                 'vocal_speaker_unresolved': '발화자 미연결',
                 'vocal_voice_binding_unresolved': '음성 참조 미연결',
                 'invalid_voice_binding': '음성 참조 불일치',

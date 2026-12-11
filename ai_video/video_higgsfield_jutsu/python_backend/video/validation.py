@@ -16,10 +16,11 @@ from .errors import PromptLengthError
 from .policy import ASSET_DELIVERY_AUTHORITY_RULES, NON_CHARACTER_ASSET_PRIORITY_RULES
 from ..scene_flow import FIRST_SCENE_CONTINUITY, SCENE_FLOW_RULES
 from ..review_images import pack_review_images
-from ..previs_reference import verify_execution_contract, execution_contract_prompt, compare_execution_observations
+from ..previs_reference import (verify_execution_contract, execution_contract_prompt, compare_execution_observations,
+                                valid_result_bbox)
 
 VALIDATION_VERSION = "video-validation-v12-screen-text" + "-appearance-repair-v2-semantic-attributes"
-OUTPUT_VALIDATION_VERSION = VALIDATION_VERSION + '-partial-checks-v1-boundary-cuts-v3-frame-evidence-prop-ownership-v1-display-evidence-v1'
+OUTPUT_VALIDATION_VERSION = VALIDATION_VERSION + '-partial-checks-v1-boundary-cuts-v3-frame-evidence-prop-ownership-v1-display-evidence-v1-camera-evidence-v2'
 INPUT_REVIEW_LIMIT = 1
 CHECK_NAMES = ("cast", "identity", "anatomy", "motion", "staging", "camera", "screen_text")
 
@@ -160,7 +161,7 @@ def continuity_boundaries(contract, output_duration=None):
     return pairs
 
 
-def assess_continuity_checks(expected, rows, sampled_times):
+def assess_continuity_checks(expected, rows, sampled_times, *, invalid_camera_times=()):
     """Missing pairs or unsupported model passes are unknown, never proof of continuity."""
     checks=[];issues=[]
     for pair in expected:
@@ -180,6 +181,10 @@ def assess_continuity_checks(expected, rows, sampled_times):
         elif sampled and len(matches)==len(usable)==1:candidate=usable[0]
         row={**pair,**deepcopy(candidate)} if candidate else {**pair,'status':'unknown','changedFeatures':[],
             'detail':'경계 전후 표본 또는 유효한 개별 비교 결과가 부족합니다.'}
+        if (row['status'] == 'issue' and set(row['changedFeatures']) == {'camera'}
+                and any(abs(t - pair[side]) <= .05 for t in invalid_camera_times for side in ('before', 'after'))):
+            row.update(status='unknown', changedFeatures=[],
+                       detail='경계 프레임의 인물 좌표가 유효 범위를 벗어나 구도 불일치를 확정하지 않았습니다.')
         checks.append(row)
         if row['status']=='issue':issues.append({'kind':'boundary_continuity','time':pair['time'],
             'times':[pair['before'],pair['after']],'detail':row['detail'],'changedFeatures':row['changedFeatures']})
@@ -310,6 +315,31 @@ def apply_frame_continuity_evidence(report,contract,output_duration=None):
     if compliance.get('status')=='matched_samples':compliance['status']='unverified'
     report['directionCompliance']=compliance
     if report.get('status')=='passed':report['status']='incomplete'
+
+
+def invalid_camera_observation_times(observations):
+    times = set()
+    for row in observations if isinstance(observations, list) else []:
+        if not isinstance(row, dict) or type(row.get('time')) not in (int, float) or not math.isfinite(row['time']):
+            continue
+        targets = row.get('targetIds')
+        objects = row.get('objects')
+        if not isinstance(objects, list) or not isinstance(targets, list) or not targets:
+            continue
+        if any(isinstance(obj, dict) and obj.get('id') in targets
+               and not valid_result_bbox(obj.get('bbox'), obj.get('visible')) for obj in objects):
+            times.add(row['time'])
+    return times
+
+
+def ground_camera_check(checks, invalid_times):
+    camera = next(check for check in checks if check['category'] == 'camera')
+    if (camera['status'] == 'issue' and camera['times']
+            and all(any(abs(t - invalid) <= .05 for invalid in invalid_times) for t in camera['times'])):
+        original = deepcopy(camera)
+        camera.update(status='unknown', detail='인물 좌표가 유효 범위를 벗어나 구도 불일치를 확정하지 않았습니다.')
+        return original
+    return None
 
 
 def partial_output_review(response):
@@ -784,7 +814,8 @@ async def validate_video_request(
     return current_prompt, report
 
 
-def result_samples(reference, result, directory, *, critical_moments=(), execution_contract=None, output_duration=None):
+def result_samples(reference, result, directory, *, critical_moments=(), execution_contract=None,
+                   output_duration=None, result_metrics=None):
     """Compare shot coverage and dense sequences near each quarter of the video."""
     import cv2
 
@@ -811,16 +842,20 @@ def result_samples(reference, result, directory, *, critical_moments=(), executi
                 if len(selected)>=16:break
                 selected.add(t)
             selected=sorted(selected)
-        def timed(path, seconds, folder, logical_duration=None):
-            metrics = local_video_metrics(path)
+        def timed(path, seconds, folder, logical_duration=None, metrics=None):
+            metrics = metrics or local_video_metrics(path)
             if metrics['status'] != 'measured':
                 return []
             if logical_duration:
                 seconds = [t*metrics['duration']/logical_duration for t in seconds]
             indices = sorted({max(0, min(metrics['frames']-1, round(t*metrics['fps']))) for t in seconds})
             return review_frames(path, folder, len(indices), frame_indices=indices)
+        metrics = result_metrics or local_video_metrics(result)
+        candidates = sorted(metrics.get('abruptFrameChanges', []), key=lambda row: row['lumaDifference'], reverse=True)[:3]
+        adjacent = [time for row in candidates for time in (row['time'] - 1 / metrics['fps'], row['time'])]
         return (timed(reference, selected, directory/'previs', source_duration) if reference else [],
-                timed(result, [t*(output_duration or source_duration)/source_duration for t in selected], directory/'result'), [])
+                timed(result, [t*target_duration/source_duration for t in selected], directory/'result', metrics=metrics),
+                timed(result, adjacent, directory/'motion', metrics=metrics) if adjacent else [])
     final = review_frames(result, directory / "result", 4)
     original = review_frames(reference, directory / "previs", 2) if reference else []
     capture = cv2.VideoCapture(str(result))
@@ -942,7 +977,8 @@ async def validate_video_result(
     try:
         sample_options = {'critical_moments': critical_moments}
         if execution_contract:
-            sample_options.update(execution_contract=execution_contract, output_duration=output_duration)
+            sample_options.update(execution_contract=execution_contract, output_duration=output_duration,
+                                  result_metrics=report['pythonMetrics'])
         original, final, dense = await asyncio.to_thread(result_samples, reference, result, directory, **sample_options)
         display_requested = explicit_screen_text_request(user_prompt)
         context = {
@@ -1018,7 +1054,9 @@ async def validate_video_result(
             "cannot be established, use unknown. A pass covers supplied samples only, never the entire video. "
             "The video model should create natural detailed articulation independently of the "
             "previs joint poses. Judge supporting characters as well as leads. Use the dense "
-            "sequence for short-term continuity. Check connected interior/exterior geography, doorway crossings, "
+            "sequence for short-term continuity. When adjacent DENSE RESULT frames show a jump, cite the actual "
+            "result time and describe the before/after framing direction. Do not date it to a planned boundary "
+            "or infer a zoom-out from brightness alone. Check connected interior/exterior geography, doorway crossings, "
             "persistent props, travel direction and camera/action continuity across interval boundaries, accounting for requested cuts. "
             "Record observed issues with result timestamps, "
             "including identity fades, duplicates, stiff pose repetition, foot sliding and camera "
@@ -1052,7 +1090,8 @@ async def validate_video_result(
             "When confirmedExecution contains flow/continuity outcomes, distinguish those intended outcomes from "
             "actual measured paths; flag missing arrival or a broken transition rather than praising plausible isolated shots. "
             "Return observations only for supplied RESULT timestamps. Use stable execution object IDs from confirmedExecution, "
-            "confidence 0 when identity is uncertain, normalized bbox [xmin,ymin,xmax,ymax] (zero bbox if invisible), "
+            "confidence 0 when identity is uncertain, normalized bbox [xmin,ymin,xmax,ymax] clipped to [0,1] "
+            "even for partially cropped subjects (zero bbox if invisible), "
             "objects.id must be an execution object ID, never a character_id, native mesh ID or asset ID. "
             "observed framing/targetIds and canonical action or unknown. Never copy a source bbox as a result observation. "
             "sourceFraming/sourceTargetIds describe the paired PREVIS image at the corresponding source time; "
@@ -1072,6 +1111,11 @@ async def validate_video_result(
         screen_text_rejection = ground_screen_text_check(checks, result.get('screenTextFinding'), display_requested)
         if screen_text_rejection:
             report['screenTextReview'] = screen_text_rejection
+        invalid_camera_times = invalid_camera_observation_times(result.get('observations'))
+        camera_rejection = ground_camera_check(checks, invalid_camera_times)
+        if camera_rejection:
+            report['cameraObservationReview'] = {'invalidTimes': sorted(invalid_camera_times),
+                                                 'originalCheck': camera_rejection}
         report['checkNormalization'] = normalization
         if (
             not isinstance(result.get("summary"), str)
@@ -1099,10 +1143,11 @@ async def validate_video_result(
         )
         report.update(
             status=status,
-            summary=('화면 표시 요청의 근거가 없는 판정을 제외했습니다.' if screen_text_rejection
+            summary=('유효한 프레임 좌표가 없는 카메라 판정을 제외했습니다.' if camera_rejection
+                     else '화면 표시 요청의 근거가 없는 판정을 제외했습니다.' if screen_text_rejection
                      else result.get("summary", "")),
             checks=checks,
-            repairPrompt='' if screen_text_rejection else result.get("repairPrompt", ""),
+            repairPrompt='' if screen_text_rejection or camera_rejection else result.get("repairPrompt", ""),
             sampledTimes=context["resultTimes"],
             denseTimes=context["denseTimes"],
         )
@@ -1136,7 +1181,8 @@ async def validate_video_result(
             if prop_review['status']=='unverified':
                 compliance['unknown'].append({'reason':'prop_ownership_not_verified'})
                 if compliance['status']=='matched_samples':compliance['status']='unverified'
-            boundary_review=assess_continuity_checks(context['continuityPairs'],result.get('continuityChecks'),context['resultTimes'])
+            boundary_review=assess_continuity_checks(context['continuityPairs'],result.get('continuityChecks'),
+                context['resultTimes'], invalid_camera_times=invalid_camera_times)
             report['boundaryContinuity']=boundary_review
             compliance['issues'].extend(boundary_review['issues'])
             if boundary_review['status']=='unverified':

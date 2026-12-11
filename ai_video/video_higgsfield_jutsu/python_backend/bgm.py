@@ -81,6 +81,17 @@ async def inspect_native_audio(candidate):
     return bool(streams.strip())
 
 
+async def extract_music_reference(source, duration, output):
+    if not await inspect_native_audio(source):
+        return False
+    await _run_audio_tool(
+        "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(source),
+        "-map", "0:a:0", "-t", str(min(duration, MAX_AUDIO_SECONDS)),
+        "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", str(output),
+    )
+    return True
+
+
 async def remove_native_audio(candidate):
     output = candidate.with_suffix(".muted.mp4")
     try:

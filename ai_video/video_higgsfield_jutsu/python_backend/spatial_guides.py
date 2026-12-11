@@ -421,6 +421,9 @@ def validate_mapping(mapping, assets, frames, scene_manifest, *, allow_ambiguous
     if not isinstance(mapping, dict) or not isinstance(mapping.get("cameraSummary"), str):
         raise GuideError("카메라·공간 분석 정보가 없습니다.")
     covered = []
+    shared_targets = {index: set(asset['sourceObjectIds']) for index, asset in enumerate(assets, 1)
+                      if len(asset.get('sourceObjectIds', ())) > 1 and asset.get('role') not in ('background','environment')}
+    shared_covered = {index: set() for index in shared_targets}
     warnings = []
     ids = set()
     known = {
@@ -468,7 +471,15 @@ def validate_mapping(mapping, assets, frames, scene_manifest, *, allow_ambiguous
             raise GuideError('캐릭터·사물·배경은 서로 다른 유형의 매핑으로 분리해야 합니다. 음원은 시각 매핑에 포함할 수 없습니다.')
         if len(sheet_indices) != len(set(sheet_indices)):
             raise GuideError("통합 시트의 서로 다른 멤버를 하나의 인물로 매핑했습니다.")
-        covered.extend(indices)
+        for index in indices:
+            if index not in shared_targets:
+                covered.append(index)
+                continue
+            targets = entity.get('sourceObjectIds', [])
+            if (len(targets) != 1 or targets[0] not in shared_targets[index]
+                    or targets[0] in shared_covered[index]):
+                raise GuideError('공유 에셋은 확정된 개별 실행 객체에 한 번씩 매핑되어야 합니다.')
+            shared_covered[index].add(targets[0])
         unknown = [value for value in entity.get("sourceObjectIds", []) if value not in known]
         if unknown:
             raise GuideError("원본에 없는 3D 객체 ID가 매핑되었습니다: " + json.dumps({
@@ -517,6 +528,7 @@ def validate_mapping(mapping, assets, frames, scene_manifest, *, allow_ambiguous
                 or ref.get('bbox') is not None or ref.get('visible') is not None):
             raise GuideError('배경 참조가 등록 에셋과 일치하지 않습니다.')
         covered.append(index)
+    covered.extend(index for index, targets in shared_targets.items() if shared_covered[index] == targets)
     if sorted(covered) != list(range(1, len(assets) + 1)):
         missing = sorted(set(range(1, len(assets) + 1)) - set(covered))
         details = {

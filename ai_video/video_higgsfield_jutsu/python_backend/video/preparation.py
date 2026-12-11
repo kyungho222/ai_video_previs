@@ -269,12 +269,20 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
     guide_context = None
     guide_directory = folder / "guides"
     requested_spatial_input = spatial_input
-    previs_bindings = {row['assetId']: row['objectId'] for row in scene_reference.get('previsAssetBindings', [])}
+    scene_asset_bindings = (confirmed or {}).get('assetBindings', scene_reference.get('previsAssetBindings', []))
+    object_ids_by_asset = {}
+    for binding in scene_asset_bindings:
+        if binding.get('objectId'):
+            object_ids_by_asset.setdefault(binding['assetId'], []).append(binding['objectId'])
     asset_files = []
     for asset in options.get("assets", []):
         current, path = self.assets.get(asset["id"])
-        object_id = current.get('sourceObjectId') or previs_bindings.get(asset['id'])
-        asset_files.append({**current, "path": path, **({'sourceObjectId': object_id} if object_id else {})})
+        object_ids = ([current['sourceObjectId']] if current.get('sourceObjectId') else
+                      list(dict.fromkeys(object_ids_by_asset.get(asset['id'], ()))))
+        asset_files.append({**current, "path": path,
+                            **({'sourceObjectId': object_ids[0]} if len(object_ids) == 1 else {}),
+                            **({'sourceObjectIds': object_ids} if len(object_ids) > 1 else {}),
+                            **({'confirmedSceneBinding': True} if object_ids and 'assetBindings' in (confirmed or {}) else {})})
     from ..character_profiles import apply_cast_profile, for_asset, pin_character_profiles, reference_profile
     pinned_profiles = pin_character_profiles(metadata, asset_files)
     if 'characterProfiles' not in metadata:
@@ -389,7 +397,8 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
             record.update(appearance_authority='registered_asset', casting_kind='human')
         records, metadata['characterLinkStatus'] = resolve_character_links(
             records, confirmed['execution']['subjects'], metadata.get('executionObjectLinks'),
-            request=options.get('prompt') or scene_prompt, auto_assign=True,
+            request=options.get('prompt') or scene_prompt, auto_assign='assetBindings' not in confirmed,
+            exact_only='assetBindings' in confirmed,
             role_order=casting_role_order(confirmed['execution']['subjects'], confirmed.get('samples', [])))
     cast = self.store.register_characters(records) if records else []
     if pinned_profiles:
@@ -461,7 +470,8 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
             bindings = execution_asset_bindings(confirmed['execution']['subjects'], direction['cast'],
                                                 metadata.get('executionObjectLinks'))
             if any(old.get('objectIds') and not any(new['characterId']==old['characterId']
-                    and new['objectIds']==old['objectIds'] for new in bindings)
+                    and new['objectIds']==old['objectIds']
+                    and set(new['assetIds'])==set(old['assetIds']) for new in bindings)
                     for old in confirmed.get('bindings',[])):
                 raise ValueError('확정된 캐릭터·에셋 연결이 변경됐습니다.')
         except ValueError as error:

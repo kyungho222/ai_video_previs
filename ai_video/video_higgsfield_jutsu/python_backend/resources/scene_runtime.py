@@ -34,21 +34,40 @@ def _scene_animal(subject):
     import bpy
     root = bpy.data.objects.new(subject['id'], None)
     bpy.context.collection.objects.link(root)
-    parts = {}
-    bird = subject['kind'] == 'bird'
-    def part(name, position, size):
-        parts[name] = _scene_primitive(subject['id'] + '_' + name, 'sphere', position, size, subject['color'], root)
-    part('body', (0, 0, .55), (.6, .9, .5))
-    part('head', (0, .48, .85), (.38, .38, .38))
-    part('nose', (0, .67, .83), (.18, .25, .15))
-    part('tail', (0, -.54, .65), (.1, .4, .1))
-    for side, sign in (('L', -1), ('R', 1)):
-        part(side + '_ear', (sign * .14, .48, 1.06), (.1, .12, .22))
-        for end, y in (('front', .28), ('back', -.28)):
-            part(side + '_' + end, (sign * .23, y, .25), (.12, .16, .5))
-        if bird:
-            part(side + '_wing', (sign * .4, 0, .6), (.65, .35, .08))
-    return {'root': root, 'parts': parts}
+    geometry = animal_geometry(subject['kind'], subject['label'])
+    parts = {name: _scene_primitive(subject['id'] + '_' + name, 'sphere', position, size,
+                                   subject['color'], root)
+             for name, (position, size) in geometry.items()}
+    return {'root': root, 'parts': parts, 'animalGeometry': geometry}
+
+
+def _scene_pose_animal(rig, kind, sample, frame):
+    from mathutils import Euler, Vector
+    geometry = rig['animalGeometry']
+    head = Vector(geometry['head'][0])
+    gaze = Euler(tuple(_scene_math.radians(sample.get(key, 0))
+                       for key in ('headPitch', 'headRoll', 'headYaw')))
+    for name, part in rig['parts'].items():
+        position, size = geometry[name]
+        if name in ('head', 'nose', 'comb', 'trunk') or name.endswith(('_ear', '_antler')):
+            part.location = head + gaze.to_matrix() @ (Vector(position) - head)
+            part.rotation_euler = gaze
+        elif name.endswith(('_wing', '_leg')):
+            angle = animal_gait(kind, name, sample['action'], sample['seconds'])
+            if name.endswith('_wing'):
+                side = -1 if name.startswith('L') else 1
+                half = side * size[0] / 2
+                part.location.x = position[0] + half * (_scene_math.cos(angle) - 1)
+                part.location.z = position[2] - half * _scene_math.sin(angle)
+                part.rotation_euler.y = angle
+            else:
+                half = size[2] / 2
+                part.location.y = position[1] + half * _scene_math.sin(angle)
+                part.location.z = position[2] + half * (1 - _scene_math.cos(angle))
+                part.rotation_euler.x = angle
+        else:
+            continue
+        _pv_key(part, frame)
 
 
 def _scene_apply_head(parts, sample, crouch, frame, *, center=None, bend=0., root=None):
@@ -1958,14 +1977,8 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                     root.location.z += .4 * _scene_math.sin(_scene_math.pi * sample['phase'])
                 if sample['action'] in ('fall', 'lie_down'):
                     root.rotation_euler.x = sample['phase'] * _scene_math.pi / 2
-                gait = sample['action'] in ('walk', 'run', 'fly')
                 if s['kind'] in ('quadruped','bird'):
-                    angle=_scene_math.radians(sample.get('headYaw',0))
-                    for name in ('head','nose','L_ear','R_ear'):
-                        part=parts[name];initial=part.get('previs_rest')
-                        if initial is None:part['previs_rest']=list(part.location);initial=part['previs_rest']
-                        local=_scene_rotate_xy([initial[0],initial[1]-.48,0],sample.get('headYaw',0))
-                        part.location.x=local[0];part.location.y=.48+local[1];part.rotation_euler.z=angle;_pv_key(part,frame)
+                    _scene_pose_animal(rig, s['kind'], sample, frame)
                 if s['id'] in fixture_tracks:
                     deformation=[0.,0.,1.]
                     for track in fixture_tracks[s['id']]:
@@ -2018,11 +2031,6 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                     for i in range(2,6):
                         wheel=parts.get('part_'+str(i))
                         if wheel:wheel.rotation_euler.x=distance/radius;_pv_key(wheel,frame)
-                for name, part in parts.items():
-                    if 'front' in name or 'back' in name or 'wing' in name:
-                        phase = (0 if name.startswith('L') else _scene_math.pi) + (0 if 'front' in name else _scene_math.pi)
-                        part.rotation_euler.x = .5 * _scene_math.sin(sample['seconds'] * 10 + phase) if gait else 0
-                        _pv_key(part, frame)
                 if 'tail' in parts:
                     active=any(v['kind']=='tail_wag' and v['subject']==s['id'] and v['start']<=t<v['end'] for v in plan.get('executionLinks',{}).get('requirements',[]))
                     parts['tail'].rotation_euler.z=.3*_scene_math.sin(t*8) if active else 0;_pv_key(parts['tail'],frame)

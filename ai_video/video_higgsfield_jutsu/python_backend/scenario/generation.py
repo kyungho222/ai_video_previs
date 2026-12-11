@@ -7,7 +7,7 @@ from ..openai_accounts import openai_accounts
 from ..ai_usage import report_usage
 from ..pipeline_log import logger
 from ..prompt_filter import apply_presentation_rules, filter_user_prompts
-from .contract import resolve_scenario_duration, scenario_format
+from .contract import MIN_SCENES, SCENARIO_FORMAT, resolve_scenario_duration
 from .policy import SCENARIO_INSTRUCTIONS
 from .response import normalize_scenario_response
 
@@ -33,17 +33,18 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         admission_cache.put(title, summary, cache_model, review)
     if cached_review is not None and review is cached_review:
         logger.info("[요청 %s] 동일 입력의 사전검사 재사용 · 유효기간 연장 없음", request_id)
-    source = {'title': title, 'summary': summary, 'duration': duration}
+    source = {'title': title, 'summary': summary, 'duration': duration, 'minimumScenes': MIN_SCENES}
     body = {
         "model": model,
         "instructions": SCENARIO_INSTRUCTIONS,
         "input": [
             {"role": "user", "content": json.dumps(source, ensure_ascii=False)},
         ],
-        "text": {"format": scenario_format(duration)},
+        "text": {"format": SCENARIO_FORMAT},
     }
     body = apply_presentation_rules("responses", body, review["generationRules"])
-    logger.info("[요청 %s] 시나리오 AI 생성 시작 · 모델 %s", request_id, model)
+    logger.info("[요청 %s] 시나리오 AI 생성 시작 · 모델 %s · 전체 %s초 · 최소 씬 %d개",
+                request_id, model, duration, MIN_SCENES)
     async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=10), transport=transport,
                                  follow_redirects=False) as http:
         response = await request_openai(

@@ -119,7 +119,8 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                                       if value and key not in ('people','objects')}
     registry_source = current_request if revising else job.get('scenePrompt') or current_request
     if not job.get('objectRegistry'):
-        job['objectRegistry'] = build_object_registry(registry_source, baseline=payload.get('baseline'), assets=job.get('assets') or ())
+        job['objectRegistry'] = build_object_registry(registry_source, baseline=payload.get('baseline'),
+                                                     assets=job.get('previsCharacterAssets') or job.get('assets') or ())
     payload['objectRegistry'] = job['objectRegistry']
     if not repairing:
         from ..prop_layout import PROFILES, default_prop_spec
@@ -132,20 +133,35 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                     prop_defaults[row['id']] = default_prop_spec(key)[0]
         if prop_defaults:
             payload['propPlacementDefaults'] = prop_defaults
-    if job.get('previsCharacterAssets'):
+    from ..asset_object_bindings import SCENE_ASSET_USE, resolve_scene_asset_bindings
+    scene_assets = [asset for asset in job.get('previsCharacterAssets', ()) if asset.get('role') in SCENE_ASSET_USE]
+    candidates = []
+    if scene_assets:
         from ..character_direction import previs_character_cast
         objects = [row for row in job['objectRegistry']['objects'] if row['required']]
-        assignments, _ = previs_character_cast(job['previsCharacterAssets'], objects, registry_source)
-        job['previsAssetBindings'] = assignments
-        if assignments:
-            assets_by_id = {asset['id']: asset for asset in job['previsCharacterAssets']}
-            payload['casting'] = {
-                'assignments': [{**row, 'assetLabel': assets_by_id[row['assetId']].get('label', '')}
-                                for row in assignments],
-                'rule': 'For each assigned object, the asset supplies face, apparent age, gender and physical appearance. '
-                        'Story labels identify roles only. Keep their actions, timing and dialogue. '
-                        'Carry only explicitly requested clothing and hairstyle in appearance fields.',
-            }
+        saved = job.get('previsAssetBindings', (job.get('baseSnapshot') or {}).get('previsAssetBindings', ()))
+        assignments, issues = resolve_scene_asset_bindings(scene_assets, objects, saved=saved)
+        linked = {row['assetId'] for row in assignments}
+        automatic, _ = previs_character_cast(
+            [asset for asset in scene_assets if asset['role'] == 'character' and asset['id'] not in linked
+             and not asset.get('sourceObjectId')],
+            [row for row in objects if all(b['objectId'] != row['id'] for b in assignments)], registry_source,
+            auto_assign=False, exact_only=True)
+        assignments, _ = resolve_scene_asset_bindings(scene_assets, objects, saved=[*assignments, *automatic])
+        job.update(previsAssetBindings=assignments, previsAssetBindingVersion=1, previsCastingReport=issues)
+        linked = {row['assetId'] for row in assignments if row['purpose'] == 'cast'}
+        candidates = [asset for asset in scene_assets if asset['id'] not in linked and not asset.get('sourceObjectId')]
+        payload['assetMapping'] = {
+            'confirmed': assignments,
+            'candidates': [{key: asset[key] for key in ('id', 'role', 'label', 'name', 'appearance') if key in asset}
+                           for asset in candidates],
+            'rule': 'Preserve confirmed links. If assetBindings is in the response schema, propose only unambiguous '
+                    'pairs with an exact source quote showing their use. Use cast for character appearance; prop for '
+                    'an object in use or placed; wear for a separate wearable object; environment for setting '
+                    '(null objectId for a scene-wide reference). One asset may reference several distinct objects. '
+                    'Describe timed possession, contact, wearing, support and state changes using existing actions '
+                    'and relations with those object IDs. Omit unclear pairs. Confirmed cast assets supply appearance.',
+        }
     emit('checkpoint', None)
     from ..scene_intent import source_scene_sections
     stored_cards = job.get('scenarioSourceCards') if not revising else None
@@ -183,7 +199,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             'model': model, 'instructions': REPAIR_INSTRUCTIONS if repairing else PLAN_INSTRUCTIONS + '\n' + KOREAN_ATMOSPHERE_RULE + '\n' + FRONT_CAMERA_RULE,
             'input': messages,
             'text': {'format': {'type': 'json_schema', 'name': 'previs_scene_design',
-                                'strict': True, 'schema': direction_wire_schema(source=registry_source, object_registry=job['objectRegistry'], sections=cards or None)}},
+                                'strict': True, 'schema': direction_wire_schema(source=registry_source, object_registry=job['objectRegistry'], sections=cards or None, assets=candidates if not repairing else ())}},
         }
         if repairing:
             budget.update(model=model,status='requested',request=body,
@@ -209,8 +225,12 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         if any(p.get('type') == 'refusal' for o in response.get('output', []) for p in o.get('content', [])):
             raise RuntimeError('선택 모델의 안전 정책으로 장면 설계가 거절되었습니다.')
         value = None
+        asset_proposals = []
         try:
             value = extract_scene_object(response)
+            asset_proposals = value.get('assetBindings', []) if isinstance(value, dict) and not repairing else []
+            if isinstance(value, dict) and 'assetBindings' in value:
+                value = {key: item for key, item in value.items() if key != 'assetBindings'}
             job['rawSceneDirection'] = value
             registered = _registered_direction(value, job, registry_source,stage='raw_registry',emit=emit,warning_only=True)
             adapted = await adapt_with_completion(request, {**response, 'structuredContent':registered}, job, source=current_request if revising else request_sources(current_request, history),
@@ -317,6 +337,14 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             }.get(change.get('reason')))
         ]
         _record_validation_warning(job, {'issues': recovery_issues}, 'partial_direction_recovery')
+        if scene_assets:
+            selected = {asset['id'] for asset in candidates}
+            proposals = [row for row in asset_proposals if isinstance(row, dict) and isinstance(row.get('assetId'), str)
+                         and row['assetId'] in selected] if isinstance(asset_proposals, list) else []
+            bindings, issues = resolve_scene_asset_bindings(scene_assets, design['subjects'],
+                saved=job['previsAssetBindings'], proposals=proposals, request=registry_source)
+            job['previsAssetBindings'] = bindings
+            job['previsCastingReport'].extend(issues)
         job['sceneDesign'] = design
         job['plan'] = legacy_plan(design)
         job['pipeline'] = {'version': 'direction-v2', 'model': actual_model,

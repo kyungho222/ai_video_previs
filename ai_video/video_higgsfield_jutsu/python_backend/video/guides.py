@@ -195,7 +195,7 @@ async def _prepare_spatial_guides(
         lookup = getattr(self.store, 'reusable_guides', None)
         if lookup is None:
             return []
-        keys = ('id','role','label','appearance','intro','sourceObjectId','characterLayout','bbox','sourceIndex')
+        keys = ('id','role','label','appearance','intro','sourceObjectId','sourceObjectIds','characterLayout','bbox','sourceIndex')
         facts = lambda items:[{key:item.get(key) for key in keys} for item in items]
         candidates=(lookup(job['source'], fingerprint, policy,include_failed=True)
                     if options.get('allowUnverifiedGuides') is True else lookup(job['source'], fingerprint, policy))
@@ -212,7 +212,7 @@ async def _prepare_spatial_guides(
         input_format=spatial_input,
         appearance_contract=(confirmed or {}).get("execution"),
         appearance_repairs=appearance_repairs,
-        casting_scope=casting_scope if confirmed else None,
+        casting_scope=casting_scope if confirmed and 'assetBindings' not in confirmed else None,
         casting_order=casting_role_order(confirmed["execution"]["subjects"], confirmed.get("samples", [])) if confirmed else None,
         brief="\n".join(dict.fromkeys((scene_prompt, generation_prompt))) + (
             "\n" + timeline_prompt(metadata["previsTranscript"]["plan"],

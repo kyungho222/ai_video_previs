@@ -3,6 +3,7 @@
 import json
 import re
 from ..scenario.contract import COMMON_HEADINGS, GUIDE_HEADING, SCENE_TIME_SUFFIX
+from .camera_mp4 import REFERENCE_CLIP_FPS
 from .policy import (WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CONTEXTUAL_MP4_USE,
                      WAN_MP4_STAGING_USE)
 
@@ -184,7 +185,13 @@ def segment_visual_sections(delivery, execution, start, end, duration):
         scale = duration / execution["duration"]
         for scene in execution["execution"]["scenes"]:
             card = scene.get("sourceCard")
-            left, right = max(start, scene["start"] * scale), min(end, scene["end"] * scale)
+            scene_start, scene_end = scene['start'] * scale, scene['end'] * scale
+            # An authored boundary within half a frame is the same clip boundary.
+            if abs(scene_end - start) <= .5 / REFERENCE_CLIP_FPS:
+                scene_end = start
+            if abs(scene_start - end) <= .5 / REFERENCE_CLIP_FPS:
+                scene_start = end
+            left, right = max(start, scene_start), min(end, scene_end)
             if type(card) is int and left < right:
                 previous = card_windows.get(card, (left-start, right-start))
                 card_windows[card] = (min(previous[0], left-start), max(previous[1], right-start))

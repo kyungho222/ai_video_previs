@@ -204,9 +204,9 @@ def create_previs_router(service):
             from ..video.errors import AssetError
             manager = service.video_manager
             try:
-                selection = [row for row in normalize_stylesheet_selection(body) if row['type'] == 'character']
+                selection = [row for row in normalize_stylesheet_selection(body) if row['type'] in ('character', 'object', 'background')]
                 assets = [asset for asset in manager.assets.resolve(body.get('assets', []))
-                          if asset['role'] == 'character']
+                          if asset['role'] in ('character', 'object', 'background')]
                 if selection:
                     if len(assets) + len(selection) > manager.assets.max_images:
                         raise StylesheetError('참고 이미지와 디자인시트의 합계가 제한을 초과했습니다.')

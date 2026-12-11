@@ -68,14 +68,105 @@ def _compatible(asset, source_ids, manifest):
                          or (asset.get('role') == 'object' and kind in ('human','bird','quadruped'))))
 
 
+SCENE_ASSET_USE = {
+    'character': ('cast',),
+    'object': ('prop', 'wear'),
+    'background': ('environment',),
+}
+
+
+def resolve_scene_asset_bindings(assets, subjects, *, saved=(), proposals=(), request='', match_labels=True):
+    """Validate selected reference usage while keeping each execution instance independent."""
+    by_asset = {asset['id']: asset for asset in assets if asset.get('role') in SCENE_ASSET_USE}
+    by_object = {row['id']: row for row in subjects}
+    confirmed, issues = {}, []
+    explicit_assets = {asset['id'] for asset in by_asset.values() if asset.get('sourceObjectId')}
+
+    def candidate(row, origin):
+        if not isinstance(row, dict):
+            issues.append({'origin': origin, 'reason': 'invalid_binding'})
+            return None
+        asset_id, object_id = row.get('assetId'), row.get('objectId')
+        if not isinstance(asset_id, str) or (object_id is not None and not isinstance(object_id, str)):
+            issues.append({'origin': origin, 'reason': 'invalid_binding_ids'})
+            return None
+        asset = by_asset.get(asset_id)
+        if asset is None:
+            if origin != 'saved':
+                issues.append({'assetId': asset_id, 'origin': origin, 'reason': 'asset_not_selected'})
+            return None
+        uses = SCENE_ASSET_USE[asset['role']]
+        purpose = row.get('purpose', uses[0])
+        subject = by_object.get(object_id, {})
+        kind = subject.get('kind')
+        compatible = (kind in ('human', 'bird', 'quadruped') if purpose == 'cast' else
+                      object_id is None or kind == 'prop' if purpose == 'environment' else kind == 'prop')
+        if purpose not in uses or not compatible:
+            issues.append({'assetId': asset_id, 'objectId': object_id, 'origin': origin, 'reason': 'invalid_target_or_purpose'})
+            return None
+        evidence = row.get('evidence', '')
+        if origin == 'design' and (not isinstance(evidence, str) or not evidence.strip() or evidence not in request):
+            issues.append({'assetId': asset_id, 'objectId': object_id, 'origin': origin, 'reason': 'missing_source_evidence'})
+            return None
+        return {'assetId': asset_id, 'objectId': object_id, 'purpose': purpose}
+
+    def record(row):
+        confirmed.setdefault((row['objectId'], row['assetId']), row)
+
+    for asset_id, asset in by_asset.items():
+        if asset_id not in explicit_assets:
+            continue
+        if row := candidate({'assetId': asset_id, 'objectId': asset['sourceObjectId']}, 'explicit'):
+            record(row)
+    explicit_objects = {row['objectId'] for row in confirmed.values()}
+    for row in saved:
+        if (row := candidate(row, 'saved')) and row['assetId'] not in explicit_assets and row['objectId'] not in explicit_objects:
+            record(row)
+
+    if match_labels:
+        claimed_assets = explicit_assets | {row['assetId'] for row in confirmed.values()}
+        claimed_objects = {row['objectId'] for row in confirmed.values()}
+        exact = {}
+        for asset_id, asset in by_asset.items():
+            if asset_id in claimed_assets or asset['role'] != 'object':
+                continue
+            labels = {name.casefold().strip() for name in [asset.get('label'), *(asset.get('aliases') or ())]
+                      if isinstance(name, str) and name.strip()}
+            matches = [subject['id'] for subject in subjects if subject.get('kind') == 'prop'
+                       and any(name.casefold().strip() in labels for name in (subject['id'], subject.get('label') or ''))]
+            if len(matches) == 1 and matches[0] not in claimed_objects:
+                exact.setdefault(matches[0], []).append(asset_id)
+        for object_id, asset_ids in exact.items():
+            if len(asset_ids) == 1:
+                record({'assetId': asset_ids[0], 'objectId': object_id, 'purpose': 'prop'})
+            else:
+                issues.append({'objectId': object_id, 'reason': 'ambiguous_exact_asset_labels'})
+
+    occupied = {row['objectId'] for row in confirmed.values()}
+    options = {}
+    for proposal in proposals:
+        if row := candidate(proposal, 'design'):
+            if row['assetId'] in explicit_assets or row['objectId'] in occupied:
+                continue
+            options.setdefault(row['objectId'], {})[(row['assetId'], row['purpose'])] = row
+    for object_id, rows in options.items():
+        if len(rows) == 1:
+            record(next(iter(rows.values())))
+        else:
+            issues.append({'objectId': object_id, 'reason': 'ambiguous_asset_candidates'})
+
+    return list(confirmed.values()), issues
+
+
 def explicit_bindings(assets, manifest):
     records = []
     for asset in assets:
-        source = asset.get('sourceObjectId')
-        if source and _compatible(asset, [source], manifest):
+        sources = asset.get('sourceObjectIds') or ([asset['sourceObjectId']] if asset.get('sourceObjectId') else [])
+        if sources and all(_compatible(asset, [source], manifest) for source in sources):
+            source = sources[0]
             records.append({'assetKey':asset_key(asset), 'assetId':asset.get('id') or asset.get('assetId'),
                 'role':asset.get('role'), 'entityId':'native_' + source,
-                'sourceObjectIds':[source], 'label':asset.get('label') or asset.get('name') or source,
+                'sourceObjectIds':list(dict.fromkeys(sources)), 'label':asset.get('label') or asset.get('name') or source,
                 'appearance':asset.get('appearance') or 'Use the registered asset image as the appearance authority.',
                 'confidence':1.0, 'origin':'explicit'})
     return records
@@ -136,21 +227,29 @@ def mapping_from_bindings(records, assets, frames, manifest):
                'linkStatus':'unresolved', 'spatialStatus':'missing_binding'}
         if asset.get('role') in ('background','environment'):
             row.update(linkStatus='linked', spatialStatus='environment_reference', source='registered_environment')
-        elif record and _compatible(asset, record['sourceObjectIds'], manifest):
+        elif record and record['sourceObjectIds'] and all(
+                _compatible(asset, [source], manifest) for source in record['sourceObjectIds']):
+            targets = record['sourceObjectIds']
             row.update(linkStatus='linked', spatialStatus='missing_measurement',
-                       sourceObjectIds=deepcopy(record['sourceObjectIds']), source=record['origin'])
-            samples = frame_samples(record['sourceObjectIds'], frames, manifest)
-            if samples:
-                source = record['sourceObjectIds'][0]
+                       sourceObjectIds=deepcopy(targets), source=record['origin'])
+            completed = 0
+            for source in targets:
+                samples = frame_samples([source], frames, manifest)
+                if not samples:
+                    continue
                 if source in by_object:
                     by_object[source]['assetIndices'].append(index)
                     if record['appearance'] not in by_object[source]['appearance']:
                         by_object[source]['appearance'] += '; ' + record['appearance']
                 else:
-                    entity = {k:deepcopy(record[k]) for k in ('label','appearance','sourceObjectIds','confidence')}
-                    entity.update(id=record['entityId'], assetIndices=[index], frames=samples, frameSource='blender')
+                    entity = {k:deepcopy(record[k]) for k in ('label','appearance','confidence')}
+                    entity_id = record['entityId'] if len(targets) == 1 else 'native_' + source
+                    entity.update(id=entity_id, sourceObjectIds=[source], assetIndices=[index],
+                                  frames=samples, frameSource='blender')
                     result['entities'].append(entity)
                     by_object[source] = entity
+                completed += 1
+            if completed == len(targets):
                 row['spatialStatus'] = 'complete'
         report.append(row)
     return attach_environment_references(result, assets), report
@@ -163,12 +262,19 @@ def apply_confirmed_links(mapping, records, assets, frames, manifest):
     for entity in result.get('entities', []):
         linked = [by_key.get(asset_key(assets[i-1])) for i in entity.get('assetIndices', [])
                   if type(i) is int and 1 <= i <= len(assets)]
-        confirmed = {tuple(r['sourceObjectIds']) for r in linked if r}
-        if len(confirmed) > 1:
-            raise ValueError('하나의 매핑에 서로 다른 확정 객체 연결이 포함되었습니다: ' + str(entity.get('id')))
-        if len(confirmed) == 1:
-            ids = list(next(iter(confirmed)))
-            if entity.get('sourceObjectIds') != ids:
+        confirmed = [set(r['sourceObjectIds']) for r in linked if r]
+        if confirmed:
+            allowed = set.intersection(*confirmed)
+            if not allowed:
+                raise ValueError('하나의 매핑에 서로 다른 확정 객체 연결이 포함되었습니다: ' + str(entity.get('id')))
+            current = entity.get('sourceObjectIds', [])
+            if len(allowed) == 1:
+                ids = list(allowed)
+            elif len(current) == 1 and current[0] in allowed:
+                ids = current
+            else:
+                raise ValueError('공유 에셋 참조에 개별 실행 객체 ID가 필요합니다: ' + str(entity.get('id')))
+            if current != ids:
                 entity['sourceObjectIds'] = ids
                 changes.append({'entityId':entity.get('id'), 'reason':'confirmed_asset_object_binding'})
         samples = frame_samples(entity.get('sourceObjectIds', []),frames,manifest)
@@ -297,10 +403,12 @@ def bilingual_person_names(label):
     return ()
 
 
-def resolve_character_links(cast, subjects, object_links=None, *, request='', auto_assign=False, role_order=None):
+def resolve_character_links(cast, subjects, object_links=None, *, request='', auto_assign=False, role_order=None, exact_only=False):
     """Resolve existing role links; optionally cast remaining compatible registrations."""
     from .object_union import _known_person
-    subjects,identity_changes=source_identity_subjects(subjects,request)
+    identity_changes = []
+    if any(not actor.get('source_object_ids') for actor in cast):
+        subjects, identity_changes = source_identity_subjects(subjects, request)
     categories=character_role_terms
     def key(text):return ' '.join(re.sub(r'[_-]',' ',str(text)).casefold().split())
     known={s['id']:s for s in subjects};result=deepcopy(cast);report=[];proposals={}
@@ -327,7 +435,7 @@ def resolve_character_links(cast, subjects, object_links=None, *, request='', au
             if candidates:
                 reason = 'bilingual_person_alias'
         confidence=actor.get('analysis_confidence',1)
-        if not candidates and type(confidence) in (int,float) and math.isfinite(confidence) and confidence>=.65:
+        if not exact_only and not candidates and type(confidence) in (int,float) and math.isfinite(confidence) and confidence>=.65:
             role=categories(text);number=_known_person({'label':label})
             declared=categories(key(actor.get('identity_description','')))
             if role and role<=declared:
