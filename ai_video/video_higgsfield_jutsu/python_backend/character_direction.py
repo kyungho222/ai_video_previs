@@ -206,7 +206,7 @@ def recover_authored_appearance(design, request, *, change_sources=None, asset_o
         line=re.sub(r'^[-*]\s+', '', original.replace('**','').strip())
         field = re.fullmatch(r'(?:공통\s*)?([^:：]+)\s*[:：]\s*(.+)', line)
         if not field:
-            field = re.fullmatch(r'(?:공통\s*)?(의상|복장|신발|액세서리|화장|헤어스타일)(?:은|는)\s+(.+)', line)
+            field = re.fullmatch(r'(?:공통\s*)?([^:：]+?)(?:은|는)\s+(.+)', line)
         attribute = style_attribute(field[1]) if field else None
         named_field = _named_style_field(field[1], humans) if field and not attribute else None
         if named_field:
@@ -224,10 +224,11 @@ def recover_authored_appearance(design, request, *, change_sources=None, asset_o
             prose = re.sub(r'^(?:행동(?: 및 상황)?|개요)\s*[:：]\s*', '', line)
             if re.search(r'["“”‘’]|않|말고|척|경우|대신|아니', prose):
                 continue
+            prose = re.sub(r'([을를로]\s*입고)(?=있|등장|앉아|서서|서\s*있)', r'\1 ', prose)
             state = re.match(
                 r'^(?:(?P<actor>[\w-]+?)(?:에게|한테|은|는|이|가)\s+)?'
                 r'(?P<value>[\w-]+?(?:[ \t]+[\w-]+?){0,5}?)(?:으로|을|를|로)\s*'
-                r'(?P<verb>차려입은(?:\s+채)?|차려입고|입은(?:\s+채)?|입고(?=\s+(?:있|등장|앉아|서서|서\s+있))|착용한(?:\s+채)?|'
+                r'(?P<verb>차려입은(?:\s+채)?|차려입고|입은(?:\s+채)?|입고(?=\s+(?:있|등장|앉아|서서|서\s*있))|착용한(?:\s+채)?|'
                 r'(?:입혀|착용해|착용시켜)\s*(?:주세요|줘)|갈아입(?:는다|습니다|고))(?=\s|[.!。]|$)', prose)
             if not state:
                 continue
@@ -250,7 +251,9 @@ def recover_authored_appearance(design, request, *, change_sources=None, asset_o
         changing=bool(re.search(r'갈아입|바꿔\s*입|변경|\bchang(?:e|es|ing)\b',body,re.I))
         # Consume grammatical markers, not garment vocabulary. Keep the user's
         # garment description verbatim instead of translating or classifying it.
-        body=re.sub(r'(?:을|를|으로|로)\s*(?:착용(?:한다|합니다)|입(?:는다|습니다)|갈아입(?:는다|습니다))\s*[.!。]?$', '',body).strip()
+        body = re.sub(
+            r'(?:을|를|으로|로)\s*(?:착용(?:한다|합니다)|입(?:는다|습니다|고\s*있(?:다|습니다))|'
+            r'갈아입(?:는다|습니다))\s*[.!。]?$', '', body).strip()
         group=re.match(r'^(모든\s*(?:인물|사람|캐릭터)(?:은|는)?|(?:두|세|네|\d+)\s*사람\s*모두|남녀(?:\s*모두)?)\s+(.+)$',body)
         ids=[];value=None
         if group:
@@ -519,7 +522,9 @@ STYLE_ATTRIBUTE_NAMES = {
     'clothing': 'clothing', 'wardrobe': 'clothing', 'outfit': 'clothing',
     'costume': 'clothing', 'apparel': 'clothing', 'attire': 'clothing',
     'hair': 'hair', 'hairstyle': 'hair', 'hair_style': 'hair',
-    '의상': 'clothing', '복장': 'clothing', '헤어': 'hair', '헤어스타일': 'hair',
+    '의상': 'clothing', '복장': 'clothing', '옷': 'clothing', '옷차림': 'clothing',
+    '옷_차림': 'clothing', '의복': 'clothing', '착장': 'clothing', '코스튬': 'clothing',
+    '헤어': 'hair', '헤어스타일': 'hair',
     '머리스타일': 'hair', '머리_스타일': 'hair', '헤어_스타일': 'hair',
     'footwear': 'footwear', 'shoes': 'footwear', '신발': 'footwear',
     'accessories': 'accessories', 'accessory': 'accessories', '액세서리': 'accessories', '악세사리': 'accessories',

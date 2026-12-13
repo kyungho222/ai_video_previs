@@ -28,6 +28,37 @@ def test_added_costume_is_a_wardrobe_reference_for_the_existing_actor():
     assert len(mapping['entities']) == 2
 
 
+def test_wearing_instruction_matches_wardrobe_with_or_without_spacing():
+    from .character_direction import match_wardrobe_references, recover_authored_appearance, resolve_scene_appearance
+
+    actor = {'id': 'requested_female_1', 'kind': 'human', 'label': '여성 1'}
+    design = {'subjects': [actor], 'scenes': [{'start': 0, 'end': 15}]}
+    asset = {'id': 'outfit', 'role': 'object', 'name': '산타복_여성.png'}
+
+    for prefix in ('- ', '- 의상: '):
+        for verb in ('입고있다', '입고 있다'):
+            request = f'{prefix}여자는 산타복을 {verb}.'
+            resolved, receipts = recover_authored_appearance(design, request)
+            timeline = resolve_scene_appearance(resolved, [], 15)
+            assert receipts[0]['value'] == '산타복', request
+            assert match_wardrobe_references(timeline, [asset], subjects=[actor]) == {1: (actor['id'],)}
+            assert receipts[0]['sourceQuote'] == request
+
+
+def test_clothing_aliases_link_the_requested_outfit():
+    from .character_direction import match_wardrobe_references, recover_authored_appearance, resolve_scene_appearance
+
+    actor = {'id': 'requested_female_1', 'kind': 'human', 'label': '여성 1'}
+    design = {'subjects': [actor], 'scenes': [{'start': 0, 'end': 15}]}
+    asset = {'id': 'outfit', 'role': 'object', 'name': '산타복_여성.png'}
+
+    for request in ('옷: 산타복', '복장은 산타복', '옷은 산타복', '옷차림: 산타복',
+                    '의복은 산타복', '착장은 산타복', '여성 1 코스튬: 산타복'):
+        resolved, _ = recover_authored_appearance(design, request)
+        timeline = resolve_scene_appearance(resolved, [], 15)
+        assert match_wardrobe_references(timeline, [asset], subjects=[actor]) == {1: (actor['id'],)}, request
+
+
 def test_shared_wardrobe_matches_whole_garment_names_and_projects_to_confirmed_wearers():
     from .character_direction import match_wardrobe_references, recover_authored_appearance, resolve_scene_appearance
     from .spatial_guide_generation import guide_mapping_for_frame
