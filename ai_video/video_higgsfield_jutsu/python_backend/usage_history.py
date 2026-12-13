@@ -12,6 +12,7 @@ from .ai_usage import COLUMNS
 from .retention_policy import is_expired
 from .repositories import runtime_base
 from .store import redact
+from .previs_diagnostics import previs_validation_signatures
 
 UUID = r'[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}'
 
@@ -54,6 +55,8 @@ class UsageHistory:
                 return
             record = json.loads(previous['data']) if previous else {'jobId':identifier, 'kind':kind}
             record.update({key:job[key] for key in fields if key in job})
+            if state in ('completed', 'failed'):
+                record['previsValidationSignatures'] = list(previs_validation_signatures(job))
             if (gate := job.get('sceneRenderGate')) is not None:
                 record['previsModelHandoff'] = gate.get('status') == 'ready_with_warnings'
             record['state'] = state
@@ -77,6 +80,21 @@ class UsageHistory:
                            "AND json_extract(data,'$.state')='completed' ORDER BY created DESC LIMIT 1",
                            (session_id,)).fetchone()
         return row['job_id'] if row else None
+
+    def recent_previs_validation_signatures(self, session_id, current_job_id):
+        with self.db() as db:
+            rows = db.execute(
+                """SELECT job_id, json_extract(data, '$.previsValidationSignatures') AS signatures
+                   FROM history_jobs
+                   WHERE json_extract(data, '$.sessionId') = ? AND job_id != ?
+                     AND json_extract(data, '$.previsValidationSignatures[0]') IS NOT NULL
+                   ORDER BY created DESC LIMIT 30""", (session_id, current_job_id),
+            ).fetchall()
+        matches = {}
+        for row in rows:
+            for signature in json.loads(row['signatures']):
+                matches.setdefault(signature, row['job_id'])
+        return matches
 
     def record_usage(self, job_id, row):
         if not isinstance(row, dict) or not isinstance(row.get('id'),str):

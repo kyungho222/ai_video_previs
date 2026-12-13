@@ -66,12 +66,29 @@ from .results import LostLease
 from .guides import verified_guide_inputs, _prepare_spatial_guides
 from .submission import SubmissionInputs, submit_prepared
 from .seedance_assembly import uses_seedance_user_template
+from .event_delivery import build_event_delivery, is_event_job
 from ..previs_reference import (
     build_execution_contract, verify_execution_source, execution_contract_prompt, execution_asset_bindings,
 )
 
+def wan_opening_fallback_job(job, capabilities, assets, *, confirmed):
+    options = job['options']
+    roles = {asset.get('role') for asset in assets}
+    if (not confirmed or capabilities.provider != 'wan' or not is_event_job(options, 'wan')
+            or options.get('duration', 0) > REFERENCE_CLIP_SECONDS or options.get('identityComparison')
+            or options.get('voiceClips') or options.get('audioAssets')
+            or options.get('referenceMode') != 'video' or not {'character', 'object'} <= roles
+            or 'spatial' not in capabilities.reference_modes or 'first_frame' not in capabilities.spatial_inputs):
+        return None
+    return {**job, 'options': {**options, 'referenceMode': 'spatial', 'spatialInput': 'first_frame'}}
+
+
 def selected_delivery_preflight(contract, options, source_scene, presentation, client):
     capabilities = client.capabilities
+    if is_event_job(options, capabilities.provider):
+        return build_event_delivery(options, contract, provider=capabilities.provider,
+            mode=options.get('referenceMode', 'video'), spatial_input=options.get('spatialInput', 'references'),
+            assets=options.get('assets', ()), presentation=presentation)
     args = dict(output_duration=options['duration'], user_prompt=options['prompt'],
         scene_prompt=options.get('scenePrompt', ''), reference_mode=options.get('referenceMode', 'video'),
         spatial_input=options.get('spatialInput', 'references'), presentation=presentation,
@@ -135,7 +152,8 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
             "중단된 영상 생성 요청의 접수 여부를 확인할 수 없습니다. 자동 재요청하지 않았습니다. 공급사 작업 내역을 확인하세요."
         )
     metadata = dict(job.get("metadata", {}))
-    if user_template:
+    event_mode = not comparison and is_event_job(options, capabilities.provider)
+    if user_template and not event_mode:
         prompt = options["prompt"]
         length, limit = len(prompt), capabilities.prompt_limit
         metadata.update(
@@ -185,7 +203,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         metadata['previsReferenceDecision'] = {'mode': 'images', 'reason': excluded}
         logging.getLogger('uvicorn.error').info('[video-reference] job=%s MP4 제외 · %s', job_id, excluded)
     confirmed = None
-    if not user_template:
+    if not user_template or event_mode:
         confirmed = None if excluded else metadata.get('executionContract')
         try:
             if confirmed:
@@ -196,7 +214,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
             raise VideoError(str(error)) from None
         metadata['executionContract'] = confirmed
         metadata['executionPolicyVersion'] = 'confirmed-execution-v1' if confirmed else None
-    if confirmed:
+    if confirmed and not event_mode:
         # A later-intent restaging exemption cannot change an approved executed structure.
         scene_flow = None
         seedance_estimate = capabilities.prompt_profile == 'seedance-v2'
@@ -243,7 +261,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         logging.getLogger(__name__).warning("Scenario snapshots unavailable for job %s (%s)", job_id, type(error).__name__)
         metadata["scenarioSnapshotWarning"] = "프리비즈에서 씬별 스냅샷을 준비하지 못했습니다."
     update(metadata=metadata)
-    if user_template:
+    if user_template and not event_mode:
         metadata["submittedPrompt"] = prompt
         asset_files = []
         for asset in options.get("assets", []):
@@ -257,7 +275,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         ))
     model_reference = reference
     original_upload = bool(mode == 'video' and job['source'].get('uploadedId') and not options.get('sceneProjectId'))
-    separated = not original_upload and uses_camera_staging(
+    separated = not user_template and not original_upload and uses_camera_staging(
         options, sends_video=sends_video, confirmed=bool(confirmed), provider=capabilities.provider,
     )
     metadata["inputPolicy"] = "camera-staging-separated-v1" if separated else "original-files-v1"
@@ -294,7 +312,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         if profile:
             asset['characterProfile'] = profile
     camera_transcript = None
-    if options.get("previsTranscript") == "camera_timeline_v1" or confirmed:
+    if ((not event_mode or spatial) and (options.get("previsTranscript") == "camera_timeline_v1" or confirmed)):
         timeline_directory = folder / "camera-timeline"
         try:
             scene_runtime = (scene_reference.get('serverSceneCorrection') or {}).get('runtime')
@@ -385,7 +403,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         len(asset_files) if spatial_input == "references" or not spatial else 0,
     )
     parts = metadata.get("characterAssetParts")
-    if bundle is None and (parts is None or metadata.get('characterAssetLayout')!='single') and any(asset["role"] == "character" for asset in asset_files):
+    if not user_template and bundle is None and (parts is None or metadata.get('characterAssetLayout')!='single') and any(asset["role"] == "character" for asset in asset_files):
         parts = await SpatialGuideBuilder(optimize_request, None, model=review_model).detect_asset_parts(asset_files)
         metadata["characterAssetParts"] = parts
         metadata['characterAssetLayout']='single'
@@ -423,7 +441,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
 
     spatial_suffix = ""
     shared_overhead = binding_cost = 0
-    if not confirmed or comparison:
+    if not event_mode and (not confirmed or comparison):
         prompt_assets = ([{"role": asset["role"]} for asset in options.get("assets", [])]
                          if not spatial or spatial_input == "references" else [])
         prompt_mode = "images" if spatial else mode
@@ -455,14 +473,17 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
     character_budget = capabilities.prompt_limit
     character_context = {**(guide_context or {}), "previsTimeline":
                          metadata.get("previsTranscript", {}).get("plan")}
-    direction = await prepare_character_direction(
-        optimize_request if analysis_available else None, store=self.store, cast=cast, model=review_model,
-        user_prompt=options["prompt"], scene_prompt=scene_prompt, duration=options["duration"],
-        source_identity=metadata["sourceIdentity"], context=character_context,
-        cached=metadata.get("characterDirection"), save=save_direction,
-        progress=lambda message: update(message=message), check_owner=direction_owner_check,
-        max_chars=character_budget, execution_contract=confirmed,
-    )
+    if event_mode:
+        direction = {'status': 'confirmed_event_direction', 'cast': cast, 'plan': {}}
+    else:
+        direction = await prepare_character_direction(
+            optimize_request if analysis_available else None, store=self.store, cast=cast, model=review_model,
+            user_prompt=options["prompt"], scene_prompt=scene_prompt, duration=options["duration"],
+            source_identity=metadata["sourceIdentity"], context=character_context,
+            cached=metadata.get("characterDirection"), save=save_direction,
+            progress=lambda message: update(message=message), check_owner=direction_owner_check,
+            max_chars=character_budget, execution_contract=confirmed,
+        )
     metadata["characterDirection"] = direction
     if confirmed:
         # Binding facts may be filled after guide mapping; the execution/source pin stays unchanged.
@@ -520,9 +541,33 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
                 "reason": "no_visible_scene_landmarks", "requestedMode": requested_mode,
                 "effectiveMode": mode,
             }
-            logging.getLogger("uvicorn.error").info(
-                "[wan-reference] job=%s · 화면 기준점 없음 · %s 입력으로 진행", job_id, mode)
-            update(metadata=metadata, message="카메라·배치 정보를 텍스트로 전달합니다.")
+            opening_job = wan_opening_fallback_job(job, capabilities, asset_files, confirmed=confirmed)
+            if opening_job is not None:
+                validate_video_input(client, 'spatial', 'first_frame', options['duration'],
+                                     options['resolution'], options['region'], 0)
+                metadata['executionAssetBindings'] = bindings
+                guide_delivery = build_event_delivery(options, confirmed, provider='wan', mode='images',
+                    assets=asset_files, cast=direction['cast'], asset_bindings=bindings)
+                guide_references = next(row['text'] for row in guide_delivery['sections']
+                                        if row['name'] == 'references')
+                generation_prompt = (generation_prompt + '\n\nOpening image references:\n' + guide_references
+                    + '\nRender the actual opening shot with the assigned people wearing their resolved garments. '
+                      'Never show a separate garment reference, portrait panel or an intermediate reveal.')
+                metadata['cameraReferenceFallback'].update(effectiveMode='spatial', spatialInput='first_frame')
+                update(metadata=metadata, message='카메라 MP4 대신 첫 장면의 인물과 의상을 담은 시작 이미지를 준비합니다.')
+                bundle, mode, spatial_input = await self._prepare_spatial_guides(
+                    job=opening_job, owner=owner, reference=reference, asset_files=asset_files,
+                    guide_directory=guide_directory, scene_prompt=scene_prompt,
+                    generation_prompt=generation_prompt, metadata=metadata, update=update)
+                if (mode, spatial_input) != ('spatial', 'first_frame'):
+                    raise GuideError('카메라 MP4를 대체할 첫 장면 이미지가 확정되지 않았습니다.')
+                job = opening_job
+                spatial = True
+                model_reference = reference
+            else:
+                logging.getLogger("uvicorn.error").info(
+                    "[wan-reference] 작업 %s · 화면 기준점 없음\n  입력 방식 %s", job_id, mode)
+                update(metadata=metadata, message="카메라·배치 정보를 텍스트로 전달합니다.")
         else:
             model_reference = camera_reference
             try:
@@ -535,17 +580,18 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         capabilities.provider == "wan" and max(options["duration"], metadata.get("duration") or 0) <= REFERENCE_CLIP_SECONDS
     )):
         metadata["cameraMp4Input"] = await asyncio.to_thread(inspect_camera_mp4, model_reference, capabilities.provider)
-    if confirmed:
-        if not comparison:
+    if (confirmed or event_mode) and not comparison:
+        if confirmed:
             metadata['executionAssetBindings'] = bindings
-            return await _prepare_selected_submission(self,job,owner,reference,folder,update,
-                metadata=metadata,contract=confirmed,direction=direction,asset_files=asset_files,
-                bundle=bundle,guide_directory=guide_directory,mode=mode,spatial=spatial,
-                spatial_input=spatial_input,model_reference=model_reference,scene_prompt=scene_prompt,
-                generation_prompt=generation_prompt,character_context=character_context,
-                presentation=presentation,client=client,review_model=review_model,
-                request=optimize_request if analysis_available else None,check_owner=direction_owner_check,
-                source_scene=scene_reference)
+        return await _prepare_selected_submission(self,job,owner,reference,folder,update,
+            metadata=metadata,contract=confirmed,direction=direction,asset_files=asset_files,
+            bundle=bundle,guide_directory=guide_directory,mode=mode,spatial=spatial,
+            spatial_input=spatial_input,model_reference=model_reference,scene_prompt=scene_prompt,
+            generation_prompt=generation_prompt,character_context=character_context,
+            presentation=presentation,client=client,review_model=review_model,
+            request=optimize_request if analysis_available else None,check_owner=direction_owner_check,
+            source_scene=scene_reference)
+    if confirmed:
         confirmed = build_execution_contract(scene_reference, metadata['sourceIdentity'], cast=direction['cast'],
                                               object_links=metadata.get('executionObjectLinks'))
         metadata['executionContract'] = confirmed
@@ -776,14 +822,11 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
     ))
 
 
-async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,metadata,contract,
-        direction,asset_files,bundle,guide_directory,mode,spatial,spatial_input,model_reference,
-        scene_prompt,generation_prompt,character_context,presentation,client,review_model,request,check_owner,
-        source_scene=None):
-    """Native execution delivery replaces the legacy chain of repeated appends."""
-    options=job['options'];sends_video=mode in ('video','spatial_motion')
-    if source_scene is None:
-        source_scene=source_scene_reference(self.service,job['source']) or {}
+def _assemble_fixed_delivery(job, update, *, metadata, contract, direction, asset_files,
+        bundle, mode, spatial, spatial_input, model_reference, reference, scene_prompt,
+        generation_prompt, character_context, presentation, client, source_scene):
+    options = job['options']
+    sends_video = mode in ('video', 'spatial_motion')
     vocal=vocal_overlap_contract(direction['cast'],options['prompt'],character_context,options['duration'],
         source_duration=metadata.get('previsTranscript',{}).get('sourceDuration'),execution_contract=contract,
         source_prompt=source_scene.get('request') or source_scene.get('scenePrompt'),
@@ -855,6 +898,32 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
         message = f'대사 시간 부족 또는 충돌 · 씬 {scenes} · 원문과 씬 시간 유지'
         logging.getLogger('uvicorn.error').warning('[voice-timing] job=%s %s', job['id'], message)
     update(metadata=metadata,message=message)
+    return delivery, diagnostics
+
+
+async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,metadata,contract,
+        direction,asset_files,bundle,guide_directory,mode,spatial,spatial_input,model_reference,
+        scene_prompt,generation_prompt,character_context,presentation,client,review_model,request,check_owner,
+        source_scene=None):
+    """Native execution delivery replaces the legacy chain of repeated appends."""
+    options=job['options'];sends_video=mode in ('video','spatial_motion')
+    if source_scene is None:
+        source_scene=source_scene_reference(self.service,job['source']) or {}
+    event_mode = is_event_job(options, getattr(client.capabilities, 'provider', None))
+    if event_mode:
+        delivery = build_event_delivery(options, contract, provider=client.capabilities.provider, mode=mode,
+            spatial_input=spatial_input, assets=asset_files, guides=(bundle or {}).get('guides', ()),
+            cast=direction['cast'], presentation=presentation, asset_bindings=metadata.get('executionAssetBindings', ()))
+        diagnostics = delivery['diagnostics']
+        metadata.update(deliveryDirection=delivery, submittedPrompt=delivery['prompt'],
+            deliveryDiagnostics=diagnostics, executionPolicyVersion='confirmed-event-v1',
+            promptTimeline={'method': 'confirmed_event_direction', 'aiCalls': 0})
+    else:
+        delivery, diagnostics = _assemble_fixed_delivery(job, update, metadata=metadata, contract=contract,
+            direction=direction, asset_files=asset_files, bundle=bundle, mode=mode, spatial=spatial,
+            spatial_input=spatial_input, model_reference=model_reference, reference=reference,
+            scene_prompt=scene_prompt, generation_prompt=generation_prompt, character_context=character_context,
+            presentation=presentation, client=client, source_scene=source_scene)
     protected=tuple(s['text'] for s in delivery['sections'] if s['protected'])
     if not spatial or spatial_input=='references':
         from ..character_direction import project_identity_references
@@ -862,6 +931,22 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
             asset_files,delivery.get('appearanceTimeline'),metadata.get('executionAssetBindings'),guide_directory/'identity')
         metadata['identityReferenceProjection']=identity_projection
         update(metadata=metadata)
+    if event_mode and uses_seedance_user_template(client.capabilities, mode):
+        prompt = delivery['prompt']
+        length, limit = len(prompt), client.capabilities.prompt_limit
+        metadata.update(inputPolicy='seedance-event-template-v1',
+                        promptBudget={'limit': limit, 'beforeCompression': length, 'final': length},
+                        deliveryPreflight={'limit': limit, 'characters': length, 'mediaStatus': 'not_submitted',
+                                           'sections': diagnostics['sectionCharacters']})
+        if not prompt.strip() or length > limit:
+            update(metadata=metadata)
+            raise PromptLengthError(f"Seedance 씬 연출 {length}자 · 허용 범위 1~{limit}자")
+        return await submit_prepared(self, job, owner, reference, update, SubmissionInputs(
+            prepared={'prompt': prompt}, model_reference=reference, sends_video=True,
+            comparison=None, mode=mode, spatial=False, spatial_input=spatial_input, separated=False,
+            asset_files=asset_files, bundle=None, guide_directory=guide_directory,
+            capabilities=client.capabilities, generation_prompt=prompt, scene_prompt='', metadata=metadata,
+        ))
     review_images=list(asset_files) if not spatial or spatial_input=='references' else []
     if spatial:
         review_images += [{'path':guide_directory/g['name'],'role':'composition','label':'confirmed opening'} for g in bundle['guides']]
@@ -886,7 +971,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
         logging.getLogger('uvicorn.error').info(
             '[video-background] job=%s · 요청 장소와 다름 · 배경 에셋 우선 유지 · 이미지 %s',
             job['id'], sorted(row['imageIndex'] for row in conflicts))
-    if spatial and bundle and input_report.get('imageCorrections'):
+    if spatial and contract and bundle and input_report.get('imageCorrections'):
         from .guides import guide_appearance_repairs, opening_conflict_fallback, use_opening_conflict_fallback
         findings = guide_appearance_repairs(input_report, review_images, bundle, delivery.get('appearanceTimeline'),
                                             time_scale=options['duration']/contract['duration'])
@@ -922,7 +1007,8 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
             repaired, repaired_mode, repaired_input = await self._prepare_spatial_guides(
                 job=job, owner=owner, reference=model_reference, asset_files=asset_files,
                 guide_directory=guide_directory, scene_prompt=options.get('scenePrompt', ''),
-                generation_prompt=options['prompt'], metadata=metadata, update=update,
+                generation_prompt=(generation_prompt if metadata.get('cameraReferenceFallback', {}).get('spatialInput')
+                                   == 'first_frame' else options['prompt']), metadata=metadata, update=update,
                 appearance_repairs=findings)
             if repaired_mode != mode or repaired_input != spatial_input:
                 raise GuideError('외형 보정 중 참조 입력 방식이 변경되어 중단했습니다.')
@@ -946,13 +1032,25 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
             report=input_report, images=review_images, bundle=bundle,
             timeline=delivery.get('appearanceTimeline'),
             input_format=(metadata.get('characterReferenceDelivery') or {}).get('requestedInput', spatial_input),
-            time_scale=options['duration']/contract['duration'],
+            time_scale=options['duration']/contract['duration'] if contract else 1,
             force=options.get('allowUnverifiedGuides') is True,
             previous=previous_appearance_repair,
             repair=repair_appearance_guides, recheck=recheck_appearance_guides,
             save=save_appearance_repair, check_owner=check_owner)
         metadata['spatialGuides'] = bundle
 
+    if event_mode:
+        # An input review may report appearance issues, but it cannot rewrite confirmed events.
+        metadata.update(inputValidation=input_report, promptPolicyVersion=PROMPT_POLICY_VERSION,
+            promptBudget={'scope': 'confirmed_event', 'limit': client.capabilities.prompt_limit,
+                          'final': len(delivery['prompt'])})
+        update(metadata=metadata, message='확정된 씬 연출과 참조 자료로 영상 생성을 준비합니다.')
+        return await submit_prepared(self, job, owner, reference, update, SubmissionInputs(
+            prepared={'prompt': delivery['prompt']}, model_reference=model_reference, sends_video=sends_video,
+            comparison=None, mode=mode, spatial=spatial, spatial_input=spatial_input,
+            separated=sends_video and model_reference != reference, asset_files=asset_files,
+            bundle=bundle, guide_directory=guide_directory, capabilities=client.capabilities,
+            generation_prompt=generation_prompt, scene_prompt=scene_prompt, metadata=metadata))
     correction_calls=0;correction_usage=[]
     def save(record):
         metadata['promptConsolidation']=record

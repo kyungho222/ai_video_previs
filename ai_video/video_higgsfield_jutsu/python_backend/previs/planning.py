@@ -7,7 +7,7 @@ from ..object_union import (extract_prompt_hints, build_object_registry,
                            bind_object_registry, verify_execution_registry, recover_registered_objects)
 from ..scene_contract import legacy_plan
 from ..scene_response_adapter import extract_scene_object
-from ..scene_direction import direction_wire_schema
+from ..scene_direction import direction_wire_schema, flatten_card_beats
 from ..scene_intent import request_sources
 from .policy import DEFAULT_REPAIR_MODEL, DESIGN_ATTEMPT_LIMIT, DESIGN_REPAIR_STAGE, PLAN_INSTRUCTIONS, REPAIR_INSTRUCTIONS, INITIAL_DESIGN_STAGE, RUNTIME_CORRECTION_LIMIT
 from .adaptation import adapt_with_completion
@@ -101,6 +101,40 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                'scenarioTitles': job.get('scenarioTitles', []), 'history': context,
                'baseline': job.get('sceneDirection') or (job.get('baseSnapshot') or {}).get('sceneDirection')
                    or job.get('sceneDesign') or (job.get('baseSnapshot') or {}).get('sceneDesign')}
+    rejected = (job.get('previsRegeneration') or {}).get('rejectedAttempts') or []
+    if rejected:
+        issues = rejected[-1]['issues']
+        instruction = 'Generate a complete new design from the request. Avoid these failures in the discarded candidate.'
+        card_issue = next((row for row in issues if row.get('kind') == 'scenario_card_coverage'), None)
+        channel_issue = any(row.get('kind') == 'action_channel_overlap' for row in issues)
+        semantic_issue = any(row.get('kind') == 'ai_execution_preflight' and row.get('status') == 'mismatch'
+                             and row.get('sourceQuote') for row in issues)
+        gemma_regeneration = model in ('gemma4-26b-a4b-it', 'google/gemma-4-26B-A4B-it')
+        if card_issue or gemma_regeneration:
+            model = job.get('repairModel') or DEFAULT_REPAIR_MODEL
+        if card_issue:
+            instruction += (' Provide at least one beat for each expected source card. '
+                            'Add further beats only for that card’s content, '
+                            'within the original timing and camera constraints.')
+            emit('log', f'[previs-regeneration] 시나리오 카드 범위 누락 또는 순서 오류 · 새 설계 모델 {model}')
+        elif semantic_issue:
+            instruction += (' Use the quoted source excerpts to fix the verified semantic mismatches '
+                            'while retaining the full scene sequence.')
+            emit('log', f'[previs-regeneration] 원문 근거가 확인된 연출 불일치 · 새 설계 모델 {model}')
+        if channel_issue:
+            instruction += (' For each action channel conflict, check the original request. Use one action for '
+                            'one requested motion. Place distinct successive actions in separate beats on the same card, '
+                            'preserving its timing and camera continuity.')
+            emit('log', f'[previs-regeneration] 같은 인물의 동작 채널 충돌 · 새 설계 모델 {model}')
+        elif gemma_regeneration and not (card_issue or semantic_issue):
+            emit('log', f'[previs-regeneration] Gemma 설계 검증 오류 · 새 설계 모델 {model}')
+        payload['regeneration'] = {
+            'instruction': instruction,
+            'issues': [{key: row[key] for key in (
+                'path', 'kind', 'reason', 'message', 'objectId', 'channel', 'actions',
+                'expectedCards', 'observedCards', 'missingCards', 'sourceQuote',
+            ) if key in row} for row in sorted(issues, key=lambda row: row.get('kind') != 'scenario_card_coverage')[:5]],
+        }
     revising=bool(job.get('baseSnapshot'))
     if revising:
         executed=(job['baseSnapshot'].get('sceneDesign') or {}).get('subjects',[])
@@ -162,14 +196,35 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                     'Describe timed possession, contact, wearing, support and state changes using existing actions '
                     'and relations with those object IDs. Omit unclear pairs. Confirmed cast assets supply appearance.',
         }
+    if not repairing:
+        rows = job['objectRegistry']['objects']
+        emit('log', f'[previs-registry] 장면 설계 전 객체 목록 · 총 {len(rows)}개')
+        bindings = payload.get('assetMapping', {}).get('confirmed', [])
+        for row in rows:
+            asset_ids = dict.fromkeys([*row.get('assetIds', []),
+                                       *(b['assetId'] for b in bindings if b.get('objectId') == row['id'])])
+            assets = ', '.join(log_message(value) for value in asset_ids) or '없음'
+            emit('log', f"[previs-registry] {log_message(row['id'])} · 이름={log_message(row['label'])}"
+                        f" · 유형={log_message(row['kind'])} · 역할={log_message(row.get('role') or '미지정')}"
+                        f" · 필수={'예' if row['required'] else '아니오'} · 에셋={assets}")
     emit('checkpoint', None)
     from ..scene_intent import source_scene_sections
-    stored_cards = job.get('scenarioSourceCards') if not revising else None
-    cards = (stored_cards or source_scene_sections(registry_source)) if not revising else []
+    stored_cards = job.get('scenarioSourceCards')
+    cards = stored_cards or source_scene_sections(registry_source)
+    if revising and not stored_cards and len(cards) != len(job.get('scenarioTitles') or ()):
+        # A numbered patch may name only the edited cards. It does not define the output inventory.
+        cards = []
+    group_cards = bool(job.get('regenerateIncomplete') and cards and not repairing)
+    if job.get('scenarioDirection'):
+        payload['directionUse'] = ('Execute the approved scene directions in order. Preserve story, speakers, exact dialogue '
+                                   'and explicit user timing. Choose internal animation timing where unspecified; '
+                                   'these estimates are for previs only. Carry state between scenes and shots.')
     if cards:
         payload['sourceCards'] = [
             {'card': i, 'heading': section['heading'], 'range': section.get('range'),
-             **({'text': section['text']} if stored_cards and section['text'] not in current_request else {})}
+             **({'outputGroup': f'card_{i}'} if group_cards else {}),
+             **({'text': section['text']} if group_cards or (
+                 stored_cards and section['text'] not in current_request) else {})}
             for i, section in enumerate(cards)
         ]
     if repairing:
@@ -199,7 +254,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             'model': model, 'instructions': REPAIR_INSTRUCTIONS if repairing else PLAN_INSTRUCTIONS + '\n' + KOREAN_ATMOSPHERE_RULE + '\n' + FRONT_CAMERA_RULE,
             'input': messages,
             'text': {'format': {'type': 'json_schema', 'name': 'previs_scene_design',
-                                'strict': True, 'schema': direction_wire_schema(source=registry_source, object_registry=job['objectRegistry'], sections=cards or None, assets=candidates if not repairing else ())}},
+                                'strict': True, 'schema': direction_wire_schema(source=registry_source, object_registry=job['objectRegistry'], sections=cards, assets=candidates if not repairing else (), group_cards=group_cards)}},
         }
         if repairing:
             budget.update(model=model,status='requested',request=body,
@@ -224,17 +279,25 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         job['rawSceneModelResponse'] = response
         if any(p.get('type') == 'refusal' for o in response.get('output', []) for p in o.get('content', [])):
             raise RuntimeError('선택 모델의 안전 정책으로 장면 설계가 거절되었습니다.')
-        value = None
+        value = registered = None
         asset_proposals = []
         try:
             value = extract_scene_object(response)
+            if group_cards:
+                value = flatten_card_beats(value, len(cards))
             asset_proposals = value.get('assetBindings', []) if isinstance(value, dict) and not repairing else []
             if isinstance(value, dict) and 'assetBindings' in value:
                 value = {key: item for key, item in value.items() if key != 'assetBindings'}
             job['rawSceneDirection'] = value
             registered = _registered_direction(value, job, registry_source,stage='raw_registry',emit=emit,warning_only=True)
-            adapted = await adapt_with_completion(request, {**response, 'structuredContent':registered}, job, source=current_request if revising else request_sources(current_request, history),
-                                           duration=job['duration'], titles=job.get('scenarioTitles') or ())
+            adapter_source = current_request if revising else request_sources(current_request, history)
+            adapter_args = {'duration': job['duration'], 'titles': job.get('scenarioTitles') or ()}
+            adapter_input = {**response, 'structuredContent': registered}
+            if job.get('regenerateIncomplete'):
+                from ..common_scene_adapter import adapt_scene_response
+                adapted = adapt_scene_response(adapter_input, request=adapter_source, **adapter_args)
+            else:
+                adapted = await adapt_with_completion(request, adapter_input, job, source=adapter_source, **adapter_args)
             semantic = job.get('semanticFinalization') or {}
             emit('log', f"[previs-adapter] Python 설계 보정 · {semantic.get('status', 'checked')} · "
                  f"미해결 {len(semantic.get('remainingIssues', []))}건")
@@ -273,19 +336,28 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                     or validation_issue_details((trace or {}).get('direction') or value,issues,job['objectRegistry'])})
             emit('checkpoint', None)
             emit('log', '[previs-design] 검증 오류: ' + json.dumps(issues, ensure_ascii=False))
+            warnings_only = job.get('validationWarningsOnly')
+            if job.get('regenerateIncomplete') and not warnings_only:
+                from .execution import SceneDesignError
+                raise SceneDesignError(str(error), issues) from error
             from ..scene_recovery import recover_scene
             recovery_audit={'stage':'registry_recovery','status':'started','timestamp':time.time(),'limit':128,'decisions':[],'omitted':0}
             job.setdefault('objectRegistryValidation',{}).setdefault('recoveryAttempts',[]).append(recovery_audit)
             recovery_input=None
+            registry_changes = []
             try:
-                recovery_input,registry_changes = recover_registered_objects(
-                    job.get('rawSceneDirection'),job['objectRegistry'],registry_source,diagnostics=recovery_audit)
-                recovery_input = _registered_direction(recovery_input, job, registry_source,stage='recovery_registry',emit=emit,warning_only=True)
+                recovery_input = registered if registered is not None else value
+                if warnings_only and group_cards and isinstance(recovery_input, dict) and 'beatsByCard' in recovery_input:
+                    recovery_input = flatten_card_beats(recovery_input, len(cards), allow_partial=True)
+                if not warnings_only:
+                    recovery_input,registry_changes = recover_registered_objects(
+                        job.get('rawSceneDirection'),job['objectRegistry'],registry_source,diagnostics=recovery_audit)
+                    recovery_input = _registered_direction(recovery_input, job, registry_source,stage='recovery_registry',emit=emit,warning_only=True)
                 if registry_changes:
                     job.setdefault('directionAdjustments',[]).extend(deepcopy(registry_changes))
                     job.setdefault('designValidation',[]).append({'stage':'registry_recovery',
                         'changes':deepcopy(registry_changes),'status':'revalidated'})
-                if getattr(error,'object_registry_report',None):
+                if getattr(error,'object_registry_report',None) and not warnings_only:
                     # A repaired registry now enters the same structural and
                     # semantic adapter as a normal response, with its existing
                     # single completion budget; never bypass that pass.
@@ -295,7 +367,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                 else:
                     recovered = recover_scene(recovery_input,
                         source=current_request if revising else request_sources(current_request, history), duration=job['duration'],
-                        titles=job.get('scenarioTitles') or ())
+                        titles=job.get('scenarioTitles') or (), skip_overlapping_actions=bool(warnings_only))
                 _registered_direction(recovered['direction'], job, registry_source,stage='recovered_registry',emit=emit,warning_only=True)
                 _verify_execution(recovered['execution'],job,emit)
                 recovery_audit['status']='revalidated'
@@ -321,6 +393,10 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             job.setdefault('directionAdjustments', []).extend(recovered['adjustments'])
             job['sceneAdapter'] = {'version':1, 'status':'recovered',
                 'conventions':recovered['conventions'], 'normalizationChanges':recovered['changes']}
+            if warnings_only:
+                findings = [*issues, *(row for row in recovered['errors'] if row not in issues)]
+                _record_validation_warning(job, {'issues': findings}, 'scene_design')
+                emit('log', f'[previs-validation] 장면 설계 불일치 기록 · 문제 {len(findings)}건 · 실행 계속')
             emit('log', '[previs-design] Python 복구 후 생성 계속: ' + json.dumps({
                 'issues':recovered.get('errors',[]), 'changes':recovered['changes']}, ensure_ascii=False))
         finally:
@@ -331,6 +407,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             if (message := {
                 'expression_unresolved': '표정을 확정하지 못해 사용자 장면 지시를 최종 영상에 유지합니다.',
                 'unverified_track_reference': '대상 참조가 확정되지 않은 동작만 최종 영상에 위임합니다.',
+                'overlapping_action_skipped': '같은 인물의 같은 동작 채널에서 겹친 후속 동작을 건너뛰었습니다.',
                 'unverified_locomotion_prop': '이동은 유지했지만 함께 사용하는 소품과 손 연결은 미확정입니다.',
                 'unverified_continuity_deferred': '충돌하는 연속성 값은 미확정으로 남겼습니다.',
                 'unverified_movement_destination': '이동 목적지를 확정할 수 없어 프리비즈에서는 제자리를 유지하고 원래 동작을 최종 영상에 위임합니다.',

@@ -19,7 +19,7 @@ from ..repositories import runtime_base
 from ..pipeline_log import log_request, logger as pipeline_logger
 from ..prompt_filter import filter_user_prompts, PromptFilterError
 from ..openai_accounts import ACCOUNT_DB_FIELD, AccountRoutingError, openai_accounts, request_account_db
-from ..scenario.sessions import deduplicate_scenario_echo, scenario_previs_input
+from ..scenario.sessions import MAX_PRODUCTION_CHARS, deduplicate_scenario_echo, scenario_previs_input, strip_previs_overview
 from ..work_settings import request_work_metadata, effective_chat_model
 from ..media_archive import MediaExpired, ArchiveError
 from ..retention_policy import is_expired
@@ -35,7 +35,8 @@ def _submission_response(job, session, *, reused=False):
 
 
 def _archived_submission(service,record):
-    if not record or record.get('state')!='completed' or not record.get('previsRequestFingerprint'):
+    if (not record or record.get('state') != 'completed' or not record.get('previsRequestFingerprint')
+            or record.get('completionStatus') == 'incomplete'):
         return None
     job_id=record['jobId']
     index=record.get('previsMediaIndex')
@@ -74,7 +75,7 @@ def _reusable_submission(service,session_id,fingerprint):
         return None
     if match['state']=='running':
         return _submission_response(data,session_id,reused=True)
-    if match['state']!='completed':
+    if match['state'] != 'completed' or data.get('completionStatus') == 'incomplete':
         return None
     for media in data.get('media',[]):
         archived=media.get('archive') or {}
@@ -99,7 +100,7 @@ def create_previs_router(service):
     @router.post("/api/chat", status_code=202, include_in_schema=False)
     @log_request("프리비즈 생성")
     async def chat(request: Request):
-        if len(await request.body()) > 16384:
+        if len(await request.body()) > MAX_PRODUCTION_CHARS * 4 + 16384:
             raise HTTPException(413, detail="입력이 너무 깁니다.")
         try:
             body = await request.json()
@@ -142,6 +143,21 @@ def create_previs_router(service):
                 if header_session_id:
                     raise HTTPException(404, detail="저장된 시나리오가 없습니다. 시나리오를 다시 생성하세요.") from None
                 # A body sessionId may refer to the existing previs chat, not a scenario.
+        saved_scenario = scenario
+        if scenario is None and 'scenarioScenes' in body:
+            from ..scenario.contract import validate_draft_cards
+            title, summary = body.get('scenarioTitle', ''), body.get('scenarioSummary', '')
+            if not isinstance(title, str) or len(title) > 120 or not isinstance(summary, str) or len(summary) > 4000:
+                raise HTTPException(400, detail="시나리오 제목과 개요를 확인하세요.")
+            try:
+                cards = validate_draft_cards(body['scenarioScenes'])
+            except ValueError as error:
+                raise HTTPException(400, detail=str(error)) from None
+            scenario = {'title': title.strip(), 'summary': summary.strip(), 'scenes': cards, 'settings': {}}
+        has_direction = scenario is not None and any('direction' in card for card in scenario['scenes'])
+        timing_mode = body.get('timingMode', 'event' if has_direction else None)
+        if timing_mode not in (None, 'event', 'fixed') or (timing_mode == 'event' and scenario is None and not body.get('sourceJobId')):
+            raise HTTPException(400, detail="시간 배분 방식과 시나리오 카드를 확인하세요.")
         if scenario is not None:
             merged_message, message_value = scenario_previs_input(scenario, body["message"])
             body = {
@@ -152,12 +168,13 @@ def create_previs_router(service):
                 "sessionId": scenario_session_id,
             }
         message = deduplicate_scenario_echo(body["message"]).strip()
-        if not message or len(message) > 8000:
+        limit = MAX_PRODUCTION_CHARS if has_direction or timing_mode == 'event' else 8000
+        if not message or len(message) > limit:
             pipeline_logger.warning(
                 "[요청 %s] 프리비즈 입력 검증 실패 · header_session=%s body_session=%s "
-                "scenario_loaded=%s input_chars=%d resolved_chars=%d limit=8000",
+                "scenario_loaded=%s input_chars=%d resolved_chars=%d limit=%d",
                 request.state.pipeline_id, bool(header_session_id), bool(body_session_id),
-                scenario is not None, len(message_value.strip()), len(message),
+                scenario is not None, len(message_value.strip()), len(message), limit,
             )
             if not message:
                 detail = (
@@ -167,8 +184,8 @@ def create_previs_router(service):
                 )
             else:
                 detail = (
-                    f"시나리오와 추가 요청사항을 합친 내용이 {len(message):,}자로 8,000자를 초과했습니다. "
-                    "제목·개요·장면 내용 또는 추가 요청사항을 줄여 주세요."
+                    f"시나리오와 추가 요청사항을 합친 내용이 {len(message):,}자로 {limit:,}자를 초과했습니다. "
+                    "제목·장면 내용 또는 추가 요청사항을 줄여 주세요."
                     if scenario is not None else
                     f"장면 내용이 {len(message):,}자로 8,000자를 초과했습니다. 내용을 줄여 주세요."
                 )
@@ -241,6 +258,10 @@ def create_previs_router(service):
                 'assets':[(asset.get('sha256') or asset.get('id'),asset.get('role')) for asset in assets],
                 'selectedAssets':('assets' in body or 'category' in body),
             }
+            if timing_mode:
+                reuse_settings['timingMode'] = timing_mode
+            if scenario is not None and has_direction:
+                reuse_settings['scenarioCards'] = scenario['scenes']
             if account_db is not None:
                 reuse_settings[ACCOUNT_DB_FIELD] = account_db
             fingerprint=None if new_scene else sha256(json.dumps(
@@ -260,10 +281,17 @@ def create_previs_router(service):
                 revision_base=resolve_revision_baseline(service,revision_source,session_id)
                 session_id=session_id or revision_base.get('sessionId')
                 baseline_prompt=revision_base.get('scenePrompt') or baseline_prompt
+            if scenario is not None:
+                baseline_prompt = strip_previs_overview(baseline_prompt, scenario)
+                if revision_base and revision_base.get('scenePrompt'):
+                    revision_base = {**revision_base, 'scenePrompt': baseline_prompt}
             from ..work_settings import resolve_previs_duration
             try:
                 # Resolve against the new user input, not the combined old scenario.
-                duration = resolve_previs_duration(body, message_value.strip(),
+                duration_body = body
+                if scenario and 'duration' not in body and scenario['settings'].get('duration') is not None:
+                    duration_body = {**body, 'duration': scenario['settings']['duration']}
+                duration = resolve_previs_duration(duration_body, message_value.strip(),
                     baseline_duration=(revision_base or {}).get('duration'))
             except ValueError as error:
                 raise HTTPException(400, detail=str(error)) from None
@@ -280,7 +308,7 @@ def create_previs_router(service):
             # The scenario is already in the completed baseline; persist only the
             # new correction so it stays distinct and receives priority.
             store_message = (message_value
-                             if scenario is not None and baseline_prompt and message_value else
+                             if scenario is not None and baseline_prompt and message_value and not has_direction else
                              revision_instruction(baseline_prompt,message) if baseline_prompt else message)
             if fingerprint and (reused:=_reusable_submission(service,session_id,fingerprint)):
                 return reused
@@ -297,7 +325,20 @@ def create_previs_router(service):
             raise HTTPException(error.status_code, detail=str(error)) from None
         except ValueError as exc:
             raise HTTPException(409, detail=str(exc)) from None
-        if scenario is not None and not job.get("baseSnapshot"):
+        previous_snapshot = job.get('baseSnapshot') or {}
+        if scenario is not None and (has_direction or timing_mode == 'event'):
+            from ..scenario.sessions import scenario_direction_snapshot
+            job['scenarioDirection'] = scenario_direction_snapshot(scenario)
+            job['timingMode'] = timing_mode
+            # This revision replaces the cards. A concatenation with the old
+            # script can resurrect removed actions, lines and camera directions.
+            job['scenePrompt'] = message
+            job['request'] = message
+            history[-1:] = [{'role': 'user', 'content': message}]
+        elif previous_snapshot.get('scenarioDirection'):
+            job['scenarioDirection'] = previous_snapshot['scenarioDirection']
+            job['timingMode'] = timing_mode or previous_snapshot.get('timingMode', 'event')
+        if scenario is not None and (has_direction or not previous_snapshot):
             from ..scenario.sessions import scenario_source_cards
             job["scenarioSourceCards"] = scenario_source_cards(scenario)
         job["chatModel"] = model
@@ -308,7 +349,7 @@ def create_previs_router(service):
             job['previsCharacterAssets'] = assets
         elif revision_base and 'previsCharacterAssets' in revision_base:
             job['previsCharacterAssets'] = revision_base['previsCharacterAssets']
-        await prepare_previs_usage(service, job, body, scenario=scenario,
+        await prepare_previs_usage(service, job, body, scenario=saved_scenario,
                                    metadata=work_metadata, request_id=request.state.pipeline_id)
         job["promptFilter"] = prompt_filter
         try:
@@ -386,6 +427,7 @@ def create_previs_router(service):
                 "requestCompliance",
                 "pipeline",
                 "designValidation",
+                "previsRegeneration",
                 "executionPreflight",
                 "sceneRenderGate",
                 "projectCreation",

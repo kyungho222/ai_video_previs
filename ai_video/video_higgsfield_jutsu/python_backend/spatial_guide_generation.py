@@ -154,9 +154,22 @@ class OpenAIGuideImageEditor:
             raise GuideError("공간 가이드 이미지 결과를 확인할 수 없습니다.") from None
 
 
-def guide_mapping_for_frame(mapping, requested_appearance):
+def guide_mapping_for_frame(mapping, requested_appearance, wardrobe_links=None):
     """Project resolved attributes for delivery; preserve original asset analysis."""
     result = deepcopy(mapping)
+    attached = set()
+    for index, wearers in (wardrobe_links or {}).items():
+        for wearer in wearers:
+            targets = [entity for entity in result['entities']
+                       if requested_appearance.get(entity['id'], {}).get('objectId') == wearer
+                       and requested_appearance[entity['id']]['attributes'].get('clothing')]
+            if len(targets) == 1:
+                targets[0].setdefault('wardrobeAssetIndices', []).append(index)
+                attached.add(index)
+    if attached:
+        for entity in result['entities']:
+            entity['assetIndices'] = [index for index in entity['assetIndices'] if index not in attached]
+        result['entities'] = [entity for entity in result['entities'] if entity['assetIndices']]
     for entity in result['entities']:
         resolved = requested_appearance.get(entity['id'])
         if resolved:
@@ -199,7 +212,7 @@ def guide_scene_context(scene_brief, user_request, mapping, requested_appearance
         'scope': 'Story supplies actions, location, props and camera. For the listed object IDs, '
                  'use the assigned asset for face, apparent age, gender and other physical traits. '
                  'Role IDs, labels and story descriptions cannot override asset age or gender. '
-                 'Apply only the resolved wardrobe and hairstyle changes in requestedAppearance; '
+                 'Apply only the resolved styling attributes changes in requestedAppearance; '
                  'the remaining requestedAppearance attributes describe asset defaults.'},
         'userAppearanceRequest': {'scope': 'unassigned_roles_only',
                                   'source': 'sceneBrief.storyContext'}}
@@ -222,7 +235,10 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
             bundle["guides"].append(entry)
         target = directory / entry["name"]
         expected_appearance = requested_appearance(frame)
-        frame_mapping = guide_mapping_for_frame(bundle["mapping"], expected_appearance)
+        wardrobe_links = {}
+        for row in bundle.get('wardrobeBindings', []):
+            wardrobe_links.setdefault(row['assetIndex'], []).append(row['objectId'])
+        frame_mapping = guide_mapping_for_frame(bundle["mapping"], expected_appearance, wardrobe_links)
         snapshot = guide_snapshot_context(execution_contract, frame['time'])
         scene_context = guide_scene_context(
             snapshot if snapshot is not None else scene_brief_for_frame(index, opening_state, brief),
@@ -310,6 +326,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                         hidden.append(entity["label"])
                         continue
                     visible_indices.update(entity["assetIndices"])
+                    visible_indices.update(entity.get('wardrobeAssetIndices', ()))
                     entities.append(
                         {
                             **{
@@ -317,6 +334,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                                 for key in ("id", "label", "assetIndices")
                             },
                             "bbox": sample["bbox"],
+                            'wardrobeAssetIndices': entity.get('wardrobeAssetIndices', ()),
                         }
                     )
                 environment_refs=bundle['mapping'].get('environmentReferences',[])
@@ -358,6 +376,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                         for position, (original, _) in enumerate(visible_assets)
                     }
                 for entity in entities:
+                    wardrobe = entity.pop('wardrobeAssetIndices')
                     entity['assetReferences'] = [
                         {'image': image_number, 'role': role}
                         for image_number, role in sorted({
@@ -365,8 +384,9 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                             for value in entity['assetIndices']
                         })
                     ]
+                    entity['assetReferences'].extend({'image': edit_indices[value], 'role': 'wardrobe'} for value in wardrobe)
                     entity["editImageNumbers"] = sorted(
-                        {edit_indices[value] for value in entity.pop("assetIndices")}
+                        {edit_indices[value] for value in (*entity.pop("assetIndices"), *wardrobe)}
                     )
                 appearance_request = scene_context['userAppearanceRequest']
                 if (isinstance(appearance_request, str) and appearance_request
@@ -378,8 +398,9 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     ASSET_DELIVERY_AUTHORITY_RULES + ' ' + ACTIVITY_SPACE_RULES +
                     "Edit Image 1 as an exact camera-layout reconstruction at this SINGLE instant. "
                     "Resolve input conflicts by these separate authorities, before considering scene descriptions: "
-                    "1. APPEARANCE: Preserve each linked character's face from its assigned asset image. Apply the resolved wardrobe and hairstyle in requestedAppearance from this frame; use the asset for other features. Unbound subjects follow the prompt. "
+                    "1. APPEARANCE: Preserve each linked character's face from its assigned asset image. Apply the resolved styling attributes in requestedAppearance from this frame; use the asset for other features. Unbound subjects follow the prompt. "
                     "Rebuild each visible story entity from its assetReferences/editImageNumbers. "
+                    "A wardrobe reference shows the named person's clothing. Dress that person in it; never stage it as a separate object or copy clothing from the identity reference. "
                     "environmentAppearanceReferences are atmosphere references, never foreground bbox objects or full-frame image replacements. "
                     "A general request to use an asset does not require copying its photo composition; preserve explicit exact-place reproduction requests. "
                     "Image 1 supplies NO final character appearance. "
@@ -442,7 +463,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     body["images"].append({"image_url": image_data_url(previous_path)})
                     body["prompt"] += (
                         f" Image {len(body['images'])} is the PREVIOUS SCENE continuity reference. "
-                        "Inherit its actual environment architecture, landmarks, materials, lighting, wardrobe, "
+                        "Inherit its environment, landmarks, materials, lighting, styling unchanged by this frame's requestedAppearance, "
                         "prop identity and physical state. Evolve character positions, facing, contacts and camera "
                         "naturally toward the CURRENT Image 1 layout and action phase; do not freeze or copy "
                         "the previous pose or reset the environment. Original assets remain authoritative for identity. "
@@ -507,13 +528,14 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                         "For roles listed in appearanceAuthority, use the assigned image to judge face, apparent age and gender. "
                         "An age or gender difference between the asset and the role is a casting choice: asset matches that differ from the role description are valid. "
                         "Do not fail assetIdentityPreserved or sceneStatePreserved for that casting difference. "
-                        "Reject an actual wrong or swapped asset identity. Check resolved wardrobe and hairstyle in requestedAppearance at this timestamp and report observed style mismatches in sceneStatePreserved and issues. "
+                        "Reject an actual wrong or swapped asset identity. Check resolved styling attributes in requestedAppearance at this timestamp and report observed style mismatches in sceneStatePreserved and issues. "
                         "For unbound roles and other entities, check their resolved requestedAppearance where supplied and use the scenario for the remaining attributes. "
                         "Check only entities expected visible in this frame; preserve hidden/offscreen state. Judge asset identity/proportions/materials, camera composition/positions, removal of proxy geometry, and intended cast count. "
                         "Use registered character references and requestedAppearance for assigned role appearance; use source layout for geometry/camera, not character identity. "
                         "For assigned backgrounds check setting and atmosphere; source photo framing only matters for explicit exact reproduction. "
                         "Check environmental perspective, human scale, support/contact and lighting together with actor staging; report observed contradictions in sceneStatePreserved and issues. "
-                        + "Use mapping appearance as a default where requestedAppearance has no resolved state. Check facial identity against the asset and wardrobe and hairstyle against requestedAppearance when provided. "
+                        + "Use mapping appearance as a default where requestedAppearance has no resolved state. Check facial identity against the asset and explicit styling against requestedAppearance when provided. "
+                        + "For an assigned wardrobe, report a clearly observed garment mismatch as APPEARANCE_CONFLICT with the expected and observed clothing. Do not use this code for uncertainty. "
                         +
                         "A textured proxy or extra mannequin is a failure. Do not require an off-screen entity to appear. For each issue specify the correction needed from the original layout, including perspective and overlap when relevant. "
                         "Check locationContinuityPreserved against the scene brief and source layout: retain the indoor/outdoor "

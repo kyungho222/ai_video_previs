@@ -13,7 +13,7 @@ from ..ai_usage import TERMINAL_VIDEO_STATES, report_usage, usage_row
 from ..usage_registration import record_video_usage
 from ..work_settings import video_analysis_model
 from ..openai_accounts import openai_accounts
-from ..bgm import inspect_native_audio, mix_background_music, remove_native_audio
+from ..bgm import inspect_native_audio, keep_audio_in_windows, mix_background_music, remove_native_audio
 from ..camera_reference import source_scene_reference
 from ..previs_timeline import bind_source_identity
 
@@ -30,15 +30,17 @@ def finalize_video_usage(self, job_id):
     record_video_usage(self, job_id)
 
 
-async def finish_video_audio(candidate, assets, options, *, voice_expected=False):
+async def finish_video_audio(candidate, assets, options, *, voice_expected=False, dialogue_windows=None):
     voice_enabled = options.get("voiceEnabled")
-    native_audio = await inspect_native_audio(candidate) if voice_enabled is not None else None
+    native_audio = await inspect_native_audio(candidate) if voice_enabled is not None or dialogue_windows is not None else None
     if voice_enabled is False and native_audio:
         await remove_native_audio(candidate)
+    elif dialogue_windows is not None and native_audio:
+        await keep_audio_in_windows(candidate, dialogue_windows)
     if options.get("audioMode") == "bgm":
         await mix_background_music(candidate, assets, options["audioAssets"],
                                    mix_mode=options.get("audioMixMode", "sequential"))
-    if voice_enabled is None:
+    if voice_enabled is None and dialogue_windows is None:
         return None
     music_enabled = options.get("musicEnabled", False)
     final_audio = await inspect_native_audio(candidate)
@@ -53,7 +55,8 @@ async def finish_video_audio(candidate, assets, options, *, voice_expected=False
         "status": "issues_found" if issues else "track_checked",
         "voiceEnabled": voice_enabled, "musicEnabled": music_enabled,
         "nativeAudioTrack": native_audio, "finalAudioTrack": final_audio,
-        "nativeAudioRemoved": voice_enabled is False and native_audio,
+        "nativeAudioRemoved": (voice_enabled is False or dialogue_windows == []) and native_audio,
+        **({"dialogueAudioWindows": dialogue_windows} if dialogue_windows is not None else {}),
         "voiceContent": "not_assessed" if voice_enabled else "disabled",
         "generatedMusic": "not_assessed" if voice_enabled else "disabled",
         "lipSync": "not_assessed", "issues": issues,
@@ -97,25 +100,27 @@ async def _review_completed_video(self, job, owner, reference, candidate, folder
         {**moment, "time": moment["time"] * options["duration"] / source_duration}
         for moment in transcript.get("plan", {}).get("criticalMoments", [])
     ]
+    delivery = current['metadata'].get('deliveryDirection') or {}
+    event_review = delivery.get('timingMode') == 'event'
     output_report = await validate_video_result(
         optimize_request if analysis_available else None,
         model=review_model,
         result=candidate,
-        reference=reference_path,
+        reference=None if event_review else reference_path,
         images=output_images,
         directory=folder / "validation" / owner,
-        user_prompt=options["prompt"],
+        user_prompt=delivery["prompt"] if event_review else options["prompt"],
         scene_prompt=options.get("scenePrompt", ""),
         submitted_prompt=current["metadata"].get("submittedPrompt", ""),
         cached=current["metadata"].get("outputValidation"),
-        critical_moments=critical_moments,
-        scene_flow_policy=options.get("sceneFlowPolicy"),
+        critical_moments=[] if event_review else critical_moments,
+        scene_flow_policy="authored_events" if event_review else options.get("sceneFlowPolicy"),
         character_direction={key: current["metadata"]["characterDirection"][key]
                              for key in ("status", "cast", "plan")}
                             if current["metadata"].get("characterDirection") else None,
-        execution_contract=current['metadata'].get('executionContract'),
+        execution_contract=None if event_review else current['metadata'].get('executionContract'),
         output_duration=options['duration'],
-        appearance_timeline=(current['metadata'].get('deliveryDirection') or {}).get('appearanceTimeline'),
+        appearance_timeline=None if event_review else delivery.get('appearanceTimeline'),
     )
     audio_delivery = current["metadata"].get("audioDelivery")
     if audio_delivery:
@@ -242,6 +247,7 @@ async def _wait_for_result(self, job, owner, reference, candidate, folder, updat
                 audio_delivery = await finish_video_audio(
                     candidate, self.assets, options,
                     voice_expected=bool(voice.get("utterances") or voice.get("performances")),
+                    dialogue_windows=(metadata.get("deliveryDirection") or {}).get("dialogueAudioWindows"),
                 )
             if audio_delivery:
                 update(metadata={**metadata, "audioDelivery": audio_delivery})

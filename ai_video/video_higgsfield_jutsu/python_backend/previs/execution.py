@@ -8,7 +8,7 @@ import httpx
 from copy import deepcopy
 from uuid import uuid4
 from ..cloud_python import HIGGSFIELD_PYTHON_BYTES, check_cloud_python_size, prepare_cloud_python
-from .rendering import finalize_current_previs
+from .rendering import completion_outcome, finalize_current_previs
 from .compiler import compile_scene
 from ..remote_tools import operation_recovery_needed
 from ..scene_contract import legacy_plan
@@ -24,7 +24,8 @@ class SceneQualityGateError(RuntimeError):
 class SceneDesignError(RuntimeError):
     """Confirmed scene-data/ROI failure that the original model may revise."""
 
-    def __init__(self, message, issues=None):
+    def __init__(self, message, issues=None, *, stage='scene_design'):
+        self.stage = stage
         self.issues = issues or [{'path': 'execution', 'message': message}]
         super().__init__(message)
 
@@ -135,6 +136,12 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         design = prepare_execution(design, job, emit)
     if review_request is not None:
         design = await review_prepared_execution(review_request, job, design, emit)
+        preflight = job.get('executionPreflight') or {}
+        if job.get('regenerateIncomplete') and preflight.get('status') == 'issues_found':
+            if not job.get('validationWarningsOnly'):
+                raise SceneDesignError('실행 전 검증에서 새 설계가 필요한 불일치가 확인됐습니다.',
+                                       preflight.get('issues'), stage='execution_preflight')
+            emit('log', '[previs-validation] 실행 전 검증 불일치 기록 · 실행 계속')
     if job.get('previsAssetBindingVersion'):
         from ..asset_object_bindings import resolve_scene_asset_bindings
         from ..character_direction import previs_asset_appearance
@@ -220,7 +227,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         error = operation.get('error') or content.get('error') or {}
         message = str(error.get('message') or error)
         if error.get('code') == 'PYTHON_EXCEPTION' and 'Python camera framing could not fit focus geometry' in message:
-            raise SceneDesignError(message)
+            raise SceneDesignError(message, stage='remote_scene_build')
         raise RuntimeError('Python 장면 실행 실패: ' + message)
     from .diagnostics import load_scene_diagnostics
     diagnostics_started=time.monotonic()
@@ -286,7 +293,8 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     quality = assess_intent(job.get('sceneDirection'), design, runtime, request_sources(job.get('request', ''), history),
                             corrections=[job.get('serverSceneCorrection'),job.get('sceneState'),job.get('relationQuality')],
                             measurement_audit=validation['requiredMeasurements'],
-                            dialogue_changes=job.get('sceneAdapter',{}).get('dialogue',{}).get('changes',()))
+                            dialogue_changes=job.get('sceneAdapter',{}).get('dialogue',{}).get('changes',()),
+                            coarse_previs=bool(job.get('regenerateIncomplete')))
     recovery_issues = [issue for row in job.get('designValidation', []) for issue in row.get('issues', [])]
     relation_issues = [{'path':'relations', 'message':job['relationQuality']['error']}] if job.get('relationQuality',{}).get('error') else []
     quality['recoveryHistory']=recovery_issues
@@ -338,7 +346,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             executionOperationId=operation_id)
         emit('log','[previs-runtime-repair] 재검증 '+('핵심 불일치 남음' if failed else '핵심 검증 통과'))
         emit('checkpoint',None)
-    while (failed and not measurement_failed and correction_request is not None
+    while (failed and not job.get('regenerateIncomplete') and not measurement_failed and correction_request is not None
            and budget.get('used', 0) < RUNTIME_CORRECTION_LIMIT):
         # Retry only from a settled scene with measured or source-backed failures.
         feedback = critical
@@ -382,6 +390,11 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             return await run_scene(client,job,repaired,history,emit,correction_request=correction_request)
     job['sceneRenderGate'] = {'status': 'ready_with_warnings' if critical else 'ready',
                               'issues': deepcopy(critical), 'correctionsUsed': budget['used']}
+    if job.get('regenerateIncomplete') and not job.get('validationWarningsOnly'):
+        outcome = completion_outcome(job)
+        if outcome['completionStatus'] == 'incomplete':
+            raise SceneDesignError('프리비즈 실행 결과가 불완전해 새 설계가 필요합니다.',
+                                   outcome['requestCompliance']['issues'], stage='runtime_validation')
     if critical:
         emit('log', f'[previs-quality] 핵심 실행 검증 미충족 · {len(critical)}건 · 기록 후 렌더링 계속 · 미충족 연출 영상 모델 위임')
     job['composition']['state'] = 'completed'

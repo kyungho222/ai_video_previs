@@ -25,6 +25,8 @@ from .policy import (WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CON
                      WAN_MP4_STAGING_USE, wan_mp4_reference_rule, wan_silent_audio, wan_voice_rules)
 from .results import LostLease, finish_video_audio
 from .segment_direction import segment_visual_sections
+from .prompt_sections import finalize_submission_prompt
+from .submission_diagnostics import log_object_delivery
 
 
 def file_sha256(path):
@@ -97,6 +99,9 @@ def segment_prompt(delivery, full_prompt, start, end, duration, *, execution=Non
     source_range = f'{round(start, 6)}–{round(end, 6)}'
     if windows is None:
         windows = reference_windows(duration)
+    if delivery.get('timingMode') == 'event':
+        from .event_delivery import event_segment_prompt
+        return event_segment_prompt(delivery, execution, windows, start, end, duration)
     cues = []
     for original in delivery.get("vocalCueContract", []):
         exact = "start" in original and "end" in original
@@ -219,7 +224,10 @@ async def prepare_segments(self, job, update, inputs, ratio):
     directory.mkdir(parents=True, exist_ok=True)
     execution = metadata.get('executionContract')
     direction = metadata.get('deliveryDirection') or {}
-    windows = scene_reference_windows(duration, execution, direction.get('vocalCueContract', []))
+    cues = direction.get('vocalCueContract', [])
+    if direction.get('timingMode') == 'event':
+        cues = [cue for cue in cues if 'start' in cue and 'end' in cue]
+    windows = scene_reference_windows(duration, execution, cues)
     clips = (await asyncio.to_thread(split_reference_mp4, inputs.model_reference, directory,
                                     duration=duration, windows=windows)
              if inputs.sends_video else [])
@@ -229,14 +237,19 @@ async def prepare_segments(self, job, update, inputs, ratio):
         path = clip_paths.get((start, end))
         prompt = segment_prompt(direction, inputs.prepared['prompt'], start, end, duration,
                                 execution=execution, has_video=path is not None, windows=windows)
+        prompt, cleanup = finalize_submission_prompt(
+            prompt, direction.get('vocalCueContract', ()), segmented=True,
+            preserve_context=bool((metadata.get('vocalOverlap') or {}).get('unresolved')),
+        )
         if len(prompt) > inputs.capabilities.prompt_limit:
             raise PromptLengthError(f"{start}–{end}초 구간의 영상 프롬프트가 한도를 초과합니다.")
-        part = {"start": start, "end": end, "prompt": prompt}
+        part = {"start": start, "end": end, "prompt": prompt, "promptCleanup": cleanup}
         if path is not None:
             part.update(file=path.name, sha256=await asyncio.to_thread(file_sha256, path))
         parts.append(part)
     assets = [{"path": str(Path(a["path"]).resolve().relative_to(self.root.resolve())),
-               "role": a["role"], "mediaType": a.get("mediaType", "image/jpeg")} for a in inputs.asset_files]
+               "role": a["role"], "mediaType": a.get("mediaType", "image/jpeg"),
+               "id": a.get("id"), "label": a.get("label") or a.get("name")} for a in inputs.asset_files]
     delivery = metadata["referenceDelivery"]
     reference_kind = "segmented" if inputs.sends_video else None
     delivery.update(payloadStatus="prepared", referenceVideoKind=reference_kind,
@@ -335,6 +348,7 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
     music_url = None
     reference_index = 0
     paths = []
+    dialogue_windows = (metadata.get("deliveryDirection") or {}).get("dialogueAudioWindows")
     for index, part in enumerate(parts, 1):
         result_path = directory / f"result-{index:03d}.mp4"
         if not part.get("taskId"):
@@ -355,7 +369,7 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                 image_number = len(images) + 1
                 next_direction = (
                     "Direct subsequent action and cuts from the user brief. Carry over the seat, contact and props only where consistent with it. "
-                    if not has_video or reference_use in (WAN_CONTEXTUAL_MP4_USE, WAN_MP4_STAGING_USE)
+                    if not has_video or options.get('timingMode') == 'event' or reference_use in (WAN_CONTEXTUAL_MP4_USE, WAN_MP4_STAGING_USE)
                     else "Follow Video 1 and the timeline for subsequent action and any prescribed cut or change. "
                 )
                 hint = (
@@ -396,6 +410,10 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
             audio_args = {}
             if "voiceEnabled" in options:
                 audio_args["generate_audio"] = options["voiceEnabled"]
+            if dialogue_windows is not None and not any(
+                left < part["end"] and part["start"] < right for left, right in dialogue_windows
+            ):
+                audio_args["generate_audio"] = False
             segment_audio = audio
             if music_drives_lip_sync(options):
                 segment_audio = await upload_music_reference(
@@ -421,19 +439,29 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                     part["musicReference"] = {"sourceSegment": reference_index, "role": "melody_and_beat"}
                 else:
                     part["musicReference"] = {"status": "omitted", "reason": "no_prior_audio_track"}
+            if 'promptCleanup' not in part:
+                part['prompt'], part['promptCleanup'] = finalize_submission_prompt(
+                    part['prompt'], (metadata.get('deliveryDirection') or {}).get('vocalCueContract', ()),
+                    segmented=True,
+                    preserve_context=bool((metadata.get('vocalOverlap') or {}).get('unresolved')),
+                )
             part["state"] = "submitting"
             checkpoint(provider_id=None, state="submitting", message=f"영상 구간 {index}/{len(parts)} 제출 중")
             if has_video:
                 wan_reference_trace(
-                    job_id, job.get("source") or {}, reference, path,
-                    source_sha256=(metadata.get("sourceIdentity") or {}).get("sha256"), reference_sha256=clip_sha256,
-                    camera=metadata.get("cameraReference") or {},
-                    image_count=len(segment_images), first_frame_count=0,
+                    job_id, job.get("source") or {}, image_count=len(segment_images),
                     segment={"index": index, "start": part["start"], "end": part["end"]},
                 )
             mode = "video" if has_video else "images" if segment_images else "text"
             frames = round((part['end'] - part['start']) * REFERENCE_CLIP_FPS)
             provider_seconds = max(2, (frames + REFERENCE_CLIP_FPS - 1) // REFERENCE_CLIP_FPS)
+            image_assets = delivery["assets"]
+            if len(segment_images) > len(image_assets):
+                image_assets = [*image_assets, {"role": "continuity"}]
+            log_object_delivery(job_id, client.capabilities.provider, client.capabilities.model, part["prompt"],
+                                metadata, image_assets, native_audio=audio_args.get("generate_audio", True),
+                                reference_audio_count=len(segment_audio or ()),
+                                segment={"index": index, "start": part["start"], "end": part["end"]})
             task = await client.submit(url, "", provider_seconds,
                                        options["resolution"], options["region"],
                                        reference_images=segment_images, reference_audio=segment_audio, reference_mode=mode,
@@ -446,7 +474,7 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                              "referenceDelivery": {**current["referenceDelivery"],
                                                    "payloadStatus": status, "referenceVideoSent": has_video}})
             logging.getLogger("uvicorn.error").info(
-                "[wan-reference] job=%s · 구간 %d 접수 완료 · taskId=%s", job_id, index, task,
+                "[wan-reference] 작업 %s · 구간 %d 접수 완료\n  WAN 작업 %s", job_id, index, task,
             )
 
         paths.append(result_path)
@@ -493,7 +521,8 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
     await asyncio.to_thread(join_segments, paths, parts, candidate)
     voice = metadata.get("voiceContractValidation") or {}
     audio_delivery = await finish_video_audio(
-        candidate, self.assets, options, voice_expected=bool(voice.get("utterances") or voice.get("performances")))
+        candidate, self.assets, options, voice_expected=bool(voice.get("utterances") or voice.get("performances")),
+        dialogue_windows=dialogue_windows)
     if audio_delivery:
         current = self.store.get(job_id)["metadata"]
         update(metadata={**current, "audioDelivery": audio_delivery})

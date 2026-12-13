@@ -154,7 +154,7 @@ def count_scene_review(job, kind, code, emit):
         emit("log", f"[previs-review] 장면 조회·수정 {budget['used']}/{budget['limit']}")
 
 
-def completion_result(job, message="프리비즈 MP4 생성이 완료되었습니다."):
+def completion_outcome(job):
     quality = job.get('intentQuality')
     from copy import deepcopy
     from ..scene_adapter_completion import semantic_completion_handoff
@@ -196,14 +196,22 @@ def completion_result(job, message="프리비즈 MP4 생성이 완료되었습�
     compliance={'status':'violated' if violated else 'matched_samples' if verified else 'unverified',
                 'issues':issues,'scope':'previs_execution_and_available_measurements'}
     status='incomplete' if incomplete else 'completed' if verified else 'unverified'
-    if incomplete:
-        message=f"미완성 프리비즈 MP4를 저장했습니다. 요청·실행 불일치 또는 미구현 {len(issues)}건이 남아 있습니다."
-    elif not verified:message+=' 요청 연출의 완전한 구현은 아직 확인되지 않았습니다.'
-    outcome={'generationOutcome':'succeeded','completionStatus':status,'requestCompliance':compliance}
+    return {'generationOutcome':'succeeded','completionStatus':status,'requestCompliance':compliance}
+
+
+def completion_result(job, message="프리비즈 MP4 생성이 완료되었습니다."):
+    from copy import deepcopy
+
+    outcome = completion_outcome(job)
+    if outcome['completionStatus'] == 'incomplete':
+        count = len(outcome['requestCompliance']['issues'])
+        message = f"미완성 프리비즈 MP4를 저장했습니다. 요청·실행 불일치 또는 미구현 {count}건이 남아 있습니다."
+    elif outcome['completionStatus'] == 'unverified':
+        message += ' 요청 연출의 완전한 구현은 아직 확인되지 않았습니다.'
     job.update(deepcopy(outcome))
-    return {"message": message, "media": job["media"], "intentQuality": quality,
-            "previsModelHandoff": bool(gate_issues),
-            "previsFallbackMode": fallback_mode, **outcome}
+    return {"message": message, "media": job["media"], "intentQuality": job.get('intentQuality'),
+            "previsModelHandoff": bool((job.get('sceneRenderGate') or {}).get('issues')),
+            "previsFallbackMode": (job.get('previsFallback') or {}).get('mode'), **outcome}
 
 
 async def finalize_current_previs(client, job, history, emit, *, settled_operation=None):

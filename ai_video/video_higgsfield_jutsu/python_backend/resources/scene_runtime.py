@@ -746,14 +746,19 @@ def _scene_resolve_gaze(scene,rigs,plan):
     return report
 
 
-def _scene_face_angle(scene,rig):
+def _scene_camera_facing_angle(scene,rig,body=False):
     from mathutils import Vector
-    head=rig['parts'].get('Head') or rig['parts'].get('head')
-    if head is None:return None
-    front=head.matrix_world.to_quaternion() @ Vector((0,1,0))
-    toward=scene.camera.matrix_world.translation-head.matrix_world.translation
-    if toward.length<1e-8:return None
+    part=(rig['parts'].get('Torso') or rig['parts'].get('body')) if body else (rig['parts'].get('Head') or rig['parts'].get('head'))
+    if part is None:return None
+    front=part.matrix_world.to_quaternion() @ Vector((0,1,0))
+    toward=scene.camera.matrix_world.translation-part.matrix_world.translation
+    if body:front.z=toward.z=0
+    if min(front.length,toward.length)<1e-8:return None
     return _scene_math.degrees(front.angle(toward))
+
+
+def _scene_face_angle(scene,rig):
+    return _scene_camera_facing_angle(scene,rig)
 
 
 def _scene_representative_yaw(values, body):
@@ -767,10 +772,12 @@ def _scene_view_angles(setup, actors):
     """Resolve once per shot from body heading; transient gaze never drives the camera."""
     policy=setup.get('directionPolicy') or {'reference':'world'}
     if setup.get('_continuousAzimuth') is not None:return [setup['_continuousAzimuth']]
-    if setup.get('_interactionFraming') and policy['reference']!='world' and not policy.get('allowOcclusion'):
+    if setup.get('_interactionFraming') and policy['reference']!='world' and not policy.get('allowOcclusion') and policy.get('frontAnchor')!='body':
         return [(setup['azimuth']+a)%360 for a in (0,30,-30,60,-60,90,-90,120,-120,150,-150,180)]
     if policy['reference']=='world' or not actors:return [setup['azimuth']]
-    heading=actors[0].get('representativeYaw',actors[0]['yaw']) if policy['reference']=='subject' and policy.get('view')=='front' else actors[0]['yaw']
+    heading=actors[0]['yaw']
+    if policy['reference']=='subject' and policy.get('view')=='front' and policy.get('frontAnchor')!='body':
+        heading=actors[0].get('representativeYaw',heading)
     front=(-heading)%360
     view=policy.get('view','front')
     offset=policy.get('offset',180 if view=='back' else 90 if view=='side' else 0)
@@ -804,15 +811,17 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames,interval=
         actor['representativeYaw']=_scene_representative_yaw(headings[key],actor['yaw'])
     angles=_scene_view_angles(setup,actors)
     front_subject=(setup.get('directionPolicy') or {}).get('reference')=='subject' and (setup.get('directionPolicy') or {}).get('view')=='front'
+    body_front=(setup.get('directionPolicy') or {}).get('frontAnchor')=='body'
     if front_subject:
-        offsets=(15,-15,30,-30,45,-45,60,-60) if setup['framing']=='medium' else (15,-15,30,-30,45,-45)
+        if body_front:offsets=(15,-15)
+        else:offsets=(15,-15,30,-30,45,-45,60,-60) if setup['framing']=='medium' else (15,-15,30,-30,45,-45)
         angles=list(dict.fromkeys(angles+[(angles[0]+a)%360 for a in offsets]))
     best=None;attempts=[]
     for angle in angles:
         candidate={**setup,'azimuth':angle,'end_azimuth':angle+(setup['end_azimuth']-setup['azimuth'])}
         position,target=_scene_camera_pose(camera,scene,envelope,candidate,0)
         camera.location=position;camera.rotation_euler=(target-position).to_track_quat('-Z','Y').to_euler()
-        score=0.;missing=[];face_errors=[]
+        score=0.;missing=[];face_errors=[];body_errors=[]
         for frame in measured_frames:
             scene.frame_set(frame)
             if interval:
@@ -849,13 +858,20 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames,interval=
                     hit,_,_,_,obj,_=scene.ray_cast(bpy.context.evaluated_depsgraph_get(),origin,delta.normalized(),distance=delta.length-.01)
                     if hit and obj not in [rig['root'],*rig['root'].children_recursive]:
                         score+=30;missing.append({'frame':frame,'subject':ident,'part':'torso'})
+                if body_front:
+                    body_angle=_scene_camera_facing_angle(scene,rig,body=True)
+                    if body_angle is not None:
+                        score+=body_angle*.01+max(0,body_angle-30)*10
+                        body_errors.append(round(body_angle,3))
+                    continue
                 face=_scene_face_angle(scene,rig)
                 # Group interaction may require profiles, but avoid backs when a clear side exists.
                 if face is not None:
                     score+=max(0,face-95)*.1
                     if front_subject:score+=face*.01+max(0,face-70)*10
                     face_errors.append(round(face,3))
-        attempts.append({'azimuth':round(angle,3),'score':round(score,4),'blocked':missing,'faceAngles':face_errors})
+        attempts.append({'azimuth':round(angle,3),'score':round(score,4),'blocked':missing,'faceAngles':face_errors,
+                         **({'bodyAngles':body_errors} if body_front else {})})
         if best is None or score<best[0]-1e-6:best=(score,candidate)
     scene.frame_set(old_frame);bpy.context.view_layer.update()
     selected=best[1]
@@ -1288,6 +1304,7 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports):
                                         if 'Head' in rig['parts'] or 'head' in rig['parts'] else None),
                         'headVisible':_scene_head_visible(scene,rig),
                         'faceAngle':_scene_face_angle(scene,rig),
+                        'bodyAngle':_scene_camera_facing_angle(scene,rig,body=True),
                         'stateEvidence':'python_execution_sampler',
                         'ownership':rig.get('attachmentSamples', {}).get(frame, []),
                         'joints':{name:[round(float(v),4) for v in rig['parts'][name].matrix_world.translation]
@@ -2206,13 +2223,15 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                     continue
                 root = rigs[track['subject']]['root']
                 before = _scene_math.degrees(root.rotation_euler.z)
-                u = min(1., (time - track['start']) / max(1 / 24, track['end'] - track['start'] - 1 / 24))
+                turn_duration = (track['end'] - track['start']) * track.get('faceCameraTurnFraction', 1.)
+                u = min(1., (time - track['start']) / max(1 / 24, turn_duration - 1 / 24))
                 weight = u * u * (3 - 2 * u)
                 after = face_camera_yaw(root.matrix_world.translation, scene.camera.matrix_world.translation, before, weight)
                 root.rotation_euler.z = _scene_math.radians(after)
                 root.keyframe_insert(data_path='rotation_euler', frame=frame)
                 state=sample_track(plan,track['subject'],time)
-                head_yaw=camera_facing_head_yaw(plan,track['subject'],time,state.get('headYaw',0),weight)
+                head_yaw=camera_facing_head_yaw(plan,track['subject'],time,state.get('headYaw',0),weight,
+                    align_to_camera='faceCameraTurnFraction' in track)
                 facing_head_yaws[track['subject']]=head_yaw
                 state['headYaw']=head_yaw
                 parts=rigs[track['subject']]['parts']

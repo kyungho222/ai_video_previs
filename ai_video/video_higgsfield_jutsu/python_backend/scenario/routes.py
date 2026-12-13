@@ -1,11 +1,26 @@
 """Scenario HTTP validation and response translation."""
+from uuid import UUID, uuid4
 from fastapi import APIRouter, HTTPException, Request
 from ..pipeline_log import log_request
 from .admission import ScenarioAdmissionCache
 from ..work_settings import request_work_metadata, effective_chat_model
-from .contract import SCENARIO_REQUEST, resolve_scenario_duration
+from .contract import SCENARIO_REQUEST, resolve_scenario_duration, validate_draft_cards
+from ..prompt_filter import PromptFilterError
+from ..usage_registration import begin_scenario_usage
+from .generation import generate_directions
 from .workflow import create_scenario, ScenarioGenerationError
 from ..openai_accounts import AccountRoutingError, openai_accounts, request_account_db
+
+# Forty editable cards of up to 12,120 Unicode characters each.
+MAX_CARD_REQUEST_BYTES = 2_000_000
+
+
+def _draft_banner(body, defaults):
+    title, summary = (body.get(key, defaults.get(key, "")) for key in ("title", "summary"))
+    if not isinstance(title, str) or len(title) > 120 or not isinstance(summary, str) or len(summary) > 4000:
+        raise ValueError("시나리오 제목과 내용을 확인하세요.")
+    return title, summary
+
 
 def create_shortform_router(service):
     router = APIRouter(prefix="/api/shortform", tags=["shortform"])
@@ -45,9 +60,61 @@ def create_shortform_router(service):
         except ScenarioGenerationError as error:
             raise HTTPException(error.status_code, detail=str(error)) from None
 
+    @router.post("/scenario/directions")
+    @log_request("씬별 연출 생성")
+    async def scene_directions(request: Request):
+        if len(await request.body()) > MAX_CARD_REQUEST_BYTES:
+            raise HTTPException(413, detail="시나리오가 너무 깁니다.")
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("시나리오 요청을 확인하세요.")
+            scenes = validate_draft_cards(body.get("scenes"))
+            title, summary = _draft_banner(body, {})
+            indexes = body.get("sceneIndexes")
+            if (not isinstance(indexes, list) or not 1 <= len(indexes) <= len(scenes)
+                    or any(type(index) is not int or not 0 <= index < len(scenes) for index in indexes)
+                    or len(set(indexes)) != len(indexes)):
+                raise ValueError("연출을 생성할 씬 번호를 확인하세요.")
+            session_id = body.get("sessionId")
+            if session_id is not None:
+                if not isinstance(session_id, str):
+                    raise ValueError("sessionId 형식이 올바르지 않습니다.")
+                session_id = str(UUID(session_id))
+            request_work_metadata(body)
+            duration = resolve_scenario_duration(body, title + "\n" + summary)
+            model = effective_chat_model(service, body.get("model", service.default_model))
+            if model not in service.chat_models:
+                raise ValueError("허용된 채팅 모델을 선택하세요.")
+        except ValueError as error:
+            raise HTTPException(400, detail=str(error)) from None
+        request_id = request.state.pipeline_id
+        account_db = request_account_db(request, body, service.config)
+        usage = await begin_scenario_usage(service, body, job_id=str(uuid4()), session_id=session_id,
+                                           request_id=request_id)
+        state = "failed"
+        try:
+            async with openai_accounts.scope(account_db), service.slots:
+                cards = await generate_directions(
+                    scenes=scenes, indexes=indexes, title=title, summary=summary, duration=duration, model=model,
+                    api_key=service.config.get("OPENAI_API_KEY"), transport=service.transport,
+                    usage_sink=usage.capture, content_filter_enabled=body.get("contentFilterEnabled", True))
+            result = {"scenes": cards}
+            usage.annotate_result(result)
+            state = "completed"
+            return result
+        except AccountRoutingError as error:
+            raise HTTPException(503, detail=str(error)) from None
+        except PromptFilterError as error:
+            raise HTTPException(error.status_code, detail=str(error)) from None
+        except RuntimeError as error:
+            raise HTTPException(502, detail=str(error)) from None
+        finally:
+            usage.finish(state)
+
     @router.put("/scenario/{session_id}")
     async def update_scenario(session_id: str, request: Request):
-        if len(await request.body()) > 32768:
+        if len(await request.body()) > MAX_CARD_REQUEST_BYTES:
             raise HTTPException(413, detail="시나리오가 너무 깁니다.")
         try:
             record = service.scenarios.get(session_id)
@@ -56,15 +123,13 @@ def create_shortform_router(service):
             raise HTTPException(404, detail="저장된 시나리오가 없습니다.") from None
         except ValueError:
             raise HTTPException(400, detail="시나리오 요청을 확인하세요.") from None
-        scenes = body.get("scenes") if isinstance(body, dict) else None
-        if not isinstance(scenes, list) or not 1 <= len(scenes) <= 40 or not all(
-            isinstance(scene, dict) and isinstance(scene.get("title"), str)
-            and 1 <= len(scene["title"].strip()) <= 120
-            and isinstance(scene.get("prompt"), str) and 1 <= len(scene["prompt"].strip()) <= 8000
-            for scene in scenes
-        ):
-            raise HTTPException(400, detail="시나리오 씬 목록을 확인하세요.")
-        record["scenes"] = [{"title": scene["title"].strip(), "prompt": scene["prompt"].strip()} for scene in scenes]
+        try:
+            if not isinstance(body, dict):
+                raise ValueError("시나리오 요청을 확인하세요.")
+            record["title"], record["summary"] = _draft_banner(body, record)
+            record["scenes"] = validate_draft_cards(body.get("scenes"))
+        except ValueError as error:
+            raise HTTPException(400, detail=str(error)) from None
         service.scenarios.save(record, session_id)
         return {"sessionId": session_id}
 

@@ -10,7 +10,7 @@ INDEPENDENT_REACTION_RULES = 'Characters react independently and causally. Prese
 
 BACKGROUND_REFERENCE_RULES = 'BACKGROUND REFERENCE: Background assets guide setting character, time of day, lighting, palette and atmosphere, unless the user explicitly requests exact reproduction. Explicit user location and spatial requirements take priority. Reconstruct a coherent environment around the established staging; do not copy the reference camera, flat photo composition, incidental vehicles, signs or exact layout. Match perspective, human scale, support surfaces, contact and lighting; keep the reconstructed environment continuous across shots.'
 
-ASSET_AUTHORITY_RULES = 'CHARACTER REFERENCES: Linked assets define face, apparent age, gender and other physical traits over story labels and previs proxies. Apply resolved wardrobe and hairstyle at their stated times. Default personas yield to the requested role and acting. Unbound roles follow prompt appearance. Follow user direction for actions, speech, timing, props and camera. Preserve current appearance across cuts.' + ' ' + BACKGROUND_REFERENCE_RULES
+ASSET_AUTHORITY_RULES = 'CHARACTER REFERENCES: Linked assets define face, apparent age, gender and other physical traits over story labels and previs proxies. Apply resolved styling at their stated times. Default personas yield to the requested role and acting. Unbound roles follow prompt appearance. Follow user direction for actions, speech, timing, props and camera. Preserve current appearance across cuts.' + ' ' + BACKGROUND_REFERENCE_RULES
 
 NON_CHARACTER_ASSET_PRIORITY_RULES = (
     'Non-character assets take priority where an assigned asset and the brief specify the same attribute. '
@@ -90,7 +90,7 @@ def wan_mp4_reference_rule(delivery):
 
 WAN_ASSET_RULE = (
     'Each character image shows views of one person for appearance only. Use its face, apparent age and body; '
-    'when CAST ASSETS or APPEARANCE TIMELINE resolves different clothing or hair, use that styling over the image. '
+    'when CAST ASSETS or APPEARANCE TIMELINE resolves different styling, use that styling over the image. '
     'Keep the same resolved garment across shots until explicitly changed. Never reproduce reference images, layouts, split panels, '
     'headless bodies or mannequins.'
 )
@@ -249,7 +249,7 @@ def compact_delivery_policy(section, body, *, concise=False):
                        "Add no unrequested entities, events or text. " + SCREEN_TEXT_RULE),
         CONTINUITY_RULES: "Keep spatial, object, contact and camera continuity. Reach final framing through motion; honor explicit cuts/time jumps.",
         INDEPENDENT_REACTION_RULES: "React independently and causally; honor synchronization and stillness. Avoid unrequested repeats.",
-        ASSET_REBUILD_RULES: "Replace proxies fully with matching assets. Each sheet shows one character across views. Asset face, age and gender override story labels. Keep other asset traits and resolved wardrobe and hair across shots. Default personas yield to requested roles and acting. Unbound roles follow prompt appearance. "
+        ASSET_REBUILD_RULES: "Replace proxies fully with matching assets. Each sheet shows one character across views. Asset face, age and gender override story labels. Keep other asset traits and resolved styling across shots. Default personas yield to requested roles and acting. Unbound roles follow prompt appearance. "
             "Background assets guide atmosphere, lighting and setting; rebuild coherent perspective, scale and support around staging unless exact reproduction is requested.",
     }
     common[ASSET_REBUILD_BASE_RULES + ' ' + ASSET_AUTHORITY_RULES] = common[ASSET_REBUILD_RULES].replace(
@@ -264,7 +264,7 @@ def compact_delivery_policy(section, body, *, concise=False):
         )
         asset = (
             'Replace each proxy with its matching asset. Asset face, age, gender and other traits govern; '
-            'keep resolved wardrobe and hair across shots. Use requested roles and acting. Unbound roles follow the prompt. '
+            'keep resolved styling across shots. Use requested roles and acting. Unbound roles follow the prompt. '
             'Background references guide setting, light and atmosphere; rebuild coherent scale, perspective and support '
             'unless exact reuse is requested.'
         )

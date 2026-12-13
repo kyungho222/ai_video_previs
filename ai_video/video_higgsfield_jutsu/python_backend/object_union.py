@@ -154,7 +154,11 @@ def extract_requested_people(text):
         number = int(match.group(2) or 1)
         if not 1 <= number <= 24 or NEGATION.match(str(text)[match.end():match.end()+35]):
             continue
-        indices = range(1, number + 1) if match.group(3) else [number]
+        count = re.search(r'(?<![가-힣])(?P<count>두|세|네)\s+(?:명의\s+)?$', str(text)[:match.start()])
+        if count and not match.group(2):
+            indices = range(1, {'두': 2, '세': 3, '네': 4}[count['count']] + 1)
+        else:
+            indices = range(1, number + 1) if match.group(3) else [number]
         for index in indices:
             entry = (category, index)
             if entry not in result:
@@ -319,6 +323,16 @@ def build_object_registry(source, *, baseline=None, assets=()):
     if needs_second_workstation(text):
         facts = [(kind, role, '직원 2' if kind == 'human' and role == ('person', 2) else label)
                  for kind, role, label in facts]
+    for gender, nouns in [('female', '여자|여성'), ('male', '남자|남성')]:
+        if [n for g, n in people if g == gender] != [1, 2]:
+            continue
+        if not re.search(rf'(?<![가-힣])두\s+(?:명의\s+)?(?:{nouns})', text) or re.search(rf'(?:{nouns})\s*\d', text):
+            continue
+        sides = {m[1]: m[1] + m[2] for m in re.finditer(
+            rf'(?<![가-힣])(왼쪽|오른쪽)\s*({nouns})(?=[이가은는을를의와과\s:：,.!?]|$)', text)}
+        if len(sides) == 2:
+            facts = [(kind, role, sides[('왼쪽', '오른쪽')[role[1]-1]] + ' ' + label
+                      if role[0] == gender else label) for kind, role, label in facts]
     facts += [('prop', role, label) for role, label in _mentions(text, include_unmodeled=True)]
     handheld = _source_handheld_props(text)
     facts += [('prop',role,evidence['label']) for role,evidence in handheld.items()]

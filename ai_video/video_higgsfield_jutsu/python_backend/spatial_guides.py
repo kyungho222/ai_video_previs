@@ -43,7 +43,7 @@ from .spatial_guide_generation import (OpenAIGuideImageEditor, ACTIVITY_SPACE_RU
 from .spatial_guide_storage import (replace_guide_manifest, reuse_guide_bundle,
     invalidate_visibility_guides, prepare_guide_bundle, save_guide_bundle, guide_implementation_digest)
 
-GUIDE_VERSION = "spatial-guides-v9-opening-facing-ownership"
+GUIDE_VERSION = "spatial-guides-v10-wardrobe-bindings"
 
 
 GUIDE_GENERATION_ATTEMPTS = 1
@@ -736,7 +736,7 @@ class SpatialGuideBuilder:
             "bbox convention is [y_min,x_min,y_max,x_max], four integer coordinates on 0..1000. "
             "The server converts this explicit convention to internal normalized xyxy. "
             "Asset images follow layouts and supply identity only, not object positions. "
-            "For appearance describe ONLY the referenced asset's face, clothing, anatomy and materials. "
+            "Describe only the asset. For people, use separate sentences for face/body/skin, hair, clothing, footwear, accessories and makeup. "
             "Never describe a layout's gray/wooden proxy as the final asset appearance. "
             "Return each requested assetMappings key exactly once; Python assigns its registered asset index. "
             "Hidden objects use visible=false and [0,0,0,0]. "
@@ -1237,7 +1237,7 @@ class SpatialGuideBuilder:
                 + " are SELECTED layouts to map. The final "
                 + str(len(timeline))
                 + " images are TIMELINE-ONLY context, not additional mapping samples. "
-                "Use assets for final identity, proportions, clothing/materials; layouts only for position/camera/visibility. "
+                "Assets supply identity, proportions and default styling. Separate character identity and styling into distinct sentences. Layouts supply position/camera/visibility. "
                 "Use a separate entity for every labeled member panel of the same original sheet. "
                 "Group separate references of the same person under one ID. Include every input asset once. "
                 "Anchor assignments in a clear wide frame. If identical proxy models lack identity cues, assign the sheet "
@@ -1408,7 +1408,8 @@ class SpatialGuideBuilder:
             binding_store=binding_store, binding_source=binding_source, casting_scope=casting_scope,
             casting_order=casting_order, appearance_contract=appearance_contract,
             execution_contract=execution_contract, save=save, check_owner=check_owner)
-        from .character_direction import resolve_scene_appearance, recover_authored_appearance, guide_appearance_at
+        from .character_direction import (resolve_scene_appearance, recover_authored_appearance,
+                                          guide_appearance_at, match_wardrobe_references)
         from .previs_reference import derive_execution_object_links
         design = appearance_contract or {}
         subject_ids = {s['id'] for s in design.get('subjects', [])}
@@ -1431,6 +1432,17 @@ class SpatialGuideBuilder:
         appearance_scenes = appearance_design.get('scenes', [])
         requested_timeline = (resolve_scene_appearance(appearance_design, [], appearance_scenes[-1]['end'])
                               if appearance_scenes else {'states': [], 'scenes': []})
+        mapped_objects = [{'assetId': assets[index-1]['id']}
+                          for entity in bundle['mapping']['entities']
+                          if entity.get('sourceObjectIds') or entity.get('executionObjectIds')
+                          for index in entity['assetIndices'] if assets[index-1]['role'] == 'object']
+        wardrobe_links = match_wardrobe_references(requested_timeline, assets,
+            subjects=appearance_design.get('subjects', []), bindings=[*mapped_objects,
+                *((execution_contract or {}).get('assetBindings') or []), *bundle.get('assetObjectBindings', [])],
+            appearance_recovery=appearance_recovery, previs_samples=(execution_contract or {}).get('samples', ()))
+        bundle['wardrobeBindings'] = [{'assetIndex': index, 'assetId': assets[index-1]['id'],
+                                      'objectId': wearer, 'purpose': 'wear'}
+                                     for index, wearers in wardrobe_links.items() for wearer in wearers]
         from .character_profiles import guide_profile_mapping
         appearance_mapping = guide_profile_mapping(bundle['mapping'], bundle['assetParts'], original_assets)
 

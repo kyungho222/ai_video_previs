@@ -640,6 +640,7 @@ def _previs_correction_directions(contract, output_duration):
         'outside_frame': 'keep the required subject inside the requested frame.',
         'behind_camera': 'keep the required subject in view from the requested angle.',
         'face_direction': 'match an explicitly requested facial view without changing the intended gaze.',
+        'body_direction': 'keep the torso front-facing to the camera while preserving the intended head motion and gaze.',
         'hold_contact': 'realize the requested grip and prop contact.',
         'character_contact': 'align the requested contact between the participants.',
         'prop_interaction': 'complete the requested prop operation with natural contact.',
@@ -840,7 +841,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     if sends_video and bound_character_images and not scoped_wan_mp4:
         references.append(
             'Where they conflict, bound CAST ASSETS images take priority for appearance over Video 1 and story descriptions. '
-            'Keep resolved wardrobe and hairstyle changes.')
+            'Explicit resolved styling overrides the image for those attributes only.')
     if any(row.get('reason') == 'previs_runtime_validation_failed' for row in contract.get('deferred', [])):
         references.append('Reconstruct moments flagged by previs validation from the user request. '
                           'Use the preview only where it agrees with those directions.')
@@ -901,7 +902,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             if asset.get('appearance'):row['appearance']=asset['appearance']
         if asset_images:row['image']=index
         cast_rows.append(row)
-    from ..character_direction import project_cast_appearance, recover_authored_appearance
+    from ..character_direction import (match_wardrobe_references, project_cast_appearance,
+                                       recover_authored_appearance, resolve_scene_appearance, wardrobe_reference_line)
     identity_references = {}
     opening_ids = {item['id'] for item in data['opening'] if item.get('presence') == 'in_frame'
                    and (item.get('kind') != 'human' or item.get('facingCamera') in ('front', 'left profile', 'right profile'))}
@@ -921,6 +923,16 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     appearance_design,appearance_recovery=recover_authored_appearance(
         contract['execution'], user_prompt, change_sources=(scene_prompt,), asset_objects=asset_objects,
         common_footer=full_mp4)
+    if asset_images:
+        authored_appearance = resolve_scene_appearance(appearance_design, [], output_duration)
+        wardrobe = match_wardrobe_references(authored_appearance, asset_files,
+            subjects=appearance_design['subjects'], bindings=scene_bindings,
+            appearance_recovery=appearance_recovery, previs_samples=contract.get('samples', ()))
+        if wardrobe:
+            reference_section = next(section for section in sections if section['name'] == 'references')
+            reference_section['text'] += '\n' + '\n'.join(
+                wardrobe_reference_line(index, owners) for index, owners in wardrobe.items())
+            cast_rows = [row for row in cast_rows if row.get('id') or row.get('image') not in wardrobe]
     cast_rows, appearance_timeline, appearance_projection = project_cast_appearance(
         appearance_design, cast_rows, output_duration, identity_references=identity_references,
         asset_objects=asset_objects)
@@ -1958,6 +1970,9 @@ def verify_delivery_prompt(contract, delivery, prompt):
     from ..previs_reference import verify_execution_contract, _contract_json
     from .policy import WAN_MP4_STAGING_USE, wan_mp4_reference_rule
     verify_execution_contract(contract)
+    if delivery.get('timingMode') == 'event':
+        from .event_delivery import verify_event_delivery
+        return verify_event_delivery(contract, delivery, prompt)
     if delivery.get('sourceContractSha256')!=contract['sha256']:
         raise ValueError('전달용 연출과 확정 프리비즈 원본이 다릅니다.')
     if delivery.get('directionOwnership') is not None:

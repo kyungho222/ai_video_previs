@@ -11,7 +11,7 @@ const commonKeys = Object.keys(COMMON_SECTIONS);
 
 function stripScenarioBanner(prompt, title, summary) {
   const banner = scenarioBanner(title, summary);
-  for (const variant of [banner, banner.replace(/^# /, '제목: ')]) {
+  for (const variant of [banner, banner.replace(/^# /, '제목: '), scenarioBanner('', summary)]) {
     if (variant && prompt.startsWith(variant+'\n\n')) return prompt.slice(variant.length).trimStart();
   }
   return prompt;
@@ -69,7 +69,7 @@ export function splitScenarioCards(source) {
 export function assembleScenarioCards(cards, common = {}) {
   if (!cards.length) return [];
   const footer = commonBlocks(common, commonKeys);
-  return cards.map((card,index) => ({title:card.title, prompt:[
+  return cards.map((card,index) => ({title:card.title, ...(card.direction?.trim() ? {direction:card.direction.trim()} : {}), prompt:[
     promptBlocks(card.prompt).some(block => SCENE_HEADING.test(block.heading))
       ? card.prompt.trim() : '## 씬 '+(index+1)+'. '+card.title+'\n'+card.prompt.trim(),
     index === cards.length-1 && footer && '---\n\n'+footer
@@ -104,7 +104,8 @@ export function scenarioEditorCards(source, {title='',summary=''} = {}) {
 
 export function assembleEditorCards(rows) {
   const sceneRows = rows.filter(row => row.kind !== 'context');
-  const {cards,common}=splitScenarioCards(sceneRows);
+  const {cards,common}=splitScenarioCards(sceneRows.map(row => row.timing?.trim()
+    ? {...row, prompt:row.prompt.trimEnd()+'\n- 시간: '+row.timing.trim()} : row));
   const remaining=[];
   for(const row of rows.filter(row=>row.kind==='context')) {
     const unknown=[];
@@ -122,34 +123,42 @@ export function assembleEditorCards(rows) {
 }
 
 export function scenarioPrompt({title, summary, cards}) {
-  const banner = scenarioBanner(title, summary);
+  const banner = scenarioBanner(title, '');
   const directions = cards.map((scene, index) => {
+    const prompt = index === 0 ? stripScenarioBanner(scene.prompt,title,summary) : scene.prompt;
     let heading = scene.title.trim();
     const prefix = /^(?:(?:장면|scene|shot|카드|card)\s*\d+\s*[.:：)\-]?\s*|\d+\s*[.)]\s+)/i;
     while (prefix.test(heading)) heading = heading.replace(prefix, '');
-    if (promptBlocks(scene.prompt).some(block => SCENE_HEADING.test(block.heading))) {
-      return index === 0 ? stripScenarioBanner(scene.prompt,title,summary) : scene.prompt;
+    if (promptBlocks(prompt).some(block => SCENE_HEADING.test(block.heading))) {
+      return prompt;
     }
-    return '장면 ' + (index + 1) + (heading ? '. ' + heading : '') + '\n' + scene.prompt;
+    return '장면 ' + (index + 1) + (heading ? '. ' + heading : '') + '\n' + prompt;
   }).join('\n\n');
   return ['아래 장면 순서대로 숏폼 프리비즈를 만들어 주세요.',
     banner, directions].filter(Boolean).join('\n\n');
 }
 
-export function initShortform({request, getWorkSettings, setPrevisBusy, prepareScenario}) {
+export function initShortform({request, getWorkSettings, setPrevisBusy, prepareScenario, invalidateScenario}) {
   const find = id => document.getElementById('sf-' + id);
   const fields = find('fields');
   const scenes = find('scenes');
+  const directionsButton = find('directions');
   const exchange = [{}];
   const step = 0;
   let busy = false;
   let scenarioSessionId = null;
 
+  function sceneRows() {
+    return [...scenes.children].filter(row => row.dataset.kind !== 'context' &&
+      (row.querySelector('input').value.trim() || row.querySelector('textarea').value.trim()));
+  }
+
   function scenario() {
     return [...scenes.children].map(row => {
       const title = row.querySelector('input').value.trim();
       const prompt = row.querySelector('textarea').value.trim();
-      return {title, prompt,kind:row.dataset.kind || 'scene'};
+      return {title, prompt, kind:row.dataset.kind || 'scene',
+        timing:row.querySelector('.sf-timing')?.value ?? '', direction:row.querySelector('.sf-direction')?.value ?? ''};
     }).filter(scene => scene.title || scene.prompt);
   }
 
@@ -171,6 +180,7 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
     const content = scenario();
     find('draft').disabled = busy || !find('title').value.trim() || !find('summary').value.trim();
     find('generate').disabled = busy || !content.some(card=>card.kind!=='context');
+    if (directionsButton) directionsButton.disabled = busy || !sceneRows().length;
     fields.disabled = busy;
     find('reset').disabled = busy;
     renderExchange();
@@ -192,13 +202,37 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
     });
   }
 
-  function edited() {
+  function edited(event) {
+    invalidateScenario?.();
+    if (event?.target) {
+      const row = event.target.closest('.sf-scene-row');
+      if (row && event.target.matches('.sf-direction')) {
+        row.dataset.manualDirection = 'true';
+        row.dataset.stale = '';
+      } else {
+        const affected = row && row.dataset.kind !== 'context' ? [row] : sceneRows();
+        for (const item of affected) {
+          if (item.querySelector('.sf-direction')?.value.trim()) item.dataset.stale = 'true';
+        }
+      }
+    }
+    for (const row of scenes.children) {
+      const directionSummary = row.querySelector('.sf-direction-panel summary');
+      if (directionSummary) directionSummary.textContent = row.dataset.stale
+        ? '씬 연출 및 시간 설정 · 시나리오 변경됨' : '씬 연출 및 시간 설정';
+    }
     render();
   }
 
-  function addScene({title = '', prompt = '',kind = 'scene'} = {}) {
+  function addScene({title = '', prompt = '', direction = '', kind = 'scene'} = {}) {
     const row = find('scene').content.firstElementChild.cloneNode(true);
     row.dataset.kind=kind;
+    const directionPanel = row.querySelector('.sf-direction-panel');
+    if (directionPanel) {
+      directionPanel.hidden = kind === 'context';
+      directionPanel.querySelector('.sf-direction').value = direction;
+      directionPanel.querySelector('.sf-redesign').onclick = () => generateDirections(row);
+    }
     row.querySelector('input').value = title;
     const promptField = row.querySelector('textarea');
     if(kind==='context')promptField.maxLength=8000;
@@ -239,10 +273,10 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
   }
 
   fields.addEventListener('input', edited);
-  find('reset').onclick = reset;
+  find('reset').onclick = () => { invalidateScenario?.(); reset(); };
   find('add').onclick = () => {
     const row = addScene();
-    render();
+    edited();
     row.querySelector('input').focus();
   };
   find('draft').onclick = async () => {
@@ -271,9 +305,10 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
       });
       trace(0, 'response', result);
       const generated = result.scenes;
-      if (!Array.isArray(generated) || generated.length < 2 || generated.length > 40) {
+      if (!Array.isArray(generated) || generated.length < 3 || generated.length > 40) {
         throw new Error('시나리오 생성 응답의 씬 목록이 올바르지 않습니다. 다시 시도하세요.');
       }
+      invalidateScenario?.();
       scenes.replaceChildren();
       scenarioSessionId = result.sessionId;
       [firstGeneratedRow] = scenarioEditorCards(generated,{title,summary}).map(scene => addScene(scene));
@@ -289,12 +324,71 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
       firstGeneratedRow?.querySelector('input').focus();
     }
   };
+  function savedSceneCards() {
+    return assembleEditorCards(scenario().map((card,index) =>
+      ({...card,title:card.title || '장면 '+(index+1)})));
+  }
+
+  async function updateDirections(rows, sceneIndexes) {
+    if (!sceneIndexes.length) return;
+    const payload = {...getWorkSettings(), ...(scenarioSessionId ? {sessionId:scenarioSessionId} : {}),
+      title:find('title').value.trim(), summary:find('summary').value.trim(),
+      scenes:savedSceneCards(), sceneIndexes};
+    trace(0, 'payload', payload);
+    const result = await request('/api/shortform/scenario/directions', {
+      method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(payload)
+    });
+    trace(0, 'response', result);
+    if (result.scenes?.length !== rows.length ||
+        sceneIndexes.some(index => !result.scenes[index]?.direction?.trim())) {
+      throw new Error('요청한 씬의 연출을 받지 못했습니다. 다시 시도하세요.');
+    }
+    for (const index of sceneIndexes) {
+      const row = rows[index];
+      row.querySelector('.sf-direction').value = result.scenes[index].direction;
+      row.dataset.manualDirection = '';
+      row.dataset.stale = '';
+      row.querySelector('summary').textContent = '씬 연출 및 시간 설정';
+    }
+    invalidateScenario?.();
+  }
+
+  async function generateDirections(target) {
+    if (busy) return;
+    if (!getWorkSettings().model) {
+      find('status').textContent = '채팅 모델을 확인한 뒤 다시 시도하세요.';
+      return;
+    }
+    const rows = sceneRows();
+    const indexes = target ? [rows.indexOf(target)].filter(index => index >= 0)
+      : rows.flatMap((row,index) => row.dataset.manualDirection && row.querySelector('.sf-direction').value.trim() ? [] : [index]);
+    if (!indexes.length) {
+      find('status').textContent = target ? '먼저 장면의 내용을 입력하세요.' : '직접 편집한 연출은 유지했습니다. 개별 씬에서 다시 생성할 수 있습니다.';
+      return;
+    }
+    busy = true;
+    setPrevisBusy(true);
+    render();
+    find('status').textContent = '씬 연출을 생성하고 있습니다…';
+    try {
+      await updateDirections(rows, indexes);
+      for (const index of indexes) rows[index].querySelector('details').open = true;
+      find('status').textContent = indexes.length+'개 씬의 연출을 갱신했습니다.';
+    } catch (error) {
+      find('status').textContent = error.message;
+    } finally {
+      busy = false;
+      setPrevisBusy(false);
+      render();
+    }
+  }
+
+  directionsButton?.addEventListener('click', () => generateDirections());
   find('generate').onclick = async () => {
     if (busy) return;
     const title = find('title').value.trim();
     const summary = find('summary').value.trim();
-    const cards = scenario();
-    const savedCards = assembleEditorCards(cards.map((scene,index) => ({...scene,title:scene.title || '장면 '+(index+1)})));
+    let savedCards = savedSceneCards();
     const sceneTitles = savedCards.map(scene=>scene.title);
     const prompt = scenarioPrompt({title, summary, cards:savedCards});
     if (prompt.length > 8000) {
@@ -308,14 +402,26 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
     busy = true;
     render();
     try {
+      const rows = sceneRows();
+      const missing = rows.flatMap((row,index) => {
+        const direction = row.querySelector('.sf-direction');
+        return direction && (!direction.value.trim() || (row.dataset.stale && !row.dataset.manualDirection)) ? [index] : [];
+      });
+      if (missing.length) {
+        find('status').textContent = '필요한 씬 연출을 생성하고 있습니다…';
+        await updateDirections(rows, missing);
+        savedCards = savedSceneCards();
+      }
       if (scenarioSessionId) {
         await request('/api/shortform/scenario/' + encodeURIComponent(scenarioSessionId), {
           method: 'PUT',
           headers: {'content-type': 'application/json'},
-          body: JSON.stringify({scenes: savedCards})
+          body: JSON.stringify({title, summary, scenes: savedCards})
         });
       }
-      const transition = prepareScenario({prompt, sceneTitles, sessionId: scenarioSessionId});
+      const previsCards = savedCards.map((scene, index) => index === 0
+        ? {...scene, prompt:stripScenarioBanner(scene.prompt,title,summary)} : scene);
+      const transition = prepareScenario({prompt, sceneTitles, title, scenes:previsCards, sessionId: scenarioSessionId});
       find('status').textContent = transition?.queued
         ? '진행 중인 작업이 끝나면 새 시나리오로 전환합니다. 추가 요청 없이 보내기를 눌러도 생성됩니다.'
         : '시나리오를 임시 저장했습니다. 프리비즈 탭에서 확인한 뒤 보내기를 누르세요. 추가 요청사항은 선택입니다.';

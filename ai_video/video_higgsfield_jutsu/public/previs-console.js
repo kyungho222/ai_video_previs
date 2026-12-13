@@ -94,6 +94,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   openJobButton.textContent = '선택 작업 불러오기';
   $('load-previs')?.after(jobPicker, openJobButton);
   let pendingScenarioTitles;
+  let scenarioDraft = null;
+  let scenarioNeedsPreparation = false;
   let scenarioPrompt = '';
   let scenarioSessionId = null;
   let revisionSourceJobId = null;
@@ -134,15 +136,18 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     wanActiveSources = new Map(),
     wanPanels = new Map();
   const assetPreviewURLs = new Set();
-  const videoConfig = request('/api/video/config').then(config => {
-    if (Number.isInteger(config.maxConcurrentJobs) && config.maxConcurrentJobs > 0) maxConcurrentJobs = config.maxConcurrentJobs;
-    if (Number.isInteger(config.maxQueuedJobs) && config.maxQueuedJobs > 0) maxQueuedVideoJobs = config.maxQueuedJobs;
-    updateBusy();
-    return config;
-  }).catch(error => ({
-    configured: false,
-    message: error.message
-  }));
+  let videoConfig;
+  function getVideoConfig() {
+    return videoConfig ??= request('/api/video/config').then(config => {
+      if (Number.isInteger(config.maxConcurrentJobs) && config.maxConcurrentJobs > 0) maxConcurrentJobs = config.maxConcurrentJobs;
+      if (Number.isInteger(config.maxQueuedJobs) && config.maxQueuedJobs > 0) maxQueuedVideoJobs = config.maxQueuedJobs;
+      updateBusy();
+      return config;
+    }).catch(error => ({
+      configured: false,
+      message: error.message
+    }));
+  }
   try {
     hideRecovered = sessionStorage.getItem('previs.hideRecovered') === '1';
   } catch {}
@@ -212,6 +217,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     activePrevis = null;
     sessionId = null;
     pendingScenarioTitles = undefined;
+    scenarioDraft = null;
+    scenarioNeedsPreparation = false;
     scenarioPrompt = '';
     scenarioSessionId = null;
     revisionSourceJobId = null;
@@ -247,9 +254,10 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     $('input').focus();
   }
 
-  function applyScenario({prompt, sceneTitles, sessionId: savedSessionId}) {
+  function applyScenario({prompt, sceneTitles, scenes, title, sessionId: savedSessionId}) {
     resetConsole();
     pendingScenarioTitles = sceneTitles;
+    scenarioDraft = {scenes, title};
     scenarioPrompt = prompt.trim();
     scenarioSessionId = savedSessionId || null;
     $('input').placeholder = '추가 요청사항 (선택) · 비워 두고 보내기를 눌러도 생성됩니다.';
@@ -450,6 +458,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     scenarioPrompt = draft.scenarioPrompt;
     scenarioSessionId = draft.scenarioSessionId;
     pendingScenarioTitles = draft.scenarioTitles;
+    scenarioDraft = draft.scenarioDraft || null;
+    scenarioNeedsPreparation = false;
     revisionSourceJobId = draft.revisionSourceJobId;
     revisionSettings = draft.revisionSettings;
     sessionId = revisionSourceJobId ? draft.sessionId : null;
@@ -548,6 +558,10 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   $('form').onsubmit = async event => {
     event.preventDefault();
     if (chatBusy) return;
+    if (scenarioNeedsPreparation) {
+      message('시나리오가 수정되었습니다. 시나리오 탭에서 프리비즈 준비를 다시 눌러 주세요.', 'error');
+      return;
+    }
     const duration = Number($('duration').value);
     let requirements = $('input').value.trim();
     if (!revisionSourceJobId) requirements = scenarioOnlyRequirements(requirements, scenarioPrompt);
@@ -581,17 +595,22 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       model: settings.model, usageLogEnabled: settings.usageLogEnabled === true,
       contentFilterEnabled: settings.contentFilterEnabled !== false,
       sessionId: scenarioSessionId,
+      ...(scenarioDraft ? {timingMode:'event'} : {}),
       ...(revisionSourceJobId ? {sourceJobId:revisionSourceJobId} : {}),
       message:requirements, duration, aspect:$('aspect').value
     } : {
-      message:text, sessionId:submissionSessionId,
+      message:scenarioDraft && !revisionSourceJobId ? requirements : text, sessionId:submissionSessionId,
+      ...(scenarioDraft && !revisionSourceJobId ? {
+        scenarioScenes:scenarioDraft.scenes, scenarioTitle:scenarioDraft.title,
+        timingMode:'event'
+      } : {}),
       ...(revisionSourceJobId ? {sourceJobId:revisionSourceJobId} : {}),
       ...settings, duration, aspect:$('aspect').value,
       scenarioTitles:pendingScenarioTitles
     };
     const submittedScenarioSessionId = scenarioSessionId;
     const retryDraft = {
-      requirements, scenarioPrompt, scenarioSessionId, scenarioTitles:pendingScenarioTitles,
+      requirements, scenarioPrompt, scenarioSessionId, scenarioDraft, scenarioTitles:pendingScenarioTitles,
       revisionSourceJobId, revisionSettings, sessionId:submissionSessionId, duration, aspect:payload.aspect
     };
     chatSubmitting = true;
@@ -655,10 +674,15 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   void refreshAuthDisplay();
   void refreshQueueStatus();
   restoreRetryDraft(previsTasks.retry());
-  restorePrevis();
-  void loadSources(false);
-  void restoreWanJobs(false);
-  void refreshJobPicker();
+  let workspaceLoaded = false;
+  function activateWorkspace() {
+    if (workspaceLoaded) return;
+    workspaceLoaded = true;
+    restorePrevis();
+    void loadSources(false);
+    void restoreWanJobs(false);
+    void refreshJobPicker();
+  }
 
   function mediaSource(media) {
     if (media.videoSource) return media.videoSource;
@@ -744,7 +768,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       if (media.mediaType === 'video/mp4') {
         const player = document.createElement('video');
         player.controls = true;
-        player.preload = 'metadata';
+        player.preload = 'none';
         player.src = apiUrl(media.url);
         result.append(player);
         const source = mediaSource(media);
@@ -764,6 +788,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
               revisionSettings = {duration: context.duration, aspect: context.aspect};
               sessionId = context.sessionId;
               scenarioSessionId = null;
+              scenarioDraft = null;
+              scenarioNeedsPreparation = false;
               scenarioPrompt = context.scenePrompt || media.scenePrompt || '';
               pendingScenarioTitles = context.scenarioTitles || undefined;
               applyPrevisDuration(context.duration);
@@ -824,10 +850,17 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     void refreshJobPicker();
   };
 
+  let videoJobsRequest;
+  function requestVideoJobs() {
+    return videoJobsRequest ??= request('/api/video/jobs').finally(() => {
+      videoJobsRequest = undefined;
+    });
+  }
+
   async function refreshJobPicker() {
     const previous = jobPicker.value;
     const responses = await Promise.allSettled([
-      request('/api/usage-history?offset=0&limit=100&hidden=false'), request('/api/video/jobs')
+      request('/api/usage-history?offset=0&limit=100&hidden=false'), requestVideoJobs()
     ]);
     jobChoices.clear();
     const labels = {running:'진행 중',queued:'대기',preparing:'준비 중',submitting:'요청 중',
@@ -869,6 +902,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       saveActivePrevis(job);
       sessionId = item.sessionId;
       scenarioSessionId = null;
+      scenarioDraft = null;
+      scenarioNeedsPreparation = false;
       scenarioPrompt = item.scenePrompt || item.request || '';
       revisionSourceJobId = null;
       revisionSettings = null;
@@ -889,6 +924,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         revisionSettings = item.duration ? {duration: item.duration, aspect: item.aspect} : null;
         sessionId = item.sessionId;
         scenarioSessionId = null;
+        scenarioDraft = null;
+        scenarioNeedsPreparation = false;
         scenarioPrompt = item.scenePrompt || item.request || '';
         $('input').placeholder = '불러온 프리비즈의 수정 요청사항을 입력하세요.';
       }
@@ -935,7 +972,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     return el;
   }
   async function attachWan(result, source, scenePrompt = '', sourceDuration = 5, workSettings) {
-    let config = await videoConfig;
+    let config = await getVideoConfig();
     let panelBusy = false;
     let stylesheetPicker = null;
 
@@ -1564,7 +1601,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     if (job.state === 'completed' && job.videoUrl && !card.hasVideo) {
       const video = document.createElement('video');
       video.controls = true;
-      video.preload = 'metadata';
+      video.preload = 'none';
       video.src = apiUrl(job.videoUrl);
       const link = document.createElement('a');
       link.href = apiUrl(job.downloadUrl || job.videoUrl + '?download=1');
@@ -1612,7 +1649,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   }
   async function restoreWanJobs(explicit) {
     try {
-      const data = await request('/api/video/jobs');
+      const data = await requestVideoJobs();
       for (const job of data.jobs ?? []) {
         if (explicit || !hideRecovered || !['completed', 'failed'].includes(job.state)) void watchWan(job);
       }
@@ -1662,14 +1699,30 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   };
 
   return {
+    activateWorkspace,
     openHistoryJob,
     openVideoJob,
     mediaSource,
     attachWan,
     getModel: () => $('chat-model').value,
-    prepareScenario({prompt, sceneTitles, sessionId: savedSessionId}) {
+    invalidateScenario() {
+      if (!scenarioDraft) return;
+      editorVersion++;
+      activePrevis = null;
+      sessionId = null;
+      revisionSourceJobId = null;
+      revisionSettings = null;
+      scenarioDraft = null;
+      scenarioNeedsPreparation = true;
+      scenarioSessionId = null;
+      pendingScenarioTitles = undefined;
+      scenarioPrompt = '';
+      previsTasks.dismissRetry();
+      $('input').placeholder = '수정한 시나리오에서 프리비즈 준비를 다시 눌러 주세요.';
+    },
+    prepareScenario({prompt, sceneTitles, scenes, title, sessionId: savedSessionId}) {
       if (!prompt.trim()) throw new Error('시나리오 내용을 입력하세요.');
-      const scenario = {prompt: prompt.trim(), sceneTitles: [...sceneTitles], sessionId: savedSessionId};
+      const scenario = {prompt:prompt.trim(), sceneTitles:[...sceneTitles], scenes, title, sessionId:savedSessionId};
       if (chatSubmitting || shortformBusy || wanSubmitting.size) throw new Error('요청을 접수하고 있습니다. 잠시 후 다시 시도하세요.');
       applyScenario(scenario);
       return {queued: false};

@@ -5,11 +5,26 @@ import sqlite3
 import time
 from pathlib import Path
 from traceback import extract_tb
-from ..previs_diagnostics import build_previs_diagnostics
+from ..previs_diagnostics import build_previs_diagnostics, previs_validation_signatures
 from ..usage_registration import record_previs_usage
 from ..pipeline_log import log_message
 from ..media_archive import ArchiveError
 from ..openai_accounts import ACCOUNT_DB_FIELD, openai_accounts
+
+
+def _log_repeated_validation(history, job, emit):
+    session_id = job.get('sessionId')
+    signatures = previs_validation_signatures(job)
+    lookup = getattr(history, 'recent_previs_validation_signatures', None)
+    if not session_id or not signatures or lookup is None:
+        return
+    previous = lookup(session_id, job['id'])
+    for signature, issue in signatures.items():
+        if prior_job := previous.get(signature):
+            subject = log_message(issue['subject'] or '-')
+            actions = log_message(', '.join(issue['actions']) or '-')
+            emit('log', f"[previs-validation] 동일 오류 재발 · 단계={issue['stage']} · 유형={issue['kind']} "
+                        f"· 대상={subject} · 동작={actions} · 이전 작업={prior_job}")
 
 
 async def execute_job(self, job, history):
@@ -63,7 +78,7 @@ async def execute_job(self, job, history):
                 if kind == "log" and isinstance(value, str):
                     if value.startswith("[previs-timing]"):
                         logger.debug("job=%s %s", job["id"], value)
-                    elif value.startswith(("[previs-camera]", "[previs-adapter]", "[previs-registry]", "[previs-validation]", "[previs-fallback]", "[previs-recovery]", "[previs-render]")):
+                    elif value.startswith(("[previs-camera]", "[previs-adapter]", "[previs-registry]", "[previs-validation]", "[previs-fallback]", "[previs-recovery]", "[previs-regeneration]", "[previs-render]")):
                         logger.info("job=%s %s", job["id"], value)
                 safe_event(kind, value)
 
@@ -146,6 +161,11 @@ async def execute_job(self, job, history):
                 if snapshot["state"] == "completed":
                     logger.info("[작업 %s] 프리비즈 파일 처리 완료 · 연출=%s", job["id"],job.get('completionStatus','unverified'))
                 self.usage_history.save_previs(snapshot["data"], snapshot["state"])
+                def emit_repeated(kind, value):
+                    logger.info("job=%s %s", job["id"], value)
+                    safe_event(kind, value)
+
+                _log_repeated_validation(self.usage_history, snapshot["data"], emit_repeated)
         except (OSError, ValueError, sqlite3.Error):
             logger.warning("job=%s 사용기록 저장을 완료하지 못했습니다.", job["id"])
         record_previs_usage(self, job["id"])

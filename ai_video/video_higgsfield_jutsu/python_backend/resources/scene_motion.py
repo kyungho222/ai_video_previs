@@ -42,9 +42,10 @@ def face_camera_yaw(position, camera_position, yaw, weight=1.):
     return yaw + delta * max(0., min(1., weight))
 
 
-def camera_facing_head_yaw(plan,subject,time,head_yaw,weight):
+def camera_facing_head_yaw(plan,subject,time,head_yaw,weight,*,align_to_camera=False):
     """A new camera-facing turn supersedes inherited gaze, not explicit head tracking."""
     if any(t['subject']==subject and t.get('bodyPart')=='head' and t.get('target')
+           and not (align_to_camera and t['target']=='camera')
            and t['start']<=time<t['end'] for t in plan.get('tracks',[])):
         return head_yaw
     return head_yaw*(1-max(0.,min(1.,weight)))
@@ -965,9 +966,12 @@ def validate_execution_continuity(plan,frames):
             if (subjects[ident]['kind']=='human' and len(shot['focus'])==1 and
                     policy.get('reference')=='subject' and policy.get('view')=='front' and
                     policy.get('requireFacing', True) and blend >= 1):
-                angle=(actor or {}).get('faceAngle')
-                check('face_direction',time,'unverified' if angle is None else 'observed' if angle<=70 else 'missing',
-                      subject=ident,angle=angle,maximumAngle=70)
+                body_front=policy.get('frontAnchor')=='body'
+                angle=(actor or {}).get('bodyAngle' if body_front else 'faceAngle')
+                limit=30 if body_front else 70
+                check('body_direction' if body_front else 'face_direction',time,
+                      'unverified' if angle is None else 'observed' if angle<=limit else 'missing',
+                      subject=ident,angle=angle,maximumAngle=limit)
         for relation in plan.get('executionConstraints',{}).get('distances',[]):
             if time>1/24:continue
             a=objects.get(relation['subject']);b=objects.get(relation['target'])
@@ -1033,7 +1037,24 @@ def validate_execution_continuity(plan,frames):
         error=max((_scene_math.dist(o['worldPosition'],t['position']) for o in observed),default=None)
         check('approach_stop',t['end'],'observed' if len(observed)>=2 and error<.03 else 'missing' if error is not None and error>=.03 else 'unverified',
               subject=t['subject'],positionError=error,measuredSamples=len(observed),holdEnd=hold_end)
-    issues=[c for c in checks if c['status']!='observed']
+    focus_checks = {}
+    for sample in checks:
+        if sample['kind'] == 'focus_head_visibility':
+            focus_checks.setdefault(sample['subject'], []).append(sample)
+    for samples in focus_checks.values():
+        previous = None
+        pending = []
+        for sample in samples:
+            if sample['status'] == 'missing':
+                pending.append(sample)
+            else:
+                if (sample['status'] == 'observed' and previous is not None and pending
+                        and sample['time'] - previous <= 3 / 24 + 1e-5):
+                    for brief in pending:
+                        brief['status'] = 'transient'
+                previous = sample['time'] if sample['status'] == 'observed' else None
+                pending = []
+    issues=[c for c in checks if c['status'] not in ('observed', 'transient')]
     return {'passed':not issues,'status':'sampled' if checks else 'not_applicable','checks':checks,'issues':issues,
             'evidence':'evaluated_blender_geometry'}
 

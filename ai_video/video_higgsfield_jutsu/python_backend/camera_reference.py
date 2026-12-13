@@ -14,7 +14,7 @@ CAMERA_REFERENCE_VERSION = 4
 
 
 def unbound_camera_reference_ids(subjects, assets, character_bindings, object_links=None, *, mapped_object_ids=()):
-    """Find native scene objects without a matching visual asset in this submission."""
+    """Keep scene props eligible as camera landmarks even without a linked asset."""
     object_links = object_links or {}
     character_assets = {asset["id"] for asset in assets if asset["role"] == "character"}
     bound = {
@@ -25,7 +25,8 @@ def unbound_camera_reference_ids(subjects, assets, character_bindings, object_li
     bound.update(object_links.get(object_id, object_id) for object_id in mapped_object_ids)
     bound.update(object_links.get(source_id, source_id) for asset in assets
                  if (source_id := asset.get("sourceObjectId")))
-    return sorted(subject["id"] for subject in subjects if subject["id"] not in bound)
+    return sorted(subject["id"] for subject in subjects
+                  if subject.get("kind") != "prop" and subject["id"] not in bound)
 
 
 def source_scene_reference(service, descriptor):

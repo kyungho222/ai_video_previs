@@ -1,5 +1,4 @@
 """Decode and validate scenario cards before storing or returning them."""
-import json
 import re
 
 from ..pipeline_log import logger
@@ -7,12 +6,12 @@ from ..prompt_filter import check_local_terms, model_object
 from .contract import (
     MAX_SCENES,
     MIN_SCENES,
+    validate_authored_timing,
     clean_scene_output,
     format_scene_prompt,
     move_scene_title_time_to_body,
     number_scenario_cast,
     scenario_banner,
-    scenario_timing,
     strip_generated_character_voices,
     use_demographic_cast_labels,
 )
@@ -57,6 +56,11 @@ def _normalize_card(scene, index, request_id):
     if len(scene_title) > 120:
         raise _scene_output_error(request_id, index, 'title', 'too_long', '제목이 120자를 초과했습니다.',
                                   length=len(scene_title))
+    if 'direction' in scene:
+        direction = scene['direction']
+        if not isinstance(direction, str) or len(direction) > 4000:
+            raise _scene_output_error(request_id, index, 'direction', 'invalid', '연출 내용을 확인하세요.')
+        return {'title': scene_title, 'prompt': raw_prompt.strip(), 'direction': direction.strip()}
     prompt = format_scene_prompt(raw_prompt, include_dialogue=True, plain_labels=True,
                                  sectioned=True, speaker_labels=True)
     prompt = strip_generated_character_voices(prompt)
@@ -77,42 +81,22 @@ def normalize_scenario_response(response, *, title, summary, duration, request_i
         logger.warning('[요청 %s] 시나리오 씬 목록 오류 · 반환 %s · 상한 %d', request_id, count, MAX_SCENES)
         raise RuntimeError(f'AI가 반환한 씬 목록이 올바르지 않습니다. 반환 씬 수: {count}, 최대 {MAX_SCENES}개.')
     normalized = [_normalize_card(scene, index, request_id) for index, scene in enumerate(scenes, 1)]
-    normalized = number_scenario_cast(use_demographic_cast_labels(order_scenario_sections(normalized)))
-    timing = scenario_timing(normalized, duration, title + '\n' + summary)
-    undersized = len(scenes) < MIN_SCENES
-    if undersized or timing['issues']:
-        timing.update(sceneCount=len(scenes), minimumScenes=MIN_SCENES)
-        logger.warning('[요청 %s] 시나리오 시간 구성 오류 · %s', request_id,
-                       json.dumps(timing, ensure_ascii=False, separators=(',', ':')))
-        details = []
-        for issue in timing['issues']:
-            if issue['kind'] == 'gap':
-                start, end = issue['range']
-                details.append(f'{start:g}~{end:g}초 구간 누락')
-            elif issue['kind'] == 'missing_range':
-                details.append(f"씬 {issue['scene'] + 1} 시간 누락")
-        if undersized:
-            ranges = ', '.join(
-                f'{interval[0]:g}~{interval[1]:g}초' if interval else '시간 없음' for interval in timing['sceneRanges'])
-            message = f'AI는 완성된 씬을 최소 {MIN_SCENES}개 반환해야 합니다. 반환 씬 수: {len(scenes)}.'
-            if ranges:
-                message += f' 반환 구간: {ranges}.'
-        else:
-            message = '시나리오 전체 길이 또는 씬 시간 범위가 올바르지 않습니다.'
-        if details:
-            message += ' ' + ', '.join(details[:2]) + '.'
-        raise RuntimeError(message)
-    normalized = [move_scene_title_time_to_body(scene) for scene in normalized]
-    for index, scene in enumerate(normalized, 1):
-        if len(scene['prompt']) > 4000:
-            raise _scene_output_error(request_id, index, 'prompt', 'too_long_after_format',
-                                      '본문이 정리 후 4000자를 초과했습니다.', length=len(scene['prompt']))
-    banner = scenario_banner(title, summary)
-    if len(banner) + 2 + len(normalized[0]['prompt']) <= 4000:
-        normalized[0]['prompt'] = banner + '\n\n' + normalized[0]['prompt']
-    check_local_terms("\n".join(scene["title"] + "\n" + scene["prompt"] for scene in normalized))
-    logger.info('[요청 %s] 시나리오 시간 구성 완료 · 전체 %s초 · 씬 %d개 · 구간 %s',
-                request_id, timing['duration'], len(normalized), timing['sceneRanges'])
+    if len(normalized) < MIN_SCENES:
+        raise RuntimeError(f'AI가 시나리오 씬을 {len(normalized)}개 반환했습니다. 최소 {MIN_SCENES}개가 필요합니다.')
+    source = title + '\n' + summary
+    if duration is not None:
+        source += f'\n전체 영상 길이: {duration}초'
+    for scene in normalized:
+        if 'direction' in scene:
+            validate_authored_timing('\n'.join(scene.values()), source)
+    if all('direction' not in scene for scene in normalized):
+        normalized = number_scenario_cast(use_demographic_cast_labels(order_scenario_sections(normalized)))
+        normalized = [move_scene_title_time_to_body(scene) for scene in normalized]
+        banner = scenario_banner(title, summary)
+        if len(banner) + 2 + len(normalized[0]['prompt']) <= 4000:
+            normalized[0]['prompt'] = banner + '\n\n' + normalized[0]['prompt']
+    for scene in normalized:
+        check_local_terms('\n'.join((scene['title'], scene['prompt'], scene.get('direction', ''))))
     from ..voice_diagnostics import log_scenario_voice_trace
     log_scenario_voice_trace(request_id, scenes, normalized)
     return normalized

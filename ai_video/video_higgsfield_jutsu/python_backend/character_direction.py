@@ -5,6 +5,7 @@ import json
 import math
 import re
 from copy import deepcopy
+from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 # Compatibility exports; implementations are owned by character_voice.
@@ -70,6 +71,28 @@ def project_identity_references(assets,timeline,bindings,directory):
     return result,report
 
 
+def _named_style_field(field, humans):
+    from .scene_relations import object_reference_candidates
+
+    name, _, key = field.strip().rpartition(' ')
+    attribute = style_attribute(key)
+    if not name or not attribute:
+        return None
+    # Labels can contain a role and its ordinal, while the user writes the
+    # role alone with different spacing. Only a unique registered match counts.
+    candidates = object_reference_candidates(humans, name)
+    if not candidates:
+        compact = ''.join(name.split()).casefold()
+        for subject in humans:
+            words = subject.get('label', '').casefold().split()
+            prefixes = {''.join(words[:i]) for i in range(1, len(words) + 1)}
+            if compact in prefixes:
+                candidates.add(subject['id'])
+    if len(candidates) == 1:
+        return next(iter(candidates)), attribute
+    return None
+
+
 def _filter_unconfirmed_style_defaults(design, humans, asset_objects, sources, notes, *, common_footer=False):
     from .scene_intent import source_scene_sections
 
@@ -79,6 +102,8 @@ def _filter_unconfirmed_style_defaults(design, humans, asset_objects, sources, n
             if name:
                 key = re.sub(r'\s+', '', name).casefold()
                 aliases.setdefault(key, set()).add(subject['id'])
+    role_clothing = {}
+    named_styles = set()
     source_lines = []
     for source in sources:
         if not source:
@@ -90,7 +115,32 @@ def _filter_unconfirmed_style_defaults(design, humans, asset_objects, sources, n
             for section in re.split(r'(?m)(?=^##[ \t]+)', source[end:]):
                 if re.match(r'^##[ \t]+(?:기본 설정|캐릭터(?: 및 보이스)?)[ \t]*\r?\n', section):
                     opening += '\n' + section
+        for row in opening.splitlines():
+            field = re.fullmatch(r'(?:[-*]\s+)?([^:：]+)[:：]\s*(.+)', row.strip().replace('**', ''))
+            if field and (named := _named_style_field(field[1], humans)):
+                named_styles.add((*named, field[2].strip().casefold()))
         prose = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”|‘[^’]*’', '', opening)
+        # A localized role can itself identify the wearer ("… 복장 여자").
+        # Require both that exact role and an explicit wearing statement in the
+        # opening. Retain only the garment actually named by the user.
+        roles = {}
+        for subject in humans:
+            role = subject.get('label', '').partition('(')[0].strip()
+            if role:
+                roles.setdefault(role, []).append(subject['id'])
+        for role, owners in roles.items():
+            if len(owners) != 1:
+                continue
+            role_words = re.sub(r'\s*복장', '복', role).split()
+            for match in re.finditer(r'(?<!\w)([\w-]+)(?:을|를)\s*(?:입(?:고|은)|착용한)', prose):
+                garment = match[1]
+                if garment not in role_words or re.match(r'\s*(?:있지\s*)?않', prose[match.end():]):
+                    continue
+                literal_role = re.search(r'(?<!\w)' + re.escape(role) + r'(?=[:：\s]|$)', opening)
+                wearing_role = (role.startswith(garment + ' ') and re.match(
+                    r'\s+' + re.escape(role[len(garment):].strip()) + r'(?=[은는이가와과\W]|$)', prose[match.end():]))
+                if literal_role or wearing_role:
+                    role_clothing.setdefault(owners[0], set()).add(garment)
         for line in re.split(r'[\r\n]+|(?<=[.!?。])\s+', prose):
             if not line.strip() or re.search(r'입지\s*않|착용하지|하지\s*(?:않|말)|\b(?:not|without)\b', line, re.I):
                 continue
@@ -114,10 +164,15 @@ def _filter_unconfirmed_style_defaults(design, humans, asset_objects, sources, n
             for attribute in row.get('attributes', []):
                 value = str(attribute.get('value') or '').strip().casefold()
                 pattern = r'(?<!\w)' + re.escape(value) + r'(?=\W|$|[은는이가을를의와과로])'
-                if not style_attribute(attribute.get('name')) or (value and any(
+                style = style_attribute(attribute.get('name'))
+                if not style or (ident, style, value) in named_styles or (value and any(
                     ident == actor and re.search(pattern, line) for actor, line in source_lines
                 )):
                     kept.append(attribute)
+                elif (style_attribute(attribute.get('name')) == 'clothing'
+                      and len(role_clothing.get(ident, ())) == 1
+                      and (garment := next(iter(role_clothing[ident]))) in value.split()):
+                    kept.append({**attribute, 'value': garment})
                 else:
                     notes.append({'reason': 'asset_style_default_retained', 'subject': ident,
                                   'ignoredAttribute': deepcopy(attribute)})
@@ -143,13 +198,52 @@ def recover_authored_appearance(design, request, *, change_sources=None, asset_o
                                            (request, *(change_sources or ())), notes,
                                            common_footer=common_footer)
     sections=source_scene_sections(request)
+    cards_by_line = {}
+    for index, section in enumerate(sections):
+        for entry in section['text'].splitlines():
+            cards_by_line.setdefault(entry.strip(), set()).add(index)
     for original in str(request or '').splitlines():
         line=re.sub(r'^[-*]\s+', '', original.replace('**','').strip())
-        field=re.fullmatch(r'(?:공통\s*)?(?:(의상|복장|wardrobe|clothing|costume)|(?:헤어\s*스타일|머리\s*스타일|헤어|hairstyle|hair\s*style|hair))\s*[:：]\s*(.+)',line,re.I)
-        if not field:continue
-        attribute='clothing' if field[1] else 'hair'
-        body=field[2].strip()
+        field = re.fullmatch(r'(?:공통\s*)?([^:：]+)\s*[:：]\s*(.+)', line)
+        if not field:
+            field = re.fullmatch(r'(?:공통\s*)?(의상|복장|신발|액세서리|화장|헤어스타일)(?:은|는)\s+(.+)', line)
+        attribute = style_attribute(field[1]) if field else None
+        named_field = _named_style_field(field[1], humans) if field and not attribute else None
+        if named_field:
+            attribute = named_field[1]
+        scene_matches = cards_by_line.get(original.strip(), set())
+        if len(scene_matches) > 1:
+            continue
+        card = next(iter(scene_matches), None)
+        scope_card = card if card else None
+        if attribute:
+            body = re.sub(r'(?:으로|로)\s*(?:해|설정해|바꿔)\s*(?:줘|주세요)[.!。]?$', '', field[2]).strip()
+        else:
+            # Recover literal wearing states and explicit changes only. Other
+            # action clauses use the existing semantic design and evidence.
+            prose = re.sub(r'^(?:행동(?: 및 상황)?|개요)\s*[:：]\s*', '', line)
+            if re.search(r'["“”‘’]|않|말고|척|경우|대신|아니', prose):
+                continue
+            state = re.match(
+                r'^(?:(?P<actor>[\w-]+?)(?:에게|한테|은|는|이|가)\s+)?'
+                r'(?P<value>[\w-]+?(?:[ \t]+[\w-]+?){0,5}?)(?:으로|을|를|로)\s*'
+                r'(?P<verb>차려입은(?:\s+채)?|차려입고|입은(?:\s+채)?|입고(?=\s+(?:있|등장|앉아|서서|서\s+있))|착용한(?:\s+채)?|'
+                r'(?:입혀|착용해|착용시켜)\s*(?:주세요|줘)|갈아입(?:는다|습니다|고))(?=\s|[.!。]|$)', prose)
+            if not state:
+                continue
+            actor, value, verb = state.group('actor', 'value', 'verb')
+            attribute = 'clothing'
+            body = (actor + ': ' if actor else '') + value
+            if not scene_matches and (verb.startswith('갈아입') or re.search(r'이후|잠시 후|나중에|\d+\s*초', prose)):
+                continue
+            if verb.startswith('갈아입'):
+                scope_card = card
         receipt={'sourceQuote':original.strip(),'attribute':attribute}
+        if re.search(r'\d+(?:\.\d+)?\s*초(?:부터|에|까지)?|(?:이후|나중에|잠시\s*후)\s', body):
+            # The authored beat carries precise timing. Do not promote a timed
+            # instruction to a global default or include its time in a garment name.
+            notes.append({**receipt, 'reason': 'source_appearance_scope_unresolved'})
+            continue
         if (re.search(r'["“”]|하지\s*(?:않|말)|착용하지|입지\s*않|경우|가정|예시|\b(?:not|if|example)\b',body,re.I)
                 or not humans):
             notes.append({**receipt,'reason':'source_appearance_unresolved'});continue
@@ -178,17 +272,25 @@ def recover_authored_appearance(design, request, *, change_sources=None, asset_o
                     matches={s['id'] for s in humans if role and role<=character_role_terms(s.get('label','')+' '+s['id'])}
                 if len(matches)==1:ids=sorted(matches)
             elif len(humans)==1:ids=[humans[0]['id']];value=body
+        if named_field:
+            ids, value = [named_field[0]], body
         if not ids or not value or not value.strip():
             notes.append({**receipt,'reason':'source_appearance_unresolved'});continue
         rows=result.setdefault('appearanceDefaults',[]);scope=None
+        changing = changing or scope_card is not None
         if changing:
-            matches=[i for i,s in enumerate(sections) if original.strip() in s['text']]
+            matches=([scope_card] if scope_card is not None else
+                     [i for i,s in enumerate(sections) if original.strip() in s['text']])
             beats=result.get('beats',result.get('scenes',[]))
             candidates=[b for i,b in enumerate(beats) if len(matches)==1 and
-                        (b.get('card',b.get('sourceBeat',i))==matches[0])]
-            if len(candidates)!=1:
+                        b.get('sourceCard', b.get('card', b.get('sourceBeat', i))) == matches[0]]
+            planned = [beat for beat in candidates if any(
+                item.get('subject') in ids and source_quote_match(item.get('sourceQuote'), original)
+                and any(style_attribute(attr.get('name')) == attribute for attr in item.get('attributes', []))
+                for item in beat.get('appearanceChanges', []))]
+            if not candidates or len(planned) > 1:
                 notes.append({**receipt,'reason':'source_appearance_scope_unresolved'});continue
-            rows=candidates[0].setdefault('appearanceChanges',[]);scope=matches[0]
+            rows=(planned or candidates)[0].setdefault('appearanceChanges',[]);scope=matches[0]
         for ident in ids:
             before=[deepcopy(r) for r in rows if r.get('subject')==ident]
             for row in rows:
@@ -276,7 +378,8 @@ def authored_wardrobe_events(design, latest, original, output_duration):
         for match in action.finditer(text):
             # Negated, conditional or acting-as-if clauses need an explicit state.
             tail = text[match.end():].split('\n', 1)[0].split('.', 1)[0]
-            if re.search(r'않|말아|말고|않을|척|듯|하면|하려|시도', tail):
+            if ((match['operation'] == '입고' and re.match(r'\s*(?:있|계시|등장|앉아|서서|서\s+있)', tail))
+                    or re.search(r'않|말아|말고|않을|척|듯|하면|하려|시도', tail)):
                 continue
             ids = object_reference_candidates(humans, match['actor'], kind='human')
             if not ids:
@@ -397,7 +500,11 @@ def _appearance_description_projection(description, overridden):
         if 'age' in scopes:
             candidate=re.sub(age_prefix,'',candidate,flags=re.I).strip()
         kinds={name for name,pattern in patterns.items() if re.search(pattern,candidate,re.I)}
-        if unknown_scope or not kinds or kinds & scopes:
+        # Colour or material alone does not identify what is being described.
+        # A legacy clause such as "Cream knitwear" cannot override a new outfit.
+        ambiguous_style = bool(scopes & {'clothing', 'footwear', 'accessories', 'makeup'}
+                               and kinds <= {'color', 'material', 'style', 'texture'})
+        if unknown_scope or not kinds or kinds & scopes or ambiguous_style:
             omitted.append(clause)
         elif candidate:
             kept.append(candidate)
@@ -412,6 +519,11 @@ STYLE_ATTRIBUTE_NAMES = {
     'clothing': 'clothing', 'wardrobe': 'clothing', 'outfit': 'clothing',
     'costume': 'clothing', 'apparel': 'clothing', 'attire': 'clothing',
     'hair': 'hair', 'hairstyle': 'hair', 'hair_style': 'hair',
+    '의상': 'clothing', '복장': 'clothing', '헤어': 'hair', '헤어스타일': 'hair',
+    '머리스타일': 'hair', '머리_스타일': 'hair', '헤어_스타일': 'hair',
+    'footwear': 'footwear', 'shoes': 'footwear', '신발': 'footwear',
+    'accessories': 'accessories', 'accessory': 'accessories', '액세서리': 'accessories', '악세사리': 'accessories',
+    'makeup': 'makeup', 'make_up': 'makeup', '화장': 'makeup', '메이크업': 'makeup',
 }
 
 
@@ -653,6 +765,57 @@ def character_records(assets, bundle=None, *, parts=None):
         if age:
             record['voice_age']=age
     return list(records.values())
+
+
+def match_wardrobe_references(timeline, assets, *, subjects, bindings=(),
+                              appearance_recovery=(), previs_samples=()):
+    """Link garment images to matching stable clothing states and supported wearers."""
+    from .asset_object_bindings import character_role_terms
+
+    people = {row['id']: row for row in subjects if row.get('kind') == 'human'}
+    assigned_assets = {row.get('assetId') for row in bindings}
+    garments = {}
+    for state in timeline['states']:
+        if state['object'] in people:
+            garments.setdefault(state['object'], set()).add(state['appearance'].get('clothing'))
+    confirmed = {row['subject'] for row in appearance_recovery
+                 if row.get('reason') == 'source_appearance_recovered' and row.get('attribute') == 'clothing'}
+    # MP4 measurements associate visible people with execution IDs. The
+    # authored clothing state supplies the garment, not the proxy pixels.
+    confirmed.update(row['id'] for sample in previs_samples for row in sample.get('subjects', ())
+                     if row.get('projectionPresence') == 'in_frame' and row.get('bbox'))
+    candidates = {}
+    for index, asset in enumerate(assets, 1):
+        if asset.get('role') != 'object' or asset.get('id') in assigned_assets or asset.get('sourceObjectId') or asset.get('sourceObjectIds'):
+            continue
+        names = {Path(str(asset.get(key) or '')).stem.strip() for key in ('name', 'label')}
+        for ident, values in garments.items():
+            if len(values) != 1 or not isinstance(garment := next(iter(values)), str) or not garment.strip():
+                continue
+            garment = re.sub(r'복\s*장$', '복', garment.strip())
+            roles = character_role_terms(ident + ' ' + str(people[ident].get('label') or ''))
+            for name in names:
+                match = re.fullmatch(r'(?:(여성|남성|여자|남자)[ _-]*)?(.+?)(?:[ _-]*(여성|남성|여자|남자))?', name)
+                if not match:
+                    continue
+                left, title, right = match.groups()
+                qualifiers = character_role_terms(' '.join(filter(None, (left, right))))
+                title = re.sub(r'복\s*장$', '복', title.strip())
+                suffix = r'(?<![\w])' + re.escape(title) + r'$'
+                if title and re.search(suffix, garment, re.I) and qualifiers <= roles:
+                    candidates.setdefault(index, []).append(ident)
+                    break
+    matches = {}
+    for index, owners in candidates.items():
+        wearers = tuple(ident for ident in owners if (len(owners) == 1 or ident in confirmed)
+                        and sum(ident in group for group in candidates.values()) == 1)
+        if wearers:
+            matches[index] = wearers
+    return matches
+
+
+def wardrobe_reference_line(index, wearers):
+    return f"Image {index}: clothing worn by {', '.join(wearers)} throughout; do not stage it separately."
 
 
 def guide_appearance_at(frame, *, timeline, mapping, object_links, design):

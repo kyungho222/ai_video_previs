@@ -13,6 +13,7 @@ from .cloud_python import (
     CAMERA_FOUR_ELEMENT_POLICY,
 )
 from .code_validation import validate_generated_code, apply_function_repairs, JSON_LOG_POLICY, previs_api_contract
+from .previs.policy import DEFAULT_REPAIR_MODEL
 
 WORKER_DRAFT_ATTEMPTS = 3
 
@@ -469,7 +470,7 @@ async def run_previs_workers(request, job, messages, emit, model):
     director_messages = list(messages)
     for attempt in range(4):
         correction = attempt == 3
-        planning_model = "gpt-6.1-terra" if correction else model
+        planning_model = DEFAULT_REPAIR_MODEL if correction else model
         if correction:
             emit("log", "[previs-validation] 필수 구조 검증 3회 미통과 · GPT 최종 보정 1회")
         emit("log", "메인 워커: 프롬프트를 정리하고 공통 타임라인을 구성합니다.")

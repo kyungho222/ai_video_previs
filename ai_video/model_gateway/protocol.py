@@ -1,6 +1,8 @@
 """Translate Responses message/tool/schema data to Chat Completions and back."""
 from collections import Counter
+from copy import deepcopy
 import json
+import re
 
 
 _PREVIS_OPTIONAL_FIELDS = {
@@ -10,6 +12,27 @@ _PREVIS_OPTIONAL_FIELDS = {
     "$.beats[].actions[]": {"bodyPart", "tracking", "headAngle", "handPosition", "hand", "motion",
                             "ownership", "releaseTarget", "interactionTarget", "faceCamera", "fixturePose"},
 }
+
+
+def _previs_optional_fields(path):
+    legacy_path = re.sub(r'^\$\.beatsByCard\.card_\d+\[\]', '$.beats[]', path)
+    return _PREVIS_OPTIONAL_FIELDS.get(legacy_path, ())
+
+
+def _gemma_previs_schema(schema):
+    result = deepcopy(schema)
+
+    def visit(node, path):
+        if 'required' in node:
+            optional = _previs_optional_fields(path)
+            node['required'] = [key for key in node['required'] if key not in optional]
+        for key, child in node.get('properties', {}).items():
+            visit(child, path + '.' + key)
+        if isinstance(node.get('items'), dict):
+            visit(node['items'], path + '[]')
+
+    visit(result, '$')
+    return result
 
 
 def json_value_contract(schema, *, compact_previs=False):
@@ -35,9 +58,17 @@ def json_value_contract(schema, *, compact_previs=False):
             details.append('no extra fields')
         lines.append(path + ': ' + '; '.join(details))
         if 'object' in kinds:
-            optional = _PREVIS_OPTIONAL_FIELDS.get(path, ()) if compact_previs else ()
+            optional = _previs_optional_fields(path) if compact_previs else ()
+            shared_card_schema = None
             for key, child in node.get('properties', {}).items():
-                visit(child, path + '.' + key, key in node.get('required', []) and key not in optional)
+                child_path = path + '.' + key
+                is_required = key in node.get('required', []) and key not in optional
+                if compact_previs and path == '$.beatsByCard':
+                    if shared_card_schema and shared_card_schema[1:] == (child, is_required):
+                        lines.append(f'{child_path}: same beat list requirements as {shared_card_schema[0]}')
+                        continue
+                    shared_card_schema = (child_path, child, is_required)
+                visit(child, child_path, is_required)
         if 'array' in kinds and isinstance(node.get('items'), dict):
             visit(node['items'], path + '[]', True)
     visit(schema, '$', True)
@@ -121,6 +152,9 @@ def chat_payload(body, route):
     fmt = body.get('text',{}).get('format',{})
     if fmt.get('type') == 'json_schema':
         schema = {key:fmt[key] for key in ('name','schema','strict') if key in fmt}
+        previs = fmt.get('name') == 'previs_scene_design'
+        groups = fmt['schema'].get('properties', {}).get('beatsByCard', {}).get('properties', {})
+        grouped_gemma = route.provider == 'gemma' and previs and bool(groups)
         if route.options.get('schema_mode') == 'json_object' or route.provider in ('deepseek','moonshot','kimi'):
             contract = ('\nReturn a JSON INSTANCE containing actual result values for the task above. '
                         'Do not return the schema, field definitions, examples, or explanations. '
@@ -128,17 +162,48 @@ def chat_payload(body, route):
                         'Boolean fields must contain true or false, not descriptions of boolean types. '
                         'For a required array with no findings, return an empty array. '
                         'Result field requirements (paths describe structure, not literal output keys):\n'
-                        + json_value_contract(fmt['schema'], compact_previs=fmt.get('name') == 'previs_scene_design'))
-            if fmt.get('name') == 'previs_scene_design':
+                        + json_value_contract(fmt['schema'], compact_previs=previs))
+            if previs:
                 contract += ('\nOmit optional fields that do not apply. If a scene needs door/signal timing, '
                              'an action modifier, or a fixture transform, provide the applicable fields. '
                              'Put shared starting appearance in the top-level appearanceDefaults.')
             if route.options.get('schema_mode') == 'json_object' and messages and messages[0]['role'] == 'system':
                 # Some local chat templates discard or confuse consecutive system messages.
-                messages[0] = {**messages[0], 'content': messages[0]['content'] + contract}
+                prefix = ''
+                if grouped_gemma:
+                    prefix = (
+                        'Return a single JSON scene. Required top-level keys: '
+                        + ', '.join(fmt['schema'].get('required', []))
+                        + '. Use three JSON numbers between 0 and 1 for background RGB, such as '
+                        '"background": [0.12, 0.14, 0.18] when the source does not specify a color. '
+                        'Fill every required beatsByCard group: '
+                        + ', '.join(groups)
+                        + '. Use the text of each source card for its sourceCards.outputGroup. '
+                        'Give each group at least one beat. Add extra beats only within the group they belong to. '
+                        'Put continuity, camera and appearanceChanges on the beat object only. '
+                        'Keep actor actions inside its actions array. '
+                        'Use each schema key literally, with its value in a separate JSON position. '
+                        'Within one beat, describe each principal action once using the most specific supported action. '
+                        'Reach and generic gesture both occupy the arm channel for that actor. Use a generic gesture '
+                        'only when it adds a separately requested action in a separate beat. '
+                        'Use reach, hold or ownership only for the object explicitly handled in the source card. '
+                        'An object the actor looks at or stands near belongs to gaze, camera focus or a spatial '
+                        'relation as appropriate. For movement of the actor’s own body or clothing, use one '
+                        'appropriate self-directed action with a null target. '
+                        'For an unspecified solo conversational framing, keep a stable medium shot that covers '
+                        'the posture changes, and preserve any explicitly requested camera movement or framing. '
+                        'A beat runs all of its actions together. For explicit before/after instructions, split the '
+                        'actions into separate beats in that order even when their channels differ.\n\n'
+                    )
+                messages[0] = {**messages[0], 'content': prefix + messages[0]['content'] + contract}
             else:
                 messages.insert(0, {'role': 'system', 'content': contract})
-            payload['response_format'] = {'type':'json_object'}
+            if grouped_gemma:
+                payload['response_format'] = {'type': 'json_schema', 'json_schema': {
+                    **schema, 'schema': _gemma_previs_schema(fmt['schema']),
+                }}
+            else:
+                payload['response_format'] = {'type':'json_object'}
         else:
             payload['response_format'] = {'type':'json_schema','json_schema':schema}
     for key, value in (route.options.get('extra_body') or {}).items():

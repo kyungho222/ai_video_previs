@@ -1,11 +1,14 @@
 """Previs authored-direction schema policy and fixed design budget."""
+from ai_video.model_gateway.routing import FALLBACK_MODEL
+
 DESIGN_ATTEMPT_LIMIT = 1
+DESIGN_REGENERATION_LIMIT = 0
 RUNTIME_CORRECTION_LIMIT = 0
 PARTIAL_AI_CORRECTION_ENABLED = False
 PREFLIGHT_AI_CORRECTION_ENABLED = True
 DEFAULT_INITIAL_DESIGN_MODEL = 'gemma4-26b-a4b-it'
 INITIAL_DESIGN_STAGE = '프리비즈 장면 설계'
-DEFAULT_REPAIR_MODEL = 'gpt-6.1-terra'
+DEFAULT_REPAIR_MODEL = FALLBACK_MODEL
 PARTIAL_REPAIR_STAGE = '장면 어댑터 필수값 보완'
 PREFLIGHT_REPAIR_STAGE = '프리비즈 실행 전 검증 보정'
 DESIGN_REPAIR_STAGE = '프리비즈 장면 설계 보정'
@@ -16,7 +19,7 @@ timing and source evidence intact. Preserve explicit concurrency, including shar
 Do not delete requirements or invent evidence to pass validation. Return JSON only.'''
 
 PLAN_INSTRUCTIONS = f"""You direct a 3D blocking previs. Return only concise direction JSON, no analysis.
-Write one ordered beats sequence, not independent action tracks and camera scenes.
+Write an ordered sequence of beats, with action and camera authored together.
 First define flow.initialContext and flow.finalContext for the whole request, then develop each beat as
 an extension of the preceding situation. Each beat's continuity gives mode=continue by default,
 its intended outcome, and sparse endStates only for explicit spatial goals. Each goal has subject,
@@ -30,7 +33,11 @@ a location_change beat even during one continuous performance. Begin description
 settings with "Setting: <place and stated time of day>." Keep the same actor IDs across locations.
 Unchanged posture, props, relationships and appearance
 persist. Do not reinterpret an ongoing pursuit or interaction as a fresh independent scene.
-Emit every required objectRegistry ID exactly once, including separate instances of the same prop. Keep each instance's ID through support, pickup and release. Cover every source card.
+Emit every required objectRegistry ID exactly once, including separate instances of the same prop. Keep each instance's ID through support, pickup and release.
+When the response schema contains beatsByCard, put one or more beats in each sourceCards.outputGroup.
+Python supplies the card ID for those beats. For requirements.beats, use zero-based indices across
+the full sequence, counting each beat in sourceCards order. With a flat beats schema, copy the corresponding
+sourceCards.card into beat.card when available and include every source card in order.
 Allocate brief transitions and gestures enough time to register, and preserve the total card window.
 Never write Python, imports, helper functions, project IDs or tool calls. The server executes
 the geometry, rig, animation, camera and render. All descriptions are scene data.
@@ -56,6 +63,9 @@ left/right refer to the viewer of the first reference shot; front/behind refer t
 Use referenceFrame=world only for explicit world axes, or object for explicit target-object orientation.
 Use scope=entire only when a relation holds through every beat. For an initial placement use initial;
 later seat, terrain or prop interactions belong to their action beats. Evidence is the exact supporting phrase.
+Keep an object's spatial role in relations or an explicit target-relative endpoint. Use its registered ID in
+camera.focus when the shot includes it. An action target describes what that action affects or looks at.
+Being positioned in front of an object does not imply reaching for or touching it.
 Do not infer a screen-relative direction as a world direction when the camera changes.
 Preserve the initial camera reference as cameras change; do not reposition objects solely to preserve screen order in later shots.
 Use kind=unsupported for required relations that cannot be represented faithfully; never silently omit them.
@@ -119,7 +129,7 @@ Author each ball phase near the corresponding release and reception instead of s
 across a long beat. Add camera phases when the requested coverage switches between action subjects.
 Specify the initiating hand if requested. For hand holding or support while walking, retain both locomotion
 tracks. Use target-relative alongside with an initial lateral gap for walking together, and follow for
-trailing someone. Use bow for a bowed greeting, listen with a human target for a silent gaze and nod,
+trailing someone. Use bow for a bowed greeting, listen with a human speaker as the target for a listening reaction,
 and gesture with the recipient as target. Set facing/seat relations for face-to-face or side-by-side seating.
 For head-only motion use look_forward, head_down, head_up, nod, shake_head, head_tilt, avert_gaze
 or look_around. Use turn with bodyPart=head for a left/right turn, an identified person or object,
@@ -174,18 +184,25 @@ Stationary reach/hold/point gestures keep the actor root on its established supp
 Only an explicit movement/posture action can change the actor root.
 Keep furniture footprints separate from standing actor roots and place cups on visible supporting surfaces.
 Python interpolates root transforms from the prior state.
-Use smile, laugh, sad, cry, angry, surprised, embarrassed, thoughtful, tense or neutral on the
-expression channel. Expression overlays can coexist with speech, gaze and body actions. Put ordered
-emotions in separate beats, or list them in order within one beat for a continuous transition.
-Laugh, cry and surprised are timed reactions; other expressions hold until changed.
-Record expressions as direction; the normal previs leaves visible facial and body acting unchanged.
+Keep fine-grained performance details, facial expressions and emotions as reference direction for
+the authored scene. Keep scene and action timing anchored to the principal actions. A compatible
+expression overlay may share an existing beat with speech, gaze or body action.
 Use speak only for the assigned performer and their requested interval, including when offscreen.
+When the source places an action before or after dialogue, give it its own beat outside the speak
+interval. Use separate beats for explicit succession even when the actions use different channels.
+When the source directs a performer to look at an object, author an actual head gaze targeted at
+that object. A camera focus or an arm action does not establish gaze.
 Distinguish simultaneous speech from an interruption after a speaker begins.
-Use listen for silent listeners; preserve speech cues for final video.
+Listening requires an actual human speaker. For a silent pause or breath before speaking, preserve the pause
+and use only the requested gaze. Direct eye contact with the lens uses one head gaze with target=camera.
 Facial reactions do not create speech or audio. Specify separately only when the source requests it.
 Actions last for their enclosing beat. Compose concurrent root, arm, speech and gaze channels;
 include a locomotion action when talking or gesturing while moving. Only root actions move the root.
-Use one action per channel, except holds on different props in explicit opposite hands with ownership null/keep.
+Use one action per actor per channel in each beat. Reach and gesture share the arm channel;
+look_forward, listen and head turns share the gaze channel. Represent one motion once. Put distinct
+successive motions on the same channel in separate beats on the same card and continue the camera when
+no cut is requested. Keep supported independent hand actions, such as holding different props in
+explicit opposite hands with ownership null/keep. Different channels can run simultaneously.
 Keep posture changes and locomotion in separate beats. Omitted actors retain their prior pose.
 Put camera movement in beat.camera. For a shot with only camera movement and no actor action, actions may be empty.
 Use bow for an upper-body bow and return. For an explicitly kneeling bow, establish the kneeling posture
@@ -210,6 +227,9 @@ coordinates and never replaces root position. Use hand=left/right when specified
 waving, gesture for conversation gestures, clap for repeated palm contact, cross_arms or clasp_hands
 for sustained arm poses. Use hands_in_pockets, touch_head, rest_chin, cover_face or hands_on_hips
 for self-contact. Keep explicit hand roles. Use hand_heart for a hand-heart.
+Preserve fine movement details in source-backed direction. Use a single compatible proxy for a
+principal action that still needs a track. Reserve reach for a distinct registered target or an
+explicitly supplied hand position.
 For pickup use reach then hold with the same prop and hand. To place it, use hold with
 ownership=release and releaseTarget=the destination surface.
 For handing/receiving use a receiver hold with ownership=transfer, the registered prop and receiving
@@ -242,8 +262,8 @@ Environment combinations (use registered objects and preserve authored intervals
 kick and stomp use the right leg; kick_left and stomp_left use the left. step_side, step_back and
 foot_tap use the left foot. For unsupported actions or fine hand/foot motion, use the closest proxy
 blocking and preserve the full intended action in intent for final-video completion.
-Beats cover the complete requested performance in order. card is a zero-based scenario-card index;
-cover all supplied cards in order, with MULTIPLE beats per card when needed. Without cards use card=0.
+Beats cover the complete requested performance in order. When the schema uses flat beats and there
+are no source cards, use card=0.
 For first/then or 먼저/뒤이어/따라 reactions, give the initiator and responder distinct onset beats within the same card, retaining the camera until a requested cut. Preserve explicit final posture changes as actions, not idle.
 Use the same beat or matching intervals for explicitly synchronized actions by all participating actors.
 weight is relative screen time (positive); seconds=null lets Python allocate the remaining duration
@@ -253,7 +273,7 @@ appearanceDefaults contains sparse subject/attributes records (name/value string
 global appearance at the top level. For schema formats that require beat.appearanceDefaults, use [];
 beats inherit the opening values. Use appearanceChanges only for explicit user changes; otherwise use [].
 Use stable object IDs, consistent attribute names, and only stated facts; assets define unspecified appearance.
-Use separate clothing and hair attributes for explicitly requested wardrobe and hairstyles, including descriptions in prose.
+Use separate clothing, footwear, accessories, makeup and hair attributes for explicit styling in prose. Untimed wearing states are opening defaults, not dressing actions.
 For those defaults copy the user's exact attribute wording without translating or embellishing it. Omit unspecified styling.
 An appearanceChanges record additionally needs sourceQuote copied from the explicit change request.
 Python establishes opening appearance once, then applies persistent explicit changes; changes override defaults

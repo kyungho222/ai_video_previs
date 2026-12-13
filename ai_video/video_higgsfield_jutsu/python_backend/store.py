@@ -243,6 +243,8 @@ class JobStore(MemoryDatabase):
                         "cameraMetrics",
                     )
                 }
+                if data.get("scenarioDirection"):
+                    base_snapshot.update(scenarioDirection=data["scenarioDirection"], timingMode=data.get("timingMode", "event"))
                 if data.get("scenarioTitles"):
                     base_snapshot["scenarioTitles"] = data["scenarioTitles"]
                 base_snapshot["version"] = base[1]

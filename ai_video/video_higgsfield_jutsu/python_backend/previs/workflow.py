@@ -1,8 +1,10 @@
 """Previs generation ordering and stable legacy pipeline entry points."""
 import time
 import httpx
+from copy import deepcopy
 from ai_video.model_gateway import available_models
 from ..model_client import request_openai
+from ..pipeline_log import log_message
 from ..prompt_filter import apply_presentation_rules, filter_user_prompts, guard_model_request
 from .policy import DEFAULT_REPAIR_MODEL, DESIGN_ATTEMPT_LIMIT, DESIGN_REPAIR_STAGE, PARTIAL_REPAIR_STAGE, PLAN_INSTRUCTIONS, DEFAULT_INITIAL_DESIGN_MODEL, INITIAL_DESIGN_STAGE, PREFLIGHT_REPAIR_STAGE, RUNTIME_CORRECTION_LIMIT
 from .planning import plan_scene, _record_validation_warning
@@ -12,8 +14,84 @@ from ..remote_tools import operation_recovery_needed
 from .execution import run_scene, SceneDesignError, SceneQualityGateError, execution_validation_issues
 from .projects import invoke, ensure_project
 from .jobs import execute_job
+from .policy import DESIGN_REGENERATION_LIMIT
+from ..scene_contract import SceneValidationError
+
+
+def _rejected_candidate_summary(error):
+    def labels(row, keys):
+        return ', '.join(f'{key}={log_message(row[key])[:80]}' for key in keys
+                         if row.get(key) not in (None, '', []))
+
+    reasons = []
+    for row in error.issues[:4]:
+        identity = labels(row, ('path', 'kind', 'objectId', 'subject', 'target', 'channel',
+                                'actions', 'missingCards', 'observedCards', 'maximumAngle', 'measuredSamples'))
+        message = log_message(row.get('message') or row.get('reason') or row.get('status') or '검증 불일치')
+        details = row.get('details')
+        samples = (details.get('issues') or []) if isinstance(details, dict) else []
+        nested = '; '.join(labels(item, ('kind', 'reason', 'subject', 'target', 'time', 'status'))
+                           for item in samples[:2] if isinstance(item, dict))
+        reasons.append(' · '.join(part for part in (identity, message, nested) if part))
+    if len(error.issues) > 4:
+        reasons.append(f'외 {len(error.issues) - 4}건')
+    return ' | '.join(reasons) or log_message(error)
+
+
+async def _build_with_regeneration(request, client, job, history, emit):
+    original = deepcopy(job)
+    attempts = []
+    for attempt in range(1, DESIGN_REGENERATION_LIMIT + 2):
+        job['previsRegeneration'] = {'attempt': attempt, 'maxRegenerations': DESIGN_REGENERATION_LIMIT,
+                                     'rejectedAttempts': attempts}
+        try:
+            design = await plan_scene(request, job, history, emit)
+            operations_before = len(job.get('codeOperations', []))
+            try:
+                output = await run_scene(client, job, design, history, emit, review_request=request)
+            except (RuntimeError, TimeoutError, ConnectionError, httpx.HTTPError) as error:
+                if len(job.get('codeOperations', [])) != operations_before or not operation_recovery_needed(error):
+                    raise
+                emit('log', '[previs-recovery] 원격 실행 접수 전 연결 재개')
+                output = await run_scene(client, job, job.get('sceneDesign') or design, history, emit,
+                                         review_request=request, prepared='executionBytes' in job.get('sceneAdapter', {}))
+            has_rendered_video = any(item.get('mediaType') == 'video/mp4' for item in (output.get('media') or ()))
+            if output.get('completionStatus') == 'incomplete' and not (
+                job.get('validationWarningsOnly') and has_rendered_video
+            ):
+                raise SceneDesignError('프리비즈 결과가 불완전합니다.',
+                                       (output.get('requestCompliance') or {}).get('issues'),
+                                       stage='render_result')
+            return output
+        except (SceneDesignError, SceneValidationError) as error:
+            stage = getattr(error, 'stage', 'scene_design')
+            model = job.get('initialDesignModel') or job.get('initialDesignRequestedModel') or job.get('chatModel')
+            attempts.append({'attempt': attempt, 'stage': stage, 'model': model, 'issues': deepcopy(error.issues),
+                             'designValidation': deepcopy(job.get('designValidation', [])),
+                             'projectId': job.get('sceneProjectId')})
+            emit('checkpoint', None)
+            summary = _rejected_candidate_summary(error)
+            context = f'{attempt}/{DESIGN_REGENERATION_LIMIT + 1}차 · 단계={stage} · 모델={log_message(model or "-")}'
+            if attempt > DESIGN_REGENERATION_LIMIT:
+                outcome = '후보 거부 · 재생성 비활성' if DESIGN_REGENERATION_LIMIT == 0 else '최종 후보 거부'
+                emit('log', f'[previs-regeneration] {outcome} · {context} · 원인 {len(error.issues)}건 · {summary}')
+                raise RuntimeError('프리비즈가 연출 검증을 통과하지 못했습니다. ' + summary) from error
+            operations = job.get('codeOperations', [])
+            if (any(row.get('status') not in ('succeeded', 'failed') for row in operations)
+                    or (job.get('projectCreation') or {}).get('state') in ('submitted', 'unconfirmed')):
+                emit('log', f'[previs-regeneration] 원격 작업 상태 미확정 · 후보 폐기 보류 · {context} · 원인 {len(error.issues)}건 · {summary}')
+                raise
+            # The compiler rebuilds a settled project without reusing its design.
+            remote = {key: job[key] for key in ('sceneProjectId', 'remoteProjects', 'projectCreation', 'codeOperations')
+                      if key in job}
+            job.clear()
+            job.update(deepcopy(original), **remote)
+            emit('log', f'[previs-regeneration] 기존 후보 폐기 · {context} · 원인 {len(error.issues)}건 · {summary} · 원래 요청으로 장면 재생성')
+
 
 async def build_scene(request, client, job, history, emit):
+    if job.get('regenerateIncomplete'):
+        return await _build_with_regeneration(request, client, job, history, emit)
     budget = job.setdefault('runtimeCorrectionBudget', {'used': 0, 'limit': RUNTIME_CORRECTION_LIMIT})
     budget['limit'] = RUNTIME_CORRECTION_LIMIT
     recoverable=(ValueError,TypeError,KeyError,AttributeError,RuntimeError,TimeoutError,ConnectionError,httpx.HTTPError)
@@ -83,6 +161,9 @@ async def run(agent, job, history, emit):
     job['initialDesignRequestedModel'] = getattr(agent, 'initial_design_model', DEFAULT_INITIAL_DESIGN_MODEL)
     job['repairModel'] = getattr(agent, 'repair_model', DEFAULT_REPAIR_MODEL)
     job['designBudget'] = {'used': 0, 'limit': DESIGN_ATTEMPT_LIMIT}
+    # Keep the current scene pipeline and record quality findings without blocking the render.
+    job['regenerateIncomplete'] = True
+    job['validationWarningsOnly'] = True
     async with httpx.AsyncClient(timeout=httpx.Timeout(180, connect=15), transport=agent.transport,
                                  follow_redirects=False) as http:
         async def request(path, body, *, stage_label=None):

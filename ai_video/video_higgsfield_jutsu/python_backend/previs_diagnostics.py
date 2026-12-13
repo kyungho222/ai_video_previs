@@ -1,5 +1,7 @@
 """Build explicit, non-fabricated diagnostics for previs API responses."""
 from copy import deepcopy
+import hashlib
+import json
 import re
 
 
@@ -143,6 +145,7 @@ def build_previs_diagnostics(job):
             'runtimeRepairDesignBudget':deepcopy(job.get('runtimeRepairDesignBudget')),
             'runtimeCorrectionBudget':deepcopy(job.get('runtimeCorrectionBudget')),
             'runtimeCorrectionAttempts':deepcopy(job.get('runtimeCorrectionAttempts')),
+            'previsRegeneration':deepcopy(job.get('previsRegeneration')),
             'pythonExtraction': deepcopy(job.get('pythonPromptHints')),
             'aiOriginalObjects': deepcopy(raw.get('subjects')) if isinstance(raw, dict) else None,
             'pythonAddedObjects': deepcopy(job.get('objectUnion')),
@@ -162,3 +165,34 @@ def build_previs_diagnostics(job):
                                         'distanceCorrections':deepcopy(quality.get('distanceCorrections')),
                                         'graph': deepcopy(quality.get('dependencies'))},
             'runtimeValidation': deepcopy(job.get('runtimeValidation'))}
+
+
+def previs_validation_signatures(job):
+    """Identify repeatable validation findings without persisting prompts or raw issue payloads."""
+    stages = [
+        (row.get('stage', 'scene_design'), row.get('issues', []))
+        for row in (job.get('previsRegeneration') or {}).get('rejectedAttempts', [])
+    ]
+    stages.extend((row['stage'], row.get('issues', []))
+                  for row in job.get('pythonValidationWarnings', []) if row.get('stage') == 'scene_design')
+    stages.extend(
+        (stage, (job.get(key) or {}).get('issues', []))
+        for stage, key in (('execution_preflight', 'executionPreflight'), ('runtime_validation', 'sceneRenderGate'))
+    )
+    signatures = {}
+    for stage, issues in stages:
+        for row in issues:
+            kind = row.get('kind')
+            if not kind or row.get('status') == 'unverified':
+                continue
+            if kind == 'ai_execution_preflight' and not row.get('message'):
+                continue
+            subject = row.get('objectId') or row.get('subject')
+            actions = sorted(action for action in (row.get('actions') or []) if isinstance(action, str))
+            path = None if kind == 'action_channel_overlap' else row.get('path')
+            tokens = [stage, kind, path, subject, row.get('target'), row.get('channel'), actions,
+                      row.get('reason'), row.get('missingCards'),
+                      row.get('message') if kind == 'ai_execution_preflight' else None]
+            digest = hashlib.sha256(json.dumps(tokens, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+            signatures[digest] = {'stage': stage, 'kind': kind, 'subject': subject, 'actions': actions}
+    return signatures

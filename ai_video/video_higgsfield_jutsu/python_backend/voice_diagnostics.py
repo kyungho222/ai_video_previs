@@ -137,8 +137,23 @@ def record_voice_trace(job_id, options, metadata, final_prompt, *, stage, media_
                     'sha256':hashlib.sha256(text.encode('utf-8')).hexdigest()}
         assigned=[];parse_status='absent'
         delivery = metadata.get('deliveryDirection') or {}
+        cast_map={actor.get('character_id'):actor.get('source_object_ids') or [] for actor in direction.get('cast',[])}
         marker='ASSIGNED CUES\n'
-        if marker in final_prompt:
+        event_delivery = delivery.get('timingMode') == 'event'
+        if event_delivery:
+            try:
+                from .video.event_delivery import verify_event_delivery
+                verify_event_delivery(contract or None, delivery, final_prompt)
+                for cue in delivery['vocalCueContract']:
+                    objects = [cast_map.get(ident, ()) for ident in cue['speakers']]
+                    speakers = [ids[0] if len(ids) == 1 else ident
+                                for ident, ids in zip(cue['speakers'], objects, strict=True)]
+                    assigned.append({**cue, 'speakers': speakers})
+                parse_status = 'verified_event_delivery'
+            except (ValueError, TypeError, KeyError):
+                assigned = []
+                parse_status = 'unverified_event_delivery'
+        elif marker in final_prompt:
             try:
                 from .video.prompt_sections import WAN_OPENING_TEXT_REVISION
                 projection = delivery.get('budgetProjection') or {}
@@ -158,7 +173,8 @@ def record_voice_trace(job_id, options, metadata, final_prompt, *, stage, media_
                 parse_status='invalid_timed_dialogue' if delivery.get('wanTimedDialogue') else 'invalid_json'
         natural_cue_verified = (delivery.get('wanTimedDialogue') == WAN_NATURAL_DIALOGUE and parse_status == 'parsed')
         sections=[]
-        cues=vocal.get('cues') or []
+        cues=([dict(cue, speaker_ids=cue['speakers']) for cue in delivery.get('vocalCueContract', ())]
+              if event_delivery else vocal.get('cues') or [])
         for section in (metadata.get('deliveryDirection') or {}).get('sections',[]):
             if section.get('name')=='voice_dialogue':continue
             text=section.get('text') or '';start=final_prompt.find(text) if text else -1
@@ -170,7 +186,6 @@ def record_voice_trace(job_id, options, metadata, final_prompt, *, stage, media_
                     for i,row in enumerate(cues) if row.get('text') and
                     (row['text'] in text or json.dumps(row['text'],ensure_ascii=False)[1:-1] in text)],
                 'originalLocation':'metadata.deliveryDirection.sections'})
-        cast_map={actor.get('character_id'):actor.get('source_object_ids') or [] for actor in direction.get('cast',[])}
         cue_checks=[]
         for index,row in enumerate(cues):
             mapped=[cast_map.get(ident,[]) for ident in row.get('speaker_ids',[])]
@@ -180,8 +195,9 @@ def record_voice_trace(job_id, options, metadata, final_prompt, *, stage, media_
                 if not isinstance(item,dict) or item.get('text')!=row.get('text'):continue
                 actual=item.get('speakers',[])
                 voice_refs=dict(zip(actual,item.get('voiceRefs',[])))
-                expected_refs={ident:((metadata.get('deliveryDirection') or {}).get('vocalVoiceBindings',{}).get(ident,{})
-                    .get('profileId') or actor.get('voice_profile_id') or actor.get('character_id'))
+                expected_refs={ident:(actor['character_id'] if event_delivery else
+                    (delivery.get('vocalVoiceBindings',{}).get(ident,{})
+                    .get('profileId') or actor.get('voice_profile_id') or actor.get('character_id')))
                     for actor in direction.get('cast',[]) for ident in actor.get('source_object_ids',[])
                     if ident in (speakers or [])}
                 matches.append({'assignedIndex':assigned_index,'actualSpeakers':actual,
@@ -250,10 +266,12 @@ def record_voice_trace(job_id, options, metadata, final_prompt, *, stage, media_
                                   and all(value == 'matched' for value in match['fieldMatches'].values())
                                   for match in check['assignmentCandidates']) for check in cue_checks)
             cue_summary = f'발화 전달 {transferred}/{len(cues)}' if cues else '발화 큐 없음'
-            repetition_summary = f' · 비발화 반복 {repetition_count}건 · 출력 음성 미검증' if repetition_count else ''
-            logger.info('[voice-trace] job=%s stage=%s · 객체 연결 %d/%d · 보이스 %d/%d · %s · 미확정 %d%s',
-                        job_id, stage, linked, len(cast), profiles, len(cast), cue_summary, len(trace['unresolved']),
-                        repetition_summary)
+            lines = [f'작업 {job_id} · 발화 제출',
+                     f'캐릭터 연결 {linked}/{len(cast)} · 보이스 {profiles}/{len(cast)}',
+                     f"{cue_summary} · 미확정 {len(trace['unresolved'])}"]
+            if repetition_count:
+                lines.append(f'비발화 반복 {repetition_count}건')
+            logger.info('[voice-trace] %s', '\n  '.join(lines))
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug('[voice-trace-details] job=%s %s', job_id, json.dumps(redact(trace), ensure_ascii=False))
         return result

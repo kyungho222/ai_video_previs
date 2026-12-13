@@ -109,6 +109,7 @@ h1{font-size:21px;margin:3px 0}
 .content-filter-toggle{display:inline-flex;align-items:center;gap:6px;font-size:13px;white-space:nowrap;cursor:pointer}
 .content-filter-toggle input{width:auto;min-width:0;margin:0;accent-color:#81a9ff}
 
+.sf-direction-panel{grid-column:1/-1;min-width:0}.sf-direction-panel summary{cursor:pointer;padding:6px 0}.sf-direction-panel label{display:grid;gap:4px;margin-bottom:6px}.sf-direction-panel textarea{width:100%}
 </style><style id="shortform-styles">
 #shortform-panel {
   --sf-muted: #adc0d9;
@@ -142,7 +143,7 @@ h1{font-size:21px;margin:3px 0}
 #sf-draft, .sf-scene-heading, #sf-scenes { grid-column: 1 / -1; }
 .sf-scene-heading { justify-content: space-between; }
 .sf-scene-heading h3 { font-size: 15px; margin: 0; }
-#sf-scenes { display: grid; grid-auto-rows: minmax(94px, 1fr); align-self: stretch; gap: 6px; padding: 6px; border: 1px solid var(--sf-line); border-radius: 11px; overflow: auto; overscroll-behavior-y: contain; scrollbar-gutter: stable; }
+#sf-scenes { display: grid; grid-auto-rows: max-content; align-self: stretch; gap: 6px; padding: 6px; border: 1px solid var(--sf-line); border-radius: 11px; overflow: auto; overscroll-behavior-y: contain; scrollbar-gutter: stable; }
 .sf-scene-row { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 6px; align-items: center; }
 .sf-order { display: grid; gap: 3px; }
 .sf-scene { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-rows: auto minmax(0, 1fr); align-self: stretch; align-items: center; gap: 4px 7px; padding: 6px 8px; border: 1px solid var(--sf-line); border-radius: 10px; background: var(--sf-input); }
@@ -258,10 +259,10 @@ h1{font-size:21px;margin:3px 0}
         <label for="sf-title">제목</label><input id="sf-title" maxlength="120" placeholder="제목을 입력하세요">
         <label for="sf-summary">내용</label><textarea id="sf-summary" rows="2" maxlength="4000" placeholder="핵심 내용을 입력하세요"></textarea>
         <button id="sf-draft" type="button" disabled>시나리오 생성</button>
-        <div class="sf-scene-heading"><h3>시나리오 *</h3><button id="sf-add" type="button" aria-label="장면 추가">+</button></div>
+        <div class="sf-scene-heading"><h3>시나리오 *</h3><button id="sf-directions" type="button">전체 연출 생성·갱신</button><button id="sf-add" type="button" aria-label="장면 추가">+</button></div>
         <div id="sf-scenes"></div>
       </fieldset>
-      <button id="sf-generate" class="sf-primary" type="button" disabled>이 시나리오로 영상 생성하기</button>
+      <button id="sf-generate" class="sf-primary" type="button" disabled>이 시나리오로 프리비즈 준비</button>
     </section>
     <section class="sf-output" aria-label="생성 요청 및 응답">
       <div class="sf-exchange">
@@ -283,7 +284,13 @@ h1{font-size:21px;margin:3px 0}
       <div class="sf-scene">
         <span class="sf-index"></span><input maxlength="120" placeholder="장면 제목을 입력하세요">
         <button type="button" class="sf-remove">×</button>
-        <textarea rows="2" maxlength="4000" placeholder="장면 내용을 입력하세요"></textarea>
+        <textarea rows="3" maxlength="8000" placeholder="장면의 사건, 행동과 대사를 입력하세요"></textarea>
+        <details class="sf-direction-panel">
+          <summary>씬 연출 및 시간 설정</summary>
+          <label>사용자 지정 시간 (선택)<input class="sf-timing" maxlength="180" placeholder="예: 2~5초"></label>
+          <label>씬 연출<textarea class="sf-direction" rows="4" maxlength="4000" placeholder="비워 두면 AI가 연출을 작성합니다"></textarea></label>
+          <button class="sf-redesign" type="button">이 씬 연출 생성·갱신</button>
+        </details>
       </div>
     </div>
   </template>
@@ -299,12 +306,38 @@ const updateContentFilterLabel = () => {
 contentFilterToggle.addEventListener("change", updateContentFilterLabel);
 updateContentFilterLabel();
 document.querySelector("nav[aria-label] a").href = apiBase + "/wan-upload.html";
-const [{initUsageHistory}, {renderVideoValidation}, {createApiClient}, {initPrevis}, {initShortform}] = await Promise.all([
+let activateHistory;
+let activatePrevis;
+const tabs = [...document.querySelectorAll('[data-console-view]')];
+function selectTab(selected) {
+  for (const player of document.querySelectorAll('main video')) player.pause();
+  for (const tab of tabs) {
+    const active = tab === selected;
+    tab.classList.toggle('active', active);
+    tab.setAttribute('aria-selected', String(active));
+    tab.tabIndex = active ? 0 : -1;
+    document.getElementById(tab.getAttribute('aria-controls')).hidden = !active;
+  }
+  if (selected.dataset.consoleView === 'history') activateHistory?.();
+  if (selected.dataset.consoleView === 'chat') activatePrevis?.();
+}
+tabs.forEach((tab, index) => {
+  tab.addEventListener('click', () => selectTab(tab));
+  tab.addEventListener('keydown', event => {
+    if (!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
+    event.preventDefault();
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 :
+      (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+    selectTab(tabs[next]);
+    tabs[next].focus();
+  });
+});
+
+const [{initUsageHistory}, {renderVideoValidation}, {createApiClient}, {initPrevis}] = await Promise.all([
   import(apiBase + '/usage-history.js?v=20261210-video-delete'),
   import(apiBase + '/video-validation.js'),
   import(apiBase + '/api-client.js'),
-  import(apiBase + '/previs-console.js?v=20261210-video-model-routing'),
-  import(apiBase + '/shortform.js?v=20261211-scene-count')
+  import(apiBase + '/previs-console.js?v=20261213-previs-scenes')
 ]);
 const {
   apiUrl,
@@ -383,8 +416,17 @@ const getWorkSettings = (modelId = 'sf-model') => ({
 
 const previs = initPrevis({request, apiUrl, renderVideoValidation,
   getWorkSettings: () => getWorkSettings('chat-model')});
-initShortform({request, getWorkSettings, ...previs});
-const activateHistory = initUsageHistory({request, apiUrl});
+activatePrevis = previs.activateWorkspace;
+if (document.querySelector('[data-console-view="chat"][aria-selected="true"]')) activatePrevis();
+activateHistory = initUsageHistory({request, apiUrl});
+if (document.querySelector('[data-console-view="history"][aria-selected="true"]')) activateHistory();
+
+void import(apiBase + '/shortform.js?v=20261213-previs-scenes')
+  .then(({initShortform}) => initShortform({request, getWorkSettings, ...previs}))
+  .catch(error => {
+    $('sf-status').textContent = '시나리오 화면을 불러오지 못했습니다. 페이지를 새로고침해 주세요.';
+    console.error(error);
+  });
 if (['localhost', '127.0.0.1', '[::1]', '::1'].includes(location.hostname)) {
   $('usage-db-control').hidden = false;
   const usageDbStorageKey = 'previs-console-usage-db-enabled';
@@ -429,28 +471,4 @@ async function loadChatModels() {
   }
 }
 void loadChatModels();
-
-const tabs = [...document.querySelectorAll('[data-console-view]')];
-function selectTab(selected) {
-  for (const player of document.querySelectorAll('main video')) player.pause();
-  for (const tab of tabs) {
-    const active = tab === selected;
-    tab.classList.toggle('active', active);
-    tab.setAttribute('aria-selected', String(active));
-    tab.tabIndex = active ? 0 : -1;
-    document.getElementById(tab.getAttribute('aria-controls')).hidden = !active;
-  }
-  if (selected.dataset.consoleView === 'history') activateHistory();
-}
-tabs.forEach((tab, index) => {
-  tab.addEventListener('click', () => selectTab(tab));
-  tab.addEventListener('keydown', event => {
-    if (!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
-    event.preventDefault();
-    const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 :
-      (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
-    selectTab(tabs[next]);
-    tabs[next].focus();
-  });
-});
 </script></body></html>

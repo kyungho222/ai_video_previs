@@ -41,6 +41,7 @@ CAMERA['properties']['directionPolicy'] = obj({
 })
 CAMERA['properties']['directionPolicy']['properties']['offset'] = NUMBER
 CAMERA['properties']['directionPolicy']['properties']['requireFacing'] = {'type': 'boolean'}
+CAMERA['properties']['directionPolicy']['properties']['frontAnchor'] = {'type': 'string', 'enum': ['body']}
 SCENE_SCHEMA = obj({
     'description': TEXT,
     'subjects': array(obj({'id': TEXT, 'label': TEXT, 'kind': {'type': 'string', 'enum': list(KINDS)},
@@ -105,6 +106,9 @@ SCENE_SCHEMA['properties']['tracks']['items']['properties']['motionPath'] = {
     'minItems':1,'maxItems':32,
 }
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['faceCamera'] = {'type': 'boolean'}
+SCENE_SCHEMA['properties']['tracks']['items']['properties']['faceCameraTurnFraction'] = {
+    'type': 'number', 'minimum': 0, 'maximum': 1,
+}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['fixturePose']={
     'type':'object','properties':{
         'pitch':{'type':'number','minimum':-180,'maximum':180},

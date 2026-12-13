@@ -336,15 +336,17 @@ def audit_execution_measurements(plan, runtime):
         policy = shot['camera'].get('directionPolicy') or {}
         if policy.get('reference') != 'subject' or policy.get('view') != 'front' or not policy.get('requireFacing', True):
             continue
+        body_front = policy.get('frontAnchor') == 'body'
+        field, kind, limit = ('bodyAngle', 'body_direction', 30) if body_front else ('faceAngle', 'face_direction', 70)
         settled = [row for row in frames if shot['start'] <= row['time'] < shot['end'] and
                    camera_transition(index, row['time'] - shot['start'], shot['end'] - shot['start'],
                                      shot['camera'].get('transition', 'continuous'))[1] >= 1]
         for ident in shot['camera']['focus']:
             values = [s for row in settled for s in row['subjects'] if s['id'] == ident]
-            angles=[s['faceAngle'] for s in values if type(s.get('faceAngle')) in (int,float)]
-            record('face_direction' if angles else 'required_measurement_missing',
-                   'unverified' if len(angles)!=len(values) or not angles else 'matched' if max(angles)<=70 else 'mismatch',
-                   subject=ident,start=shot['start'],end=shot['end'],maximumAngle=max(angles,default=None))
+            angles=[s[field] for s in values if _measurement_number(s.get(field))]
+            record(kind if angles else 'required_measurement_missing',
+                   'unverified' if len(angles)!=len(values) or not angles else 'matched' if max(angles)<=limit else 'mismatch',
+                   subject=ident,start=shot['start'],end=shot['end'],maximumAngle=max(angles,default=None), limit=limit, field=field)
     for track in plan.get('tracks',[]):
         values=[(row,s) for row in frames if track['start']<=row['time']<track['end'] for s in row['subjects'] if s['id']==track['subject']]
         if track['action'] == 'speak':
@@ -395,11 +397,24 @@ def audit_execution_measurements(plan, runtime):
             # Check the settled end of the requested turn, including inherited
             # head orientation. A concurrent speech/gesture track is not a
             # competing demand to restore the old absolute body yaw.
-            settled=[(row,obj) for row,obj in values if row['time']>=track['start']+.9*(track['end']-track['start'])]
+            fraction = track.get('faceCameraTurnFraction')
+            settled=[(row,obj) for row,obj in values if row['time']>=track['start']
+                     + (fraction if fraction is not None else .9)*(track['end']-track['start'])]
             explicit_head=any(t['subject']==track['subject'] and t.get('bodyPart')=='head' and t.get('target')
                 and t['start']<track['end'] and t['end']>track['start'] for t in plan.get('tracks',[]))
-            if not explicit_head:
-                angles=[obj['faceAngle'] for _,obj in settled if type(obj.get('faceAngle')) in (int,float)]
+            if fraction is not None or not explicit_head:
+                angles = []
+                for row, obj in settled:
+                    if fraction is None:
+                        if _measurement_number(obj.get('faceAngle')):
+                            angles.append(obj['faceAngle'])
+                        continue
+                    yaw = obj.get('worldYaw')
+                    position = obj.get('worldPosition')
+                    camera_position = (row.get('camera') or {}).get('position')
+                    if _measurement_number(yaw) and position and camera_position:
+                        target = face_camera_yaw(position, camera_position, yaw)
+                        angles.append(abs((target-yaw+180)%360-180))
                 record('camera_facing','unverified' if not settled or len(angles)!=len(settled)
                     else 'matched' if max(angles)<=25 else 'mismatch',subject=track['subject'],
                     maximumAngle=max(angles,default=None),measuredSamples=len(angles))

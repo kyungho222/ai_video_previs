@@ -9,6 +9,8 @@ from .contract import move_scene_title_time_to_body, scenario_banner, strip_scen
 from .sections import order_scenario_sections
 
 SCENARIO_INTRO = '아래 장면 순서대로 숏폼 프리비즈를 만들어 주세요.'
+# Story plus reviewed directions; individual ad-hoc requests keep their original limit.
+MAX_PRODUCTION_CHARS = 20000
 PREVIEW_NOTICE = '시나리오 준비 완료 · 보내기를 누르면 프리비즈를 생성합니다.'
 ADDITIONAL_REQUIREMENTS = '\n\n추가 요청사항:\n'
 
@@ -36,14 +38,61 @@ class ScenarioSessions:
         return json.loads(self.path(session_id).read_text(encoding="utf-8"))
 
 
-def scenario_prompt(record):
+def _previs_record(record):
+    scenes = list(record['scenes'])
+    if scenes:
+        first = scenes[0]
+        prompt = first['prompt'].replace('\r\n', '\n')
+        summary = record.get('summary', '').replace('\r\n', '\n')
+        prompt = strip_scenario_banner(prompt, record['title'], summary)
+        prompt = strip_scenario_banner(prompt, '', summary)
+        scenes[0] = {**first, 'prompt': prompt}
+    return {**record, 'summary': '', 'scenes': scenes}
+
+
+def strip_previs_overview(prompt, record):
+    """Remove the known scenario overview from an older completed baseline."""
+    title, summary = record['title'], record.get('summary', '')
+    if not prompt or not summary:
+        return prompt
+    prefix = SCENARIO_INTRO + '\n\n'
+    normalized = prompt.replace('\r\n', '\n')
+    for heading in (scenario_banner(title, summary), scenario_banner(title, summary).replace('# ', '제목: ', 1)):
+        if normalized.startswith(prefix + heading + '\n\n'):
+            return prefix + '\n\n'.join(filter(None, (scenario_banner(title, ''), normalized[len(prefix + heading):].lstrip())))
+    return prompt
+
+
+def scenario_direction_snapshot(record):
+    """Pin only production inputs, never account or mutable session metadata."""
+    record = _previs_record(record)
+    return {
+        'title': record['title'], 'summary': record['summary'],
+        'scenes': [{key: scene[key] for key in ('title', 'prompt', 'direction') if key in scene}
+                   for scene in record['scenes']],
+    }
+
+
+def _ordered_cards(record):
+    if any('direction' in card for card in record['scenes']):
+        return record['scenes']
+    return [move_scene_title_time_to_body(card) for card in order_scenario_sections(record['scenes'])]
+
+
+def _production_card(scene, include_direction):
+    direction = scene.get('direction', '').strip() if include_direction else ''
+    if not direction:
+        return scene
+    return {**scene, 'prompt': scene['prompt'].rstrip() + '\n\n씬 연출:\n' + direction}
+
+
+def scenario_prompt(record, *, include_direction=False):
     sections = [SCENARIO_INTRO]
     banner = scenario_banner(record['title'], record['summary'])
     if banner:
         sections.append(banner)
-    scenes = order_scenario_sections(record['scenes'])
-    for index, original in enumerate(scenes, 1):
-        scene = move_scene_title_time_to_body(original)
+    for index, original in enumerate(_ordered_cards(record), 1):
+        scene = _production_card(original, include_direction)
         prompt = scene['prompt']
         if index == 1:
             prompt = strip_scenario_banner(prompt, record['title'], record['summary'])
@@ -71,10 +120,13 @@ def _strip_scenario_echo(requirements, original):
 
 
 def scenario_previs_input(record, requirements):
-    original = scenario_prompt(record).replace('\r\n', '\n').strip()
     requirements = re.sub(r'^추가\s*요청사항\s*[:：]\s*', '', requirements.replace('\r\n', '\n').strip(), count=1)
-    requirements = _strip_scenario_echo(requirements, original)
-    message = original + (ADDITIONAL_REQUIREMENTS + requirements if requirements else '')
+    previs = _previs_record(record)
+    production = scenario_prompt(previs, include_direction=True).replace('\r\n', '\n').strip()
+    for preview in (scenario_prompt(record, include_direction=True), scenario_prompt(record),
+                    production, scenario_prompt(previs)):
+        requirements = _strip_scenario_echo(requirements, preview.replace('\r\n', '\n').strip())
+    message = production + (ADDITIONAL_REQUIREMENTS + requirements if requirements else '')
     return message, requirements
 
 
@@ -97,8 +149,7 @@ def scenario_source_cards(record):
     from ..scene_intent import source_scene_sections
 
     cards = []
-    for index, original in enumerate(order_scenario_sections(record['scenes'])):
-        scene = move_scene_title_time_to_body(original)
+    for index, scene in enumerate(_ordered_cards(_previs_record(record))):
         prompt = scene['prompt']
         sections = source_scene_sections(prompt)
         if not sections:
@@ -106,5 +157,7 @@ def scenario_source_cards(record):
         section = sections[0] if len(sections) == 1 else {
             'heading': scene['title'], 'text': prompt, 'range': None,
         }
+        if scene.get('direction'):
+            section = {**section, 'text': section['text'].rstrip() + '\n\n씬 연출:\n' + scene['direction'].strip()}
         cards.append({**section, 'card': index})
     return cards

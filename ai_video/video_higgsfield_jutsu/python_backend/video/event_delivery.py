@@ -1,0 +1,574 @@
+"""Deterministic final delivery for confirmed scenario cards on an event clock."""
+
+import hashlib
+import re
+
+from ..previs_reference import _contract_json
+from ..scenario.sessions import (ADDITIONAL_REQUIREMENTS, SCENARIO_INTRO, scenario_prompt,
+                                 _strip_scenario_echo)
+from ..character_voice import bind_voice_cues, validate_vocal_contract
+from ..audio_policy import (is_music_performance, registered_speaker_aliases,
+                            resolve_speaker_labels, resolve_wan_vocal_language)
+from .camera_mp4 import REFERENCE_CLIP_FPS
+from ..scenario.sections import COMMON_HEADINGS, mask_dialogue
+from .audio_controls import video_audio_rule
+from .errors import VideoError
+
+
+def is_event_job(options, provider):
+    return options.get('timingMode') == 'event' and provider in ('wan', 'replicate_video')
+
+
+# Speaker lines are retained verbatim. Only a time written on that very line is
+# an authored speech window. Blender tracks and estimated durations never enter it.
+_SPEECH = re.compile(
+    r'(?m)^[ \t]*(?:[-*][ \t]*)?(?:대사[ \t]*[:：][ \t]*)?'
+    r'(?P<speaker>[^\r\n:："“]{1,100}?)(?:[ \t]*\((?P<start>\d+(?:\.\d+)?)\s*(?:초|s)?\s*'
+    r'[~–—-]\s*(?P<end>\d+(?:\.\d+)?)\s*(?:초|s)?\))?[ \t]*[:：][ \t]*'
+    r'(?:"(?P<plain>(?:[^"\\]|\\.)*)"|“(?P<curly>[^”]*)”)(?:[ \t]*\[(?P<delivery>[^\]\r\n]+)\])?')
+_SHARED = re.compile(r'(?im)^#{2,3}[ \t]+(?:' + '|'.join(map(re.escape, COMMON_HEADINGS))
+                     + r'|주요 (?:제작 )?조건|제작 조건)[ \t]*$')
+
+
+_WAN_EVENT_PACING = ('Allocate timing naturally while honoring requested event order, times, overlaps and silence. '
+                     'Follow the specified pace and delivery for each line. '
+                     'Unless requested, avoid unnecessary pauses, stretched syllables and drawn-out endings.')
+_WAN_EVENT_OUTPUT = ('Only assigned scripted dialogue may be spoken, exactly once per scripted occurrence, '
+                     'by its assigned speaker. Do not paraphrase or improvise. After the final assigned line, '
+                     'keep the mouth naturally at rest from speech and preserve explicitly requested wordless '
+                     'sounds and their natural movements. All direction is non-spoken. '
+                     'No unrequested voices, captions or music.')
+
+_DIALOGUE_ONLY_AUDIO = (
+    'Only the assigned speaker articulates the exact written line once. Keep all other times silent '
+    'and keep non-speaking mouths naturally at rest. Breathing, preparation to speak, smiles and nods '
+    'are visual only. Generate no vocal fillers, narration, music, ambience or sound effects.'
+)
+
+
+def _fill_dialogue_times(cues, contract, cast, duration):
+    execution = (contract or {}).get('execution') or {}
+    humans = {row['id'] for row in execution.get('subjects', ()) if row.get('kind') == 'human'}
+    cast_objects = {row['character_id']: set(row.get('source_object_ids', ())) for row in cast}
+    scale = duration / ((contract or {}).get('duration') or duration)
+    for cue in cues:
+        card = cue['sourceCard']
+        if 'start' in cue or sum(row['sourceCard'] == card for row in cues) != 1:
+            continue
+        subjects = cast_objects.get(cue['speakers'][0]) or humans
+        if len(subjects) != 1:
+            continue
+        tracks = [row for row in execution.get('tracks', ()) if row.get('action') == 'speak'
+                  and row.get('sourceCard') == card and row.get('subject') in subjects]
+        if len(tracks) == 1:
+            left, right = (round(tracks[0][key] * scale, 6) for key in ('start', 'end'))
+            if 0 <= left < right <= duration:
+                cue.update(start=left, end=right)
+
+
+def _dialogue_audio_text(windows, *, clip=False):
+    if windows == []:
+        return ('This clip is entirely silent. Keep mouths naturally at rest.' if clip else
+                'This video is entirely silent. Keep mouths naturally at rest.')
+    if windows is None:
+        return _DIALOGUE_ONLY_AUDIO
+    ranges = ', '.join(f'{left:g}–{right:g}s' for left, right in windows)
+    return f'Allowed dialogue windows on the global clock: {ranges}. {_DIALOGUE_ONLY_AUDIO}'
+
+
+def _event_references(story, request, contract, assets, images_sent, cast, bindings, duration):
+    from ..character_direction import (match_wardrobe_references, project_cast_appearance,
+                                       recover_authored_appearance, resolve_scene_appearance, wardrobe_reference_line)
+
+    execution = (contract or {}).get('execution') or {}
+    by_character = {row['characterId']: row['objectIds'] for row in bindings}
+    identities, descriptions, image_targets = {}, [], {}
+    asset_objects = set()
+    for actor in cast:
+        objects = by_character.get(actor['character_id'], actor.get('source_object_ids', ()))
+        if len(objects) != 1:
+            continue
+        ident = objects[0]
+        descriptions.append({'id': ident, 'appearance': actor.get('appearance', '')})
+        for ref in actor.get('asset_refs', ()):
+            matches = [i for i, asset in enumerate(assets, 1)
+                       if ref.get('asset_id') and ref['asset_id'] == asset.get('id')
+                       and (not ref.get('bbox') or ref['bbox'] == asset.get('bbox'))]
+            if len(matches) == 1:
+                asset_objects.add(ident)
+                if images_sent:
+                    image_targets.setdefault(matches[0], []).append(ident)
+                    identities[ident] = f'Image {matches[0]}'
+    refs = []
+    for i, asset in enumerate(assets if images_sent else (), 1):
+        targets = list(image_targets.get(i, ()))
+        for link in (contract or {}).get('assetBindings', ()):
+            if asset.get('id') and link.get('assetId') == asset['id'] and link.get('objectId'):
+                targets.append(f"{link['objectId']} ({link.get('purpose', 'reference')})")
+        name = ', '.join(dict.fromkeys(targets)) or asset.get('label') or asset.get('name') or ''
+        refs.append(f"Image {i}: {asset.get('role', 'visual')} reference for {name}.")
+    if refs:
+        refs.append('Use character views for identity and unchanged styling. Apply directed styling to the same person. '
+                    'Use environment references for setting and atmosphere. Never reproduce reference panels.')
+    timeline = {'states': [], 'scenes': [], 'changes': []}
+    if execution.get('scenes'):
+        original = scenario_prompt(story, include_direction=True)
+        design, recovery = recover_authored_appearance(execution, original, change_sources=(request,), asset_objects=asset_objects)
+        if request and request != original:
+            design, latest_recovery = recover_authored_appearance(design, request, change_sources=(original,), asset_objects=asset_objects)
+            recovery.extend(latest_recovery)
+        _, timeline, _ = project_cast_appearance(design, descriptions, duration,
+                                                identity_references=identities, asset_objects=asset_objects)
+        if images_sent and assets:
+            authored = resolve_scene_appearance(design, [], duration)
+            wearers = match_wardrobe_references(authored, assets,
+                subjects=design.get('subjects', []), bindings=(contract or {}).get('assetBindings') or (),
+                appearance_recovery=recovery, previs_samples=(contract or {}).get('samples', ()))
+            for index, owners in wearers.items():
+                refs[index-1] = wardrobe_reference_line(index, owners)
+    return refs, timeline
+
+
+def _appearance_lines(assignment, states):
+    for entry in assignment['objects']:
+        attrs = states[entry['state']]['appearance']
+        details = ', '.join(f'{key}={value}' for key, value in attrs.items()
+                            if key != 'identityReference' and str(value).strip())
+        if details:
+            yield f"{entry['object']} appearance: {details}"
+
+
+def _sequence_appearance(timeline, duration, *, start=0, end=None):
+    """Use absolute sequence time even when rendering a single clip."""
+    states = {state['id']: state['appearance'] for state in timeline['states']}
+    intervals = {}
+    for scene in timeline['scenes']:
+        left, right = scene['time']
+        for entry in scene['objects']:
+            runs = intervals.setdefault(entry['object'], [])
+            attrs = states[entry['state']]
+            if runs and runs[-1][1] == left and runs[-1][2] == attrs:
+                runs[-1] = (runs[-1][0], right, attrs)
+            else:
+                runs.append((left, right, attrs))
+    lines = []
+    for ident, runs in intervals.items():
+        for left, right, attrs in runs:
+            if right <= start or (end is not None and left >= end):
+                continue
+            details = ', '.join(f'{key}={value}' for key, value in attrs.items() if value)
+            if details:
+                lines.append(f'{ident} [{left:g}-{right:g}s]: {details}')
+    if not lines:
+        return ''
+    return (f'Character appearance for the entire {duration:g}s video (global clock). '
+            'Use the assigned identity and resolved look whenever the character is visible, '
+            'including after cuts, close-ups and re-entry. Only the specified styling changes apply.\n'
+            + '\n'.join(lines))
+
+
+def _add_execution_staging(contract, duration, scene_rows, video_reference):
+    if not contract or 'samples' not in contract:
+        return
+    from ..previs_reference import select_video_direction
+    data = select_video_direction(contract, duration, video_reference=video_reference)['data']
+    shots = contract['execution']['scenes']
+    scale = duration / contract['duration']
+    for index, shot in enumerate(shots):
+        card = shot.get('sourceCard', index if len(shots) == len(scene_rows) else None)
+        row = scene_rows.get(f'scene_{card}')
+        if row is None:
+            continue
+        left, right = shot['start'] * scale, shot['end'] * scale
+        facts = []
+        if index == 0:
+            for obj in data['opening']:
+                if obj.get('evidence') == 'measured':
+                    facts.append('opening ' + ' '.join(str(obj[k]) for k in
+                        ('id', 'presence', 'screen', 'posture') if obj.get(k)))
+        for action in data['actions']:
+            # Authored cues already specify speech; proxy speaking motion cannot add a turn.
+            if action.get('action') == 'speak':
+                continue
+            if action.get('evidence') == 'sampled' and left <= action['time'][0] < right:
+                facts.append(' '.join(str(action[k]) for k in ('object', 'action', 'target', 'travel')
+                                      if action.get(k)))
+        for change in data['changes']:
+            state = change.get('state', {})
+            if 'ownership' in state and left <= change['time'] < right:
+                owners = ', '.join(state['ownership']) or 'released'
+                facts.append(f"{change['object']} ownership: {owners}")
+        if not video_reference and index < len(data['camera']):
+            camera = data['camera'][index]
+            facts.append('camera ' + ' '.join(str(camera[k]) for k in ('framing', 'movement', 'transition')
+                                               if camera.get(k)))
+        if facts:
+            row['text'] += '\nPrevis staging where consistent with the scene direction: ' + '; '.join(dict.fromkeys(facts))
+
+
+def _event_prompt(sections):
+    return '\n\n'.join(row['text'] for row in sections)
+
+
+def _production_source(story, request):
+    latest = request.replace('\r\n', '\n').strip()
+    for directed in (True, False):
+        stripped = _strip_scenario_echo(latest, scenario_prompt(story, include_direction=directed))
+        if stripped != latest:
+            return story, stripped
+    # The console also permits editing the complete preview in place. Rebind
+    # those edits to their cards so superseded lines cannot become extra speech.
+    if latest.startswith(SCENARIO_INTRO):
+        script, _, extra = latest.partition(ADDITIONAL_REQUIREMENTS)
+        headings = list(re.finditer(r'(?im)^(?:#{1,6}[ \t]*)?(?:장면|씬|scene|shot)\s*(\d+)\b[^\r\n]*',
+                                    mask_dialogue(script)))
+        if [int(h[1]) for h in headings] == list(range(1, len(story['scenes'])+1)):
+            cards = []
+            for i, (heading, original) in enumerate(zip(headings, story['scenes'])):
+                stop = headings[i+1].start() if i+1 < len(headings) else len(script)
+                chunk = script[heading.start():stop].strip()
+                body, marker, direction = chunk.partition('\n\n씬 연출:\n')
+                cards.append({**original, 'prompt': body,
+                              'direction': direction if marker else original.get('direction', '')})
+            overview = script[len(SCENARIO_INTRO):headings[0].start()].strip()
+            return {**story, 'summary': overview, 'scenes': cards}, extra.strip()
+    return story, latest
+
+
+def _speaker_key(label):
+    return re.sub(r'(?<=[가-힣])[ \t]+(?=[가-힣])', '', label.strip())
+
+
+def _marked_speech(body, aliases):
+    # Separate inline labels after completed narration on the parser copy.
+    masked = mask_dialogue(body)
+    def split_label(match):
+        name = re.sub(r'\s*\([^()]*\)\s*$', '', match['name'])
+        if resolve_speaker_labels(_speaker_key(name), aliases) and masked[match.start()-1] in '.!?。！？':
+            return '\n'
+        return match[0]
+    body = re.sub(r'(?<=[.!?。！？])[ \t]+(?=(?P<name>[^\r\n:：!?。！？]{1,100}?)[:：][ \t]*["“])',
+                  split_label, body)
+    # A manually edited unquoted line with an identified speaker is still a cue.
+    # Apply quote delimiters only to a parser copy. The submitted text stays verbatim.
+    def delimit(match):
+        name = re.sub(r'\s*\([^()]*\)\s*$', '', match['label']).strip()
+        key = _speaker_key(name)
+        if (key not in aliases and not resolve_speaker_labels(key, aliases)
+                and not match['marked']) or match['words'].startswith(('"', '“')):
+            return match[0]
+        return f"{match['label']}: “{match['words']}”"
+    parsed = re.sub(r'(?m)^[ \t]*(?:[-*][ \t]*)?(?P<marked>(?:대사|dialogue)[ \t]*[:：][ \t]*)?'
+                    r'(?P<label>[^:：\r\n]{1,100}?)[ \t]*[:：][ \t]*(?P<words>[^\s\r\n][^\r\n]*)$',
+                    delimit, body)
+    return _SPEECH.finditer(parsed)
+
+
+def _apply_audio_clip_times(cues, clips, duration):
+    by_speaker = {}
+    for clip in sorted(clips, key=lambda c: c['start']):
+        by_speaker.setdefault(clip['speaker'], []).append(clip)
+    for cue in cues:
+        speaker = cue['speakers'][0]
+        available = by_speaker.get(speaker, [])
+        if not available:
+            raise VideoError(f'화자 {speaker}의 발화 수와 지정한 음원 수가 다릅니다.')
+        clip = available.pop(0)
+        start, end = clip['start'], clip['end']
+        if not 0 <= start < end <= duration or ('start' in cue and (cue['start'], cue['end']) != (start, end)):
+            raise VideoError(f'화자 {speaker}의 지정 발화 시간과 음원 구간이 다릅니다.')
+        cue.update(start=start, end=end)
+    if any(by_speaker.values()):
+        raise VideoError('연결된 발화가 없는 화자 음원이 있습니다.')
+
+
+def _voice_contract(cues, cast, duration):
+    actors = {actor['character_id']: actor for actor in cast}
+    spoken = []
+    totals = {}
+    warnings = []
+    for i, cue in enumerate(cues):
+        speaker = cue['speakers'][0]
+        actor = actors.get(speaker, {})
+        language = resolve_wan_vocal_language(cue['text'], actor.get('voice_language'))
+        spoken.append({**cue, 'speaker_ids': [speaker], 'order': i + 1,
+                       'sourceScene': cue['sourceCard'], 'language': language})
+        # A single speaker cannot deliver more than the whole output duration.
+        # Different speakers may overlap. This estimate never changes the script.
+        syllables = len(re.findall(r'[가-힣]', cue['text']))
+        totals[speaker] = totals.get(speaker, 0) + syllables
+        if 'start' in cue and syllables / 7 > cue['end'] - cue['start']:
+            warnings.append({'speaker': speaker, 'availableSeconds': cue['end']-cue['start'],
+                             'kind': 'explicit_speech_window_feasibility', 'order': i+1})
+    for speaker, count in totals.items():
+        if count / 7 > duration:
+            warnings.append({'speaker': speaker, 'availableSeconds': duration,
+                             'kind': 'speech_text_feasibility', 'estimatedMinimumSeconds': round(count/7, 3)})
+    rows = [{'id': speaker, 'voice': {key: actors.get(speaker, {}).get(key, '')
+                                     for key in ('voice_description', 'voice_language')}}
+            for speaker in totals]
+    links = bind_voice_cues(rows, {}, set(totals), vocal_cues={'cues': spoken})
+    for row in rows:
+        row['voice'] = {k: v for k, v in links['bindings'][row['id']].items() if k != 'profileId'}
+    validate_vocal_contract(rows, links)
+    for cue, event in zip(cues, links['cues'], strict=True):
+        cue.update(voiceRefs=event['voiceRefs'], language=event['language'])
+    return rows, links['bindings'], warnings
+
+
+def _distinct_scene_direction(body, direction):
+    """Remove literal echoes of scene prose without guessing semantic equivalence."""
+    # Keep each direction clause whole when its layout may carry meaning (e.g.
+    # a speaker-labelled line or a timed stage instruction).
+    normalize = lambda text: ' '.join(text.split())
+    clauses = re.compile(r'(?<=[.!?。])\s+|\n+')
+    existing = {normalize(line) for line in clauses.split(body) if line.strip()}
+    kept = []
+    for line in direction.splitlines():
+        if any(c in line for c in ('"', '“', '”')) or ':' in line or '：' in line:
+            if normalize(line) not in existing:
+                kept.append(line)
+            continue
+        parts = clauses.split(line)
+        remaining = ' '.join(part for part in parts if normalize(part) not in existing).strip()
+        if remaining:
+            kept.append(remaining)
+    return '\n'.join(kept).strip()
+
+
+def build_event_delivery(options, contract=None, *, provider, mode, spatial_input='references',
+                         assets=(), guides=(), cast=(), presentation='', asset_bindings=()):
+    story, latest = _production_source(options['scenarioDirection'], options.get('prompt', ''))
+    # Bilingual execution labels also identify the authored speaker by their
+    # localized full label. Preserve ambiguity checks across cast members.
+    cast = [{**actor, 'aliases': [*actor.get('aliases', ()), *(
+        label.partition('(')[0].strip() for label in actor.get('aliases', ())
+        if isinstance(label, str) and re.fullmatch(r'[^()]+\s+\([^()]+\)', label)
+    )]} for actor in cast]
+    speaker_aliases = {}
+    for label, identities in registered_speaker_aliases(cast).items():
+        speaker_aliases.setdefault(_speaker_key(label), set()).update(identities)
+    cast_by_id = {actor['character_id']: actor for actor in cast}
+    spoken_labels = {}
+    duration = options['duration']
+    sections = []
+    cues = []
+    conditions = []
+    scene_blocks = []
+    def add(name, text):
+        if text.strip():
+            sections.append({'name': name, 'text': text.strip(), 'protected': True})
+
+    if provider == 'wan':
+        add('timing', f'Output {duration:g}s. ' + _WAN_EVENT_PACING)
+        add('output_policy', _WAN_EVENT_OUTPUT)
+    else:
+        add('timing', f'Output {duration:g}s. Pace actions, speech and camera transitions naturally. '
+            'Honor explicitly requested times, overlaps, silences and event order.')
+        add('output_policy', 'Only scripted words may be voiced, once per scripted occurrence, by their assigned speaker. '
+            'All direction is non-spoken. Preserve requested wordless sounds. No unrequested captions, music or voices.')
+    overview = story.get('summary', '')
+    overview_index = len(sections)
+    confirmed_lines = set()
+    for index, scene in enumerate(story['scenes']):
+        body = scene['prompt'].strip()
+        shared = _SHARED.search(mask_dialogue(body))
+        if shared:
+            conditions.append(body[shared.start():])
+            body = re.sub(r'\n---\s*$', '', body[:shared.start()]).strip()
+        for match in _marked_speech(body, speaker_aliases):
+            label = match['speaker'].strip()
+            key = _speaker_key(label)
+            if len(speaker_aliases.get(key, ())) > 1:
+                raise VideoError(f'씬 {index+1}의 화자 {label}에 여러 목소리가 연결되어 있습니다.')
+            aliases = resolve_speaker_labels(key, speaker_aliases)
+            identity = next(iter(speaker_aliases[aliases[0]])) if len(aliases) == 1 else None
+            who = identity if identity in cast_by_id else label
+            cue = {'text': match['plain'] if match['plain'] is not None else match['curly'],
+                   'speakers': [who], 'sourceCard': index}
+            if identity in cast_by_id:
+                spoken_labels.setdefault(who, {}).setdefault(label, None)
+                confirmed_lines.add((_speaker_key(label), cue['text']))
+            if match['delivery']:
+                cue['delivery'] = match['delivery']
+            if match['start'] is not None:
+                start, end = float(match['start']), float(match['end'])
+                if not 0 <= start < end <= duration:
+                    raise VideoError(f'씬 {index+1}의 지정 발화 시간이 전체 영상 길이를 벗어납니다.')
+                cue.update(start=start, end=end)
+            cues.append(cue)
+        direction = scene.get('direction', '').strip()
+        if provider == 'wan' and direction:
+            direction = _distinct_scene_direction(body, direction)
+        scene_blocks.append({'story': body, 'direction': direction})
+        if not re.match(r'^#{1,3}\s+', body):
+            body = f"{scene['title']}\n{body}"
+        if direction and direction not in body:
+            body += '\n' + direction
+        add(f'scene_{index}', body)
+    kept = []
+    for line in overview.splitlines():
+        field = re.fullmatch(r'\s*[-*]?\s*(.+?)\s+대사\s*[:：]\s*(.+?)\s*', line)
+        if not field or (_speaker_key(field[1]), field[2]) not in confirmed_lines:
+            kept.append(line)
+    overview = '\n'.join(kept).strip()
+    if overview:
+        sections.insert(overview_index, {'name': 'overview', 'text': overview, 'protected': True})
+    add('conditions', '\n'.join(dict.fromkeys(conditions)))
+    if latest and latest not in [row['text'] for row in sections]:
+        add('latest_request', 'Additional user direction (takes precedence):\n' + latest)
+    images_sent = mode not in ('spatial', 'spatial_motion') or spatial_input == 'references'
+    refs, appearance = _event_references(story, latest or scenario_prompt(story, include_direction=True),
+        contract, assets, images_sent, cast, asset_bindings or (contract or {}).get('bindings', ()), duration)
+    if mode in ('video', 'spatial_motion'):
+        refs.append('Video 1 guides framing, camera moves, spatial layout, paths and verified support/contact. '
+                    'Follow authored action and expression. Never copy proxy appearance.')
+    add('sequence_appearance', _sequence_appearance(appearance, duration))
+    scene_rows = {row['name']: row for row in sections}
+    _add_execution_staging(contract, duration,
+                           {key: row for key, row in scene_rows.items() if key.startswith('scene_')},
+                           mode in ('video', 'spatial_motion'))
+    if guides and spatial_input == 'first_frame':
+        refs.append('Begin with the supplied first frame. Keep each person and their assigned clothing '
+                    'from that frame consistent throughout the video, subject to explicit timed changes.')
+    elif guides:
+        refs.append('Use the supplied guide frame(s) for their composition and framing.')
+    add('references', '\n'.join(refs))
+    voices = []
+    for identity, labels in spoken_labels.items():
+        actor = cast_by_id[identity]
+        objects = actor.get('source_object_ids', ())
+        voice = actor.get('voice_description')
+        if len(objects) == 1:
+            owners = '; '.join(f'{label} is the on-screen character {objects[0]}' for label in labels)
+            voices.append(owners + (f'. Voice profile: {voice}' if voice else '.'))
+        elif voice:
+            voices.append(f"{', '.join(labels)}: {voice}")
+    add('voices', '\n'.join(voices))
+    if provider == 'wan' and options.get('voiceClips'):
+        _apply_audio_clip_times(cues, options['voiceClips'], duration)
+    elif provider == 'wan' and options.get('audioMode') != 'bgm' and options.get('audioAssets'):
+        if not options.get('musicEnabled'):
+            add('reference_audio', 'Use the supplied audio references for the assigned voices.')
+    dialogue_only = (provider == 'wan' and options.get('voiceEnabled', True)
+                     and not (options.get('musicEnabled') or options.get('audioMode') == 'bgm'
+                              or options.get('voiceClips') or options.get('audioAssets')
+                              or is_music_performance(options.get('prompt', ''))))
+    dialogue_windows = None
+    if dialogue_only:
+        _fill_dialogue_times(cues, contract, cast, duration)
+        if all('start' in cue and 'end' in cue for cue in cues):
+            dialogue_windows = [list(window) for window in sorted({(cue['start'], cue['end']) for cue in cues})]
+        # Keep each spoken line in its scene only. Timing annotations contain no dialogue text.
+        for card in range(len(scene_blocks)):
+            numbered = enumerate((cue for cue in cues if cue['sourceCard'] == card), 1)
+            times = [f"line {index} at {cue['start']:g}–{cue['end']:g}s" for index, cue in numbered if 'start' in cue]
+            if times:
+                scene_rows[f'scene_{card}']['text'] += '\nDialogue timing, global clock: ' + '; '.join(times) + '.'
+        add('dialogue_audio', _dialogue_audio_text(dialogue_windows))
+    else:
+        add('audio', video_audio_rule(provider, options))
+    add('presentation', presentation)
+    voice_cast, bindings, warnings = _voice_contract(cues, cast, duration)
+    record = {'sceneBlocks': scene_blocks, 'eventVoiceCast': voice_cast, 'vocalVoiceBindings': bindings, 'timingMode': 'event', 'sourceContractSha256': (contract or {}).get('sha256'),
+              'appearanceTimeline': appearance, 'sections': sections, 'prompt': _event_prompt(sections), 'vocalCueContract': cues,
+              'diagnostics': {'timingWarnings': warnings, 'timingMode': 'event', 'requiredSceneCount': len(story['scenes']),
+                              'sectionCharacters': {r['name']: len(r['text']) for r in sections}}}
+    if dialogue_windows is not None:
+        record['dialogueAudioWindows'] = dialogue_windows
+    record['sha256'] = hashlib.sha256(_contract_json(record).encode()).hexdigest()
+    return record
+
+
+def verify_event_delivery(contract, record, prompt):
+    body = {key: value for key, value in record.items() if key != 'sha256'}
+    if (record['sourceContractSha256'] != (contract or {}).get('sha256')
+            or hashlib.sha256(_contract_json(body).encode()).hexdigest() != record['sha256']
+            or _event_prompt(record['sections']) != prompt or record['prompt'] != prompt):
+        raise ValueError('확정된 사건 순서, 대사 또는 연출과 최종 프롬프트가 다릅니다.')
+    validate_vocal_contract(record['eventVoiceCast'], {
+        'bindings': record['vocalVoiceBindings'], 'cues': record['vocalCueContract']})
+    return {'status': 'passed', 'scope': 'authored_event_delivery', 'voiceScope': 'identified_speaker_lines',
+            'unstructuredSpeech': 'preserved_in_authored_text',
+            'utterances': len(record['vocalCueContract']), 'outputAudio': 'not_assessed'}
+
+
+def event_segment_prompt(delivery, contract, windows, start, end, duration):
+    shots = contract['execution']['scenes']
+    scene_sections = [row for row in delivery['sections'] if row['name'].startswith('scene_')]
+    ownership = {}
+    scale = duration / contract['duration']
+    for i, shot in enumerate(shots):
+        card = shot.get('sourceCard')
+        if card is None:
+            card = 0 if len(scene_sections) == 1 else i if len(shots) == len(scene_sections) else None
+        if card is None:
+            raise VideoError('분할 영상의 씬과 프리비즈 샷 연결을 확인하세요.')
+        left = round(shot['start'] * scale * REFERENCE_CLIP_FPS) / REFERENCE_CLIP_FPS
+        right = round(shot['end'] * scale * REFERENCE_CLIP_FPS) / REFERENCE_CLIP_FPS
+        ownership.setdefault(card, set()).update(w for w in windows if w[0] < right and left < w[1])
+    if set(ownership) != set(range(len(scene_sections))):
+        raise VideoError('분할 영상의 씬과 프리비즈 샷 연결을 확인하세요.')
+    sequence_appearance = any(row['name'] == 'sequence_appearance' for row in delivery['sections'])
+    local = {}
+    for card, owners in ownership.items():
+        ordered = sorted(owners)
+        if len(ordered) == 1:
+            groups = [scene_sections[card]['text']]
+        else:
+            block = delivery['sceneBlocks'][card]
+            # Paragraph breaks are authored event boundaries. Keep adjacent
+            # speaker lines, actions and notes inside each paragraph together.
+            paragraphs = re.split(r'\n\s*\n', block['story'])
+            if len(paragraphs) < len(ordered):
+                raise VideoError(f'씬 {card+1}의 사건을 자르지 않고 분할할 수 없습니다. 완료되는 사건 사이에 문단을 나눠 주세요.')
+            # Pick whole paragraphs proportionally to the technical clip lengths.
+            # This allocates content once, without setting any event's timestamp.
+            spans = [r-l for l,r in ordered]
+            cuts = [0]
+            for n in range(1,len(spans)):
+                target = round(len(paragraphs)*sum(spans[:n])/sum(spans))
+                cuts.append(min(len(paragraphs)-len(spans)+n, max(cuts[-1]+1, target)))
+            cuts.append(len(paragraphs))
+            groups = ['\n\n'.join(paragraphs[l:r]) for l,r in zip(cuts,cuts[1:])]
+            if block['direction']:
+                groups = [group+'\nScene direction for the assigned events: '+block['direction'] for group in groups]
+        for window, group in zip(ordered, groups, strict=True):
+            for match in _SPEECH.finditer(group):
+                if match['start'] and not window[0] <= float(match['start']) < float(match['end']) <= window[1]:
+                    raise VideoError('요청한 발화가 구간 경계를 가로지릅니다. 씬 경계 또는 발화 시간을 확인하세요.')
+            if window == (start, end):
+                if len(ordered) > 1 and not sequence_appearance:
+                    timeline = delivery['appearanceTimeline']
+                    states = {state['id']: state for state in timeline['states']}
+                    lines = []
+                    for shot, assignment in zip(shots, timeline['scenes']):
+                        if shot.get('sourceCard', card) == card and assignment['time'][0] < end and start < assignment['time'][1]:
+                            lines.extend(_appearance_lines(assignment, states))
+                    if lines:
+                        group += '\n' + '\n'.join(dict.fromkeys(lines))
+                local[f'scene_{card}'] = group
+    rows = []
+    for row in delivery['sections']:
+        if row['name'] == 'timing':
+            pacing = (_WAN_EVENT_PACING if row['text'].endswith(_WAN_EVENT_PACING)
+                      else 'Pace events naturally. Preserve overlap and silence.')
+            rows.append({'text': f'Generate part {windows.index((start,end))+1}/{len(windows)}, '
+                f'{end-start:g}s of the {duration:g}s sequence. Global clock at clip opening: {start:g}s. '
+                'Any authored times use the global clock. ' + pacing})
+        elif row['name'] == 'sequence_appearance':
+            text = _sequence_appearance(delivery['appearanceTimeline'], duration, start=start, end=end)
+            if text:
+                rows.append({'text': text})
+        elif row['name'] == 'overview':
+            rows.append({'text': 'Whole-story context only; perform only the assigned scenes:\n'+row['text']})
+        elif row['name'].startswith('scene_'):
+            if row['name'] in local:
+                rows.append({'text': local[row['name']]})
+        elif row['name'] == 'dialogue_audio' and 'dialogueAudioWindows' in delivery:
+            ranges = [[max(left, start), min(right, end)] for left, right in delivery['dialogueAudioWindows']
+                      if left < end and right > start]
+            rows.append({'text': _dialogue_audio_text(ranges, clip=True)})
+        else:
+            rows.append(row)
+    return _event_prompt(rows)

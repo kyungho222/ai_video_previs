@@ -217,12 +217,57 @@ def _restore_driver_gaze(plan, actor, sections, changes, *, mirror=None):
     active.sort(key=lambda t:t['start'])
 
 
+def _prepare_camera_bows(plan, request, changes):
+    from .scene_intent import _faces_camera, source_scene_sections
+
+    sections = source_scene_sections(request)
+    people = {s['id']: s for s in plan['subjects'] if s['kind'] == 'human'}
+    props = {s['id'] for s in plan['subjects'] if s['kind'] == 'prop'}
+    tracks = plan['tracks']
+    for bow in tuple(tracks):
+        actor = people.get(bow['subject'])
+        card = bow.get('sourceCard')
+        if (not actor or bow['action'] != 'bow' or bow.get('target') not in (None, 'camera')
+                or type(card) is not int or not 0 <= card < len(sections)):
+            continue
+        initial = actor.get('initialState') or {}
+        if initial.get('facingPart') != 'body' or initial.get('facingTarget') not in props:
+            continue
+        text = re.sub(r'["“][^"”]*["”]', '', sections[card]['text'])
+        direct = re.search(r'(?:카메라|렌즈)(?:를|을)?\s*향해\s*(?:정중하게\s*|천천히\s*)?(?:고개를\s*숙|인사)|'
+                           r'\bbows?\s+(?:to|toward)\s+(?:the\s+)?camera\b', text, re.I)
+        named = [ident for ident, person in people.items() if _mentions_entity(text, person)]
+        if len(people) > 1 and named != [actor['id']]:
+            continue
+        if re.search(r'고개를\s*숙이지\s*(?:않|말)|인사하지\s*(?:않|말)|\b(?:do not|never)\s+bow', text, re.I):
+            continue
+        start, end = bow['start'], bow['end']
+        owned = [t for t in tracks if t['subject'] == actor['id'] and t['start'] < end and start < t['end']]
+        head = any(t.get('target') == 'camera' and t.get('bodyPart') == 'head' for t in owned)
+        if not (direct or (head and _faces_camera(text))):
+            continue
+        if end - start < 6 / 24 or any(
+                action_channel(t['action'], t.get('bodyPart')) in ('movement', 'posture') for t in owned):
+            continue
+        # Reserve the opening of the existing bow window for body alignment.
+        # Keep following the camera through the bow so the inherited yaw cannot snap back.
+        lead = min(.5, (end - start) * .33)
+        turn = {key: bow[key] for key in ('subject', 'position', 'yaw', 'sourceBeat', 'sourceCard') if key in bow}
+        turn.update(action='turn', target='camera', bodyPart='body', channel='movement',
+                    start=start, end=end, faceCamera=True, faceCameraTurnFraction=lead / (end - start))
+        tracks.append(turn)
+        bow['start'] = start + lead
+        changes.append({'reason': 'camera_bow_body_alignment', 'subject': actor['id'],
+                        'sourceCard': card, 'ready': bow['start']})
+
+
 def prepare_execution_links(design,*,relations,request,duration,authored_direction=False):
     result=deepcopy(design);report={'changes':[],'issues':[],'aiCalls':0}
     from .scene_relations import prepare_initial_ownership
     result,relations,ownership=prepare_initial_ownership(result,relations,request)
     report['changes'].extend(ownership['changes'])
     report['issues'].extend(ownership['warnings'])
+    _prepare_camera_bows(result, request, report['changes'])
     if 'executionLinks' in result:
         links=result['executionLinks'];old=links.get('duration')
         if old and old!=duration:

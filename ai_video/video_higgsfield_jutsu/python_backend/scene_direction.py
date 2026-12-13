@@ -86,7 +86,7 @@ DIRECTION_SCHEMA['properties']['beats']['items']['properties']['cameraShots'] = 
     'minItems':2,'maxItems':4}
 
 
-def direction_wire_schema(*,source=None,object_registry=None,sections=None,assets=()):
+def direction_wire_schema(*,source=None,object_registry=None,sections=None,assets=(),group_cards=False):
     # Shared Python schema fragments are separate JSON fields on the wire.
     # deepcopy preserves aliases, so field-specific enums could restrict labels.
     def detach(value):
@@ -121,7 +121,10 @@ def direction_wire_schema(*,source=None,object_registry=None,sections=None,asset
         sections = source_scene_sections(source)
     if sections and len(sections)<=result['properties']['beats'].get('maxItems',40):
         result['properties']['beats']['minItems']=len(sections)
-        result['properties']['beats']['items']['properties']['card']['enum']=list(range(len(sections)))
+        result['properties']['beats']['items']['properties']['card'].update(
+            enum=list(range(len(sections))),
+            description='Zero-based sourceCards.card for this beat. Cover every card in source order. '
+                        'Repeat a card ID only for additional beats belonging to that card.')
     result.get('properties',{}).get('beats',{}).get('items',{}).get('properties',{}).pop('cameraShots',None)
     if object_registry is not None:
         subjects_schema = result['properties']['subjects']
@@ -153,6 +156,14 @@ def direction_wire_schema(*,source=None,object_registry=None,sections=None,asset
         }))
         result['properties']['assetBindings']['maxItems'] = 48
 
+    if group_cards and sections:
+        beats = result['properties'].pop('beats')
+        beats['items']['properties'].pop('card')
+        beats['minItems'] = 1
+        result['properties']['beatsByCard'] = obj({
+            f'card_{index}': deepcopy(beats) for index in range(len(sections))
+        })
+
     def require_all(schema):
         types = schema.get('type', [])
         types = [types] if isinstance(types, str) else types
@@ -164,6 +175,29 @@ def direction_wire_schema(*,source=None,object_registry=None,sections=None,asset
             require_all(schema['items'])
     require_all(result)
     return result
+
+
+def flatten_card_beats(value, card_count, *, allow_partial=False):
+    """Assign source card IDs in server order; retain each card's authored phases."""
+    groups = value.get('beatsByCard')
+    expected = [f'card_{index}' for index in range(card_count)]
+    if not isinstance(groups, dict):
+        groups = {}
+    missing = [index for index, key in enumerate(expected) if not isinstance(groups.get(key), list)
+               or not groups[key] or not all(isinstance(beat, dict) for beat in groups[key])]
+    if (missing or set(groups) != set(expected) or 'beats' in value) and (
+        not allow_partial or len(missing) == card_count
+    ):
+        raise SceneValidationError([{
+            'path': 'beatsByCard', 'kind': 'scenario_card_coverage',
+            'message': 'return a nonempty beat list for each source card in beatsByCard',
+            'expectedCards': list(range(card_count)),
+            'observedCards': [index for index in range(card_count) if index not in missing],
+            'missingCards': missing,
+        }])
+    return {**{key: field for key, field in value.items() if key != 'beatsByCard'},
+            'beats': [{**beat, 'card': index} for index, key in enumerate(expected)
+                      if index not in missing for beat in groups[key]]}
 
 
 def sequential_grasp_actions(beat, *, source=None, subjects=()):
@@ -265,8 +299,8 @@ def compile_direction(value, duration, titles=(), *, adjustments=None, source=No
     """
     issues = []
 
-    def fail(path, message):
-        issues.append({'path': path, 'message': message})
+    def fail(path, message, **details):
+        issues.append({'path': path, 'message': message, **details})
 
     def finite(v):
         return type(v) in (int, float) and math.isfinite(v)
@@ -298,7 +332,7 @@ def compile_direction(value, duration, titles=(), *, adjustments=None, source=No
                 fail(path + '.camera.focus', 'unknown camera subject; focus must reference scene object IDs')
             if all(isinstance(ident,str) for ident in focus) and len(set(focus))!=len(focus):
                 fail(path + '.camera.focus', 'camera subjects must be unique')
-        actors = set()
+        actor_actions = {}
         actor_roots = {}
         sequential = sequential_root_actors(beat)
         actions = beat.get('actions') if isinstance(beat.get('actions'), list) else []
@@ -327,15 +361,21 @@ def compile_direction(value, duration, titles=(), *, adjustments=None, source=No
                     and action_channel(prior.get('action'),prior.get('bodyPart'))=='gesture']
                 parallel_hold=(channel=='gesture' and len(prior_gestures)==1
                                and independent_gesture_pair(prior_gestures[0],action))
-                if (actor, channel) in actors and not ordered_phase and row not in gesture_slots and not parallel_hold:
-                    fail(p + '.subject', 'overlapping actions in the same channel are unsupported')
-                if not ordered_root and channel in ('movement', 'posture') and any((actor, x) in actors for x in ('movement', 'posture')):
+                action_key = (actor, channel)
+                if action_key in actor_actions and not ordered_phase and row not in gesture_slots and not parallel_hold:
+                    fail(p + '.subject', 'overlapping actions in the same channel are unsupported',
+                         kind='action_channel_overlap', objectId=actor, channel=channel,
+                         actions=[actor_actions[action_key], action.get('action')])
+                if not ordered_root and channel in ('movement', 'posture') and any((actor, x) in actor_actions for x in ('movement', 'posture')):
                     fail(p + '.subject', 'simultaneous movement and posture changes are unsupported')
-                actors.add((actor, channel))
+                actor_actions[action_key] = action.get('action')
             if isinstance(target, str) and target not in ids and target != 'camera':
                 fail(p + '.target', 'unknown target: ' + target)
-    if titles and (cards != sorted(cards) or set(cards) != set(range(len(titles)))):
-        fail('beats', 'cover every scenario card in order; multiple beats per card are allowed')
+    expected_cards = list(range(len(titles)))
+    if expected_cards and (cards != sorted(cards) or set(cards) != set(expected_cards)):
+        fail('beats', 'cover every scenario card in order; multiple beats per card are allowed',
+             kind='scenario_card_coverage', expectedCards=expected_cards, observedCards=cards,
+             missingCards=sorted(set(expected_cards) - set(cards)))
     if not finite(duration) or duration <= 0:
         fail('duration', 'positive finite duration required')
     if issues:
@@ -662,6 +702,23 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
             parent = scenes.pop()
             scenes.extend(compile_camera_phases(parent, shots))
         cursor = end
+    for requirement in source.get('requirements') or []:
+        if not isinstance(requirement, dict) or requirement.get('kind') not in ('action', 'camera'):
+            continue
+        quote = requirement.get('sourceQuote')
+        if not isinstance(quote, str) or quote not in (source_text or '') or not re.search(
+                r'(?:몸(?:통)?|상체|\btorso\b|\bbody\b).{0,20}(?:정면|front(?:al)?\b)', quote, re.I):
+            continue
+        if re.search(r'정면.{0,8}(?:아닌|아니|금지|말고|제외|않)|\b(?:not|never|avoid)\b', quote, re.I):
+            continue
+        for shot in scenes:
+            if shot['sourceBeat'] not in (requirement.get('beats') or []):
+                continue
+            camera = shot['camera']
+            policy = camera['directionPolicy']
+            if (policy['reference'] == 'subject' and policy['view'] == 'front' and 'offset' not in policy
+                    and camera['focus'][0] in humans and camera['focus'][0] in (requirement.get('subjects') or [])):
+                policy.update(frontAnchor='body', requireFacing=True)
     _resolve_object_actions(tracks, subjects, source.get('initialOwnership') or [], adjustments,
                             source_text=source_text)
     return {'description': source.get('description'), 'subjects': deepcopy(subjects),

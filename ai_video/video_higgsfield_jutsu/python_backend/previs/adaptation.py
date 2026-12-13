@@ -465,6 +465,11 @@ async def review_prepared_execution(request, job, design, emit):
             'evidence': {'type': 'string', 'maxLength': 240},
         })), 'maxItems': 10},
     })
+    coarse_previs = bool(job.get('regenerateIncomplete'))
+    if coarse_previs:
+        findings = schema['properties']['issues']['items']
+        findings['properties']['scope'] = {'type': 'string', 'enum': ['essential', 'proxy_detail']}
+        findings['required'].append('scope')
     execution = {key: design[key] for key in (
         'scenes', 'tracks', 'initialOwnership', 'spatialContext', 'appearanceDefaults',
     ) if key in design}
@@ -482,21 +487,38 @@ async def review_prepared_execution(request, job, design, emit):
     body = {
         'model': model, 'max_output_tokens': 1800,
         'instructions': (
-            'Compare the user source to the prepared previs execution before rendering. Review dimensions, '
+            ('Review ONLY the blocking-level requirements of the preview. Report issues only for missing scenes, '
+             'gross body blocking (travel, posture changes and major interactions with registered objects), '
+             'required subjects, necessary object relationships, explicit camera or '
+             'scene timing requirements, and missing dialogue words, speaker or vocal window. '
+             'Never report fine-grained performance details. Ignore facial expressions, emotion, subtle gaze, '
+             'small hand and body motions, self-contact or adjustments to the actor’s own wardrobe or body, '
+             'incidental gesture timing and tone nuances. A generic gesture or a static pose is sufficient for '
+             'a beat whose only requested motions are such details. Ignore soundtrack and wardrobe rendering. '
+             'Invented or unsupported physical contact with a registered object is a blocking mismatch. '
+             'Check whether reach, hold and ownership refer to the object actually handled in the source. '
+             'Proximity or gaze at an object does not justify contact. Cite the source phrase that identifies '
+             'the actual interaction or describes the object as a visual or spatial reference. '
+             'If one phrase contains both gross blocking and details, review only the gross blocking. '
+             'If you classify a detail, its scope is proxy_detail; use essential only for the '
+             'blocking-level requirements above. Return matched when those requirements are satisfied. '
+             if coarse_previs else
+             'Use dialogue.cues to verify exact words, speaker, time and delivery. Still check vocal windows, '
+             'coarse reactions and gaze, actual ownership, and authored clothing in appearanceDefaults and '
+             'scene appearance changes. ')
+            + 'Compare the user source to the prepared previs execution before rendering. Review dimensions, '
             'physical support, initial ownership, and travel direction when interpreting the source. '
             'Python checks execution schema, timing and numeric support samples. '
             'Focus on unsupported or conflicting meaning, missing essential action, subject, target or shot. '
             'Use the supplied Python findings for physical issues rather than repeating their calculations. '
-            'Use dialogue.cues to verify exact words, speaker, time and delivery. Vocal execution tracks '
-            'represent timing and motion, so absence of spoken text in a track is not a missing cue. '
+            'Vocal execution tracks represent timing and motion; spoken text belongs in dialogue.cues. '
             'The Blender proxy does not output soundtrack, synthesized vocals or fine facial acting; '
-            'its mannequin also does not render authored wardrobe. Check clothing in appearanceDefaults and '
-            'scene appearance changes. Still check vocal windows, coarse reactions and gaze, '
-            'and actual ownership. Held vocal props with a vocal grip follow the vocal track at runtime. '
+            'its mannequin also does not render authored wardrobe. '
+            'Held vocal props with a vocal grip follow the vocal track at runtime. '
             'Distinguish missing intent from ordinary proxy rendering limits. Each issue must cite a verbatim '
             'source excerpt. For an incorrect existing field give its exact path in authoredFieldIndex; '
             'use an empty path for omissions or ambiguity. Return findings only, with no new design or coordinates. '
-            'Use matched only when you found no issue or uncertainty.'
+            'Use matched only when you found no issue or uncertainty within the review scope.'
         ),
         'input': json.dumps({
             'source': source, 'execution': execution, 'pythonSupportChecks': list(support_summary.values()),
@@ -528,17 +550,20 @@ async def review_prepared_execution(request, job, design, emit):
         if contract_issues(review, schema):
             raise ValueError('invalid_execution_review')
         report['actualModel'] = response.get('model') or model
+        essential = [row for row in review['issues'] if row.get('scope') != 'proxy_detail']
         report['issues'] = [
             {'kind': 'ai_execution_preflight', 'status': 'mismatch',
              'path': row['path'].removeprefix('authoredFieldIndex.'),
              'message': row['message'], 'sourceQuote': row['evidence']}
-            for row in review['issues'] if row['evidence'].strip() and row['evidence'] in source
+            for row in essential if row['evidence'].strip() and row['evidence'] in source
         ]
-        if len(report['issues']) != len(review['issues']):
+        if len(report['issues']) != len(essential):
             report['issues'].append({'kind': 'ai_execution_preflight', 'status': 'unverified',
                                      'message': '일부 AI 검증 결과의 원문 근거를 확인하지 못했습니다.'})
         report['status'] = ('issues_found' if any(row['status'] == 'mismatch' for row in report['issues'])
-                            else 'matched' if review['status'] == 'matched' and not review['issues']
+                            else 'matched' if not report['issues'] and (
+                                review['status'] == 'matched' or (
+                                    review['status'] == 'issues_found' and review['issues'] and not essential))
                             else 'unverified')
     except (ValueError, TypeError, KeyError, AttributeError, RuntimeError,
             TimeoutError, ConnectionError, httpx.HTTPError) as error:
@@ -548,6 +573,10 @@ async def review_prepared_execution(request, job, design, emit):
     if report['status'] == 'unverified' and not report['issues']:
         report['issues'].append({'kind': 'ai_execution_preflight', 'status': 'unverified',
                                  'message': '실행 전 AI 검증 결과를 확인하지 못했습니다.'})
+    if job.get('regenerateIncomplete'):
+        emit('log', f"[previs-validation] 실행 전 AI 검증 · {report['status']} · 문제 {len(report['issues'])}건")
+        emit('checkpoint', None)
+        return design
     relations = direction.get('relations') or []
     repair_findings, support_paths = {}, set()
     for row in report['issues']:

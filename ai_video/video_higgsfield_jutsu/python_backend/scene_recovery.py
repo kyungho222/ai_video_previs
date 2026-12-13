@@ -1,5 +1,6 @@
 """Local, audited recovery of imperfect scene data without another model call."""
 from copy import deepcopy
+import re
 from .contract_validation import contract_issues
 from .scene_direction import DIRECTION_SCHEMA, direction_candidate, compile_direction
 from .scene_contract import execution_scene, SceneValidationError
@@ -8,7 +9,7 @@ from .common_scene_adapter import CONVENTIONS, _named_axes, complete_authored_ex
 from .canonical_scene import normalize_scene
 
 
-def recover_scene(raw, *, source, duration, titles=()):
+def recover_scene(raw, *, source, duration, titles=(), skip_overlapping_actions=False):
     if not isinstance(raw, dict) or not isinstance(raw.get('subjects'), list) or not any(
             isinstance(s, dict)
             and any(isinstance(s.get(k), str) and s[k].strip() for k in ('id','label'))
@@ -101,11 +102,22 @@ def recover_scene(raw, *, source, duration, titles=()):
     except SceneValidationError as error:
         direction_executable=False;execution_issues=deepcopy(error.issues)
         errors.extend(error.issues)
+        if skip_overlapping_actions:
+            paths = sorted({
+                (int(match[1]), int(match[2]))
+                for row in error.issues if row.get('kind') == 'action_channel_overlap'
+                and (match := re.fullmatch(r'beats\[(\d+)\]\.actions\[(\d+)\]\.subject', row['path']))
+            }, reverse=True)
+            for beat_index, action_index in paths:
+                beat = candidate['beats'][beat_index]
+                action = beat['actions'].pop(action_index)
+                changes.append({'path': f'beats[{beat_index}].actions[{action_index}]',
+                                'reason': 'overlapping_action_skipped', 'status': 'deferred',
+                                'sourceCards': [beat['card']], 'originalAction': action})
         execution = direction_candidate(candidate, duration, adjustments=adjustments, source_text=source)
         try:
             design, repairs = execution_scene(execution, duration, request=source)
         except SceneValidationError as track_error:
-            import re
             reference_fields = {'target', 'interactionTarget', 'releaseTarget'}
             affected = {}
             for issue in track_error.issues:

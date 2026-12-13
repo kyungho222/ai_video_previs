@@ -104,6 +104,25 @@ async def remove_native_audio(candidate):
         output.unlink(missing_ok=True)
 
 
+async def keep_audio_in_windows(candidate, windows):
+    if not windows:
+        await remove_native_audio(candidate)
+        return
+    # aeval evaluates each sample, so the mute does not depend on audio frame size.
+    active = '+'.join(f'gte(t,{left:g})*lt(t,{right:g})' for left, right in windows)
+    output = candidate.with_suffix(".dialogue.mp4")
+    try:
+        await _run_audio_tool(
+            "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(candidate),
+            "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy",
+            "-af", f"aeval=exprs='val(ch)*gt({active},0)':channel_layout=same",
+            "-c:a", "aac", "-movflags", "+faststart", str(output),
+        )
+        output.replace(candidate)
+    finally:
+        output.unlink(missing_ok=True)
+
+
 async def mix_background_music(candidate, assets, selected, *, mix_mode='sequential'):
     inputs, filters, _ = _music_filters(assets, selected, mix_mode, start_index=1)
     has_audio = await inspect_native_audio(candidate)

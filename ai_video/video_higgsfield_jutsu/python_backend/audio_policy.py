@@ -122,13 +122,8 @@ def resolve_speaker_labels(label, aliases):
     return names if len(identities) == len(names) and '__narrator__' not in identities else []
 
 
-def vocal_overlap_contract(cast, request, context, duration, *, source_duration=None, execution_contract=None,
-                           source_prompt=None, dialogue_field_only=False, previs_script=False, preserve_source_overlap=False,
-                           wan_language=False):
-    """Recover explicit vocal cues without assigning guessed speakers or times."""
-    from .scenario.sessions import deduplicate_scenario_echo
-    request = deduplicate_scenario_echo(request) if isinstance(request, str) else request
-    source_prompt = deduplicate_scenario_echo(source_prompt) if isinstance(source_prompt, str) else source_prompt
+def registered_speaker_aliases(cast):
+    """Collect labels by identity while retaining ambiguity within each priority tier."""
     # Resolve against registered identities before deriving broad role synonyms.
     # Sets deliberately preserve ambiguity for duplicate names and sheet assets.
     tiers = [{}, {}, {}, {}]  # IDs, declared names, filenames, inferred roles
@@ -163,13 +158,24 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 aliases[name] = members
     for name in ('내레이션', '나레이션', '해설', 'narration', 'narrator'):
         aliases[name] = {'__narrator__'}
-    from .character_voice import character_delivery_defaults
-    delivery_defaults,delivery_defaults_diagnostics=character_delivery_defaults(cast,request,aliases)
     # Older scenario instructions leaked this literal speaker slot into cards.
     # An otherwise unnamed line has a deterministic owner only with a sole cast member.
     if len(cast) == 1:
         aliases.setdefault(SCENARIO_SPEAKER_PLACEHOLDER, {cast[0]['character_id']})
         aliases.setdefault('배역1', {cast[0]['character_id']})
+    return aliases
+
+
+def vocal_overlap_contract(cast, request, context, duration, *, source_duration=None, execution_contract=None,
+                           source_prompt=None, dialogue_field_only=False, previs_script=False, preserve_source_overlap=False,
+                           wan_language=False):
+    """Recover explicit vocal cues without assigning guessed speakers or times."""
+    from .scenario.sessions import deduplicate_scenario_echo
+    from .character_voice import character_delivery_defaults
+    request = deduplicate_scenario_echo(request) if isinstance(request, str) else request
+    source_prompt = deduplicate_scenario_echo(source_prompt) if isinstance(source_prompt, str) else source_prompt
+    aliases = registered_speaker_aliases(cast)
+    delivery_defaults,delivery_defaults_diagnostics=character_delivery_defaults(cast,request,aliases)
     cues, unresolved = [], []
     silent_scenes = []
 
@@ -325,10 +331,14 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
     # The existing source section parser owns timing. Preserve scene windows and
     # textual order; do not invent word-level or equal-duration subdivisions.
     inline_pattern = re.compile(
-        r'^\s*[-*]?\s*'+DIALOGUE_SPEAKER_PREFIX+r'([^:：\n]+)[:：]\s*[“"]([^”"]*)[”"]\s*$', re.S|re.I)
+        r'^\s*[-*]?\s*'+DIALOGUE_SPEAKER_PREFIX+r'([^:：\n]+)[:：]\s*[“"]([^”"]*)[”"]'
+        r'\s*(?:\((?P<delivery_ascii>[^()（）\r\n]{1,240})\)|（(?P<delivery_full>[^()（）\r\n]{1,240})）)?\s*$', re.S|re.I)
     delivery_marker = re.compile(r'(?:발성|말투|delivery)\s*[:：]', re.I)
     named_delivery_pattern = re.compile(r'([^:："“”\n]+)[:：]\s*([^"“”\n]+)')
     voice_style = re.compile(r'목소리|음성|말투|어조|톤|속도|\b(?:voice|tone|pace|pitch)\b', re.I)
+    spoken_intro = re.compile(
+        r'([^.!?。:："“”]{1,160}(?:목소리|음성|어조|말투|톤)\s*(?:으로|로))\s*'
+        r'(?:말|인사|질문|대답|속삭|외치|발화|이야기)[가-힣]*[.!。]?\s*$')
     for section_index,section in enumerate(source_sections or [{'text':request or '', 'range':None}]):
         active=None;order=0;in_dialogue=False;joint_members=set();joint_group=None
         delivery_context=None;context_speakers=set();pending_delivery=None
@@ -569,6 +579,8 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             if heading:
                 active=[heading[1].strip()];in_dialogue=True
                 delivery_context=None;context_speakers=set();continue
+            suffix = ((inline['delivery_ascii'] or inline['delivery_full'] or '').strip()
+                      if inline and inline.re is inline_pattern else '')
             inline_context=None
             line_language=None
             if inline:
@@ -655,7 +667,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 unresolved.extend(issues)
             language=next((a.get('voice_language') for a in cast if aliases.get(speakers[0])=={a['character_id']}),None)
             chosen = ({line_language} if line_language else
-                      (explicit_language(inline_context or '') if wan_language else set())
+                      (explicit_language(' '.join(filter(None, (inline_context, suffix)))) if wan_language else set())
                       or explicit_language(actor_text) or explicit_language(scoped(preamble,identity)))
             if len(chosen)==1:language=next(iter(chosen))
             elif len(chosen)>1:
@@ -666,6 +678,16 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                  'delivery':'simultaneous' if len(speakers)>1 or joint_group else 'sequential'}
             if delivery_context and (identities==context_speakers or joint_group and identities<=context_speakers):
                 row['deliveryContext']=delivery_context
+            intro = ''
+            if previs_script and inline and len(identities) == 1 and line_index:
+                preceding = directives[line_index - 1]
+                phrase = spoken_intro.search(preceding)
+                if phrase and not VOCAL_NEGATIVE.search(preceding) and set(described(preceding)) == identities:
+                    intro = re.split(r'(?:으며|면서|며)\s+', phrase[1])[-1].strip()
+            if intro or suffix:
+                row['deliveryContext'] = '\n'.join(dict.fromkeys(filter(None, (
+                    row.get('deliveryContext'), intro, suffix,
+                ))))
             if joint_group:row['overlapGroup']=joint_group
             if identities == {'__narrator__'}:
                 row.update(mode='narration', authorizedNarration=True, language=language or 'ko')

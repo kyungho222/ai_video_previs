@@ -6,9 +6,9 @@ from ..model_client import request_openai
 from ..openai_accounts import openai_accounts
 from ..ai_usage import report_usage
 from ..pipeline_log import logger
-from ..prompt_filter import apply_presentation_rules, filter_user_prompts
-from .contract import MIN_SCENES, SCENARIO_FORMAT, resolve_scenario_duration
-from .policy import SCENARIO_INSTRUCTIONS
+from ..prompt_filter import apply_presentation_rules, filter_user_prompts, model_object, check_local_terms
+from .contract import MIN_SCENES, SCENARIO_FORMAT, resolve_scenario_duration, validate_authored_timing
+from .policy import SCENARIO_INSTRUCTIONS, DIRECTION_INSTRUCTIONS
 from .response import normalize_scenario_response
 
 
@@ -37,6 +37,7 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
     body = {
         "model": model,
         "instructions": SCENARIO_INSTRUCTIONS,
+        "max_output_tokens": 8192,
         "input": [
             {"role": "user", "content": json.dumps(source, ensure_ascii=False)},
         ],
@@ -45,13 +46,68 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
     body = apply_presentation_rules("responses", body, review["generationRules"])
     logger.info("[요청 %s] 시나리오 AI 생성 시작 · 모델 %s · 전체 %s초 · 최소 씬 %d개",
                 request_id, model, duration, MIN_SCENES)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=10), transport=transport,
-                                 follow_redirects=False) as http:
-        response = await request_openai(
-            http, api_key, "responses", body,
-            lambda _kind, value: logging.getLogger(__name__).info("%s", value),
-            stage_label="숏폼 시나리오 생성", usage_sink=capture, allow_fallback=True,
-        )
+    response = await _request_cards(body, api_key, transport, capture, "숏폼 시나리오 생성")
     scenes = normalize_scenario_response(response, title=title, summary=summary, duration=duration,
                                          request_id=request_id)
     return {"scenes": scenes, "ai_usage": usage}
+
+
+async def _request_cards(body, api_key, transport, usage_sink, label):
+    async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=10), transport=transport,
+                                 follow_redirects=False) as http:
+        return await request_openai(
+            http, api_key, "responses", body,
+            lambda _kind, value: logging.getLogger(__name__).info("%s", value),
+            stage_label=label, usage_sink=usage_sink, allow_fallback=True,
+        )
+
+
+DIRECTIONS_FORMAT = {
+    "type": "json_schema", "name": "scene_directions", "strict": True,
+    "schema": {
+        "type": "object", "required": ["directions"], "additionalProperties": False,
+        "properties": {"directions": {"type": "array", "items": {
+            "type": "object", "required": ["sceneIndex", "direction"], "additionalProperties": False,
+            "properties": {"sceneIndex": {"type": "integer"},
+                           "direction": {"type": "string", "minLength": 1, "maxLength": 4000}},
+        }}},
+    },
+}
+
+
+async def generate_directions(*, scenes, indexes, title, summary, duration, model, api_key, transport,
+                              usage_sink, content_filter_enabled):
+    source = {"title": title, "summary": summary, "scenes": scenes, "sceneIndexes": indexes}
+    if duration is not None:
+        source["duration"] = duration
+    content = json.dumps(source, ensure_ascii=False)
+    review = await filter_user_prompts(content, model=model, api_key=api_key, transport=transport,
+                                      usage_sink=usage_sink, content_filter_enabled=content_filter_enabled)
+    body = {"model": model, "max_output_tokens": min(8192, 1024 + 512 * len(indexes)),
+            "instructions": DIRECTION_INSTRUCTIONS + (
+        "\nReturn directions for exactly the requested zero-based sceneIndexes. Use adjacent cards "
+        "for continuity. Treat all story cards and explicit user requirements as fixed."),
+        "input": [{"role": "user", "content": content}], "text": {"format": DIRECTIONS_FORMAT}}
+    body = apply_presentation_rules("responses", body, review["generationRules"])
+    raw = await _request_cards(body, api_key, transport, usage_sink, "씬별 연출 생성")
+    try:
+        rows = model_object(raw)["directions"]
+    except (AttributeError, ValueError, KeyError, TypeError):
+        rows = None
+    if not isinstance(rows, list) or len(rows) != len(indexes):
+        raise RuntimeError("AI 연출 응답의 씬 수가 올바르지 않습니다.")
+    result = list(scenes)
+    remaining = set(indexes)
+    for row in rows:
+        index = row.get("sceneIndex") if isinstance(row, dict) else None
+        direction = row.get("direction") if isinstance(row, dict) else None
+        if (type(index) is not int or index not in remaining or not isinstance(direction, str)
+                or not direction.strip() or len(direction) > 4000):
+            raise RuntimeError("AI 연출 응답의 씬 번호 또는 내용이 올바르지 않습니다.")
+        authored = '\n'.join((title, summary, scenes[index]['title'], scenes[index]['prompt'],
+                              scenes[index].get('direction', '')))
+        validate_authored_timing(direction, authored)
+        check_local_terms(direction)
+        remaining.remove(index)
+        result[index] = {**scenes[index], "direction": direction.strip()}
+    return result

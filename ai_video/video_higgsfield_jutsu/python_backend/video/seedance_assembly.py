@@ -600,8 +600,8 @@ def seedance_final_sections(sections, *, revision=2, full_mp4=False):
                         '[Video1]의 동선·자세·동작 순서·카메라 유지, 외형·세부 연기 개선. 재연출 금지.',
                     'No asset sheets, split panels or headless bodies on screen. Render each linked actor complete.':
                         '에셋 시트·분할 화면·머리 없는 신체 금지. 연결 인물은 온전하게.',
-                    'Where they conflict, bound CAST ASSETS images take priority for appearance over Video 1 and story descriptions. Keep resolved wardrobe and hairstyle changes.':
-                        '외형 충돌 시 연결 에셋 우선. 확정 의상·헤어 변경 유지.',
+                    'Where they conflict, bound CAST ASSETS images take priority for appearance over Video 1 and story descriptions. Explicit resolved styling overrides the image for those attributes only.':
+                        '외형 충돌 시 연결 에셋 우선. 명시된 속성은 확정 스타일 우선.',
                     'Reconstruct moments flagged by previs validation from the user request. Use the preview only where it agrees with those directions.':
                         '검증에서 표시한 구간은 원문으로 보완. 프리비즈와 충돌하면 원문 우선.',
                 }
@@ -616,7 +616,7 @@ def seedance_final_sections(sections, *, revision=2, full_mp4=False):
                 '최신 지시·수량·시간·방향·스타일 유지. 자연스러운 관절·접지·접촉. 요청 외 인물·사건·자막 금지, 기존 표지 유지.',
                 '독립 반응. 지정된 동시 동작·정지 유지, 임의 반복 금지.',
                 '공간·소품·동작·카메라 연속, 지정 컷·시간 전환 적용.',
-                '대역은 에셋으로 교체. 동일 얼굴·의상·헤어. 시트=인물별 여러 시점. 배경의 빛·장소·분위기에 맞춰 배치·원근 재구성.',
+                '대역은 에셋으로 교체. 얼굴과 확정 스타일 유지. 시트=인물별 여러 시점. 배경의 빛·장소·분위기에 맞춰 배치·원근 재구성.',
                 '지정 장소·시대·스타일 우선, 미지정 시 한국적 배경.',
             )
             for line in body.splitlines():
@@ -627,7 +627,7 @@ def seedance_final_sections(sections, *, revision=2, full_mp4=False):
                     line = next((rule for prefix, rule in zip(fixed_prefixes, fixed_short)
                                  if line.startswith(prefix)), line)
                 if media_roles and line == fixed_short[3]:
-                    line = ('대역 대신 연결 이미지의 얼굴·외형 사용. 명시된 헤어·의상 변경 우선. '
+                    line = ('대역 대신 연결 이미지의 얼굴·외형 사용. 명시된 속성은 확정 스타일 우선. '
                             '시트는 같은 인물. 배경의 빛·원근에 맞춰 배치.')
                 lines.append(line)
             if replicate_mp4:

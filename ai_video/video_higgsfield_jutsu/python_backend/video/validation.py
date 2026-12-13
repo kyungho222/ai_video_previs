@@ -962,6 +962,9 @@ async def validate_video_result(
         report['propContinuity']=assess_prop_observations(execution_contract,[],output_duration or execution_contract['duration'])
         report['directionCompliance'] = compare_execution_observations(
             execution_contract, [], output_duration=output_duration or execution_contract['duration'], sampled_times=[])
+    if scene_flow_policy == 'authored_events':
+        report['directionCompliance'] = {'status': 'unverified', 'reason': 'event_order_sampled_only', 'issues': []}
+    if execution_contract or scene_flow_policy == 'authored_events':
         metrics = report['pythonMetrics']
         if metrics['status'] == 'measured' and output_duration:
             delta = abs(metrics['duration'] - output_duration)
@@ -998,6 +1001,9 @@ async def validate_video_result(
             "denseTimes": [frame["time"] for frame in dense],
             "continuityPairs":continuity_boundaries(execution_contract,output_duration),
         }
+        if scene_flow_policy == 'authored_events':
+            context['sceneFlowRules'] = ('Review sampled event order, continuity and explicit user times. '
+                'Natural timing of untimed actions, dialogue and camera changes is intentional.')
         if NON_CHARACTER_ASSET_PRIORITY_RULES in (submitted_prompt or ''):
             context['nonCharacterAssetPriority'] = NON_CHARACTER_ASSET_PRIORITY_RULES
         review_images = [

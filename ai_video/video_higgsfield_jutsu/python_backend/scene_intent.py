@@ -726,7 +726,8 @@ def prepare_authored_direction(value, request, *, duration=None):
     return result, changes
 
 
-def assess_intent(direction, design, runtime, request, *, corrections=(), measurement_audit=None, dialogue_changes=()):
+def assess_intent(direction, design, runtime, request, *, corrections=(), measurement_audit=None,
+                  dialogue_changes=(), coarse_previs=False):
     """Coverage checks prove executable representation, never full text/video equivalence."""
     from .scene_direction import direction_candidate
     issues, requirements = [], []
@@ -742,6 +743,11 @@ def assess_intent(direction, design, runtime, request, *, corrections=(), measur
         apply_dialogue_plan_changes, audit_action_plan, audit_source_evidence, audit_execution_measurements,
     )
     expected=apply_dialogue_plan_changes(expected,dialogue_changes)
+    def detail_action(action):
+        from .scene_contract import action_channel
+        return coarse_previs and (action == 'gesture' or action_channel(action) in ('expression', 'gaze'))
+
+    expected = {**expected, 'tracks': [track for track in expected['tracks'] if not detail_action(track['action'])]}
     action_audit=audit_action_plan(expected,design,corrections)
     issues.extend(action_audit['issues'])
     # sourceBeat and verified correction history disambiguate legitimate partial changes.
@@ -775,6 +781,8 @@ def assess_intent(direction, design, runtime, request, *, corrections=(), measur
     coverage_failed = bool(issues)
     for row in _rows(direction.get('requirements')):
         if not isinstance(row, dict):
+            continue
+        if row.get('kind') == 'action' and detail_action(row.get('value')):
             continue
         quote, indices = row.get('sourceQuote'), row.get('beats', [])
         quote_match = source_quote_match(quote, request)

@@ -1,7 +1,6 @@
 """Camera and staging MP4 delivery policy and clip preparation."""
 
 from dataclasses import dataclass
-import json
 import logging
 from pathlib import Path
 import subprocess
@@ -38,27 +37,19 @@ def inspect_camera_mp4(path, provider):
     return inspect_video(path, max_duration=REFERENCE_CLIP_SECONDS)
 
 
-def wan_reference_trace(job_id, source, original, submitted, *, source_sha256, reference_sha256,
-                        camera, image_count, first_frame_count, segment=None):
-    """Log the exact local MP4 attachment without exposing signed media URLs."""
-    render = camera.get("render") or {}
-    trace = {
-        "originalPrevis": {"jobId": source.get("jobId"), "mediaIndex": source.get("mediaIndex"),
-                           "file": original.name if original is not None else None, "sha256": source_sha256},
-        "submittedVideo": {
-            "file": submitted.name, "sha256": reference_sha256,
-            "kind": "camera_staging_segment" if segment is not None else "camera_staging",
-            "cameraOperationId": camera.get("operationId"), "cameraArtifactId": camera.get("artifactId"),
-            "actorMarkers": render.get("actorMarkers"), "markerActors": render.get("characters"),
-        },
-        "referenceImageCount": image_count,
-        "firstFrameCount": first_frame_count,
-    }
+def wan_reference_trace(job_id, source, *, image_count, first_frame_count=0, segment=None):
+    lines = [f"작업 {job_id} · 참조 영상 제출"]
+    if source_job := source.get("jobId"):
+        lines.append(f"원본 프리비즈 {source_job}")
     if segment is not None:
-        trace["segment"] = segment
-    logging.getLogger("uvicorn.error").info("[wan-reference] job=%s · %s · %s", job_id, "제출 직전",
-                                           json.dumps(trace, ensure_ascii=False))
-    return trace
+        lines.append(f"카메라·배치 영상 · 구간 {segment['index']} ({segment['start']:g}~{segment['end']:g}초)")
+    else:
+        lines.append("카메라·배치 영상")
+    images = f"참조 이미지 {image_count}장"
+    if first_frame_count:
+        images += f" · 시작 이미지 {first_frame_count}장"
+    lines.append(images)
+    logging.getLogger("uvicorn.error").info("[wan-reference] %s", "\n  ".join(lines))
 
 
 @dataclass(frozen=True)

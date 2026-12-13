@@ -200,7 +200,7 @@ def _previs_corrections(source, runtime, design, duration):
         stop = last if first == last else last - 1
         corrections.append({'kind': kind, 'subjects': list(subjects), 'framing': framing, 'phase': phase,
                             'time': [(first - 1) / 24, min(duration, stop / 24)]})
-    gate_kinds = {'face_direction', 'hold_contact', 'character_contact', 'prop_interaction', 'prop_final_state',
+    gate_kinds = {'face_direction', 'body_direction', 'hold_contact', 'character_contact', 'prop_interaction', 'prop_final_state',
                   'ownership_transfer', 'transfer_contact', 'subject_missing', 'prohibited_action_present'}
     for row in (source.get('sceneRenderGate') or {}).get('issues', []):
         kind = row.get('kind')
@@ -385,7 +385,7 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
             'implementation':'The proxy is an incomplete skeleton. Reconstruct omitted requested action, relationships and camera intent in the final video.'})
     for issue in (source.get('sceneRenderGate') or {}).get('issues', []):
         kind, path = issue.get('kind'), issue.get('path')
-        if path == 'camera' or kind in ('face_direction', 'framing'):
+        if path == 'camera' or kind in ('face_direction', 'body_direction', 'framing'):
             category = 'camera'
         elif path == 'contacts' or kind in ('character_contact', 'hold_contact', 'prop_interaction', 'prop_final_state'):
             category = 'contact'

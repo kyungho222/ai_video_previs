@@ -1,0 +1,266 @@
+import pytest
+
+from ai_video.video_higgsfield_jutsu.python_backend.scenario.sessions import scenario_prompt
+from ai_video.video_higgsfield_jutsu.python_backend.video import prompts, segments
+from ai_video.video_higgsfield_jutsu.python_backend.previs_reference import build_execution_contract
+from ai_video.video_higgsfield_jutsu.python_backend.scene_contract import execution_scene
+
+
+def contract_fixture():
+    design, _ = execution_scene(None, 4)
+    return build_execution_contract({'id': 'test', 'duration': 4, 'sceneDesign': design},
+                                    {'source': {'jobId': 'test'}})
+
+
+def options():
+    story = {
+        'title': 'Duet', 'summary': 'The singers meet.',
+        'scenes': [
+            {'title': 'Greeting', 'prompt': 'A and B speak together.\nA: "hello"\nB: "bonjour"',
+             'estimatedDuration': 9.123, 'direction': 'Keep both faces in focus.'},
+            {'title': 'Exit', 'prompt': 'At 17s, B closes the door silently.',
+             'direction': 'Cut after the latch clicks.'},
+        ],
+    }
+    return {'scenarioDirection': story, 'timingMode': 'event', 'duration': 20,
+            'prompt': scenario_prompt(story, include_direction=True) + '\n\n추가 요청사항:\nUse rain.'}
+
+
+def test_wan_dialogue_only_uses_the_single_matching_previs_speech_track():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+    opts = options()
+    opts.update(prompt='', duration=15)
+    opts['scenarioDirection']['scenes'] = [
+        {'title': 'Preparation', 'prompt': 'The speaker breathes and waits.'},
+        {'title': 'Greeting', 'prompt': 'A: "hello"'},
+    ]
+    contract = {'sha256': 'sample', 'duration': 15, 'execution': {
+        'subjects': [{'id': 'actor', 'kind': 'human'}],
+        'scenes': [{'sourceCard': 0, 'start': 0, 'end': 5}, {'sourceCard': 1, 'start': 5, 'end': 15}],
+        'tracks': [{'subject': 'actor', 'action': 'speak', 'sourceCard': 1, 'start': 7.5, 'end': 11.25}],
+    }}
+    direction = build_event_delivery(opts, contract, provider='wan', mode='video')
+    assert direction['dialogueAudioWindows'] == [[7.5, 11.25]]
+    assert direction['prompt'].count('A: "hello"') == 1
+    assert '7.5–11.25s' in direction['prompt']
+    assert 'Keep all other times silent' in direction['prompt']
+    silent = segments.segment_prompt(direction, direction['prompt'], 0, 5, 15,
+                                     execution=contract, windows=[(0, 5), (5, 15)])
+    assert 'This clip is entirely silent' in silent
+    assert 'A: "hello"' not in silent
+
+
+def test_wan_unresolved_dialogue_time_is_not_guessed_or_cut():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+    delivery = build_event_delivery(options(), provider='wan', mode='text')
+    assert 'dialogueAudioWindows' not in delivery
+    assert 'Keep all other times silent' in delivery['prompt']
+
+
+def test_event_model_input_retains_confirmed_order_overlap_and_user_time():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+    contract = contract_fixture()
+    result = build_event_delivery(options(), contract, provider='wan', mode='images',
+                                  assets=[{'label':'A', 'role':'character'}])
+    prompt = result['prompt']
+    assert prompt.count('Keep both faces in focus.') == prompt.count('A: "hello"') == 1
+    assert prompt.index('speak together') < prompt.index('At 17s')
+    assert '9.123' not in prompt and '3.5' not in prompt and 'Video 1' not in prompt
+    assert 'Image 1' in prompt and 'Use rain.' in prompt
+    prompts.verify_delivery_prompt(contract, result, prompt)
+    with pytest.raises(ValueError):
+        prompts.verify_delivery_prompt(contract, result, prompt.replace('bonjour', 'bye'))
+
+
+def test_clip_speaks_each_scene_once_and_retains_global_clock_for_authored_times():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+    opts = options()
+    contract = {'sha256':'sample', 'duration':20, 'execution':{'scenes':[
+        {'sourceCard':0,'start':0,'end':11}, {'sourceCard':1,'start':11,'end':20}]}}
+    result = build_event_delivery(opts, contract, provider='wan', mode='video')
+    windows = [(0,11),(11,20)]
+    parts = [segments.segment_prompt(result, result['prompt'], left, right, 20, execution=contract,
+                                    windows=windows) for left,right in windows]
+    assert 'bonjour' in parts[0] and 'bonjour' not in parts[1]
+    assert 'At 17s' in parts[1] and '11s' in parts[1]
+    assert all('Use rain.' in part for part in parts)
+
+
+def test_explicit_voice_window_and_feasibility_are_checked_without_an_inferred_window():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+    from ai_video.video_higgsfield_jutsu.python_backend.video.errors import VideoError
+    opts = options()
+    opts['prompt'] = ''
+    row = opts['scenarioDirection']['scenes'][0]
+    row['prompt'] = 'A (1~3초): "네"\nB (1~3초): "네"\nA: "좋아요"'
+    delivery = build_event_delivery(opts, provider='wan', mode='text')
+    first, second, third = delivery['vocalCueContract']
+    assert first['start'] == second['start'] == 1
+    assert first['end'] == second['end'] == 3
+    assert 'start' not in third and 'sceneInterval' not in third and first['voiceRefs'] != second['voiceRefs']
+    row['prompt'] = 'A (15~21초): "네"'
+    with pytest.raises(VideoError):
+        build_event_delivery(opts, provider='wan', mode='text')
+    row['prompt'] = 'A: "' + '가' * 300 + '"'
+    result = build_event_delivery(opts, provider='wan', mode='text')
+    assert result['diagnostics']['timingWarnings'][0]['availableSeconds'] == 20
+
+
+def test_edit_to_flattened_prompt_replaces_only_edited_text():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+    opts = options()
+    opts['prompt'] = opts['prompt'].replace('bonjour', 'salut')
+    result = build_event_delivery(opts, provider='replicate_video', mode='video')
+    assert 'bonjour' not in result['prompt'] and result['prompt'].count('salut') == 1
+    assert result['prompt'].count('after the latch clicks') == 1
+    assert [c['text'] for c in result['vocalCueContract']] == ['hello', 'salut']
+
+
+def test_long_card_assigns_complete_authored_actions_and_joint_exchange_once():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+    opts = options()
+    opts.update(prompt='', scenarioDirection={'title':'Hall', 'summary':'', 'scenes':[
+        {'title':'Meeting', 'prompt':'The visitors enter.\n\nA and B speak together.\nA: "yes"\nB: "oui"\n\nThey leave.',
+         'direction':'Maintain the wide shot.'}]})
+    contract = {'sha256':'sample', 'duration':20, 'execution':{'scenes':[{'sourceCard':0,'start':0,'end':20}]}}
+    direction = build_event_delivery(opts, contract, provider='wan', mode='video')
+    parts = [segments.segment_prompt(direction, direction['prompt'], l,r,20,execution=contract,
+                                     windows=[(0,15),(15,20)]) for l,r in [(0,15),(15,20)]]
+    assert sum('visitors enter' in p for p in parts) == sum('They leave' in p for p in parts) == 1
+    assert any('"yes"' in p and '"oui"' in p for p in parts)
+    assert all('Maintain the wide shot' in p for p in parts)
+
+
+def test_seedance_submission_verifies_combined_event_prompt_before_upload():
+    import asyncio
+    from pathlib import Path
+    from types import SimpleNamespace
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+    from ai_video.video_higgsfield_jutsu.python_backend.video.errors import PromptLengthError, VideoError
+    from ai_video.video_higgsfield_jutsu.python_backend.video.submission import SubmissionInputs, submit_prepared
+
+    opts = {**options(), 'prompt': 'Use rain.'}
+    delivery = build_event_delivery(opts, provider='replicate_video', mode='video')
+    caps = SimpleNamespace(provider='replicate_video', prompt_limit=len(delivery['prompt'])-1)
+    path = Path('never-uploaded.mp4')
+    inputs = SubmissionInputs(prepared={'prompt': delivery['prompt']}, model_reference=path,
+        sends_video=True, comparison=None, mode='video', spatial=False, spatial_input='references',
+        separated=False, asset_files=[], bundle=None, guide_directory=path.parent, capabilities=caps,
+        generation_prompt=opts['prompt'], scene_prompt='', metadata={'deliveryDirection': delivery})
+    adapter = SimpleNamespace(adapter_for=lambda _: object())
+    def submit():
+        asyncio.run(submit_prepared(adapter, {'id':'test', 'options':opts}, 'owner', path, lambda **_:None, inputs))
+    with pytest.raises(PromptLengthError):
+        submit()
+    inputs.prepared['prompt'] = opts['prompt']
+    with pytest.raises(VideoError):
+        submit()
+
+
+def test_author_selected_audio_supplies_timing_only_for_its_speaker():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+    opts = options()
+    opts['voiceEnabled'] = True
+    opts['voiceClips'] = [{'speaker':'B','start':1,'end':4}, {'speaker':'A','start':2,'end':5}]
+    output = build_event_delivery(opts, provider='wan', mode='video')
+    assert [(cue['speakers'],cue['start'],cue['end']) for cue in output['vocalCueContract']] == [
+        (['A'],2,5), (['B'],1,4)]
+    assert 'Audio 1' in output['prompt']
+
+
+def test_unquoted_dialogue_for_known_speaker_preserves_the_registered_voice():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+    opts = options()
+    opts['prompt'] = ''
+    opts['scenarioDirection']['scenes'][0]['prompt'] = '민아: 잘 다녀와.\n카메라: 눈높이를 유지한다.'
+    cast = [{'character_id':'actor_1','label':'민아','voice_language':'ko','voice_description':'부드러운 목소리'}]
+    result = build_event_delivery(opts, provider='wan', mode='text', cast=cast)
+    assert [(c['text'], c['voiceRefs']) for c in result['vocalCueContract']] == [('잘 다녀와.', ['actor_1'])]
+
+
+@pytest.mark.parametrize('provider', ['wan', 'replicate_video'])
+@pytest.mark.parametrize('label', ['여자', '배역1'])
+def test_generic_event_speaker_uses_linked_object_and_registered_voice(provider, label):
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+    from ai_video.video_higgsfield_jutsu.python_backend.voice_diagnostics import record_voice_trace
+    opts = options()
+    opts['prompt'] = ''
+    opts['scenarioDirection']['scenes'][0]['prompt'] = f'{label}: "새해 복 많이 받으세요"'
+    cast = [{'character_id': 'actor_1', 'label': 'registered-portrait.png',
+             'source_object_ids': ['requested_female_1'], 'voice_language': 'ko',
+             'voice_description': '부드러운 목소리'}]
+    result = build_event_delivery(opts, provider=provider, mode='video', cast=cast)
+    assert result['vocalCueContract'][0]['speakers'] == ['actor_1']
+    assert result['vocalCueContract'][0]['voiceRefs'] == ['actor_1']
+    assert f'{label} is the on-screen character requested_female_1' in result['prompt']
+    assert '부드러운 목소리' in result['prompt']
+    assert result['prompt'].count('새해 복 많이 받으세요') == 1
+    metadata = {'deliveryDirection': result, 'characterDirection': {'cast': cast}}
+    record_voice_trace('job', {'provider': provider}, metadata, result['prompt'], stage='submission_boundary')
+    trace = metadata['voiceDiagnostics']['trace']
+    assert trace['assignedCueParseStatus'] == 'verified_event_delivery'
+    assert trace['cueChecks'][0]['assignmentCandidates'][0]['speakerMatch']
+
+
+def test_ambiguous_event_speaker_does_not_take_either_registered_voice():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.errors import VideoError
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+    opts = options()
+    opts['prompt'] = ''
+    opts['scenarioDirection']['scenes'][0]['prompt'] = '여자: "안녕"'
+    cast = [{'character_id': f'actor_{i}', 'source_object_ids': [f'requested_female_{i}'],
+             'voice_description': f'voice {i}', 'voice_language': 'ko'} for i in (1, 2)]
+    with pytest.raises(VideoError, match='여자'):
+        build_event_delivery(opts, provider='wan', mode='video', cast=cast)
+
+def test_sequence_appearance_uses_global_time_across_cuts_and_segments():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import _sequence_appearance
+    timeline = {'states': [
+        {'id': 1, 'appearance': {'clothing': 'coat', 'identityReference': 'Image 1'}},
+        {'id': 2, 'appearance': {'clothing': 'shirt', 'identityReference': 'Image 1'}},
+        {'id': 3, 'appearance': {'clothing': 'suit', 'identityReference': 'Image 2'}},
+    ], 'scenes': [
+        {'time': [left, right], 'objects': [{'object': 'a', 'state': state}, {'object': 'b', 'state': 3}]}
+        for left, right, state in [(0, 5, 1), (5, 10, 1), (10, 15, 2)]
+    ]}
+    whole = _sequence_appearance(timeline, 15)
+    assert 'a [0-10s]: clothing=coat' in whole and 'a [10-15s]: clothing=shirt' in whole
+    assert whole.count('clothing=suit') == 1 and 'b [0-15s]' in whole
+    last = _sequence_appearance(timeline, 15, start=10, end=15)
+    assert 'coat' not in last and 'shirt' in last and 'b [0-15s]' in last
+
+def test_wan_event_camera_fallback_uses_existing_first_frame_mode():
+    from types import SimpleNamespace
+    from ai_video.video_higgsfield_jutsu.python_backend.video.preparation import wan_opening_fallback_job
+
+    job = {'options': {'referenceMode': 'video', 'timingMode': 'event'}}
+    caps = SimpleNamespace(provider='wan', reference_modes=('video', 'spatial'),
+                           spatial_inputs=('references', 'first_frame'))
+    assets = [{'role': 'character'}, {'role': 'object'}]
+    effective = wan_opening_fallback_job(job, caps, assets, confirmed=True)
+    assert effective['options']['referenceMode'] == 'spatial'
+    assert effective['options']['spatialInput'] == 'first_frame'
+    assert job['options']['referenceMode'] == 'video'
+    assert wan_opening_fallback_job(job, caps, assets[:1], confirmed=True) is None
+    assert wan_opening_fallback_job(job, caps, assets, confirmed=False) is None
+    for extra in ({'duration': 30}, {'audioAssets': ['audio']}, {'voiceClips': ['clip']}):
+        other = {'options': {**job['options'], **extra}}
+        assert wan_opening_fallback_job(other, caps, assets, confirmed=True) is None
+    caps.spatial_inputs = ('references',)
+    assert wan_opening_fallback_job(job, caps, assets, confirmed=True) is None
+
+def test_wan_scene_direction_drops_only_literal_echoes_and_keeps_script_occurrences():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+
+    opts = options()
+    opts['prompt'] = ''
+    scene = opts['scenarioDirection']['scenes'][0]
+    scene['prompt'] = 'She raises her cup.\nA: "hello"\nA: "hello"\n발성: 밝고 빠르게'
+    scene['direction'] = 'She raises her cup. Keep the window in frame.\n카메라: 정면'
+    r = build_event_delivery(opts, provider='wan', mode='images')
+    assert r['prompt'].count('She raises her cup.') == 1
+    assert r['prompt'].count('A: "hello"') == 2
+    assert len(r['vocalCueContract']) == 2
+    assert 'Keep the window in frame.\n카메라: 정면' in r['prompt']
+    assert '발성: 밝고 빠르게' in r['prompt']
+    assert scene['direction'].startswith('She raises her cup.')

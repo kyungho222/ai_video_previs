@@ -279,8 +279,12 @@ def create_video_router(service):
         prompt = deduplicate_scenario_echo(prompt)
         if not isinstance(request_id, str) or not re.fullmatch(UUID, request_id):
             raise HTTPException(400, detail="요청 ID가 올바르지 않습니다.")
-        if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 8000:
-            raise HTTPException(400, detail="영상 지시를 1~8000자로 입력하세요.")
+        from ..scenario.sessions import MAX_PRODUCTION_CHARS
+        source_snapshot = (previous_job["options"] if previous_job else
+                           source_scene_reference(service, body["source"]) or {})
+        limit = MAX_PRODUCTION_CHARS if source_snapshot.get("scenarioDirection") else 8000
+        if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= limit:
+            raise HTTPException(400, detail=f"영상 지시를 1~{limit}자로 입력하세요.")
         try:
             check_local_terms(prompt, defer_profanity=True)
         except PromptFilterError as error:
@@ -299,10 +303,15 @@ def create_video_router(service):
             work_metadata = request_work_metadata(body)
         except ValueError as error:
             raise HTTPException(400, detail=str(error)) from None
-        work_settings = (
-            previous_job["options"].get("workSettings") if previous_job
-            else source_scene_reference(service, source).get("workSettings")
-        )
+        source_record = source_snapshot
+        work_settings = source_record.get('workSettings')
+        timing_mode = body.get('timingMode', source_record.get('timingMode'))
+        if timing_mode not in (None, 'fixed', 'event'):
+            raise HTTPException(400, detail="영상 시간 배분 방식을 확인하세요.")
+        if previous_job and timing_mode != source_record.get('timingMode'):
+            raise HTTPException(409, detail="기존 영상 작업의 시간 배분 방식이 다릅니다.")
+        if timing_mode == 'event' and not source_record.get('scenarioDirection'):
+            raise HTTPException(400, detail="사건 중심 시간 배분에 사용할 확정 씬 연출이 없습니다.")
         default_chat_model = canonical_model(service.config.get("VIDEO_PROMPT_MODEL") or DEFAULT_VIDEO_ANALYSIS_MODEL)
         chat_model = body.get("chatModel", previous_job["options"].get("chatModel", default_chat_model)
                               if previous_job else default_chat_model)
@@ -434,6 +443,10 @@ def create_video_router(service):
             "region": region,
             "allowUnverifiedGuides": body.get('allowUnverifiedGuides', False),
         }
+        if timing_mode:
+            options['timingMode'] = timing_mode
+            if source_record.get('scenarioDirection'):
+                options['scenarioDirection'] = source_record['scenarioDirection']
         if body.get('aspect'):
             options['aspect'] = body['aspect']
         if previous_job is None or "provider" in previous_job["options"]:

@@ -1,5 +1,7 @@
 """Pure model-input section normalization; execution/source data are never changed."""
 from copy import deepcopy
+import json
+import re
 
 from .seedance_assembly import (
     SEEDANCE_PROFILES,
@@ -86,6 +88,140 @@ def normalize_sections(sections):
         raise ValueError('Duplicate model prompt section names')
     priority = {'references': 0, 'voice_dialogue': 1, 'performance_notes': 2}
     return sorted(deepcopy(sections), key=lambda row: priority.get(row['name'], 3))
+
+
+
+_SUBMISSION_SECTIONS = re.compile(
+    r'(?m)^(?P<name>REFERENCES|VOICE DIALOGUE|PERFORMANCE NOTES|PREVIS CORRECTIONS[^\n]*|'
+    r'CAST ASSETS|APPEARANCE TIMELINE|OPENING|KEY ACTIONS|CAMERA|SCENE FLOW|'
+    r'STATE CONTINUITY|USER CONTEXT|COMMON POLICIES|CLIP AUDIO|SCREEN PRESENCE|'
+    r'VISUAL COMPLETION FROM THE USER REQUEST|DELEGATED DETAILS|UNRESOLVED CONFLICTS)\n'
+)
+
+
+def _remove_redundant_speech_actions(body, windows):
+    try:
+        actions = json.loads(body)
+    except ValueError:
+        return body, 0
+
+    def redundant(row):
+        return (isinstance(row, dict)
+                and set(row) <= {'action', 'channel', 'evidence', 'languageOverride',
+                                 'object', 'performance', 'time'}
+                and row.get('action') == 'speak' and row.get('channel') == 'vocal'
+                and row.get('performance', 'speech') == 'speech'
+                and any(row.get('object') == actor and row.get('time') == [start, end]
+                        and row.get('languageOverride') in (None, language)
+                        for actor, start, end, language in windows))
+
+    removed = 0
+    if isinstance(actions, list):
+        kept = [row for row in actions if not redundant(row)]
+        removed = len(actions) - len(kept)
+        actions = kept
+    elif isinstance(actions, dict) and isinstance(actions.get('groups'), list):
+        groups = []
+        for group in actions['groups']:
+            if (not isinstance(group, dict) or set(group) != {'defaults', 'records'}
+                    or not isinstance(group['defaults'], dict) or not isinstance(group['records'], list)):
+                groups.append(group)
+                continue
+            records = [row for row in group['records'] if not isinstance(row, dict)
+                       or not redundant({**group['defaults'], **row})]
+            removed += len(group['records']) - len(records)
+            if records or not group['records']:
+                groups.append({**group, 'records': records})
+        actions['groups'] = groups
+    if not removed:
+        return body, 0
+    return json.dumps(actions, ensure_ascii=False, separators=(',', ':')) + body[len(body.rstrip()):], removed
+
+
+def _share_scene_background(context):
+    """Lift a setting into common scope only when every scene declares it identically."""
+    lines = context.splitlines(keepends=True)
+    heading = re.compile(r'^\s*(?:#{1,3}\s*)?(?:씬|장면)\s*(\d+)[.\s:]')
+    scenes = [(index, int(match[1])) for index, line in enumerate(lines)
+              if (match := heading.match(line))]
+    if len(scenes) < 2 or [number for _, number in scenes] != list(range(1, len(scenes) + 1)):
+        return context, 0
+    settings = []
+    for offset, (start, _) in enumerate(scenes):
+        end = scenes[offset + 1][0] if offset + 1 < len(scenes) else len(lines)
+        content = lines[start + 1:end]
+        if any(line.lstrip().startswith('#') or line.strip() in ('---', 'LATEST USER REQUEST')
+               for line in content):
+            return context, 0
+        matches = [(start + 1 + i, line.strip()) for i, line in enumerate(content)
+                   if re.match(r'^\s*[-*]\s*배경\s*[:：]\s*\S', line)]
+        if len(matches) != 1:
+            return context, 0
+        settings.extend(matches)
+    if len({line for _, line in settings}) != 1:
+        return context, 0
+    removed = {i for i, _ in settings}
+    combined = [line for i, line in enumerate(lines) if i not in removed]
+    combined.insert(scenes[0][0], '모든 씬의 공통 설정\n' + settings[0][1] + '\n\n')
+    # Preserve section separation even when the last deleted line ended the block.
+    return ''.join(combined).rstrip() + context[len(context.rstrip()):], len(settings) - 1
+
+
+def finalize_submission_prompt(prompt, cues=(), *, segmented=False, user_template=False, preserve_context=False, wan_single=False):
+    """Project verified directions to the provider without mutating their source."""
+    report = {'beforeCharacters': len(prompt), 'afterCharacters': len(prompt),
+              'removedSpeechActions': 0, 'removedDialogueLines': 0}
+    if wan_single:
+        report['sharedBackgroundDuplicates'] = 0
+    if user_template or not (cues or wan_single):
+        return prompt, report
+    timed = [cue for cue in cues if cue.get('speakers') and cue.get('text')
+             and cue.get('start') is not None and cue.get('end') is not None]
+    windows = [(actor, cue['start'], cue['end'], cue.get('language'))
+               for cue in timed if cue.get('mode', 'speech') == 'speech'
+               for actor in cue['speakers']]
+    literals = sorted({cue['text'] for cue in timed if isinstance(cue['text'], str)
+                       and cue['text'].strip() and '\n' not in cue['text']}, key=lambda text: (-len(text), text))
+    # Match only complete standalone dialogue lines. Prose and labeled or timed
+    # directions may contain additional intent and remain in the submitted text.
+    literal_pattern = '|'.join(re.escape(text) for text in literals)
+    dialogue_line = (re.compile(rf'(?>{literal_pattern})(?:[ \t]+(?>{literal_pattern}))*')
+                     if literals and not preserve_context else None)
+    sections = list(_SUBMISSION_SECTIONS.finditer(prompt))
+    if not any(mark['name'] == ('CLIP AUDIO' if segmented else 'VOICE DIALOGUE') for mark in sections):
+        windows, dialogue_line = [], None
+    explicit_cues = {(cue['speakers'][0], cue['start'], cue['end'], cue['text']) for cue in timed
+                     if len(cue['speakers']) == 1 and cue.get('mode', 'speech') == 'speech'
+                     and cue.get('repeatCount', 1) == 1}
+    cue_line = re.compile(r'^[-*]?\s*대사\s*:\s*([^\s():]+)\s*\((\d+(?:\.\d+)?)\s*[~–]\s*'
+                          r'(\d+(?:\.\d+)?)초\)\s*:\s*"([^"\n]+)"$')
+    pieces = []
+    last = 0
+    for index, mark in enumerate(sections):
+        end = sections[index + 1].start() if index + 1 < len(sections) else len(prompt)
+        body = prompt[mark.end():end]
+        if mark['name'] == 'KEY ACTIONS' and windows and not segmented:
+            body, removed = _remove_redundant_speech_actions(body, windows)
+            report['removedSpeechActions'] += removed
+        elif mark['name'] == 'USER CONTEXT' and (dialogue_line or wan_single):
+            lines = []
+            for line in body.splitlines(keepends=True):
+                match = cue_line.fullmatch(line.strip()) if wan_single and dialogue_line else None
+                matched_cue = bool(match and (match[1], float(match[2]), float(match[3]), match[4]) in explicit_cues)
+                if dialogue_line and (matched_cue or dialogue_line.fullmatch(line.strip())):
+                    report['removedDialogueLines'] += 1
+                else:
+                    lines.append(line)
+            body = ''.join(lines)
+            if wan_single and not segmented and not preserve_context:
+                body, report['sharedBackgroundDuplicates'] = _share_scene_background(body)
+        else:
+            continue
+        pieces.extend((prompt[last:mark.end()], body))
+        last = end
+    final = ''.join([*pieces, prompt[last:]])
+    report['afterCharacters'] = len(final)
+    return final, report
 
 
 def cast_reference_summary(subjects, cast, bindings):

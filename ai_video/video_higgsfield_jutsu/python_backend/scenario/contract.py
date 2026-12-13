@@ -254,9 +254,6 @@ def number_scenario_cast(scenes):
     return [{**scene, 'title': rewrite(scene['title']), 'prompt': rewrite_prompt(scene['prompt'])} for scene in scenes]
 
 
-DEFAULT_SCENARIO_DURATION = 15
-
-
 def _scenario_seconds(raw):
     if isinstance(raw, str):
         match = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*(?:초|s|sec|seconds)?\s*', raw, re.I)
@@ -267,7 +264,7 @@ def _scenario_seconds(raw):
 
 
 def resolve_scenario_duration(body, text):
-    """Honor explicit total length and otherwise use the scenario default."""
+    """Honor explicit total length and otherwise leave it unspecified."""
     unquoted = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”', '', text or '')
     korean_time = r'(?:(\d+(?:\.\d+)?)\s*분(?:\s*(\d+(?:\.\d+)?)\s*초)?|(\d+(?:\.\d+)?)\s*초)'
     video_type = r'(?:뮤직\s*비디오|영상|숏폼|시나리오)'
@@ -294,7 +291,7 @@ def resolve_scenario_duration(body, text):
     selected = _scenario_seconds(body['duration']) if body.get('duration') is not None else None
     if len(declared) > 1 or (selected is not None and declared and selected not in declared):
         raise ValueError('duration과 요청문의 전체 영상 길이가 다릅니다. 동일한 시간으로 지정하세요.')
-    return selected if selected is not None else next(iter(declared), DEFAULT_SCENARIO_DURATION)
+    return selected if selected is not None else next(iter(declared), None)
 
 
 def scenario_time_issues(scenes, duration, source):
@@ -436,8 +433,9 @@ SCENARIO_FORMAT = {
                 "items": {
                     "type": "object", "additionalProperties": False,
                     "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 120},
-                                   "prompt": {"type": "string", "minLength": 1, "maxLength": 4000}},
-                    "required": ["title", "prompt"],
+                                   "prompt": {"type": "string", "minLength": 1, "maxLength": 4000},
+                                   "direction": {"type": "string", "maxLength": 4000}},
+                    "required": ["title", "prompt", "direction"],
                 },
             },
         },
@@ -561,8 +559,7 @@ SCENARIO_REQUEST = {
                     "summary": {"type": "string", "minLength": 1, "maxLength": 4000},
                     "model": {"type": "string", "description": "Defaults to the configured chat model."},
                     "duration": {"type": "number", "exclusiveMinimum": 0,
-                                 "description": ("Total video duration in seconds. Defaults to "
-                                                 f"{DEFAULT_SCENARIO_DURATION} when the request gives no total.")},
+                                 "description": "Explicit total video duration in seconds."},
                     "db_name": {"type": "string"},
                     "chatbotid": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
                 },
@@ -570,3 +567,43 @@ SCENARIO_REQUEST = {
         },
     },
 }
+
+
+_TIME_TOKEN = re.compile(
+    r"(?<![\d.])(?:(\d+(?:\.\d+)?)\s*(?:초|s(?:ec(?:ond)?s?)?\b)?\s*"
+    r"(?:[~～–—-]|\bto\b)\s*)?(\d+(?:\.\d+)?)\s*(?:초(?!등)|s(?:ec(?:ond)?s?)?\b)", re.I)
+
+
+def validate_authored_timing(text, source):
+    """Reject generated second-based directions unsupported by the authored material."""
+    def markers(value):
+        points, windows = set(), set()
+        for match in _TIME_TOKEN.finditer(mask_dialogue(value)):
+            end = float(match[2])
+            points.add(end)
+            if match[1] is not None:
+                start = float(match[1])
+                points.add(start)
+                windows.add((start, end))
+        return points, windows
+
+    points, windows = markers(text)
+    if points:
+        authored_points, authored_windows = markers(source)
+        if not points <= authored_points or not windows <= authored_windows:
+            raise RuntimeError("AI가 요청에 없는 초 단위 시간 지시를 추가했습니다. 다시 시도하세요.")
+
+
+def validate_draft_cards(scenes):
+    """Return validated story and direction fields, preserving authored wording."""
+    if not isinstance(scenes, list) or not 1 <= len(scenes) <= 40:
+        raise ValueError("시나리오 씬 목록을 확인하세요.")
+    cards = []
+    for scene in scenes:
+        if (not isinstance(scene, dict) or not isinstance(scene.get("title"), str)
+                or not scene["title"].strip() or len(scene["title"]) > 120
+                or not isinstance(scene.get("prompt"), str) or not scene["prompt"].strip() or len(scene["prompt"]) > 8000
+                or not isinstance(scene.get("direction", ""), str) or len(scene.get("direction", "")) > 4000):
+            raise ValueError("씬 제목, 본문 및 연출 내용을 확인하세요.")
+        cards.append({key: scene[key] for key in ("title", "prompt", "direction") if key in scene})
+    return cards
