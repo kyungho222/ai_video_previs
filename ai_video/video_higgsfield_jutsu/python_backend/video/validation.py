@@ -13,7 +13,7 @@ from pathlib import Path
 from ..spatial_guides import image_data_url, read_json_response, sample_frames
 from .prompts import PREVIS_RULES, CONTINUITY_RULES, SPEECH_LANGUAGE_RULES
 from .errors import PromptLengthError
-from .policy import ASSET_DELIVERY_AUTHORITY_RULES, NON_CHARACTER_ASSET_PRIORITY_RULES
+from .policy import ASSET_DELIVERY_AUTHORITY_RULES, NON_CHARACTER_ASSET_PRIORITY_RULES, submitted_unreferenced_objects
 from ..scene_flow import FIRST_SCENE_CONTINUITY, SCENE_FLOW_RULES
 from ..review_images import pack_review_images
 from ..previs_reference import (verify_execution_contract, execution_contract_prompt, compare_execution_observations,
@@ -1004,6 +1004,15 @@ async def validate_video_result(
         if scene_flow_policy == 'authored_events':
             context['sceneFlowRules'] = ('Review sampled event order, continuity and explicit user times. '
                 'Natural timing of untimed actions, dialogue and camera changes is intentional.')
+        if unreferenced := submitted_unreferenced_objects(submitted_prompt or ''):
+            context['objectsWithoutDedicatedAssets'] = unreferenced
+            context['unreferencedObjectReview'] = (
+                'In staging detail, report observations for each listed object, citing its exact ID. '
+                'Check visible count, placement relative to actors, scale, integration and consistency across samples. '
+                'Use identity detail with the exact object ID for visibly malformed shape or inappropriate appearance. '
+                'Report insufficient visual evidence explicitly. Do not infer why an appearance failed or whether '
+                'the model reused the background or generated the object.'
+            )
         if NON_CHARACTER_ASSET_PRIORITY_RULES in (submitted_prompt or ''):
             context['nonCharacterAssetPriority'] = NON_CHARACTER_ASSET_PRIORITY_RULES
         review_images = [

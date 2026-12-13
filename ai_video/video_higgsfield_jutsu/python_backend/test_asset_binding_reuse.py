@@ -45,6 +45,29 @@ def test_wearing_instruction_matches_wardrobe_with_or_without_spacing():
             assert receipts[0]['sourceQuote'] == request
 
 
+def test_scene_prose_binds_each_numbered_wearer_to_their_garment_image():
+    from .video.event_delivery import _event_references
+
+    story = {'title': '크리스마스', 'summary': '', 'scenes': [{
+        'title': '크리스마스 인사', 'prompt': '거실의 화려한 크리스마스 트리 앞에 산타 복장을 한 여자 1과 '
+        '한복을 입은 여자 2가 나란히 서서 카메라를 응시한다.'}]}
+    people = [{'id': f'requested_female_{i}', 'kind': 'human', 'label': f'여성 {i}'} for i in (2, 1)]
+    execution = {'subjects': people, 'scenes': [{'start': 0, 'end': 15}]}
+    assets = [{'id': name, 'name': name, 'role': 'object'} for name in ('여성한복.png', '산타복_여성.png')]
+    cast = []
+    for i in (1, 2):
+        assets.append({'id': f'portrait{i}', 'role': 'character'})
+        cast.append({'character_id': f'char{i}', 'source_object_ids': [f'requested_female_{i}'],
+                     'asset_refs': [{'asset_id': f'portrait{i}'}]})
+    refs, timeline = _event_references(story, '', {'execution': execution}, assets, True, cast, [], 15)
+    assert 'clothing worn by requested_female_2 throughout' in refs[0]
+    assert 'clothing worn by requested_female_1 throughout' in refs[1]
+    assert any('For requested_female_1,' in line and 'from Image 3; replace its clothing with the outfit from Image 2.' in line for line in refs)
+    assert any('For requested_female_2,' in line and 'from Image 4; replace its clothing with the outfit from Image 1.' in line for line in refs)
+    assert {s['object']: s['appearance']['clothing'] for s in timeline['states']} == {
+        'requested_female_1': '산타 복장', 'requested_female_2': '한복'}
+
+
 def test_clothing_aliases_link_the_requested_outfit():
     from .character_direction import match_wardrobe_references, recover_authored_appearance, resolve_scene_appearance
 

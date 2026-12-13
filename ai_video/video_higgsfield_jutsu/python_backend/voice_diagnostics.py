@@ -261,14 +261,36 @@ def record_voice_trace(job_id, options, metadata, final_prompt, *, stage, media_
             profiles = sum(bool(actor.get('voice_profile_id') and actor.get('voice_description')
                                 and actor.get('voice_language') not in (None, '', 'none', 'unresolved'))
                            for actor in cast)
-            transferred = sum(any(match['speakerMatch'] is True and match['voiceProfileChecks']
-                                  and all(value == 'matched' for value in match['voiceProfileChecks'].values())
-                                  and all(value == 'matched' for value in match['fieldMatches'].values())
-                                  for match in check['assignmentCandidates']) for check in cue_checks)
+            failures = []
+            for cue, check in zip(cues, cue_checks):
+                reasons = []
+                for match in check['assignmentCandidates']:
+                    fields = []
+                    if match['speakerMatch'] is not True:
+                        fields.append('화자 미확인' if match['speakerMatch'] is None else '화자 불일치')
+                    profiles_checked = match['voiceProfileChecks']
+                    if not profiles_checked:
+                        fields.append('보이스 참조 미확인')
+                    for ident, status in profiles_checked.items():
+                        if status != 'matched':
+                            fields.append(f"보이스 참조 {ident} {'누락' if status == 'missing' else '불일치'}")
+                    for field, status in match['fieldMatches'].items():
+                        if status != 'matched':
+                            fields.append(f"{field} {'누락' if status == 'missing' else '불일치'}")
+                    if not fields:
+                        break
+                    reasons.append(f"후보 {match['assignedIndex'] + 1} " + ', '.join(fields))
+                else:
+                    text = cue.get('text') or ''
+                    present = text and (text in final_prompt or json.dumps(text, ensure_ascii=False)[1:-1] in final_prompt)
+                    speakers = ', '.join(check['expectedObjects'] or check['speakerIds']) or '미확정'
+                    failures.append(f"대사 {check['index'] + 1} · 기대 화자 {speakers} · 제출문 원문 "
+                                    f"{'있음' if present else '미확인'} · " + (' / '.join(reasons) or '파싱된 동일 대사 후보 없음'))
+            transferred = len(cues) - len(failures)
             cue_summary = f'발화 전달 {transferred}/{len(cues)}' if cues else '발화 큐 없음'
             lines = [f'작업 {job_id} · 발화 제출',
                      f'캐릭터 연결 {linked}/{len(cast)} · 보이스 {profiles}/{len(cast)}',
-                     f"{cue_summary} · 미확정 {len(trace['unresolved'])}"]
+                     f"{cue_summary} · 미확정 {len(trace['unresolved'])} · 큐 파싱 {parse_status}", *failures]
             if repetition_count:
                 lines.append(f'비발화 반복 {repetition_count}건')
             logger.info('[voice-trace] %s', '\n  '.join(lines))

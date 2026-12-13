@@ -13,6 +13,8 @@ from .camera_mp4 import REFERENCE_CLIP_FPS
 from ..scenario.sections import COMMON_HEADINGS, mask_dialogue
 from .audio_controls import video_audio_rule
 from .errors import VideoError
+from ..asset_roles import canonical_asset_role
+from .policy import BACKGROUND_USE, wan_unlinked_object_directions
 
 
 def is_event_job(options, provider):
@@ -76,7 +78,7 @@ def _dialogue_audio_text(windows, *, clip=False):
     return f'Allowed dialogue windows on the global clock: {ranges}. {_DIALOGUE_ONLY_AUDIO}'
 
 
-def _event_references(story, request, contract, assets, images_sent, cast, bindings, duration):
+def _event_references(story, request, contract, assets, images_sent, cast, bindings, duration, *, wan=False):
     from ..character_direction import (match_wardrobe_references, project_cast_appearance,
                                        recover_authored_appearance, resolve_scene_appearance, wardrobe_reference_line)
 
@@ -101,6 +103,9 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
                     identities[ident] = f'Image {matches[0]}'
     refs = []
     for i, asset in enumerate(assets if images_sent else (), 1):
+        if canonical_asset_role(asset.get('role')) == 'background':
+            refs.append(f"Image {i}: {BACKGROUND_USE}.")
+            continue
         targets = list(image_targets.get(i, ()))
         for link in (contract or {}).get('assetBindings', ()):
             if asset.get('id') and link.get('assetId') == asset['id'] and link.get('objectId'):
@@ -109,7 +114,7 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
         refs.append(f"Image {i}: {asset.get('role', 'visual')} reference for {name}.")
     if refs:
         refs.append('Use character views for identity and unchanged styling. Apply directed styling to the same person. '
-                    'Use environment references for setting and atmosphere. Never reproduce reference panels.')
+                    'Never reproduce reference panels.')
     timeline = {'states': [], 'scenes': [], 'changes': []}
     if execution.get('scenes'):
         original = scenario_prompt(story, include_direction=True)
@@ -119,13 +124,24 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
             recovery.extend(latest_recovery)
         _, timeline, _ = project_cast_appearance(design, descriptions, duration,
                                                 identity_references=identities, asset_objects=asset_objects)
-        if images_sent and assets:
+        if (images_sent or wan) and assets:
             authored = resolve_scene_appearance(design, [], duration)
             wearers = match_wardrobe_references(authored, assets,
                 subjects=design.get('subjects', []), bindings=(contract or {}).get('assetBindings') or (),
                 appearance_recovery=recovery, previs_samples=(contract or {}).get('samples', ()))
             for index, owners in wearers.items():
+                asset_objects.update(owners)
+                if not images_sent:
+                    continue
                 refs[index-1] = wardrobe_reference_line(index, owners)
+                for owner in owners:
+                    if owner in identities:
+                        refs.append(f"For {owner}, preserve the face, apparent age, hair and build from "
+                                    f"{identities[owner]}; replace its clothing with the outfit from Image {index}. "
+                                    "Use the outfit image for clothing only.")
+    if wan:
+        refs.extend(wan_unlinked_object_directions(execution.get('subjects', ()), asset_objects,
+                    assets, (contract or {}).get('assetBindings', ())))
     return refs, timeline
 
 
@@ -419,7 +435,8 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
         add('latest_request', 'Additional user direction (takes precedence):\n' + latest)
     images_sent = mode not in ('spatial', 'spatial_motion') or spatial_input == 'references'
     refs, appearance = _event_references(story, latest or scenario_prompt(story, include_direction=True),
-        contract, assets, images_sent, cast, asset_bindings or (contract or {}).get('bindings', ()), duration)
+        contract, assets, images_sent, cast, asset_bindings or (contract or {}).get('bindings', ()), duration,
+        wan=provider == 'wan')
     if mode in ('video', 'spatial_motion'):
         refs.append('Video 1 guides framing, camera moves, spatial layout, paths and verified support/contact. '
                     'Follow authored action and expression. Never copy proxy appearance.')

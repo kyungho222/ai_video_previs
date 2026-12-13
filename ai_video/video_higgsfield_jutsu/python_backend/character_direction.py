@@ -202,8 +202,24 @@ def recover_authored_appearance(design, request, *, change_sources=None, asset_o
     for index, section in enumerate(sections):
         for entry in section['text'].splitlines():
             cards_by_line.setdefault(entry.strip(), set()).add(index)
-    for original in str(request or '').splitlines():
-        line=re.sub(r'^[-*]\s+', '', original.replace('**','').strip())
+    def appearance_lines():
+        for original in str(request or '').splitlines():
+            line = re.sub(r'^[-*]\s+', '', original.replace('**', '').strip())
+            found = False
+            if not re.search(r'["“”‘’]|않|말고|척|경우|대신|아니', line):
+                for match in re.finditer(
+                    r'(?<![\w-])(?P<outfit>[가-힣A-Za-z]+(?:\s+복장|복장|복|코트|재킷|드레스)|코트|재킷|드레스)'
+                    r'(?:을|를)\s*(?:입은|착용한|한)\s+'
+                    r'(?P<role>여자|여성|남자|남성)\s*(?P<number>\d+)(?=[은는이가와과도,\s.]|$)', line):
+                    gender = 'female' if match['role'] in ('여자', '여성') else 'male'
+                    ident = f"requested_{gender}_{match['number']}"
+                    if any(actor['id'] == ident for actor in humans):
+                        yield original, f"{ident} 의상: {match['outfit']}"
+                        found = True
+            if not found:
+                yield original, line
+
+    for original, line in appearance_lines():
         field = re.fullmatch(r'(?:공통\s*)?([^:：]+)\s*[:：]\s*(.+)', line)
         if not field:
             field = re.fullmatch(r'(?:공통\s*)?([^:：]+?)(?:은|는)\s+(.+)', line)
@@ -797,7 +813,7 @@ def match_wardrobe_references(timeline, assets, *, subjects, bindings=(),
         for ident, values in garments.items():
             if len(values) != 1 or not isinstance(garment := next(iter(values)), str) or not garment.strip():
                 continue
-            garment = re.sub(r'복\s*장$', '복', garment.strip())
+            garment = re.sub(r'\s*복\s*장$', '복', garment.strip())
             roles = character_role_terms(ident + ' ' + str(people[ident].get('label') or ''))
             for name in names:
                 match = re.fullmatch(r'(?:(여성|남성|여자|남자)[ _-]*)?(.+?)(?:[ _-]*(여성|남성|여자|남자))?', name)
@@ -805,7 +821,7 @@ def match_wardrobe_references(timeline, assets, *, subjects, bindings=(),
                     continue
                 left, title, right = match.groups()
                 qualifiers = character_role_terms(' '.join(filter(None, (left, right))))
-                title = re.sub(r'복\s*장$', '복', title.strip())
+                title = re.sub(r'\s*복\s*장$', '복', title.strip())
                 suffix = r'(?<![\w])' + re.escape(title) + r'$'
                 if title and re.search(suffix, garment, re.I) and qualifiers <= roles:
                     candidates.setdefault(index, []).append(ident)

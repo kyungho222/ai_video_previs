@@ -26,6 +26,27 @@ def options():
             'prompt': scenario_prompt(story, include_direction=True) + '\n\n추가 요청사항:\nUse rain.'}
 
 
+def test_numbered_speaker_synonyms_use_bound_objects_and_voice_profiles(caplog):
+    import logging
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+    from ai_video.video_higgsfield_jutsu.python_backend.voice_diagnostics import record_voice_trace
+
+    cast = [{'character_id': f'cast{i}', 'source_object_ids': [f'requested_female_{i}'],
+             'label': f'여성 {i}', 'voice_description': f'voice {i}', 'voice_profile_id': f'profile{i}',
+             'voice_language': 'ko'} for i in (2, 1)]
+    opts = options()
+    opts['prompt'] = ''
+    opts['scenarioDirection']['scenes'] = [{'title': '인사', 'prompt': '여자 1: "안녕."\n여자2: "반가워."'}]
+    delivery = build_event_delivery(opts, provider='wan', mode='video', cast=cast)
+    assert [cue['speakers'] for cue in delivery['vocalCueContract']] == [['cast1'], ['cast2']]
+    for i in (1, 2):
+        assert f'is the on-screen character requested_female_{i}. Voice profile: voice {i}' in delivery['prompt']
+    with caplog.at_level(logging.INFO, logger='uvicorn.error'):
+        record_voice_trace('job', opts, {'characterDirection': {'cast': cast}, 'deliveryDirection': delivery},
+                           delivery['prompt'], stage='submission_boundary')
+    assert '발화 전달 2/2' in caplog.text
+
+
 def test_wan_dialogue_only_uses_the_single_matching_previs_speech_track():
     from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
     opts = options()

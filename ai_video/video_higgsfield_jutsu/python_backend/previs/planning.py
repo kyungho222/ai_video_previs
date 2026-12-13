@@ -155,7 +155,12 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
     if not job.get('objectRegistry'):
         job['objectRegistry'] = build_object_registry(registry_source, baseline=payload.get('baseline'),
                                                      assets=job.get('previsCharacterAssets') or job.get('assets') or ())
-    payload['objectRegistry'] = job['objectRegistry']
+    registry = job['objectRegistry']
+    # The object inventory describes the scene. Explicit links travel in assetMapping.
+    payload['objectRegistry'] = {**registry, 'objects': [
+        {key: value for key, value in row.items() if key != 'assetIds'}
+        for row in registry['objects']
+    ]}
     if not repairing:
         from ..prop_layout import PROFILES, default_prop_spec
         from ..resources.scene_props import scene_prop_key
@@ -199,14 +204,10 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
     if not repairing:
         rows = job['objectRegistry']['objects']
         emit('log', f'[previs-registry] 장면 설계 전 객체 목록 · 총 {len(rows)}개')
-        bindings = payload.get('assetMapping', {}).get('confirmed', [])
         for row in rows:
-            asset_ids = dict.fromkeys([*row.get('assetIds', []),
-                                       *(b['assetId'] for b in bindings if b.get('objectId') == row['id'])])
-            assets = ', '.join(log_message(value) for value in asset_ids) or '없음'
             emit('log', f"[previs-registry] {log_message(row['id'])} · 이름={log_message(row['label'])}"
                         f" · 유형={log_message(row['kind'])} · 역할={log_message(row.get('role') or '미지정')}"
-                        f" · 필수={'예' if row['required'] else '아니오'} · 에셋={assets}")
+                        f" · 필수={'예' if row['required'] else '아니오'}")
     emit('checkpoint', None)
     from ..scene_intent import source_scene_sections
     stored_cards = job.get('scenarioSourceCards')

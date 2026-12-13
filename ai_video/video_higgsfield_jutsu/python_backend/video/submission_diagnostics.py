@@ -3,6 +3,8 @@
 import json
 import logging
 import re
+from .policy import BACKGROUND_USE, submitted_unreferenced_objects
+from ..asset_roles import canonical_asset_role
 
 
 logger = logging.getLogger("uvicorn.error")
@@ -14,14 +16,14 @@ IMAGE_USE = {"identity": "외형", "wardrobe": "착용", "wear": "착용",
 def _prompt_cast_rows(prompt):
     _, marker, body = ("\n" + prompt).partition("\nCAST ASSETS\n")
     if not marker:
-        return {}
+        return []
     try:
         rows, _ = json.JSONDecoder().raw_decode(body.lstrip())
     except ValueError:
-        return {}
+        return []
     if isinstance(rows, dict):
         rows = rows.get("records", [])
-    return {row["id"]: row for row in rows if isinstance(row, dict) and "id" in row}
+    return [row for row in rows if isinstance(row, dict)]
 
 
 def _in_prompt(value, prompt):
@@ -48,6 +50,8 @@ def log_object_delivery(job_id, provider, model, prompt, metadata, images, *,
             ident, label = obj["objectId"], obj["label"]
             fields = [f"{label} ({ident})" if label and label != ident else ident]
             fields.extend(obj["images"] or ["연결 이미지 없음"])
+            if obj["generateAppearance"]:
+                fields.append("WAN 배경 내 동일 객체 우선 활용 · 필요 시 생성")
             if obj["clothing"]:
                 fields.append("의상 " + " / ".join(obj["clothing"]))
             if obj["voiceStatus"]:
@@ -57,12 +61,22 @@ def log_object_delivery(job_id, provider, model, prompt, metadata, images, *,
                 fields.append(f"대사 {obj['cueCount']}개" + (f" ({times})" if times else ""))
             lines.append(" · ".join(fields))
         for image in record["images"]:
-            if not image["promptLinks"]:
+            if image["sceneBackground"]:
+                lines.append(f"이미지 {image['imageIndex']} {image['label']} · 첨부 · 장면 전체 배경 우선 적용 지시")
+            elif not image["promptLinks"]:
                 label = " " + image["label"] if image["label"] else ""
-                lines.append(f"이미지 {image['imageIndex']}{label} · 대상 미연결")
+                lines.append(f"이미지 {image['imageIndex']}{label} · 첨부 · 프롬프트에서 객체 연결 미확인")
         if len(lines) == 1:
             lines.append("연결 객체 없음")
         logger.info("[video-object-delivery] %s", "\n  ".join(lines))
+        unreferenced = submitted_unreferenced_objects(prompt)
+        if unreferenced:
+            for ident, label in unreferenced.items():
+                staging = re.findall(rf'\bopening {re.escape(ident)} [\w/-]+ [\w/-]+', prompt)
+                logger.info("[wan-unreferenced-object] job=%s stage=submission object=%s label=%s "
+                            "asset=none policy=background_match_or_generate backgroundImages=%s opening=%s",
+                            job_id, ident, label, [row["imageIndex"] for row in record["images"]
+                                                   if row["sceneBackground"]], staging)
     except (AttributeError, KeyError, TypeError, ValueError) as error:
         logger.warning("[video-object-delivery] 작업 %s · 연결 로그 작성 실패 (%s)", job_id, type(error).__name__)
 
@@ -81,12 +95,14 @@ def _object_delivery_record(prompt, metadata, images, segment):
         active = {(row["object"], row["state"]) for scene in usage for row in scene["objects"]
                   if scene["time"][0] < segment["end"] and segment["start"] < scene["time"][1]}
         states = [row for row in states if (row["object"], row["id"]) in active]
-    cast_rows = _prompt_cast_rows(prompt)
+    submitted_rows = _prompt_cast_rows(prompt)
+    cast_rows = {row["id"]: row for row in submitted_rows if "id" in row}
     subjects = {row["id"]: row for row in (contract.get("execution") or {}).get("subjects", ())}
     for ident in (*actors, *links, *cast_rows, *(row["object"] for row in states)):
         subjects.setdefault(ident, {})
 
     prompt_lines = set(prompt.splitlines())
+    generated = submitted_unreferenced_objects(prompt)
     wardrobe = {int(match[1]): set(match[2].split(', ')) for match in re.finditer(
         r'^Image (\d+): clothing worn by ([^\r\n;]+) throughout; do not stage it separately\.$',
         prompt, re.MULTILINE)}
@@ -112,7 +128,10 @@ def _object_delivery_record(prompt, metadata, images, segment):
             if f"Image {index}: {asset.get('role', 'visual')} reference for {row['objectId']} ({purpose})." in prompt_lines:
                 prompt_links.append({"objectId": row["objectId"], "use": purpose})
         label = " ".join((asset.get("label") or asset.get("name") or "").split())
-        attachments.append({"imageIndex": index, "label": label, "promptLinks": prompt_links})
+        background = canonical_asset_role(asset.get("role")) == "background" and (
+            any(line.startswith(f"Image {index}: {BACKGROUND_USE}.") for line in prompt_lines)
+            or any(row.get("image") == index and row.get("referenceUse") == BACKGROUND_USE for row in submitted_rows))
+        attachments.append({"imageIndex": index, "label": label, "promptLinks": prompt_links, "sceneBackground": background})
 
     objects = []
     for ident, subject in subjects.items():
@@ -135,11 +154,12 @@ def _object_delivery_record(prompt, metadata, images, segment):
                     image_labels.append(f"{use} 이미지 {image['imageIndex']}{label}")
         voice_status = None
         if description:
-            voice_status = "보이스 전달" if _in_prompt(description, prompt) else "보이스 미전달"
+            voice_status = "보이스 설명 원문 확인" if _in_prompt(description, prompt) else "보이스 설명 원문 미확인"
         elif cues:
             voice_status = "보이스 미지정"
         objects.append({"objectId": ident, "label": " ".join((subject.get("label") or "").split()),
                         "images": list(dict.fromkeys(image_labels)), "voiceStatus": voice_status,
+                        "generateAppearance": ident in generated,
                         "clothing": [" ".join(value.split()) for value in clothes if _in_prompt(value, prompt)],
                         "cueCount": len(cues),
                         "cueWindows": list(dict.fromkeys((cue["start"], cue["end"]) for cue in cues

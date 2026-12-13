@@ -180,6 +180,15 @@ async def _review_completed_video(self, job, owner, reference, candidate, folder
     parts.append(f"audio={request_compliance['audio']}")
     logger = logging.getLogger('uvicorn.error')
     logger.info('[video-validation] job=%s %s', job_id, ' '.join(parts))
+    from .policy import submitted_unreferenced_objects
+
+    for ident in submitted_unreferenced_objects(current['metadata'].get('submittedPrompt') or ''):
+        findings = [{'category': check['category'], 'status': check['status'],
+                     'times': check.get('times', []), 'detail': (check.get('detail') or '')[:500]}
+                    for check in output_report['checks'] if check['category'] in ('staging', 'identity')
+                    and ident in (check.get('detail') or '')]
+        logger.info('[wan-unreferenced-object] job=%s stage=result object=%s evidence=%s', job_id, ident,
+                    json.dumps(findings or {'status': 'no_object_specific_finding'}, ensure_ascii=False))
     if logger.isEnabledFor(logging.DEBUG):
         logger.debug('[video-validation-details] job=%s evidence=%s findings=%s', job_id,
                      json.dumps({'reasons': reasons, 'coverage': coverage,

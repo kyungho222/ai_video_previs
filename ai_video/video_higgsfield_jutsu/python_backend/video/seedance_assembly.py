@@ -728,7 +728,7 @@ def seedance_final_sections(sections, *, revision=2, full_mp4=False):
             projected = []
             for actor in cast:
                 if 'id' not in actor:
-                    if media_roles and actor.get('image') and actor.get('referenceUse') == 'atmosphere':
+                    if media_roles and actor.get('image') and actor.get('referenceRole') in ('background', 'environment'):
                         actor.pop('appearance', None)
                     if revision < 2 or actor.get('image') or actor.get('label') or set(actor) - {'referenceRole', 'label'}:
                         projected.append(actor)

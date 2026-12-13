@@ -578,7 +578,7 @@ def _restore_personal_props(result, registry, source):
                 changes.append({'path': 'subjects', 'objectId': ident, 'before': old_label,
                                 'after': label, 'reason': 'source_personal_prop_catalog_alias'})
             old_position = item.get('position')
-            free_placement = (not spatially_specified and not entries[ident]['assetIds']
+            free_placement = (not spatially_specified
                              and not item.get('geometryLocked')
                              and not any(row.get('prop') == ident for row in ownership)
                              and not any(row.get('subject') == ident or row.get('target') == ident

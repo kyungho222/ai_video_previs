@@ -17,7 +17,7 @@ from ..character_voice import (bind_voice_cues, verify_voice_bindings, project_v
                                mark_offscreen_dialogue, render_wan_natural_dialogue, WAN_NATURAL_DIALOGUE, WAN_SYNCHRONIZED_DIALOGUE)
 from .prompt_sections import (WAN_OPENING_TEXT_REVISION, normalize_sections, cast_reference_summary,
                               project_direction_owners, compact_delivery_sections)
-from .policy import (WAN_ASSET_RULE, delivery_common_policies, delivery_voice_rules,
+from .policy import (BACKGROUND_USE, WAN_ASSET_RULE, delivery_common_policies, delivery_voice_rules,
                      wan_common_policies, wan_silent_audio, wan_spoken_language, wan_voice_rules)
 
 from .errors import PromptLengthError
@@ -272,7 +272,7 @@ def build_video_prompt(
         references.append("The supplied image defines subject appearance and setting.")
     roles = {
         "character": "final character identity and appearance",
-        "background": "environment atmosphere reference; reconstruct for the authored staging",
+        "background": BACKGROUND_USE,
         "object": "reference for the assigned object, prop or garment; use it as specified in the scene",
         "composition": "reference for scene composition and placement",
         "continuity": "reference for continuity with the preceding scene or clip",
@@ -684,7 +684,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     """Assemble selected direction once; all integrity/provenance stays internal."""
     from ..previs_reference import select_video_direction, _contract_json, continuous_shot_groups
     from ..character_direction import resolve_scene_appearance
-    from .policy import WAN_MP4_STAGING_RULE, WAN_MP4_STAGING_USE
+    from .policy import WAN_MP4_STAGING_RULE, WAN_MP4_STAGING_USE, wan_unlinked_object_directions
     started=time.monotonic()
     sends_video=reference_mode in ('video','spatial_motion')
     scoped_wan_mp4 = scoped_wan_mp4 and (reference_mode == 'video' or
@@ -859,10 +859,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     bound_pairs = {(row['assetId'], row['objectId']) for row in scene_bindings}
     for asset in asset_files:
         asset_id, target = asset.get('id'), asset.get('sourceObjectId')
-        if (asset_id and canonical_asset_role(asset.get('role')) in ('object','background')
+        if (asset_id and canonical_asset_role(asset.get('role')) == 'object'
                 and subjects_by_id.get(target, {}).get('kind') == 'prop' and (asset_id, target) not in bound_pairs):
-            purpose = 'environment' if canonical_asset_role(asset.get('role')) == 'background' else 'prop'
-            scene_bindings.append({'assetId': asset_id, 'objectId': target, 'purpose': purpose})
+            scene_bindings.append({'assetId': asset_id, 'objectId': target, 'purpose': 'prop'})
             bound_pairs.add((asset_id, target))
     for binding in scene_bindings:
         object_id = binding.get('objectId')
@@ -870,6 +869,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             continue
         matches = [index for index, asset in enumerate(asset_files, 1)
                    if asset.get('id') == binding['assetId']
+                   and canonical_asset_role(asset.get('role')) != 'background'
                    and (not asset.get('sourceObjectId') or asset['sourceObjectId'] == object_id)]
         if len(matches) != 1:
             continue
@@ -894,11 +894,12 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         cast_rows.append(row)
         used_assets.update(asset_files[i-1].get('id') for i in images)
     for index,asset in enumerate(asset_files,1):
-        if asset.get('id') in used_assets:continue
+        background = canonical_asset_role(asset.get('role')) == 'background'
+        if asset.get('id') in used_assets and not background:continue
         # Unlinked references are identified as references, never invented actors.
         row={'referenceRole':asset.get('role','other'),'label':asset.get('label') or asset.get('name','')}
-        if asset.get('role') in ('background','environment'):
-            row.update(referenceUse='atmosphere')
+        if background:
+            row.update(referenceUse=BACKGROUND_USE)
             if asset.get('appearance'):row['appearance']=asset['appearance']
         if asset_images:row['image']=index
         cast_rows.append(row)
@@ -923,16 +924,23 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     appearance_design,appearance_recovery=recover_authored_appearance(
         contract['execution'], user_prompt, change_sources=(scene_prompt,), asset_objects=asset_objects,
         common_footer=full_mp4)
-    if asset_images:
+    wardrobe = {}
+    if asset_images or wan_dialogue:
         authored_appearance = resolve_scene_appearance(appearance_design, [], output_duration)
         wardrobe = match_wardrobe_references(authored_appearance, asset_files,
             subjects=appearance_design['subjects'], bindings=scene_bindings,
             appearance_recovery=appearance_recovery, previs_samples=contract.get('samples', ()))
-        if wardrobe:
+        if wardrobe and asset_images:
             reference_section = next(section for section in sections if section['name'] == 'references')
             reference_section['text'] += '\n' + '\n'.join(
                 wardrobe_reference_line(index, owners) for index, owners in wardrobe.items())
             cast_rows = [row for row in cast_rows if row.get('id') or row.get('image') not in wardrobe]
+    if wan_dialogue or scoped_wan_mp4:
+        linked = asset_objects | set(identity_references)
+        linked.update(ident for owners in wardrobe.values() for ident in owners)
+        directions = wan_unlinked_object_directions(subjects_by_id.values(), linked, asset_files, scene_bindings)
+        if directions:
+            add('unreferenced_objects', '\n'.join(directions))
     cast_rows, appearance_timeline, appearance_projection = project_cast_appearance(
         appearance_design, cast_rows, output_duration, identity_references=identity_references,
         asset_objects=asset_objects)

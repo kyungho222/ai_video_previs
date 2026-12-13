@@ -137,6 +137,12 @@ def registered_speaker_aliases(cast):
         ident = actor['character_id']
         for name in [ident, *actor.get('source_object_ids', [])]:
             register(0, name, ident)
+        for object_id in actor.get('source_object_ids', ()):
+            numbered = re.fullmatch(r'requested_(female|male)_(\d+)', object_id)
+            if numbered:
+                terms = ('여성', '여자') if numbered[1] == 'female' else ('남성', '남자')
+                for term in terms:
+                    register(3, f'{term} {numbered[2]}', ident)
         for name in [actor.get('label'), *actor.get('aliases', [])]:
             register(1, name, ident)
         for ref in actor.get('asset_refs', []):

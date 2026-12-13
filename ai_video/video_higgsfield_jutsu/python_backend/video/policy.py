@@ -1,4 +1,6 @@
 """Single provider-neutral policy; video_prompt re-exports legacy names."""
+import re
+
 from ..character_asset_policy import SINGLE_CHARACTER_RULE
 from ..audio_policy import CONVERSATIONAL_VOICE_RULES, VOICE_CONTENT_RULES, VOICE_PERFORMANCE_RULES
 
@@ -8,7 +10,34 @@ CAMERA_GUIDE_RULES = 'Camera/staging markers define camera and body paths only. 
 
 INDEPENDENT_REACTION_RULES = 'Characters react independently and causally. Preserve explicit synchronization, stillness and event counts; never repeat an action without a request.'
 
-BACKGROUND_REFERENCE_RULES = 'BACKGROUND REFERENCE: Background assets guide setting character, time of day, lighting, palette and atmosphere, unless the user explicitly requests exact reproduction. Explicit user location and spatial requirements take priority. Reconstruct a coherent environment around the established staging; do not copy the reference camera, flat photo composition, incidental vehicles, signs or exact layout. Match perspective, human scale, support surfaces, contact and lighting; keep the reconstructed environment continuous across shots.'
+BACKGROUND_USE = 'primary scene-wide setting; takes precedence over conflicting setting descriptions and previs scenery'
+
+
+def submitted_unreferenced_objects(prompt):
+    return dict(re.findall(r'^Unreferenced object ([\w-]+): (.+)\.$', prompt, re.MULTILINE))
+
+
+def wan_unlinked_object_directions(subjects, linked, assets, bindings):
+    """Give only existing scene subjects without an assigned visual asset an authored appearance."""
+    from ..asset_roles import canonical_asset_role
+
+    linked = set(linked)
+    visuals = [a for a in assets if canonical_asset_role(a.get('role')) in ('character', 'object')]
+    visual_ids = {a['id'] for a in visuals if a.get('id')}
+    linked.update(b.get('objectId') for b in bindings if b.get('assetId') in visual_ids)
+    for asset in visuals:
+        linked.add(asset.get('sourceObjectId'))
+        linked.update(asset.get('sourceObjectIds') or ())
+    missing = [s for s in subjects if s.get('id') and s['id'] not in linked]
+    if not missing:
+        return []
+    return ['The following objects have no dedicated asset. Reuse a matching object already in the background '
+            'when it can serve the authored role and placement; otherwise create it from the story. '
+            'Count reused objects toward the authored total. Never add a duplicate. '
+            'Keep authored count, placement, visibility and timing; preserve all other assigned references.',
+            *(f"Unreferenced object {s['id']}: {s.get('label') or s['id']}." for s in missing)]
+
+BACKGROUND_REFERENCE_RULES = 'BACKGROUND REFERENCE: Use supplied background assets as the ' + BACKGROUND_USE + '. Match perspective, scale and support to the authored camera and staging.'
 
 ASSET_AUTHORITY_RULES = 'CHARACTER REFERENCES: Linked assets define face, apparent age, gender and other physical traits over story labels and previs proxies. Apply resolved styling at their stated times. Default personas yield to the requested role and acting. Unbound roles follow prompt appearance. Follow user direction for actions, speech, timing, props and camera. Preserve current appearance across cuts.' + ' ' + BACKGROUND_REFERENCE_RULES
 
@@ -250,7 +279,7 @@ def compact_delivery_policy(section, body, *, concise=False):
         CONTINUITY_RULES: "Keep spatial, object, contact and camera continuity. Reach final framing through motion; honor explicit cuts/time jumps.",
         INDEPENDENT_REACTION_RULES: "React independently and causally; honor synchronization and stillness. Avoid unrequested repeats.",
         ASSET_REBUILD_RULES: "Replace proxies fully with matching assets. Each sheet shows one character across views. Asset face, age and gender override story labels. Keep other asset traits and resolved styling across shots. Default personas yield to requested roles and acting. Unbound roles follow prompt appearance. "
-            "Background assets guide atmosphere, lighting and setting; rebuild coherent perspective, scale and support around staging unless exact reproduction is requested.",
+            "Background assets define the scene-wide setting over conflicting descriptions. Match perspective, scale and support.",
     }
     common[ASSET_REBUILD_BASE_RULES + ' ' + ASSET_AUTHORITY_RULES] = common[ASSET_REBUILD_RULES].replace(
         'Each sheet shows one character across views. ', '')
@@ -265,8 +294,7 @@ def compact_delivery_policy(section, body, *, concise=False):
         asset = (
             'Replace each proxy with its matching asset. Asset face, age, gender and other traits govern; '
             'keep resolved styling across shots. Use requested roles and acting. Unbound roles follow the prompt. '
-            'Background references guide setting, light and atmosphere; rebuild coherent scale, perspective and support '
-            'unless exact reuse is requested.'
+            'Background assets define the scene-wide setting over conflicting descriptions. Match perspective, scale and support.'
         )
         common[ASSET_REBUILD_RULES] = asset + ' A sheet depicts one character across views.'
         common[ASSET_REBUILD_BASE_RULES + ' ' + ASSET_AUTHORITY_RULES] = asset
@@ -313,7 +341,7 @@ def compact_seedance_policy(section, original, compact):
             MOTION_RULES: '최신 허용 요청 우선. 사건·수량·시간·방향·스타일 유지. 자연스러운 관절·접지·접촉. 인물·사건·텍스트 임의 추가 금지. 지정 문구와 현장 표지 유지, 자막은 요청 시만.',
             CONTINUITY_RULES: '공간·소품·동작·카메라 연속성 유지. 명시된 컷·시간 전환 적용.',
             INDEPENDENT_REACTION_RULES: '인물별 독립 반응. 지정된 동시 동작과 정지 유지, 임의 반복 금지.',
-            ASSET_REBUILD_RULES: '대역은 대응 에셋으로 교체. 시트는 한 인물의 여러 시점. 배역 설명보다 에셋 얼굴·나이·성별 우선. 적용 의상·헤어 유지. 배경은 참조의 장소·빛·분위기에 맞춰 배치와 원근 재구성.',
+            ASSET_REBUILD_RULES: '대역은 대응 에셋으로 교체. 시트는 한 인물의 여러 시점. 배역 설명보다 에셋 얼굴·나이·성별 우선. 적용 의상·헤어 유지. 장면 전체 배경은 배경 에셋 우선. 카메라에 맞춰 원근 재구성.',
             KOREAN_ATMOSPHERE_RULE: '미지정 배경은 한국적 분위기. 지정한 장소·시대·문화·스타일 우선.',
         }
         replacements[ASSET_REBUILD_BASE_RULES + ' ' + ASSET_AUTHORITY_RULES] = replacements[ASSET_REBUILD_RULES]
