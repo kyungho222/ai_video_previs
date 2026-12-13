@@ -1,0 +1,384 @@
+"""Generate and statically check the standalone Blender scene source."""
+import ast
+import json
+import re
+from hashlib import sha256
+
+from ..cloud_python import check_cloud_python_size
+from ..object_union import build_object_registry
+from .validation import INVALID_FUNCTION_CALL, validate_function_calls, validate_remote_surface
+from ..scene_intent import source_scene_sections, source_timing_windows
+
+MODE = 'direct_blender'
+ANALYSIS_STAGE = '프리비즈 Blender 상황 분석'
+STAGE = '프리비즈 Blender 설계 코드'
+ANALYSIS_ATTEMPTS = 2
+
+MISSING_DETAIL_POLICY = """Fill in unspecified production details with specific, physically plausible choices.
+Choose starting placement, facing, distances and supports. Connect actions through approach,
+contact, release and stable poses where relevant. Assign time to unspecified transitions and keep
+the camera framing legible throughout. Use the least disruptive choice that makes the requested
+scene work. Keep explicit timing, cast and asset identities, dialogue, and required actions.
+For a revision, apply the latest instruction to the affected details and retain compatible
+decisions. Ordinary staging choices do not need clarification or an unresolved entry."""
+
+ANALYSIS_INSTRUCTIONS = """Analyze the user's scenario for a Blender previs. Return only a scene analysis in JSON.
+Resolve spatial staging and continuity before writing any Blender implementation:
+identify the same registered actors and props across scenes, establish their starting placement,
+facing, support and visibility, then describe action phases and their start and end states.
+For each phase specify the actor, target, movement path, meaningful contact and release, and
+what should remain unchanged. Keep fine hand motions and faces at previs detail.
+Specify the camera subject, framing, angle, motion and cut timing independently from actor motion.
+Describe visible acting at dialogue cues while preserving silent intervals. Keep the authored
+action order, camera intent and timing. Honor supplied sceneWindows; fill gaps with appropriate
+continuous staging. When timing is unspecified, allocate it within the requested duration.
+Each contiguous phase covers inclusive frames and belongs to one sourceSection, numbered
+1 through sourceSectionCount in order. Use 0 when the scenario has no numbered sections.
+Cover every source section and the whole timeline. In verification describe an observable
+condition and when to check it. Use unresolved only for incompatible explicit constraints
+or a missing dependency that cannot be substituted without changing the request.
+Use concise but concrete descriptions; never output code.""" + '\n\n' + MISSING_DETAIL_POLICY
+
+PHASE_DETAILS = ('staging', 'action', 'camera', 'verification')
+PHASE_FRAMES = ('firstFrame', 'lastFrame', 'sourceSection')
+ANALYSIS_SCHEMA = {
+    'type': 'object', 'additionalProperties': False,
+    'required': ['setting', 'continuity', 'phases', 'unresolved'],
+    'properties': {
+        'setting': {'type': 'string'},
+        'continuity': {'type': 'string'},
+        'phases': {'type': 'array', 'items': {
+            'type': 'object', 'additionalProperties': False,
+            'required': [*PHASE_FRAMES, *PHASE_DETAILS],
+            'properties': {
+                **{key: {'type': 'integer'} for key in PHASE_FRAMES},
+                **{key: {'type': 'string'} for key in PHASE_DETAILS},
+            },
+        }},
+        'unresolved': {'type': 'array', 'items': {'type': 'string'}},
+    },
+}
+MODEL = 'gemma4-26b-a4b-it'
+FPS = 24
+MAX_REPAIRS = 5
+MAX_REVIEW_IMAGES = 4
+
+
+class CodeRepairExhausted(ValueError):
+    """The latest draft still fails preflight after using the repair budget."""
+
+
+INSTRUCTIONS = """Write one complete, standalone Python script for Blender 5.2 headless in Higgsfield
+3D Jutsu. Return only Python source. Use import bpy, math and mathutils as needed, with no aliases.
+No project helper functions or assets are available. Define your own geometry, posing and camera
+functions in this script. Where sceneAnalysis is provided, use its validated staging, camera,
+phase frames and verification conditions. When analysisIssue or analysisDraft is supplied,
+repair the indicated gaps while writing the script. Preserve usable draft details that agree
+with the scenario and choose concrete staging for every missing phase. With no usable draft,
+derive the complete scene from the scenario. Implement the full duration and mark verification
+frames for the server's still-frame review. For a user revision, treat previousScript as the implementation
+to revise. Apply latestRevision to the relevant portions of the code and preserve unrelated
+working geometry, action and camera choices. Return the complete standalone script.
+
+Import bpy explicitly and call your scene-building function at module level, for example build_scene().
+Do not use an if __name__ == "__main__" guard. Start by selecting and deleting objects, and clear
+scene.timeline_markers. Rebuild the full scene on every revision. Use named entities at metre scale.
+Build each character and prop once, and keep
+its identity and dimensions across shots. Use the supplied object IDs for their root objects via
+root["previs_entity_id"], and set root["previs_character"] = True for each character. Parent the
+character's geometry to that root so downstream camera references can recognize it.
+Build editable recognizably human figures with a torso,
+pelvis, head and connected limbs, and furniture with physically usable seats and surfaces.
+Use consistent body proportions and enough color contrast to read the motion. Use BLENDER_WORKBENCH
+with readable studio lighting and material colors, or BLENDER_EEVEE with suitable lighting.
+
+Use a parent hierarchy or connected segments with fixed lengths and coherently moving endpoints.
+For sitting use the actual seat position and place the pelvis, knees and feet together, then
+hold the seated state. For a reach, grip or release, use the evaluated hand and prop geometry.
+Animate the same object through approach, contact, action and release, with a clear world-space
+contact at the specified frame. Keep a stationary object's scale and dimensions constant.
+After scene.frame_set(frame) and a view layer update, use evaluated world transforms for
+contact and camera targets. Convert between world and local space with matrix transforms.
+Convert tuples to Vector before vector arithmetic. Write display colors as RGBA for diffuse_color.
+Use obj["key"] for custom properties. Key supported transforms with keyframe_insert; do not key
+parenting or inspect animation_data, actions or curves.
+
+Set frame_start=1, frame_end=durationSeconds*fps, frame_step=1, fps and fps_base=1.0.
+Choose render resolution for the supplied aspect, at most 512 pixels on the long side and
+512*288 pixels total; set scene.render.resolution_percentage=100. Keep the requested shot windows.
+For each camera, aim -Z toward the posed
+subject with direction.to_track_quat('-Z','Y'). Recompute the aim from that key's camera position
+during movement. Show both faces in a dialogue two-shot unless the scenario calls for an
+intentional crop. Bind each cut to marker.camera using the first incoming frame, then set the
+opening camera as scene.camera and evaluate frame 1. Set camera["previs_focus_objects"] to
+newline-separated exact Blender object names. For a face or upper-body view use actual head mesh
+names, and for a prop insert use the prop name. Use an empty string for an intentional empty view.
+Add camera-free timeline markers with names beginning "CHECK:" on the key visible moments of
+important actions (e.g. seat contact, hand-off or a look) for still-frame review.
+
+Use mesh primitive operators and bpy data APIs for meshes, armatures, camera, materials and
+lighting. Allowed object operators are select_all, delete, mode_set, armature_add,
+transform_apply, camera_add and light_add. Camera and light operators are under bpy.ops.object.
+Filter scene objects using direct type comparisons such as obj.type == 'MESH'.
+Do not use external files or assets, network, shell commands, dynamic execution, render operations
+or artifact publication. You may assign a concise JSON-serializable inventory to the top-level result.
+Check every call to a function you define against its signature, including required arguments.
+Visualize acting cues as requested and preserve all speech and audio requirements in the scenario.""" + '\n\n' + MISSING_DETAIL_POLICY
+FENCE = re.compile(r'```(?:python|py)?[ \t]*\r?\n(.*?)\r?\n```', re.IGNORECASE | re.DOTALL)
+UNSUPPORTED_IMPORT = 'Blender 설계 코드에 허용되지 않은 모듈이 포함되어 있습니다.'
+MISSING_BPY = 'Blender 설계 코드에 import bpy가 필요합니다.'
+UNCHANGED_REPAIR = '이전 Blender 코드와 동일한 보정 결과'
+
+
+def extract_script(response):
+    if response.get('status') not in (None, 'completed'):
+        raise ValueError('Gemma의 Blender 설계 코드 응답이 완료되지 않았습니다.')
+    parts = [part for item in response.get('output', ()) for part in item.get('content', ())]
+    if any(part.get('type') == 'refusal' for part in parts):
+        raise ValueError('Gemma가 Blender 설계 코드 생성을 거절했습니다.')
+    source = (response.get('output_text') or ''.join(
+        part.get('text', '') for part in parts if part.get('type') == 'output_text'
+    )).strip()
+    fenced = FENCE.fullmatch(source)
+    if fenced:
+        source = fenced.group(1).strip()
+    if not source:
+        raise ValueError('Gemma가 Blender 설계 코드를 반환하지 않았습니다.')
+    source += '\n'
+    check_cloud_python_size(source)
+    try:
+        tree = ast.parse(source, filename='previs.py')
+        compile(tree, 'previs.py', 'exec')
+    except (SyntaxError, ValueError, RecursionError) as error:
+        line = getattr(error, 'lineno', None) or 1
+        raise ValueError(f'Blender 설계 코드의 Python 문법 오류 · {line}행') from None
+    allowed = {'bpy', 'mathutils', 'math'}
+    import_locations = [
+        (alias.name, node.lineno) for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names
+    ]
+    import_locations.extend(
+        (node.module if not node.level else None, node.lineno)
+        for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+    )
+    invalid = [(module, line) for module, line in import_locations if module not in allowed]
+    if invalid:
+        details = ', '.join(f'{(module or "상대 import")[:80]} ({line}행)' for module, line in invalid[:3])
+        raise ValueError(f'{UNSUPPORTED_IMPORT} · {details}')
+    validate_remote_surface(tree)
+    if not any(module == 'bpy' for module, _ in import_locations):
+        raise ValueError(MISSING_BPY)
+    validate_function_calls(tree)
+    return source
+
+
+def claim_code_repair(job, emit, reason):
+    used = job.get('directBlenderRepairCount', int(bool(job.get('directBlenderRepairUsed'))))
+    if used >= MAX_REPAIRS:
+        emit('log', f'[previs-blender-script] 코드 보정 한도 소진 · {used}/{MAX_REPAIRS}회')
+        return False
+    job['directBlenderRepairCount'] = used + 1
+    emit('checkpoint', None)
+    emit('log', f'[previs-blender-script] 코드 보정 {used + 1}/{MAX_REPAIRS}회 · {reason}')
+    return True
+
+
+def limit_review_images(parts):
+    """Keep each selected frame with its preceding label within Gemma's image limit."""
+    image_positions = [index for index, part in enumerate(parts) if part['type'] == 'input_image']
+    if not image_positions:
+        return parts[:0]
+    last_image = image_positions[min(len(image_positions), MAX_REVIEW_IMAGES) - 1]
+    return parts[:last_image + 1]
+
+
+def scene_input(job):
+    baseline = job.get('baseSnapshot') or {}
+    scenario = job.get('scenePrompt') or job['request']
+    duration = job['duration']
+    payload = {'scenario': scenario, 'durationSeconds': duration, 'aspect': job['aspect'], 'fps': FPS}
+    if 'objectRegistry' not in job:
+        job['objectRegistry'] = build_object_registry(scenario, assets=job.get('previsCharacterAssets') or ())
+    payload['registeredObjects'] = [
+        {key: row[key] for key in ('id', 'label', 'kind', 'role') if row.get(key) is not None}
+        for row in job['objectRegistry']['objects'] if row.get('required')
+    ]
+    sections = source_scene_sections(scenario)
+    payload['sourceSectionCount'] = len(sections)
+    windows = source_timing_windows(sections)
+    frame_ranges = [(round(start * FPS) + 1, round(end * FPS))
+                    for start, end in (window['interval'] for window in windows)]
+    if (frame_ranges and windows[-1]['interval'][1] <= duration
+            and all(start <= end for start, end in frame_ranges)):
+        payload['sceneWindows'] = [{'section': index, 'firstFrame': start, 'lastFrame': end}
+                                   for index, (start, end) in enumerate(frame_ranges, start=1)]
+    if baseline.get('blenderScript'):
+        payload['latestRevision'] = job['request']
+        previous = (baseline.get('directBlenderAnalysis') or {}).get('plan')
+        if previous:
+            payload['previousAnalysis'] = previous
+    return payload
+
+
+def validate_analysis(analysis, payload):
+    def nonempty(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    if not isinstance(analysis, dict) or not all(nonempty(analysis.get(key)) for key in ('setting', 'continuity')):
+        raise ValueError('공간 설정 또는 전체 연속성 설명 누락')
+    if analysis.get('unresolved') != []:
+        raise ValueError('미해결 연출 조건이 남아 있습니다.')
+    phases = analysis.get('phases')
+    if not isinstance(phases, list) or not phases:
+        raise ValueError('행동 및 카메라 구간 누락')
+    final_frame = payload['durationSeconds'] * payload['fps']
+    next_frame = 1
+    used_sections = []
+    for index, phase in enumerate(phases, 1):
+        if (not isinstance(phase, dict) or any(type(phase.get(key)) is not int for key in PHASE_FRAMES)
+                or not all(nonempty(phase.get(key)) for key in PHASE_DETAILS)):
+            raise ValueError(f'구간 {index}의 프레임 또는 연출 정보 누락')
+        first, last, section = (phase[key] for key in PHASE_FRAMES)
+        if first != next_frame or not first <= last <= final_frame:
+            raise ValueError(f'구간 {index}의 프레임 범위 불연속 또는 초과 · 다음 프레임 {next_frame}')
+        next_frame = last + 1
+        if not used_sections or used_sections[-1] != section:
+            used_sections.append(section)
+    if next_frame != final_frame + 1:
+        raise ValueError(f'전체 영상의 종료 프레임 누락 · 기대 {final_frame}')
+    count = payload['sourceSectionCount']
+    if used_sections != (list(range(1, count + 1)) if count else [0]):
+        raise ValueError('시나리오 씬 누락 또는 순서 불일치')
+    for window in payload.get('sceneWindows', ()):
+        matching = [phase for phase in phases if phase['sourceSection'] == window['section']]
+        if matching[0]['firstFrame'] != window['firstFrame'] or matching[-1]['lastFrame'] < window['lastFrame']:
+            raise ValueError(f"시나리오 씬 {window['section']}의 지정 프레임 범위 불일치")
+    return analysis
+
+
+async def analyze_scene(request, job, emit, payload):
+    body = {
+        'model': job['chatModel'], 'instructions': ANALYSIS_INSTRUCTIONS,
+        'input': [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
+        'text': {'format': {'type': 'json_schema', 'name': 'direct_blender_analysis',
+                            'strict': True, 'schema': ANALYSIS_SCHEMA}},
+        'max_output_tokens': 6000,
+    }
+    state = job['directBlenderAnalysis'] = {'status': 'requested'}
+    for attempt in range(1, ANALYSIS_ATTEMPTS + 1):
+        state.update(attempts=attempt)
+        emit('checkpoint', None)
+        emit('log', f'[previs-blender-script] Gemma 상황 분석 {attempt}/{ANALYSIS_ATTEMPTS}회')
+        try:
+            response = await request('responses', body, stage_label=ANALYSIS_STAGE)
+        except (RuntimeError, ValueError):
+            state.update(status='incomplete', issue='상황 분석 모델 호출 실패')
+            emit('checkpoint', None)
+            emit('log', '[previs-blender-script] 상황 분석 모델 호출 실패 · 코드 작성 경로로 계속 진행')
+            return
+        parts = [part for item in response.get('output', ()) for part in item.get('content', ())]
+        if any(part.get('type') == 'refusal' for part in parts):
+            state.update(status='failed', issue='Gemma가 상황 분석을 거절했습니다.')
+            emit('checkpoint', None)
+            raise ValueError(state['issue'])
+        raw = response.get('output_text') or ''.join(
+            part.get('text', '') for part in parts if part.get('type') == 'output_text'
+        )
+        candidate = response.get('structuredContent')
+        try:
+            if response.get('status') not in (None, 'completed'):
+                raise ValueError('응답이 완료되지 않았습니다.')
+            if candidate is None:
+                candidate = json.loads(raw)
+            plan = validate_analysis(candidate, payload)
+        except ValueError as error:
+            issue = 'JSON 형식 불일치' if isinstance(error, json.JSONDecodeError) else str(error)
+            state.update(status='incomplete', issue=issue)
+            draft = candidate if candidate is not None else raw[:12000]
+            if draft and (isinstance(draft, dict) or not isinstance(state.get('draft'), dict)):
+                state.update(draft=draft, draftIssue=issue)
+            emit('checkpoint', None)
+            emit('log', f'[previs-blender-script] Gemma 상황 분석 미완료 · {issue}')
+            body['input'][1:] = [{'role': 'user', 'content': json.dumps({
+                'validationIssue': issue,
+                'previousAnalysis': state.get('draft'),
+                'request': 'Fill any missing staging decisions yourself and return the complete corrected scene analysis.',
+            }, ensure_ascii=False)}]
+            continue
+        state.update(status='completed', plan=plan, model=response.get('model') or job['chatModel'])
+        state.pop('issue', None)
+        emit('checkpoint', None)
+        emit('log', f"[previs-blender-script] 상황 분석 완료 · 연출 구간 {len(plan['phases'])}개")
+        return plan
+    emit('log', '[previs-blender-script] 상황 분석 미완료 · 원문과 가용 분석으로 코드 작성 진행')
+    return None
+
+
+async def generate_script(request, job, emit, *, repair=None, images=()):
+    images = limit_review_images(images)
+    payload = scene_input(job)
+    analysis = job.get('directBlenderAnalysis') or {}
+    if analysis.get('status') not in ('completed', 'incomplete'):
+        await analyze_scene(request, job, emit, payload)
+        analysis = job['directBlenderAnalysis']
+    if analysis.get('status') == 'completed':
+        payload['sceneAnalysis'] = validate_analysis(analysis['plan'], payload)
+    else:
+        payload['analysisDraft'] = analysis.get('draft')
+        payload['analysisIssue'] = analysis.get('draftIssue') or analysis.get('issue')
+    baseline = job.get('baseSnapshot') or {}
+    if repair is None:
+        if baseline.get('blenderScript'):
+            payload['previousScript'] = baseline['blenderScript']['code']
+        emit('log', '[previs-blender-script] Gemma Blender 코드 작성 요청')
+    body = {
+        'model': job['chatModel'],
+        'instructions': INSTRUCTIONS,
+        'input': [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
+        'max_output_tokens': 10000,
+    }
+    def add_correction(correction):
+        message = json.dumps(correction, ensure_ascii=False)
+        content = [{'type': 'input_text', 'text': message}, *images] if images else message
+        body['input'][1:] = [{'role': 'user', 'content': content}]
+
+    submitted_tree = None
+    if repair is not None:
+        previous_source = job['blenderScript'].get('generatedCode') or job['blenderScript']['code']
+        submitted_tree = ast.dump(ast.parse(previous_source))
+        add_correction({
+            'remoteError': repair, 'previousSource': previous_source,
+            'request': 'Correct the measured issue while preserving valid entity IDs, poses, phase timing, contacts and shots. Return complete Blender 5.2 Python source.',
+        })
+    while True:
+        response = await request('responses', body, stage_label=STAGE)
+        try:
+            source = extract_script(response)
+            if submitted_tree is not None and ast.dump(ast.parse(source)) == submitted_tree:
+                raise ValueError(f'{UNCHANGED_REPAIR} · 기존 실행 오류: {repair}')
+            break
+        except ValueError as error:
+            diagnostic = str(error)
+            if not any(reason in diagnostic for reason in (
+                '허용되지 않는 구문', 'Python 문법 오류', MISSING_BPY, UNSUPPORTED_IMPORT,
+                INVALID_FUNCTION_CALL, UNCHANGED_REPAIR,
+            )):
+                raise
+            if not claim_code_repair(job, emit, '코드 검사 · ' + diagnostic):
+                raise CodeRepairExhausted(diagnostic) from error
+            candidate = response.get('output_text') or ''.join(
+                part.get('text', '') for item in response.get('output', ())
+                for part in item.get('content', ()) if part.get('type') == 'output_text'
+            )
+            correction = {'validatorError': diagnostic, 'previousSource': candidate,
+                          'request': 'Correct each reported call or validation issue in the source. Return the complete corrected Python source.'}
+            if repair is not None:
+                correction['remoteError'] = repair
+            add_correction(correction)
+    encoded = source.encode('utf-8')
+    script = {'name': 'previs-' + job['id'] + '.py', 'bytes': len(encoded),
+              'sha256': sha256(encoded).hexdigest(), 'status': 'syntax_checked',
+              'model': response.get('model') or job['chatModel']}
+    job['blenderScript'] = {**script, 'code': source, 'generatedCode': source}
+    emit('checkpoint', None)
+    emit('log', f"[previs-blender-script] 코드 생성·검사 완료 · {len(encoded)}바이트")
+    return {**script, 'url': '/api/jobs/' + job['id'] + '/blender-script'}

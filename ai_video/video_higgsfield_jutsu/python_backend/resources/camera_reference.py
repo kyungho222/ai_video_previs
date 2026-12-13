@@ -29,19 +29,19 @@ def _camera_reference_animated(obj):
     return False
 
 
-def _camera_staging_has_landmarks(scene, candidates):
+def _camera_staging_empty_views(scene, candidates):
     """Find renderable scenery in sampled camera views after removing actor geometry."""
     import bpy
     from bpy_extras.object_utils import world_to_camera_view
     from mathutils import Vector
 
-    if not candidates:
-        return False
     step = max(1, round(scene.render.fps / scene.render.fps_base / 2))
     frames = set(range(scene.frame_start, scene.frame_end + 1, step))
     frames.add(scene.frame_end)
     frames.update(marker.frame for marker in scene.timeline_markers
                   if scene.frame_start <= marker.frame <= scene.frame_end)
+    frames.update(frame - 1 for frame in list(frames) if frame > scene.frame_start and
+                  any(marker.frame == frame and marker.camera for marker in scene.timeline_markers))
     for frame in sorted(frames):
         scene.frame_set(frame)
         graph = bpy.context.evaluated_depsgraph_get()
@@ -56,7 +56,8 @@ def _camera_staging_has_landmarks(scene, candidates):
             if max(extent) <= 0:
                 continue
             projected = [world_to_camera_view(scene, camera, point) for point in corners]
-            if all(point.z <= camera.data.clip_start or point.z >= camera.data.clip_end for point in projected):
+            if (max(point.z for point in projected) <= camera.data.clip_start or
+                    min(point.z for point in projected) >= camera.data.clip_end):
                 continue
             near = [point for point in projected if point.z > camera.data.clip_start]
             if not near:
@@ -69,8 +70,9 @@ def _camera_staging_has_landmarks(scene, candidates):
             if extent[2] < 0.05 * max(extent) and width >= 0.98 and height >= 0.98:
                 continue
             if width >= 0.01 and height >= 0.01:
-                return True
-    return False
+                break
+        else:
+            yield camera
 
 
 def render_camera_staging_reference(excluded_object_ids=(), hide_actor_markers=False):
@@ -111,8 +113,11 @@ def render_camera_staging_reference(excluded_object_ids=(), hide_actor_markers=F
         return (Vector(tuple(min(point[i] for point in points) for i in range(3))),
                 Vector(tuple(max(point[i] for point in points) for i in range(3))))
 
-    def sphere(name, scale, material):
-        bpy.ops.mesh.primitive_uv_sphere_add(segments=12, ring_count=8, radius=1)
+    def marker(name, scale, material, *, flat=False):
+        if flat:
+            bpy.ops.mesh.primitive_circle_add(vertices=24, radius=1, fill_type="NGON")
+        else:
+            bpy.ops.mesh.primitive_uv_sphere_add(segments=12, ring_count=8, radius=1)
         obj = bpy.context.object
         created.append(obj)
         meshes.append(obj.data)
@@ -126,10 +131,10 @@ def render_camera_staging_reference(excluded_object_ids=(), hide_actor_markers=F
         graph = bpy.context.evaluated_depsgraph_get()
         characters = []
         character_members = set()
-        for index, root in enumerate(roots):
+        for root in roots:
             members = [root, *root.children_recursive]
             character_members.update(members)
-            if hide_actor_markers:
+            if not any(obj.type == "MESH" for obj in members):
                 continue
             minimum, maximum = geometry_bounds(members, graph)
             height = max(0.2, maximum.z - minimum.z)
@@ -147,8 +152,14 @@ def render_camera_staging_reference(excluded_object_ids=(), hide_actor_markers=F
             source_material = anchor.active_material if anchor else None
             material.diffuse_color = (source_material.diffuse_color
                                       if source_material else (0.45, 0.55, 0.65, 1))
-            body = sphere("CameraStaging_Body", (0.14 * height, 0.11 * height, 0.44 * height), material)
-            head = sphere("CameraStaging_Head", (0.10 * height,) * 3, material)
+            if hide_actor_markers:
+                material.diffuse_color = (0.16, 0.16, 0.16, 1)
+                body = marker("CameraStaging_ContactShadow", (0.19 * height, 0.12 * height, 1), material,
+                              flat=True)
+                head = None
+            else:
+                body = marker("CameraStaging_Body", (0.14 * height, 0.11 * height, 0.44 * height), material)
+                head = marker("CameraStaging_Head", (0.10 * height,) * 3, material)
             characters.append({"root": root, "members": members, "initial": initial,
                                "center": center, "floor": minimum.z, "height": height,
                                "body": body, "head": head})
@@ -166,12 +177,41 @@ def render_camera_staging_reference(excluded_object_ids=(), hide_actor_markers=F
                     excluded.add(obj)
                     break
                 parent = parent.parent
+        render_width, render_height = _jutsu_render_size(scene.render.resolution_x, scene.render.resolution_y)
         if hide_actor_markers:
             landmarks = [obj for obj in original_objects if obj not in excluded
                          and obj.type in {'MESH', 'CURVE', 'FONT', 'META', 'SURFACE'}]
-            if not _camera_staging_has_landmarks(scene, landmarks):
-                return {"referenceKind": "camera_staging", "actorMarkers": "hidden",
-                        "skipReason": "no_visible_scene_landmarks"}
+            landmark_material = None
+            for camera in _camera_staging_empty_views(scene, landmarks):
+                if landmark_material is None:
+                    landmark_material = bpy.data.materials.new("CameraStaging_Landmarks")
+                    materials.append(landmark_material)
+                    landmark_material.diffuse_color = (0.32, 0.36, 0.38, 1)
+                # Ground cues stay in world space and read as contact shadows, not floating geometry.
+                view = camera.data.view_frame(scene=scene)
+                transform = camera.matrix_world.normalized().copy()
+                clip_start, clip_end = camera.data.clip_start, camera.data.clip_end
+                left, right = min(p.x for p in view), max(p.x for p in view)
+                bottom, top = min(p.y for p in view), max(p.y for p in view)
+                floor = min((item["floor"] for item in characters), default=transform.translation.z - 1.5)
+                for u, v in ((0.22, 0.18), (0.75, 0.24), (0.54, 0.30)):
+                    offset = Vector((left + u * (right - left), bottom + v * (top - bottom), view[0].z))
+                    origin = transform @ Vector((offset.x, offset.y, 0)) if camera.data.type == "ORTHO" else transform.translation
+                    local_direction = Vector((0, 0, -1)) if camera.data.type == "ORTHO" else offset / abs(offset.z)
+                    direction = transform.to_3x3() @ local_direction
+                    if abs(direction.z) < 1e-6:
+                        continue
+                    depth = (floor + 0.004 - origin.z) / direction.z
+                    if not clip_start < depth < clip_end:
+                        continue
+                    factor = 1 if camera.data.type == "ORTHO" else depth / abs(offset.z)
+                    # Size in the source raster before floor foreshortening.
+                    radius = min(right - left, top - bottom) * factor * (1.5 / min(render_width, render_height))
+                    anchor = marker("CameraStaging_Landmark", (radius * 1.5, radius, 1), landmark_material,
+                                    flat=True)
+                    anchor.location = origin + depth * direction
+                    landmarks.append(anchor)
+                bpy.context.view_layer.update()
         camera_hash = hashlib.sha256()
         for frame in range(scene.frame_start, scene.frame_end + 1):
             scene.frame_set(frame)
@@ -185,9 +225,11 @@ def render_camera_staging_reference(excluded_object_ids=(), hide_actor_markers=F
                 position = item["root"].evaluated_get(graph).matrix_world.translation
                 delta = position - item["initial"]
                 visible = any(obj.type == "MESH" and not obj.hide_render for obj in item["members"])
-                for obj, fraction in ((item["body"], 0.44), (item["head"], 0.90)):
-                    obj.location = (item["center"].x + delta.x, item["center"].y + delta.y,
-                                    item["floor"] + fraction * item["height"])
+                markers = ((item["body"], 0.0),) if hide_actor_markers else (
+                    (item["body"], 0.44), (item["head"], 0.90))
+                for obj, fraction in markers:
+                    z = item["floor"] + (0.008 if hide_actor_markers else fraction * item["height"])
+                    obj.location = (item["center"].x + delta.x, item["center"].y + delta.y, z)
                     obj.keyframe_insert(data_path="location", frame=frame)
                     obj.hide_render = not visible
                     obj.keyframe_insert(data_path="hide_render", frame=frame)
@@ -204,14 +246,13 @@ def render_camera_staging_reference(excluded_object_ids=(), hide_actor_markers=F
                         change(curve, "mute", True)
             obj.hide_render = True
         for obj in created:
-            for curve in _jutsu_action_curves(obj.animation_data.action):
+            for curve in _jutsu_action_curves(obj.animation_data.action if obj.animation_data else None):
                 for key in curve.keyframe_points:
                     key.interpolation = "LINEAR"
         change(scene.render, "engine", "BLENDER_WORKBENCH")
         change(scene.render, "resolution_percentage", 100)
-        width, height = _jutsu_render_size(scene.render.resolution_x, scene.render.resolution_y)
-        change(scene.render, "resolution_x", width)
-        change(scene.render, "resolution_y", height)
+        change(scene.render, "resolution_x", render_width)
+        change(scene.render, "resolution_y", render_height)
         change(scene.display.shading, "color_type", "MATERIAL")
         change(scene.display.shading, "show_shadows", False)
         change(scene.display.shading, "show_cavity", False)
@@ -226,7 +267,9 @@ def render_camera_staging_reference(excluded_object_ids=(), hide_actor_markers=F
         target.publish()
         return {"name": "camera-staging.mp4", "mediaType": "video/mp4",
                 "referenceKind": "camera_staging", "characters": len(roots),
-                "actorMarkers": "hidden" if hide_actor_markers else "low_poly_head_and_torso",
+                "actorMarkers": "floor_contact" if hide_actor_markers else "low_poly_head_and_torso",
+                "generatedLandmarks": sum(obj.name.startswith("CameraStaging_Landmark") for obj in created),
+                "syntheticLandmarkShape": "floor_contact" if hide_actor_markers else None,
                 "cameraMatrixSha256": camera_hash.hexdigest(),
                 "trajectorySources": ["actor_root_xy"] * len(characters),
                 "fps": scene.render.fps / scene.render.fps_base,

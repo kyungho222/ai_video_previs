@@ -244,22 +244,25 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
                 max_length=capabilities.prompt_limit, context={'generationRules':presentation},
                 save=save_early_budget, protected_sections=tuple(early_sections),minimal_context=True)
     metadata['directionCompliance'] = {'status': 'unverified', 'reason': 'final_video_not_reviewed'}
-    try:
-        scenes = scenario_frames(scene_reference)
-        if scenes and not metadata.get("scenarioSnapshots"):
-            directory = self.service.archive.safe_path((folder / (owner + "-scenes")).relative_to(self.root))
-            captures = await asyncio.to_thread(capture_scenario_snapshots, reference, directory, scenes)
-            snapshots = []
-            for scene, path in captures:
-                key = f"scenario-snapshot-{job_id}-{owner}-{scene['index']}"
-                self.service.archive.track(key, path, created=job["created"])
-                snapshots.append({**scene, "url": f"/api/video/jobs/{job_id}/scenario-snapshots/{scene['index']}",
-                                  "archiveKey": key})
-            metadata["scenarioSnapshots"] = snapshots
-            metadata.pop("scenarioSnapshotWarning", None)
-    except (ArchiveError, GuideError, OSError, ValueError, KeyError, TypeError) as error:
-        logging.getLogger(__name__).warning("Scenario snapshots unavailable for job %s (%s)", job_id, type(error).__name__)
-        metadata["scenarioSnapshotWarning"] = "프리비즈에서 씬별 스냅샷을 준비하지 못했습니다."
+    if sends_video:
+        metadata.pop("scenarioSnapshotWarning", None)
+    else:
+        try:
+            scenes = scenario_frames(scene_reference)
+            if scenes and not metadata.get("scenarioSnapshots"):
+                directory = self.service.archive.safe_path((folder / (owner + "-scenes")).relative_to(self.root))
+                captures = await asyncio.to_thread(capture_scenario_snapshots, reference, directory, scenes)
+                snapshots = []
+                for scene, path in captures:
+                    key = f"scenario-snapshot-{job_id}-{owner}-{scene['index']}"
+                    self.service.archive.track(key, path, created=job["created"])
+                    snapshots.append({**scene, "url": f"/api/video/jobs/{job_id}/scenario-snapshots/{scene['index']}",
+                                      "archiveKey": key})
+                metadata["scenarioSnapshots"] = snapshots
+                metadata.pop("scenarioSnapshotWarning", None)
+        except (ArchiveError, GuideError, OSError, ValueError, KeyError, TypeError) as error:
+            logging.getLogger(__name__).warning("Scenario snapshots unavailable for job %s (%s)", job_id, type(error).__name__)
+            metadata["scenarioSnapshotWarning"] = "프리비즈에서 씬별 스냅샷을 준비하지 못했습니다."
     update(metadata=metadata)
     if user_template and not event_mode:
         metadata["submittedPrompt"] = prompt

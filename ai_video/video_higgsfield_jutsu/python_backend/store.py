@@ -172,7 +172,8 @@ class JobStore(MemoryDatabase):
     def create(self, message, session_id=None, duration=5, aspect="16:9", new_scene=False, *,
                scenario_titles=None, work_settings=None, baseline=None, request_fingerprint=None):
         if baseline is not None and (not isinstance(baseline,dict) or not baseline.get('id')
-                                     or not baseline.get('sceneDesign')):
+                                     or not (baseline.get('sceneDesign') or
+                                             (baseline.get('blenderScript') or {}).get('code'))):
             raise ValueError('수정 기준 프리비즈의 장면 정보를 확인할 수 없습니다.')
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")

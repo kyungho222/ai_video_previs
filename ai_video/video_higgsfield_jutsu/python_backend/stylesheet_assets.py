@@ -211,8 +211,8 @@ class StylesheetCatalog:
                 label=row['category_name'], appearance=(row['intro'] or '')[:1000])
         except AssetError as error:
             raise StylesheetError(str(error)) from None
-        logger.info('[stylesheet] 에셋 적용 · host=%s · sheet=%s · role=%s · asset=%s',
-                    scope.host, ident, asset['role'], asset['id'])
+        logger.info('[stylesheet] 에셋 적용 · host=%s · sheet=%s · role=%s',
+                    scope.host, ident, asset['role'])
         return {**asset, 'url': '/api/video/assets/' + asset['id']}
 
     def import_asset(self, ident):

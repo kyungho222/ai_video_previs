@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import math
 import re
 from copy import deepcopy
@@ -93,6 +94,21 @@ def _named_style_field(field, humans):
     return None
 
 
+def _numbered_wardrobe_evidence(text, humans):
+    from .scenario.sections import inline_wardrobe_assignments
+
+    wardrobe = {}
+    for assignment in inline_wardrobe_assignments(text):
+        wearer, number = assignment['wearer'].split()
+        gender = 'female' if wearer in ('여자', '여성') else 'male'
+        expected_id = f'requested_{gender}_{number}'
+        named = (_named_style_field(f'{expected_id} 의상', humans)
+                 or _named_style_field(f"{assignment['wearer']} 의상", humans))
+        if named:
+            wardrobe.setdefault(named[0], set()).add(assignment['clothing'])
+    return [(ident, next(iter(values))) for ident, values in wardrobe.items() if len(values) == 1]
+
+
 def _filter_unconfirmed_style_defaults(design, humans, asset_objects, sources, notes, *, common_footer=False):
     from .scene_intent import source_scene_sections
 
@@ -119,6 +135,8 @@ def _filter_unconfirmed_style_defaults(design, humans, asset_objects, sources, n
             field = re.fullmatch(r'(?:[-*]\s+)?([^:：]+)[:：]\s*(.+)', row.strip().replace('**', ''))
             if field and (named := _named_style_field(field[1], humans)):
                 named_styles.add((*named, field[2].strip().casefold()))
+        named_styles.update((ident, 'clothing', clothing.casefold())
+                            for ident, clothing in _numbered_wardrobe_evidence(opening, humans))
         prose = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”|‘[^’]*’', '', opening)
         # A localized role can itself identify the wearer ("… 복장 여자").
         # Require both that exact role and an explicit wearing statement in the
@@ -205,18 +223,11 @@ def recover_authored_appearance(design, request, *, change_sources=None, asset_o
     def appearance_lines():
         for original in str(request or '').splitlines():
             line = re.sub(r'^[-*]\s+', '', original.replace('**', '').strip())
-            found = False
-            if not re.search(r'["“”‘’]|않|말고|척|경우|대신|아니', line):
-                for match in re.finditer(
-                    r'(?<![\w-])(?P<outfit>[가-힣A-Za-z]+(?:\s+복장|복장|복|코트|재킷|드레스)|코트|재킷|드레스)'
-                    r'(?:을|를)\s*(?:입은|착용한|한)\s+'
-                    r'(?P<role>여자|여성|남자|남성)\s*(?P<number>\d+)(?=[은는이가와과도,\s.]|$)', line):
-                    gender = 'female' if match['role'] in ('여자', '여성') else 'male'
-                    ident = f"requested_{gender}_{match['number']}"
-                    if any(actor['id'] == ident for actor in humans):
-                        yield original, f"{ident} 의상: {match['outfit']}"
-                        found = True
-            if not found:
+            wardrobe = _numbered_wardrobe_evidence(line, humans)
+            if wardrobe:
+                for ident, clothing in wardrobe:
+                    yield original, f'{ident} 의상: {clothing}'
+            else:
                 yield original, line
 
     for original, line in appearance_lines():
@@ -789,7 +800,7 @@ def character_records(assets, bundle=None, *, parts=None):
 
 
 def match_wardrobe_references(timeline, assets, *, subjects, bindings=(),
-                              appearance_recovery=(), previs_samples=()):
+                              appearance_recovery=(), previs_samples=(), job_id=None):
     """Link garment images to matching stable clothing states and supported wearers."""
     from .asset_object_bindings import character_role_terms
 
@@ -806,10 +817,14 @@ def match_wardrobe_references(timeline, assets, *, subjects, bindings=(),
     confirmed.update(row['id'] for sample in previs_samples for row in sample.get('subjects', ())
                      if row.get('projectionPresence') == 'in_frame' and row.get('bbox'))
     candidates = {}
+    compared_assets = {}
+    role_mismatches = {}
     for index, asset in enumerate(assets, 1):
         if asset.get('role') != 'object' or asset.get('id') in assigned_assets or asset.get('sourceObjectId') or asset.get('sourceObjectIds'):
             continue
         names = {Path(str(asset.get(key) or '')).stem.strip() for key in ('name', 'label')}
+        if job_id is not None and garments and any(names):
+            compared_assets[index] = sorted(name for name in names if name)
         for ident, values in garments.items():
             if len(values) != 1 or not isinstance(garment := next(iter(values)), str) or not garment.strip():
                 continue
@@ -823,15 +838,34 @@ def match_wardrobe_references(timeline, assets, *, subjects, bindings=(),
                 qualifiers = character_role_terms(' '.join(filter(None, (left, right))))
                 title = re.sub(r'\s*복\s*장$', '복', title.strip())
                 suffix = r'(?<![\w])' + re.escape(title) + r'$'
-                if title and re.search(suffix, garment, re.I) and qualifiers <= roles:
-                    candidates.setdefault(index, []).append(ident)
-                    break
+                if title and re.search(suffix, garment, re.I):
+                    if qualifiers <= roles:
+                        candidates.setdefault(index, []).append(ident)
+                        break
+                    if job_id is not None:
+                        role_mismatches.setdefault(index, set()).add(ident)
     matches = {}
     for index, owners in candidates.items():
         wearers = tuple(ident for ident in owners if (len(owners) == 1 or ident in confirmed)
                         and sum(ident in group for group in candidates.values()) == 1)
         if wearers:
             matches[index] = wearers
+    for index, names in compared_assets.items():
+        if index in matches:
+            continue
+        owners = candidates.get(index, [])
+        rejected = sorted(role_mismatches.get(index, ()))
+        if owners:
+            reason = 'multiple_wearers_without_evidence' if len(owners) > 1 and not confirmed.intersection(owners) else 'competing_garment_assets'
+        elif rejected:
+            reason = 'role_mismatch'
+        else:
+            reason = 'no_clothing_match'
+        logging.getLogger('uvicorn.error').info(
+            '[wardrobe-link] job=%s assetIndex=%d assetId=%s names=%s reason=%s candidates=%s roleRejected=%s',
+            job_id, index, assets[index-1].get('id'), json.dumps(names, ensure_ascii=False),
+            reason, owners, rejected,
+        )
     return matches
 
 

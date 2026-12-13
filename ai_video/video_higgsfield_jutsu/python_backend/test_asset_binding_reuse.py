@@ -1,4 +1,6 @@
 """Regression coverage for reusing one registered image on multiple objects."""
+import pytest
+
 from .asset_object_bindings import apply_confirmed_links, explicit_bindings, resolve_scene_asset_bindings
 from .character_direction import character_records
 from .scene_direction import direction_wire_schema
@@ -184,3 +186,69 @@ def test_shared_character_image_keeps_separate_cast_and_voice_ids():
     assert [row['source_object_ids'] for row in cast] == [['person_a'], ['person_b']]
     assert len({row['character_id'] for row in cast}) == 2
     assert len({row['voice_profile_id'] for row in cast}) == 2
+
+
+@pytest.mark.parametrize('labels', [('여성 1', '여성 2'), ('여자1', '여자2')])
+def test_scenario_wearing_clauses_feed_system_per_wearer_without_changing_display(labels):
+    from copy import deepcopy
+    from .character_direction import (
+        match_wardrobe_references, project_cast_appearance, recover_authored_appearance, resolve_scene_appearance)
+    from .scenario.sessions import (
+        scenario_previs_input, scenario_prompt, scenario_source_cards)
+
+    body = ('거실의 밝은 조명 아래, 산타 복장을 한 여자 1과 한복을 입은 여자 2가 나란히 서 있다. '
+            '여자 1: "운동복을 입은 여자 2가 보여요."')
+    record = {'title': '인사', 'summary': '', 'scenes': [
+        {'title': '인사', 'prompt': '## 씬 1. 인사\n' + body},
+        {'title': '유지', 'prompt': '## 씬 2. 유지\n두 사람이 손을 흔든다.'},
+    ]}
+    original = deepcopy(record)
+    display = scenario_prompt(record)
+    cards = scenario_source_cards(record)
+    assert cards[0]['wardrobeAssignments'] == [
+        {'wearer': '여자 1', 'clothing': '산타 복장'}, {'wearer': '여자 2', 'clothing': '한복'}]
+    assert 'wardrobeAssignments' not in cards[1]
+    assert body in display and record == original
+    assert scenario_prompt(record) == display
+
+    ids = ['requested_female_1', 'requested_female_2']
+    subjects = [{'id': ident, 'kind': 'human', 'label': label} for ident, label in zip(ids, labels)]
+    design = {'subjects': subjects, 'scenes': [{'start': 0, 'end': 5}, {'start': 5, 'end': 10}],
+              'appearanceDefaults': [{'subject': ident, 'attributes': [{'name': 'clothing', 'value': clothing}]}
+                                     for ident, clothing in zip(ids, ('산타 복장', '한복'))]}
+    saved = deepcopy(design)
+    request, _ = scenario_previs_input(record, '')
+    recovered, notes = recover_authored_appearance(design, request, asset_objects=set(ids))
+    assert not any(note['reason'] == 'asset_style_default_retained' for note in notes)
+    assert request.count('"운동복을 입은 여자 2가 보여요."') == 1
+    assert design == saved
+    assets = [{'id': 'hanbok', 'role': 'object', 'name': '여성한복.png'},
+              {'id': 'santa', 'role': 'object', 'name': '산타복_여성.png'}]
+    authored = resolve_scene_appearance(recovered, [], 10)
+    assert match_wardrobe_references(authored, assets, subjects=subjects) == {1: (ids[1],), 2: (ids[0],)}
+    cast = [{'id': ids[0], 'appearance': {'clothing': '교복', 'hair': '긴 머리'}},
+            {'id': ids[1], 'appearance': {'clothing': '청바지'}}]
+    _, projected, _ = project_cast_appearance(recovered, cast, 10, identity_references={}, asset_objects=set(ids))
+    states = {state['id']: state['appearance'] for state in projected['states']}
+    for scene in projected['scenes']:
+        appearance = {item['object']: states[item['state']] for item in scene['objects']}
+        assert appearance[ids[0]] == {'clothing': '산타 복장', 'hair': '긴 머리'}
+        assert appearance[ids[1]]['clothing'] == '한복'
+
+    import asyncio
+    import json
+    from .previs.planning import plan_scene
+
+    calls = []
+    async def capture(path, body, **kwargs):
+        calls.append(json.loads(body['input'][0]['content']))
+        raise RuntimeError('stop at model boundary')
+
+    job = {'chatModel': 'mock', 'request': request, 'duration': 10, 'aspect': '16:9',
+           'scenarioTitles': ['인사', '유지'], 'scenarioSourceCards': cards}
+    with pytest.raises(RuntimeError, match='stop at model boundary'):
+        asyncio.run(plan_scene(capture, job, [], lambda *_: None))
+    payload, = calls
+    assert payload['request'] == request
+    assert payload['sourceCards'][0]['wardrobeAssignments'] == cards[0]['wardrobeAssignments']
+    assert 'wardrobeAssignments' not in payload['sourceCards'][1]

@@ -2,7 +2,7 @@
 import time
 import httpx
 from copy import deepcopy
-from ai_video.model_gateway import available_models
+from ai_video.model_gateway import available_models, canonical_model
 from ..model_client import request_openai
 from ..pipeline_log import log_message
 from ..prompt_filter import apply_presentation_rules, filter_user_prompts, guard_model_request
@@ -14,6 +14,11 @@ from ..remote_tools import operation_recovery_needed
 from .execution import run_scene, SceneDesignError, SceneQualityGateError, execution_validation_issues
 from .projects import invoke, ensure_project
 from .jobs import execute_job
+from ..blender_previs.generation import (
+    ANALYSIS_STAGE as BLENDER_ANALYSIS_STAGE, MODE as DIRECT_BLENDER,
+    MODEL as DIRECT_BLENDER_MODEL, STAGE as BLENDER_SCRIPT_STAGE,
+)
+from ..blender_previs.execution import execute_direct_previs
 from .policy import DESIGN_REGENERATION_LIMIT
 from ..scene_contract import SceneValidationError
 
@@ -155,26 +160,29 @@ async def build_scene(request, client, job, history, emit):
 
 async def run(agent, job, history, emit):
     started = time.monotonic()
+    direct_script = job.get('previsMode') == DIRECT_BLENDER
     await agent._connect(job, emit)
-    model = job.get('chatModel', agent.model)
+    model = canonical_model(DIRECT_BLENDER_MODEL) if direct_script else job.get('chatModel', agent.model)
     job['chatModel'] = model
     job['initialDesignRequestedModel'] = getattr(agent, 'initial_design_model', DEFAULT_INITIAL_DESIGN_MODEL)
     job['repairModel'] = getattr(agent, 'repair_model', DEFAULT_REPAIR_MODEL)
     job['designBudget'] = {'used': 0, 'limit': DESIGN_ATTEMPT_LIMIT}
     # Keep the current scene pipeline and record quality findings without blocking the render.
-    job['regenerateIncomplete'] = True
-    job['validationWarningsOnly'] = True
+    if not direct_script:
+        job['regenerateIncomplete'] = True
+        job['validationWarningsOnly'] = True
     async with httpx.AsyncClient(timeout=httpx.Timeout(180, connect=15), transport=agent.transport,
                                  follow_redirects=False) as http:
         async def request(path, body, *, stage_label=None):
             execution_review = stage_label == '프리비즈 실행 전 AI 검증'
+            direct_stage = stage_label in (BLENDER_ANALYSIS_STAGE, BLENDER_SCRIPT_STAGE)
             repair_record = {
                 PARTIAL_REPAIR_STAGE: 'sceneAdapterCompletion',
                 DESIGN_REPAIR_STAGE: 'runtimeRepairDesignBudget',
                 PREFLIGHT_REPAIR_STAGE: 'executionPreflight',
             }.get(stage_label)
             if path == 'responses':
-                if not repair_record and not execution_review and stage_label != INITIAL_DESIGN_STAGE:
+                if not repair_record and not execution_review and not direct_stage and stage_label != INITIAL_DESIGN_STAGE:
                     body = {**body, 'model': model}
                 elif body.get('model') not in available_models():
                     raise ValueError('프리비즈 설계·보정 모델이 지원 모델 목록에 없습니다.')
@@ -193,7 +201,7 @@ async def run(agent, job, history, emit):
                 emit('ai_usage', row)
 
             return await request_openai(http, agent.api_key, path, body, emit,
-                                        stage_label=stage_label, allow_fallback=not (repair_record or execution_review),
+                                        stage_label=stage_label, allow_fallback=not (repair_record or execution_review or direct_stage),
                                         usage_sink=record_usage,
                                         job_id=job['id'], session_id=job.get('sessionId'))
         job['promptFilter'] = await filter_user_prompts(
@@ -201,6 +209,8 @@ async def run(agent, job, history, emit):
             model=model, cached=job.get('promptFilter'), allow_fallback=True, combined=True,
             content_filter_enabled=job.get('promptFilter', {}).get('contentFilterEnabled', True))
         try:
+            if direct_script:
+                return await execute_direct_previs(request, agent.client, job, history, emit)
             return await build_scene(request, agent.client, job, history, emit)
         finally:
             emit('log', f'[previs-timing] 설계·Python 실행 전체: {time.monotonic() - started:.2f}초')

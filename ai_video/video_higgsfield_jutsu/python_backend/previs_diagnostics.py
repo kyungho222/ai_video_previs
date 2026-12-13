@@ -140,6 +140,7 @@ def build_previs_diagnostics(job):
             'sceneAdapter': deepcopy(job.get('sceneAdapter')),
             'revisionApplication':deepcopy(job.get('revisionApplication')),
             'sceneAdapterCompletion': deepcopy(job.get('sceneAdapterCompletion')),
+            'directBlenderAnalysis': deepcopy(job.get('directBlenderAnalysis')),
             'designModels':{'initialRequested':job.get('chatModel'),'initialActual':job.get('initialDesignModel'),
                             'repairConfigured':job.get('repairModel')},
             'runtimeRepairDesignBudget':deepcopy(job.get('runtimeRepairDesignBudget')),

@@ -47,6 +47,38 @@ def _render_progress(content, operation_id):
     return events
 
 
+def _render_log_summary(diagnostic):
+    status = diagnostic["status"]
+    label = {"succeeded": "완료", "failed": "실패", "timed_out": "시간 초과", "expired": "만료"}[status]
+    lines = [f"[previs-render] 렌더링 {label}"]
+    if status != "succeeded":
+        details = []
+        if code := diagnostic.get("errorCode"):
+            details.append(f"오류 코드 {code}")
+        details.append(f"원격 작업 {diagnostic['operationId']}")
+        lines.append(" · ".join(details))
+
+        frame = (diagnostic.get("lastCompletedFrame") or {}).get("frame")
+        if frame is not None:
+            end = (diagnostic.get("framePlan") or {}).get("end")
+            frame_progress = f"{frame}/{end}" if end is not None else str(frame)
+            lines.append(f"마지막 완료 프레임 {frame_progress}")
+
+    timings = []
+    for caption, value in (
+        ("렌더링", diagnostic.get("renderSeconds")),
+        ("응답 대기", diagnostic.get("observedWaitSeconds")),
+    ):
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError):
+            continue
+        timings.append(f"{caption} {seconds:.2f}초")
+    if timings:
+        lines.append(" · ".join(timings))
+    return "\n  ".join(lines)
+
+
 CAMERA_QUALITY_REPORT_CODE = """
 _jutsu_visibility_report = previs_validate_visibility(_jutsu_motion_requirements)
 print(_jutsu_json.dumps({"event": "previs_visibility", "report": _jutsu_visibility_report}))
@@ -214,7 +246,7 @@ def completion_result(job, message="프리비즈 MP4 생성이 완료되었습�
             "previsFallbackMode": (job.get('previsFallback') or {}).get('mode'), **outcome}
 
 
-async def finalize_current_previs(client, job, history, emit, *, settled_operation=None):
+async def finalize_current_previs(client, job, history, emit, *, settled_operation=None, render_source=None):
     """Retrieve a published video, or render the last settled scene, without another AI turn."""
     if (gate := job.get('sceneRenderGate')) and gate.get('status') not in RENDERABLE_SCENE_GATE_STATES:
         raise RuntimeError('핵심 실행 검증 결과가 확정되지 않아 MP4 렌더링을 시작할 수 없습니다.')
@@ -295,9 +327,7 @@ async def finalize_current_previs(client, job, history, emit, *, settled_operati
                         "markers": list(progress.values()) or previous.get("markers", []),
                     }
                     job["finalization"]["renderDiagnostics"] = diagnostic
-                    emit("log", "[previs-render] " + json.dumps(
-                        {k: v for k, v in diagnostic.items() if k != "markers"}, ensure_ascii=False,
-                    ))
+                    emit("log", _render_log_summary(diagnostic))
                     emit("checkpoint", None)
         if not isinstance(content, dict):
             raise RuntimeError("결과 마무리 도구 응답 형식이 올바르지 않습니다: " + kind)
@@ -454,14 +484,14 @@ async def finalize_current_previs(client, job, history, emit, *, settled_operati
         )
         raise RuntimeError("초기 장면을 확정하지 못해 렌더링할 수 없습니다. 마지막 원인: " + detail)
     operation_id = "finalize-previs-" + uuid4().hex[:16]
-    render_code = "result=render_previs(allow_quality_warnings=True)"
+    render_code = render_source or "result=render_previs(allow_quality_warnings=True)"
     arguments = {
         "projectId": project_id,
         "operationId": operation_id,
         "revision": revision,
         "expectedSceneSequence": sequence,
         "waitSeconds": 8,
-        "code": prepare_cloud_python(
+        "code": render_source or prepare_cloud_python(
             render_code,
             requirements=motion_requirements(
                 history,

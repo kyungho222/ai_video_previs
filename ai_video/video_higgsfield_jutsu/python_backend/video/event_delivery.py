@@ -14,7 +14,7 @@ from ..scenario.sections import COMMON_HEADINGS, mask_dialogue
 from .audio_controls import video_audio_rule
 from .errors import VideoError
 from ..asset_roles import canonical_asset_role
-from .policy import BACKGROUND_USE, wan_unlinked_object_directions
+from .policy import BACKGROUND_REBUILD_RULES, BACKGROUND_USE, wan_unlinked_object_directions
 
 
 def is_event_job(options, provider):
@@ -102,9 +102,11 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
                     image_targets.setdefault(matches[0], []).append(ident)
                     identities[ident] = f'Image {matches[0]}'
     refs = []
+    has_background_reference = False
     for i, asset in enumerate(assets if images_sent else (), 1):
         if canonical_asset_role(asset.get('role')) == 'background':
             refs.append(f"Image {i}: {BACKGROUND_USE}.")
+            has_background_reference = True
             continue
         targets = list(image_targets.get(i, ()))
         for link in (contract or {}).get('assetBindings', ()):
@@ -112,6 +114,8 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
                 targets.append(f"{link['objectId']} ({link.get('purpose', 'reference')})")
         name = ', '.join(dict.fromkeys(targets)) or asset.get('label') or asset.get('name') or ''
         refs.append(f"Image {i}: {asset.get('role', 'visual')} reference for {name}.")
+    if has_background_reference:
+        refs.append(BACKGROUND_REBUILD_RULES)
     if refs:
         refs.append('Use character views for identity and unchanged styling. Apply directed styling to the same person. '
                     'Never reproduce reference panels.')
@@ -439,7 +443,9 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
         wan=provider == 'wan')
     if mode in ('video', 'spatial_motion'):
         refs.append('Video 1 guides framing, camera moves, spatial layout, paths and verified support/contact. '
-                    'Follow authored action and expression. Never copy proxy appearance.')
+                    'Follow authored action and expression. Render every requested character at their specified '
+                    'times even when the video has no visible performers. Rebuild the setting from the background '
+                    'image or authored setting. Use temporary floor shadows for placement only; exclude proxy scenery and markings.')
     add('sequence_appearance', _sequence_appearance(appearance, duration))
     scene_rows = {row['name']: row for row in sections}
     _add_execution_staging(contract, duration,
@@ -449,7 +455,14 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
         refs.append('Begin with the supplied first frame. Keep each person and their assigned clothing '
                     'from that frame consistent throughout the video, subject to explicit timed changes.')
     elif guides:
-        refs.append('Use the supplied guide frame(s) for their composition and framing.')
+        if provider == 'wan' and images_sent:
+            opening_index = len(assets) + 1
+            refs.append(f'Image {opening_index}: opening composition reference. At the start, reproduce its '
+                        'requested cast visibility, relative placement and framing. Use the dedicated character '
+                        'and outfit images for identity and clothing. Keep the opening environment continuous '
+                        'across later shots unless the scene requests a location change.')
+        else:
+            refs.append('Use the supplied guide frame(s) for their composition and framing.')
     add('references', '\n'.join(refs))
     voices = []
     for identity, labels in spoken_labels.items():

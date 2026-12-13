@@ -6,7 +6,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from .contract import move_scene_title_time_to_body, scenario_banner, strip_scenario_banner
-from .sections import order_scenario_sections
+from .sections import inline_wardrobe_assignments, order_scenario_sections
 
 SCENARIO_INTRO = '아래 장면 순서대로 숏폼 프리비즈를 만들어 주세요.'
 # Story plus reviewed directions; individual ad-hoc requests keep their original limit.
@@ -159,5 +159,7 @@ def scenario_source_cards(record):
         }
         if scene.get('direction'):
             section = {**section, 'text': section['text'].rstrip() + '\n\n씬 연출:\n' + scene['direction'].strip()}
+        if assignments := inline_wardrobe_assignments(section['text']):
+            section = {**section, 'wardrobeAssignments': assignments}
         cards.append({**section, 'card': index})
     return cards

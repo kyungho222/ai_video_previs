@@ -1439,7 +1439,8 @@ class SpatialGuideBuilder:
         wardrobe_links = match_wardrobe_references(requested_timeline, assets,
             subjects=appearance_design.get('subjects', []), bindings=[*mapped_objects,
                 *((execution_contract or {}).get('assetBindings') or []), *bundle.get('assetObjectBindings', [])],
-            appearance_recovery=appearance_recovery, previs_samples=(execution_contract or {}).get('samples', ()))
+            appearance_recovery=appearance_recovery, previs_samples=(execution_contract or {}).get('samples', ()),
+            job_id=job_id)
         bundle['wardrobeBindings'] = [{'assetIndex': index, 'assetId': assets[index-1]['id'],
                                       'objectId': wearer, 'purpose': 'wear'}
                                      for index, wearers in wardrobe_links.items() for wearer in wearers]

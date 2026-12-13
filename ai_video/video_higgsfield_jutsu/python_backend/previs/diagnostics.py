@@ -144,7 +144,7 @@ async def read_text_diagnostics(client, operation, job, emit, info, invoke, dire
     return value
 
 
-async def download_diagnostics(download):
+async def download_diagnostics(download, *, max_bytes=MAX_DIAGNOSTICS_BYTES):
     url = download.get('url')
     await public_https(url)
     chunks, size = [], 0
@@ -154,7 +154,7 @@ async def download_diagnostics(download):
             response.raise_for_status()
             async for chunk in response.aiter_bytes():
                 size += len(chunk)
-                if size > MAX_DIAGNOSTICS_BYTES:
+                if size > max_bytes:
                     raise RuntimeError('장면 진단 파일의 다운로드 크기 제한을 초과했습니다.')
                 chunks.append(chunk)
     return b''.join(chunks)

@@ -468,6 +468,7 @@ def create_video_router(service):
                 options['prompt'])
         except ValueError as error:
             raise HTTPException(400, detail=str(error)) from None
+        reference_scene = source_scene_reference(service, source) or {}
         requested_mode = body.get("referenceMode", "auto")
         if requested_mode == "auto":
             if previous_job:
@@ -488,6 +489,15 @@ def create_video_router(service):
                 )
             else:
                 requested_mode = "video" if "video" in capabilities.reference_modes else "images"
+                source_duration = reference_scene.get("duration") or duration
+                if (provider == "wan" and source.get("jobId")
+                        and "spatial_motion" in capabilities.reference_modes
+                        and "references" in capabilities.spatial_inputs
+                        and 0 < len(assets) < capabilities.reference_image_limit
+                        and type(source_duration) in (int, float)
+                        and max(duration, source_duration) <= REFERENCE_CLIP_SECONDS
+                        and (account_db is not None or service.config.get("OPENAI_API_KEY"))):
+                    requested_mode = CAMERA_MP4_MODE
         include_video = body.get(
             "referenceVideo",
             previous_job["options"].get("referenceVideo", False) if previous_job else True,
@@ -521,7 +531,6 @@ def create_video_router(service):
         if user_template:
             prompt = options["prompt"] = body["prompt"].strip()
         from ..previs_reference import ensure_video_reference, unreliable_mp4_reason
-        reference_scene = source_scene_reference(service, source) or {}
         fallback_reason = None
         if (not user_template and mode in ('video', 'spatial_motion') and assets
                 and requested_mode not in ('compare_references', 'compare_first_frame')

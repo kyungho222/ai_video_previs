@@ -50,7 +50,7 @@ def test_submission_log_distinguishes_sent_wardrobe_from_a_generic_reference(cap
                             native_audio=True, reference_audio_count=0)
     assert caplog.records[-1].getMessage().splitlines() == [
         '[video-object-delivery] 작업 job · WAN wan3.0-video · 오디오 생성 켬',
-        '  woman · 착용 이미지 1 · 외형 이미지 2 · 의상 한복 · 보이스 설명 원문 확인 · 대사 1개 (1~3초)',
+        '  woman · 착용 이미지 1 · 외형 이미지 2 (얼굴 크롭 미사용) · 의상 한복 · 보이스 설명 원문 확인 · 대사 1개 (1~3초)',
         '  mirror · 연결 이미지 없음',
         '  이미지 3 Unlinked clothing · 첨부 · 프롬프트에서 객체 연결 미확인',
     ]

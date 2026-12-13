@@ -161,6 +161,12 @@ class MediaArchive:
                 "sceneDiagnosticsRef": job.get("sceneDiagnosticsRef")}
         if job.get('scenarioDirection'):
             data.update(scenarioDirection=job['scenarioDirection'], timingMode=job.get('timingMode', 'event'))
+        if job.get("previsMode"):
+            data["previsMode"] = job["previsMode"]
+            if job.get("blenderScript"):
+                data["blenderScript"] = job["blenderScript"]
+        if job.get("directBlenderAnalysis"):
+            data["directBlenderAnalysis"] = job["directBlenderAnalysis"]
         if job.get("scenarioSourceCards"):
             data["scenarioSourceCards"] = job["scenarioSourceCards"]
         if job.get("scenarioTitles"):

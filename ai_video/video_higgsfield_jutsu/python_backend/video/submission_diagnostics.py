@@ -81,6 +81,43 @@ def log_object_delivery(job_id, provider, model, prompt, metadata, images, *,
         logger.warning("[video-object-delivery] 작업 %s · 연결 로그 작성 실패 (%s)", job_id, type(error).__name__)
 
 
+def log_cast_review(job_id, metadata, report):
+    direction = metadata.get("characterDirection") or {}
+    subjects = ((metadata.get("executionContract") or {}).get("execution") or {}).get("subjects") or []
+    expected = {row["id"] for row in subjects if row.get("kind") == "human" and row.get("id")}
+    for actor in direction.get("cast", []):
+        if actor.get("casting_kind", "human") == "human":
+            expected.update(actor.get("source_object_ids") or [actor["character_id"]])
+    if not expected:
+        return
+
+    reference = metadata.get("referenceDelivery") or {}
+    status_labels = {"pass": "표본 일치", "issue": "불일치", "unknown": "미확인"}
+    checks = {row["category"]: row for row in report["checks"]
+              if row["category"] in ("cast", "identity")}
+    cast = checks.get("cast", {})
+    times = ", ".join(f"{value:g}" for value in report.get("sampledTimes", [])[:16])
+    lines = [
+        f"작업 {job_id} · 예상 인물 {len(expected)}명 · 검수 {status_labels.get(cast.get('status'), '미확인')}",
+        f"배역 {', '.join(sorted(expected))} · 영상 참조 {'있음' if reference.get('referenceVideoSent') else '없음'}"
+        f" · 참조 이미지 {reference.get('imageCount', 0)}장",
+    ]
+    if times:
+        lines.append(f"검수 표본 {times}초")
+    for category, label in (("cast", "인원"), ("identity", "외형·의상")):
+        check = checks.get(category, {})
+        if check.get("status") == "issue":
+            observed_times = ", ".join(f"{value:g}" for value in check.get("times", [])[:12])
+            detail = " ".join((check.get("detail") or "").split())[:350]
+            lines.append(f"{label} · {observed_times + '초 · ' if observed_times else ''}{detail}")
+
+    if cast.get("status") == "issue":
+        lines.append("근거는 생성 결과의 화면 표본이며 영상 모델 내부 원인은 미확인")
+        logger.warning("[video-cast-review] %s", "\n  ".join(lines))
+    else:
+        logger.info("[video-cast-review] %s", "\n  ".join(lines))
+
+
 def _object_delivery_record(prompt, metadata, images, segment):
     delivery = metadata.get("deliveryDirection") or {}
     contract = metadata.get("executionContract") or {}
@@ -106,6 +143,9 @@ def _object_delivery_record(prompt, metadata, images, segment):
     wardrobe = {int(match[1]): set(match[2].split(', ')) for match in re.finditer(
         r'^Image (\d+): clothing worn by ([^\r\n;]+) throughout; do not stage it separately\.$',
         prompt, re.MULTILINE)}
+    projections = {(row.get("assetId"), row.get("derivedSha256")): row
+                   for row in metadata.get("identityReferenceProjection") or ()
+                   if row.get("status") == "identity_only" and row.get("derivedSha256")}
     attachments = []
     for index, asset in enumerate(images, 1):
         asset_id = asset.get("id")
@@ -131,7 +171,9 @@ def _object_delivery_record(prompt, metadata, images, segment):
         background = canonical_asset_role(asset.get("role")) == "background" and (
             any(line.startswith(f"Image {index}: {BACKGROUND_USE}.") for line in prompt_lines)
             or any(row.get("image") == index and row.get("referenceUse") == BACKGROUND_USE for row in submitted_rows))
-        attachments.append({"imageIndex": index, "label": label, "promptLinks": prompt_links, "sceneBackground": background})
+        projection = projections.get((asset_id, asset.get("sha256")))
+        attachments.append({"imageIndex": index, "label": label, "promptLinks": prompt_links,
+                            "sceneBackground": background, "identityProjection": projection})
 
     objects = []
     for ident, subject in subjects.items():
@@ -151,7 +193,15 @@ def _object_delivery_record(prompt, metadata, images, segment):
                 if row["objectId"] == ident:
                     label = " " + image["label"] if image["label"] else ""
                     use = IMAGE_USE.get(row["use"], "참조")
-                    image_labels.append(f"{use} 이미지 {image['imageIndex']}{label}")
+                    image_label = f"{use} 이미지 {image['imageIndex']}{label}"
+                    if row["use"] == "identity":
+                        projection = image["identityProjection"]
+                        if projection:
+                            left, top, right, bottom = projection["sourceCrop"]
+                            image_label += f" (얼굴 중심 크롭 {right - left}×{bottom - top})"
+                        else:
+                            image_label += " (얼굴 크롭 미사용)"
+                    image_labels.append(image_label)
         voice_status = None
         if description:
             voice_status = "보이스 설명 원문 확인" if _in_prompt(description, prompt) else "보이스 설명 원문 미확인"

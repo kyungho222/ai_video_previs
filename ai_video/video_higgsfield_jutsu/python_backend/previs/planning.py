@@ -224,6 +224,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         payload['sourceCards'] = [
             {'card': i, 'heading': section['heading'], 'range': section.get('range'),
              **({'outputGroup': f'card_{i}'} if group_cards else {}),
+             **({'wardrobeAssignments': section['wardrobeAssignments']} if section.get('wardrobeAssignments') else {}),
              **({'text': section['text']} if group_cards or (
                  stored_cards and section['text'] not in current_request) else {})}
             for i, section in enumerate(cards)

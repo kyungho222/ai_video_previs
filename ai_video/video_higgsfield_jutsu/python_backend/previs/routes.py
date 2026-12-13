@@ -23,12 +23,15 @@ from ..scenario.sessions import MAX_PRODUCTION_CHARS, deduplicate_scenario_echo,
 from ..work_settings import request_work_metadata, effective_chat_model
 from ..media_archive import MediaExpired, ArchiveError
 from ..retention_policy import is_expired
+from ..blender_previs.generation import MODE as DIRECT_BLENDER, MODEL as DIRECT_BLENDER_MODEL
 UUID = r"[a-f0-9-]{36}"
 
 
 def _submission_response(job, session, *, reused=False):
     response={"jobId":job["id"],"sessionId":session,"duration":job["duration"],
               "sceneId":job["sceneId"],"version":job["version"],"baseVersion":job["baseVersion"]}
+    if job.get("previsMode") == DIRECT_BLENDER:
+        response["previsMode"] = DIRECT_BLENDER
     if reused:
         response["reused"]=True
     return response
@@ -94,7 +97,8 @@ def create_previs_router(service):
     @router.get("/api/chat/models")
     async def chat_models():
         return {"models": service.chat_models, "default": canonical_model(service.default_model),
-                "options": model_options(service.config, default=service.default_model)}
+                "options": model_options(service.config, default=service.default_model),
+                "directBlenderModel": canonical_model(DIRECT_BLENDER_MODEL)}
 
     @router.post("/api/previs/generate", status_code=202)
     @router.post("/api/chat", status_code=202, include_in_schema=False)
@@ -108,6 +112,10 @@ def create_previs_router(service):
             raise HTTPException(400, detail="JSON 요청 형식이 올바르지 않습니다.") from None
         if not isinstance(body, dict):
             raise HTTPException(400, detail="장면 내용을 입력하세요.")
+        mode = body.get("previsMode", "declarative")
+        if mode not in ("declarative", DIRECT_BLENDER):
+            raise HTTPException(400, detail="지원하지 않는 프리비즈 방식입니다.")
+        direct_script = mode == DIRECT_BLENDER
         header_session_id = request.headers.get("sessionId")
         body_session_id = body.get("sessionId")
         lowercase_session_id = body.get("sessionid")
@@ -190,7 +198,8 @@ def create_previs_router(service):
                     f"장면 내용이 {len(message):,}자로 8,000자를 초과했습니다. 내용을 줄여 주세요."
                 )
             raise HTTPException(400, detail=detail)
-        model = effective_chat_model(service, body.get("model", service.default_model))
+        model = (canonical_model(DIRECT_BLENDER_MODEL) if direct_script
+                 else effective_chat_model(service, body.get("model", service.default_model)))
         if not isinstance(model, str) or model not in service.chat_models:
             raise HTTPException(400, detail="허용된 채팅 모델을 선택하세요.")
         try:
@@ -249,6 +258,10 @@ def create_previs_router(service):
                     re.I,
                 )
             )
+            if direct_script and not body.get('sourceJobId'):
+                session_id, new_scene = None, True
+            elif direct_script:
+                new_scene = False
             account_db = request_account_db(request, body, service.config)
             reuse_settings={
                 'message':message,'aspect':aspect,'duration':body.get('duration'),
@@ -278,7 +291,7 @@ def create_previs_router(service):
                     revision_source=previous_source
             if revision_source and not new_scene:
                 from ..scene_revision import resolve_revision_baseline
-                revision_base=resolve_revision_baseline(service,revision_source,session_id)
+                revision_base=resolve_revision_baseline(service, revision_source, session_id, previs_mode=mode)
                 session_id=session_id or revision_base.get('sessionId')
                 baseline_prompt=revision_base.get('scenePrompt') or baseline_prompt
             if scenario is not None:
@@ -342,6 +355,8 @@ def create_previs_router(service):
             from ..scenario.sessions import scenario_source_cards
             job["scenarioSourceCards"] = scenario_source_cards(scenario)
         job["chatModel"] = model
+        if direct_script:
+            job["previsMode"] = DIRECT_BLENDER
         if account_db is not None:
             job[ACCOUNT_DB_FIELD] = account_db
         job["sessionId"] = session
@@ -391,7 +406,8 @@ def create_previs_router(service):
         return {'sourceJobId':baseline['id'], 'sessionId':baseline.get('sessionId'),
                 'sceneId':baseline.get('sceneId'), 'version':baseline.get('version'),
                 'scenePrompt':baseline.get('scenePrompt'), 'scenarioTitles':baseline.get('scenarioTitles'),
-                'duration':baseline.get('duration'), 'aspect':baseline.get('aspect')}
+                'duration':baseline.get('duration'), 'aspect':baseline.get('aspect'),
+                'previsMode':baseline.get('previsMode') or 'declarative'}
 
     @router.get("/api/jobs/{job_id}/source")
     async def version_source(job_id: str):
@@ -566,6 +582,18 @@ def create_previs_router(service):
             content_disposition_type="attachment" if download else "inline",
             headers={"cache-control": "no-store"},
         )
+
+    @router.get("/api/jobs/{job_id}/blender-script")
+    async def blender_script(job_id: str):
+        job = service.store.get(job_id)
+        script = ((job or {}).get("data") or {}).get("blenderScript") or {}
+        if not isinstance(script.get("code"), str) or job["state"] != "completed":
+            raise HTTPException(404, detail="완료된 Blender 설계 코드가 없습니다.")
+        return Response(script["code"], media_type="text/x-python", headers={
+            "Content-Disposition": 'attachment; filename="previs.py"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        })
 
     @router.get("/api/jobs/{job_id}/media/{index}")
     async def media(job_id: str, index: int, request: Request, download: bool = False):

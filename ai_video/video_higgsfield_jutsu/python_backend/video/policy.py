@@ -11,6 +11,11 @@ CAMERA_GUIDE_RULES = 'Camera/staging markers define camera and body paths only. 
 INDEPENDENT_REACTION_RULES = 'Characters react independently and causally. Preserve explicit synchronization, stillness and event counts; never repeat an action without a request.'
 
 BACKGROUND_USE = 'primary scene-wide setting; takes precedence over conflicting setting descriptions and previs scenery'
+BACKGROUND_REBUILD_RULES = (
+    'Rebuild a similar 3D environment from the background reference. Preserve its recognizable visual style, '
+    'materials, lighting and atmosphere. Adapt the layout, scale and perspective around the requested '
+    'character and prop positions, movement and camera. Keep the rebuilt space consistent across shots.'
+)
 
 
 def submitted_unreferenced_objects(prompt):
@@ -37,7 +42,7 @@ def wan_unlinked_object_directions(subjects, linked, assets, bindings):
             'Keep authored count, placement, visibility and timing; preserve all other assigned references.',
             *(f"Unreferenced object {s['id']}: {s.get('label') or s['id']}." for s in missing)]
 
-BACKGROUND_REFERENCE_RULES = 'BACKGROUND REFERENCE: Use supplied background assets as the ' + BACKGROUND_USE + '. Match perspective, scale and support to the authored camera and staging.'
+BACKGROUND_REFERENCE_RULES = 'BACKGROUND REFERENCE: Use supplied background assets as the ' + BACKGROUND_USE + '. ' + BACKGROUND_REBUILD_RULES
 
 ASSET_AUTHORITY_RULES = 'CHARACTER REFERENCES: Linked assets define face, apparent age, gender and other physical traits over story labels and previs proxies. Apply resolved styling at their stated times. Default personas yield to the requested role and acting. Unbound roles follow prompt appearance. Follow user direction for actions, speech, timing, props and camera. Preserve current appearance across cuts.' + ' ' + BACKGROUND_REFERENCE_RULES
 
@@ -45,7 +50,7 @@ NON_CHARACTER_ASSET_PRIORITY_RULES = (
     'Non-character assets take priority where an assigned asset and the brief specify the same attribute. '
     'Use the background asset for setting identity and look, and matching prop or other non-character assets '
     'for their type, appearance and materials. Carry the resolved setting and props across shots. '
-    'Build a coherent 3D environment around the requested staging, matching perspective, scale and support. '
+    + BACKGROUND_REBUILD_RULES + ' '
     'Use the brief for unassigned objects, actions, camera and timing. Preserve the image composition only '
     'when explicitly requested.'
 )

@@ -14,6 +14,33 @@ def mask_dialogue(text):
                   lambda match: re.sub(r'[^\r\n]', ' ', match[0]), text)
 
 
+_INLINE_WARDROBE = re.compile(
+    r'(?<![\w-])(?P<clothing>[가-힣A-Za-z]+(?:[ \t]+복장)?)'
+    r'(?:을|를)[ \t]*(?P<wearing>입은|착용한|한)[ \t]+'
+    r'(?P<role>여자|여성|남자|남성)[ \t]*(?P<number>\d+)'
+    r'(?=$|[\s,.!?·)]|(?:은|는|이|가|와|과|도)(?=\W|$))'
+)
+
+
+def inline_wardrobe_assignments(text):
+    """Split explicit numbered wearing clauses on the internal scenario copy."""
+    unquoted = re.sub(r'‘[^’]*’', lambda match: ' ' * len(match[0]), mask_dialogue(text))
+    assignments = []
+    for line in unquoted.splitlines():
+        if re.match(r'\s*(?:[-*+]\s*)?(?:대사|발성|dialogue)\s*[:：]', line, re.I):
+            continue
+        if re.search(r'않|말고|흉내|척|경우|대신|아니', line):
+            continue
+        for match in _INLINE_WARDROBE.finditer(line):
+            clothing = match['clothing']
+            if match['wearing'] == '한' and not clothing.endswith(('복', '복장', '차림')):
+                continue
+            assignment = {'wearer': f"{match['role']} {match['number']}", 'clothing': clothing}
+            if assignment not in assignments:
+                assignments.append(assignment)
+    return assignments
+
+
 def scenario_sections(text):
     """Split on section headings outside quoted dialogue."""
     headings = list(re.finditer(r'(?m)^##[ \t]+([^\r\n]+?)[ \t]*\r?$', mask_dialogue(text)))

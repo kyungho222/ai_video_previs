@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from .errors import AssetError, VideoError
 
 from .validation import validate_video_result
+from .submission_diagnostics import log_cast_review
 from ..ai_usage import TERMINAL_VIDEO_STATES, report_usage, usage_row
 from ..usage_registration import record_video_usage
 from ..work_settings import video_analysis_model
@@ -120,7 +121,7 @@ async def _review_completed_video(self, job, owner, reference, candidate, folder
                             if current["metadata"].get("characterDirection") else None,
         execution_contract=None if event_review else current['metadata'].get('executionContract'),
         output_duration=options['duration'],
-        appearance_timeline=None if event_review else delivery.get('appearanceTimeline'),
+        appearance_timeline=delivery.get('appearanceTimeline'),
     )
     audio_delivery = current["metadata"].get("audioDelivery")
     if audio_delivery:
@@ -180,6 +181,7 @@ async def _review_completed_video(self, job, owner, reference, candidate, folder
     parts.append(f"audio={request_compliance['audio']}")
     logger = logging.getLogger('uvicorn.error')
     logger.info('[video-validation] job=%s %s', job_id, ' '.join(parts))
+    log_cast_review(job_id, current['metadata'], output_report)
     from .policy import submitted_unreferenced_objects
 
     for ident in submitted_unreferenced_objects(current['metadata'].get('submittedPrompt') or ''):

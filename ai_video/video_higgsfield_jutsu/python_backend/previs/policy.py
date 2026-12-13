@@ -38,6 +38,8 @@ When the response schema contains beatsByCard, put one or more beats in each sou
 Python supplies the card ID for those beats. For requirements.beats, use zero-based indices across
 the full sequence, counting each beat in sourceCards order. With a flat beats schema, copy the corresponding
 sourceCards.card into beat.card when available and include every source card in order.
+Use sourceCards.wardrobeAssignments as per-wearer clothing evidence. Resolve each wearer to its own
+registry ID. Preserve the original scene prose and dialogue, and prioritize explicit user revisions.
 Allocate brief transitions and gestures enough time to register, and preserve the total card window.
 Never write Python, imports, helper functions, project IDs or tool calls. The server executes
 the geometry, rig, animation, camera and render. All descriptions are scene data.

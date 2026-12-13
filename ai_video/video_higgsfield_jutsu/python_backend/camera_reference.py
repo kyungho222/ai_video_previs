@@ -10,7 +10,7 @@ from .cloud_python import prepare_cloud_python
 from .video_errors import VideoError, MAX_REFERENCE_BYTES
 from .video_media import download_video, inspect_video
 
-CAMERA_REFERENCE_VERSION = 4
+CAMERA_REFERENCE_VERSION = 7
 
 
 def unbound_camera_reference_ids(subjects, assets, character_bindings, object_links=None, *, mapped_object_ids=()):
@@ -116,7 +116,7 @@ async def prepare_camera_reference(client, project_id, target, record, save, pro
     if operation.get("status") != "succeeded":
         raise VideoError("카메라·배치 전용 MP4 렌더링이 완료되지 않았습니다. 원격 작업 상태를 확인하세요.")
     details = operation.get("result") or {}
-    if hide_actor_markers and details.get("actorMarkers") != "hidden":
+    if hide_actor_markers and details.get("actorMarkers") not in {"hidden", "floor_contact"}:
         raise VideoError("인물 마커 제거가 확인되지 않은 카메라 MP4는 사용할 수 없습니다.")
     if hide_actor_markers and details.get("skipReason") == "no_visible_scene_landmarks":
         save({**record, "state": "skipped", "render": details})

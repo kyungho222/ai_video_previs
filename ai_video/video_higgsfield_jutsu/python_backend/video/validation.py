@@ -13,6 +13,7 @@ from pathlib import Path
 from ..spatial_guides import image_data_url, read_json_response, sample_frames
 from .prompts import PREVIS_RULES, CONTINUITY_RULES, SPEECH_LANGUAGE_RULES
 from .errors import PromptLengthError
+from .submission_diagnostics import _object_delivery_record
 from .policy import ASSET_DELIVERY_AUTHORITY_RULES, NON_CHARACTER_ASSET_PRIORITY_RULES, submitted_unreferenced_objects
 from ..scene_flow import FIRST_SCENE_CONTINUITY, SCENE_FLOW_RULES
 from ..review_images import pack_review_images
@@ -20,7 +21,7 @@ from ..previs_reference import (verify_execution_contract, execution_contract_pr
                                 valid_result_bbox)
 
 VALIDATION_VERSION = "video-validation-v12-screen-text" + "-appearance-repair-v2-semantic-attributes"
-OUTPUT_VALIDATION_VERSION = VALIDATION_VERSION + '-partial-checks-v1-boundary-cuts-v3-frame-evidence-prop-ownership-v1-display-evidence-v1-camera-evidence-v2'
+OUTPUT_VALIDATION_VERSION = VALIDATION_VERSION + '-partial-checks-v1-boundary-cuts-v3-frame-evidence-prop-ownership-v1-display-evidence-v1-camera-evidence-v2-cast-evidence-v1'
 INPUT_REVIEW_LIMIT = 1
 CHECK_NAMES = ("cast", "identity", "anatomy", "motion", "staging", "camera", "screen_text")
 
@@ -79,6 +80,33 @@ OUTPUT_SCHEMA = {
     "required": ["summary", "checks", "repairPrompt", "screenTextFinding"],
     "additionalProperties": False,
 }
+
+
+def ground_cast_checks(checks, result_times):
+    rejected = []
+    for row in checks:
+        if row['category'] not in ('cast', 'identity') or row['status'] != 'issue':
+            continue
+        if (row['detail'].strip() and row['times']
+                and all(any(abs(time - sample) <= 0.05 for sample in result_times)
+                        for time in row['times'])):
+            continue
+        rejected.append(dict(row))
+        row.update(status='unknown', detail='결과 영상의 유효한 표본 시각 또는 관찰 근거가 없어 판정을 보류했습니다.', times=[])
+    return rejected
+
+
+def output_review_cast(character_direction, appearance_timeline):
+    resolved_clothing = {state.get('object') for state in (appearance_timeline or {}).get('states', [])
+                         if (state.get('appearance') or {}).get('clothing')}
+    cast = []
+    for actor in character_direction.get('cast', []):
+        row = {key: actor.get(key) for key in ('character_id', 'label', 'source_object_ids', 'appearance')}
+        appearance = row['appearance']
+        if isinstance(appearance, dict) and resolved_clothing.intersection(actor.get('source_object_ids') or ()):
+            row['appearance'] = {key: value for key, value in appearance.items() if key != 'clothing'}
+        cast.append(row)
+    return cast
 
 
 def normalize_output_checks(value):
@@ -539,6 +567,19 @@ def exclude_linked_asset_corrections(report, timeline):
     return result
 
 
+def submitted_review_mappings(prompt, images, appearance_timeline):
+    metadata = {"deliveryDirection": {"appearanceTimeline": appearance_timeline}}
+    attachments = _object_delivery_record(prompt, metadata, images, None)["images"]
+    mappings = []
+    for attachment in attachments:
+        entities = list(dict.fromkeys(link["objectId"] for link in attachment["promptLinks"]))
+        if attachment["sceneBackground"]:
+            entities.append("background")
+        if entities:
+            mappings.append({"imageIndex": attachment["imageIndex"], "entities": entities})
+    return mappings
+
+
 async def validate_video_request(
     request,
     *,
@@ -595,6 +636,9 @@ async def validate_video_request(
         "reviewModel": model,
         "referenceSha256": hashlib.sha256(Path(reference).read_bytes()).hexdigest() if reference is not None and Path(reference).is_file() else None,
     }
+    submitted_mappings = submitted_review_mappings(prompt, images, appearance_timeline) if assembled_delivery else []
+    if submitted_mappings:
+        context["submittedAssetMappings"] = submitted_mappings
     if excluded_appearance:
         context['appearanceReviewExclusions'] = excluded_appearance
         context['appearanceCorrectionScope'] = 'unassigned_roles_only_v2'
@@ -733,7 +777,10 @@ async def validate_video_request(
                 "Keep inference uncertainty out of imperative camera instructions. If an exact requested "
                 "orbit cannot be measured from samples, retain the request without claiming measured "
                 "confirmation. Measurement uncertainty alone is not a prompt conflict. Match asset assignments to actual image "
-                "indices. A group sheet is one image with several named members, not several supplied "
+                "indices. When submittedAssetMappings lists an image, Python already has its submitted assignment; "
+                "return mappings for the remaining images and report any real visual contradiction in issues. "
+                "Omitting a listed assignment from your response is not a conflict. "
+                "A group sheet is one image with several named members, not several supplied "
                 "images. Separate views of the same member do not add cast. Identify actual identity or "
                 "appearance conflicts between current text and assets. Summarize input/prompt consistency only; "
                 "do not claim the future generated video has already fulfilled the actions. Return concise Korean summary "
@@ -790,6 +837,13 @@ async def validate_video_request(
                 for item in mappings
                 if isinstance(item, dict) and type(item.get("imageIndex")) is int
             }
+            restored_mappings = [row for row in submitted_mappings if row["imageIndex"] not in covered]
+            if restored_mappings:
+                report["assetMappingsRestoredFromSubmission"] = [row["imageIndex"] for row in restored_mappings]
+                mappings = sorted([*mappings, *restored_mappings],
+                                  key=lambda row: row.get("imageIndex", 0)
+                                  if isinstance(row, dict) and type(row.get("imageIndex")) is int else 0)
+                covered.update(row["imageIndex"] for row in restored_mappings)
             if set(range(1, len(images) + 1)) - covered:
                 issues.append("실제 전달 이미지 일부의 에셋 대응 관계가 빠졌습니다.")
             report["attempts"].append(
@@ -992,8 +1046,7 @@ async def validate_video_result(
             "originalConcept": "Current user request is authoritative; source images show staging.",
             "submittedPrompt": "See authoritative current user request, cast and source samples; no full prompt rewrite.",
             "criticalMoments": critical_moments,
-            "characterDirection": ({'cast':[{k:c.get(k) for k in ('character_id','label','appearance')}
-                for c in character_direction.get('cast',[])],
+            "characterDirection": ({'cast':output_review_cast(character_direction, appearance_timeline),
                 'actions':(character_direction.get('plan') or {}).get('actions',[])} if character_direction else None),
             "actualAssets": image_context(images),
             "previsTimes": [frame["time"] for frame in original],
@@ -1042,6 +1095,11 @@ async def validate_video_result(
             "When characterDirection is supplied, identify each visible actor by character_id and check its "
             "assigned appearance, action, contacts and staging. "
             "Check each actor's body facing, initial posture, prop ownership/release and action order against the source, not only cast positions. "
+            "ASSET and PREVIS panels are references, never observations of the generated video. Cite only "
+            "the timestamp printed on a RESULT or DENSE RESULT panel, never a panel or sample number. "
+            "For any cast or identity issue, describe the visible distinguishing feature and its expected counterpart. "
+            "For wardrobe, cite concrete visible construction or accessories; a cropped collar alone is insufficient "
+            "to identify an entire outfit. Use unknown for ambiguous or obscured evidence. "
             "For identity, compare apparent age, hair length/color/tied-or-loose style, clothing, accessories and object materials "
             "at each result timestamp with appearanceTimeline when provided. Each state is already resolved by Python; "
             "For linked states, the asset determines apparent age, face and body. For asset_identity_prompt_style states, use resolved wardrobe and styling over the asset. "
@@ -1056,8 +1114,12 @@ async def validate_video_result(
             "audio analysis; report only visual evidence from these images. Return one check for each "
             "category: cast count/duplication, identity/wardrobe/proxy residue, complete anatomy, "
             "natural movement, character staging/travel/occlusion, camera framing/viewpoint, and screen_text. "
-            "For cast, count all visible on-stage performers including supporting musicians and backup singers; "
-            "do not treat them as part of the scenery. Report unrequested performers when clearly visible. "
+            "For cast, count distinct visible people in each RESULT sample, including people behind the leads "
+            "and supporting performers. Check whether a second copy of a character appears while the original "
+            "is still visible, including after a cut or wearing the asset's default clothing. Distinguish actual "
+            "people from reflections, photos and screens. Report clearly unrequested people or duplicates as a "
+            "cast issue even if all requested cast are present. In the cast detail, give the expected and "
+            "observed count, visible evidence, and exact sample times. Do not infer the generation cause. "
             "For screen_text, check for unrequested subtitles, captions, lyrics, titles and overlay text, including "
             "garbled pseudo-text. Dialogue and lyrics are audio only unless the current user explicitly requests display. "
             "Adding lyrics to a song means audible words. When explicitScreenTextDisplay is false, never report "
@@ -1131,6 +1193,9 @@ async def validate_video_result(
         if camera_rejection:
             report['cameraObservationReview'] = {'invalidTimes': sorted(invalid_camera_times),
                                                  'originalCheck': camera_rejection}
+        cast_rejections = ground_cast_checks(checks, context['resultTimes'] + context['denseTimes'])
+        if cast_rejections:
+            report['castEvidenceReview'] = {'rejectedChecks': cast_rejections}
         report['checkNormalization'] = normalization
         if (
             not isinstance(result.get("summary"), str)
@@ -1160,9 +1225,10 @@ async def validate_video_result(
             status=status,
             summary=('유효한 프레임 좌표가 없는 카메라 판정을 제외했습니다.' if camera_rejection
                      else '화면 표시 요청의 근거가 없는 판정을 제외했습니다.' if screen_text_rejection
+                     else '인원·외형 판정 중 결과 프레임 근거가 부족한 항목은 미확인입니다.' if cast_rejections
                      else result.get("summary", "")),
             checks=checks,
-            repairPrompt='' if screen_text_rejection or camera_rejection else result.get("repairPrompt", ""),
+            repairPrompt='' if screen_text_rejection or camera_rejection or cast_rejections else result.get("repairPrompt", ""),
             sampledTimes=context["resultTimes"],
             denseTimes=context["denseTimes"],
         )
