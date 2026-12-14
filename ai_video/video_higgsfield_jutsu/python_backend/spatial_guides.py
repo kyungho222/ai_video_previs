@@ -43,7 +43,7 @@ from .spatial_guide_generation import (OpenAIGuideImageEditor, ACTIVITY_SPACE_RU
 from .spatial_guide_storage import (replace_guide_manifest, reuse_guide_bundle,
     invalidate_visibility_guides, prepare_guide_bundle, save_guide_bundle, guide_implementation_digest)
 
-GUIDE_VERSION = "spatial-guides-v10-wardrobe-bindings"
+GUIDE_VERSION = "spatial-guides-v11-authored-entrance-wardrobe"
 
 
 GUIDE_GENERATION_ATTEMPTS = 1
@@ -1372,6 +1372,7 @@ class SpatialGuideBuilder:
         casting_order=None,
         execution_contract=None,
         reuse_lookup=None,
+        authored_entrances=None,
     ):
         generation_limit = ENDPOINT_GENERATION_ATTEMPTS if input_format in ("first_frame", "first_last") else GUIDE_GENERATION_ATTEMPTS
         directory = Path(directory)
@@ -1390,7 +1391,8 @@ class SpatialGuideBuilder:
             execution_contract=execution_contract, reuse_lookup=reuse_lookup,
             implementation_digest=guide_implementation_digest(), guide_version=GUIDE_VERSION,
             asset_authority_rules=ASSET_DELIVERY_AUTHORITY_RULES, activity_space_rules=ACTIVITY_SPACE_RULES,
-            single_character_rule=SINGLE_CHARACTER_RULE, reuse_guide_bundle=reuse_guide_bundle)
+            single_character_rule=SINGLE_CHARACTER_RULE, reuse_guide_bundle=reuse_guide_bundle,
+            authored_entrances=authored_entrances)
 
         def save():
             save_guide_bundle(bundle, manifest_path, progress, replace=replace_guide_manifest)
@@ -1409,8 +1411,10 @@ class SpatialGuideBuilder:
             casting_order=casting_order, appearance_contract=appearance_contract,
             execution_contract=execution_contract, save=save, check_owner=check_owner)
         from .character_direction import (resolve_scene_appearance, recover_authored_appearance,
-                                          guide_appearance_at, match_wardrobe_references)
+                                          guide_appearance_at, match_wardrobe_references,
+                                          unassigned_wardrobe_indices)
         from .previs_reference import derive_execution_object_links
+        from .scene_intent import authored_entrance_cards, source_scene_sections
         design = appearance_contract or {}
         subject_ids = {s['id'] for s in design.get('subjects', [])}
         appearance_links = derive_execution_object_links(
@@ -1444,6 +1448,17 @@ class SpatialGuideBuilder:
         bundle['wardrobeBindings'] = [{'assetIndex': index, 'assetId': assets[index-1]['id'],
                                       'objectId': wearer, 'purpose': 'wear'}
                                      for index, wearers in wardrobe_links.items() for wearer in wearers]
+        omitted_wardrobe = unassigned_wardrobe_indices(assets, wardrobe_links, bindings=[
+            *((execution_contract or {}).get('assetBindings') or []), *bundle.get('assetObjectBindings', [])])
+        source_request = user_request or brief
+        entrance_cards = authored_entrances
+        if entrance_cards is None:
+            request_sections = source_scene_sections(source_request)
+            source_sections = request_sections or source_scene_sections(brief)
+            entrance_cards = authored_entrance_cards([section['text'] for section in source_sections],
+                design.get('subjects', ()), latest=source_request if not request_sections and source_request != brief else '')
+        bundle['authoredEntranceCards'] = entrance_cards
+        bundle['omittedWardrobeAssetIndices'] = sorted(omitted_wardrobe)
         from .character_profiles import guide_profile_mapping
         appearance_mapping = guide_profile_mapping(bundle['mapping'], bundle['assetParts'], original_assets)
 
@@ -1459,7 +1474,8 @@ class SpatialGuideBuilder:
             user_request=user_request, save=save, check_owner=check_owner,
             image_data_url=image_data_url, create_analysis_sheets=create_analysis_sheets,
             verify_guide_response=verify_guide_response,
-            guide_measurement_format_only=guide_measurement_format_only)
+            guide_measurement_format_only=guide_measurement_format_only,
+            entrance_cards=entrance_cards, omitted_wardrobe=omitted_wardrobe)
         bundle["status"] = (
             "ready"
             if all(guide["status"] == "verified" for guide in bundle["guides"])

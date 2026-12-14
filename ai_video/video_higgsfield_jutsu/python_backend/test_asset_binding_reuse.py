@@ -7,6 +7,159 @@ from .scene_direction import direction_wire_schema
 from .spatial_guides import validate_mapping
 
 
+def test_guide_entrance_masks_only_the_early_frame_and_drops_unassigned_outfit():
+    from .spatial_guide_generation import guide_mapping_for_frame
+
+    visible = [{'index': i, 'visible': True, 'bbox': [.1, .1, .4, .8]} for i in range(2)]
+    mapping = {'entities': [
+        {'id': 'man_photo', 'label': 'man', 'executionObjectIds': ['man'], 'assetIndices': [1], 'frames': visible},
+        {'id': 'woman_photo', 'label': 'woman', 'executionObjectIds': ['woman'], 'assetIndices': [2], 'frames': visible},
+        {'id': 'outfit', 'label': 'outfit', 'assetIndices': [3], 'frames': visible},
+    ]}
+    resolved = {'woman_photo': {'objectId': 'woman', 'attributes': {'clothing': 'uniform'}}}
+    opening = guide_mapping_for_frame(mapping, resolved, hidden_objects={'woman'}, omitted_assets={3}, frame_index=0)
+    assert [entity['id'] for entity in opening['entities']] == ['man_photo', 'woman_photo']
+    assert opening['entities'][0]['frames'][0]['visible']
+    assert not opening['entities'][1]['frames'][0]['visible']
+    assert opening['entities'][1]['frames'][1]['visible']
+    assert mapping['entities'][1]['frames'][0]['visible']
+
+
+def test_unnumbered_wearing_phrase_after_setting_keeps_the_costume_throughout():
+    from .video.event_delivery import build_event_delivery
+
+    actor = {'id': 'actor_m', 'kind': 'human', 'label': '남성'}
+    other = {'id': 'actor_f', 'kind': 'human', 'label': '여성'}
+    execution = {'subjects': [actor, other],
+                 'scenes': [{'start': 0, 'end': 5}, {'start': 5, 'end': 10}]}
+    options = {'duration': 10, 'scenarioDirection': {'title': '인사', 'summary': '', 'scenes': [
+        {'title': '인사', 'prompt': '장식이 가득한 거실, 루돌프 옷을 입은 남자가 손을 흔든다.'},
+        {'title': '마무리', 'prompt': '여성이 옆에 선다.'},
+    ]}}
+    cast = [{'character_id': 'profile', 'source_object_ids': ['actor_m'],
+             'appearance': {'clothing': '교복', 'hair': '검은 머리'},
+             'asset_refs': [{'asset_id': 'person'}]}]
+    assets = [{'id': 'costume', 'role': 'object', 'name': '루돌프.png'},
+              {'id': 'person', 'role': 'character'}]
+    result = build_event_delivery(options, {'execution': execution}, provider='wan',
+                                  mode='video', assets=assets, cast=cast)
+    assert 'Image 1: clothing worn by actor_m throughout' in result['prompt']
+    assert 'Image 2: character reference for actor_m' in result['prompt']
+    assert 'actor_m [0-10s]: clothing=루돌프 옷' in result['prompt']
+    assert '교복' not in result['prompt']
+
+
+def test_event_wardrobe_reports_the_compared_clothing_and_link_outcome(caplog):
+    import logging
+    from .video.event_delivery import build_event_delivery
+
+    options = {'duration': 5, 'scenarioDirection': {'title': '인사', 'summary': '', 'scenes': [
+        {'title': '인사', 'prompt': '여성 1은 한복을 입고 인사한다.'},
+    ]}}
+    actor = {'id': 'woman', 'kind': 'human', 'label': '여성 1'}
+    execution = {'subjects': [actor], 'scenes': [{'start': 0, 'end': 5}],
+                 'appearanceDefaults': [{'subject': 'woman', 'attributes': [
+                     {'name': 'clothing', 'value': '한복'},
+                 ]}]}
+    assets = [{'id': 'outfit', 'role': 'object', 'name': '여성한복.png'},
+              {'id': 'other', 'role': 'object', 'name': '남성한복.png'},
+              {'id': 'different', 'role': 'object', 'name': '코트.png'}]
+    with caplog.at_level(logging.INFO, logger='uvicorn.error'):
+        result = build_event_delivery(options, {'execution': execution}, provider='wan',
+                                      mode='video', assets=assets, job_id='job')
+    assert 'clothing worn by woman' in result['prompt']
+    assert 'job=job stage=event_delivery' in caplog.text
+    assert 'reason=matched' in caplog.text
+    assert 'reason=role_mismatch' in caplog.text
+    assert 'reason=no_clothing_match' in caplog.text
+    assert '"woman": ["한복"]' in caplog.text
+
+
+@pytest.mark.parametrize('second_has_asset', [False, True])
+def test_multiple_characters_keep_original_assets_even_with_wardrobe_change(second_has_asset, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from .character_direction import project_identity_references
+
+    def fail_read(_):
+        pytest.fail('A multi-character job must not open an image to crop the face')
+
+    monkeypatch.setitem(sys.modules, 'cv2', SimpleNamespace(imread=fail_read))
+    assets = [{'id': 'first-asset', 'role': 'character', 'path': 'first.png'}]
+    bindings = [{'status': 'linked', 'assetIds': ['first-asset'], 'objectIds': ['first']}]
+    if second_has_asset:
+        assets.append({'id': 'second-asset', 'role': 'character', 'path': 'second.png'})
+        bindings.append({'status': 'linked', 'assetIds': ['second-asset'], 'objectIds': ['later']})
+    timeline = {'states': [{'object': 'first', 'appearance': {'clothing': '한복'},
+                           'appearanceAuthority': 'asset_identity_prompt_style'}]}
+    subjects = [{'id': 'first', 'kind': 'human'}, {'id': 'later', 'kind': 'human'}]
+    kept, report = project_identity_references(assets, timeline, bindings, None, subjects=subjects)
+    assert kept == assets
+    assert all(row['reason'] == 'multiple_scene_characters' and row['sourceUnchanged'] for row in report)
+    assert len(report) == len(assets)
+
+
+def test_geometry_warning_explains_the_subject_threshold_and_box_evidence():
+    from .spatial_guide_verification import geometry_warning_summary
+
+    issue = {'kind': 'estimated_geometry_disagreement', 'id': 'asset-2',
+             'centerDelta': .12345, 'allowedCenterDelta': .12,
+             'heightRatio': .556783, 'allowedHeightRatio': [.65, 1.5],
+             'sourceBox': [.1, .2, .4, .8], 'observedBox': [.23, .41, .51, .744]}
+    summary = geometry_warning_summary([issue], {'asset-2': '여성 1 (requested_female_1)'})
+    assert '여성 1 (requested_female_1) · 에셋 asset-2' in summary
+    assert '허용 범위 이탈 중심 위치·화면 높이' in summary
+    assert '중심차이 12.345% (허용 12%)' in summary
+    assert '높이비 55.678% (허용 65~150%)' in summary
+    assert '프리비즈 박스 [0.1,0.2,0.4,0.8]' in summary
+    assert 'AI 추정 박스 [0.23,0.41,0.51,0.744]' in summary
+
+
+def test_geometry_warning_breaks_down_vertical_boundary_disagreement():
+    from .spatial_guide_verification import geometry_warning_summary
+
+    issue = {'kind': 'estimated_geometry_disagreement', 'id': 'asset_2_id',
+             'centerDelta': .10745, 'allowedCenterDelta': .12,
+             'heightRatio': .592134, 'allowedHeightRatio': [.65, 1.5],
+             'sourceBox': [.242, .3211, .8891, 1], 'observedBox': [.234, .567, .771, .969]}
+    summary = geometry_warning_summary([issue], model_camera_composition_preserved=True)
+    assert '화면 높이 67.89% → 40.2%' in summary
+    assert '윗변 32.11% → 56.7% (+24.59%p)' in summary
+    assert '아랫변 100% → 96.9% (-3.1%p)' in summary
+    assert '높이 감소 기여: 윗변 24.59%p, 아랫변 3.1%p' in summary
+    assert 'AI 구도 판정 유지' in summary
+    assert '실제 크기 축소와 관측 박스 누락은 좌표만으로 구분 불가' in summary
+
+
+def test_geometry_warning_distinguishes_invalid_coordinate_format():
+    from .spatial_guide_verification import geometry_warning_summary
+
+    issue = {'kind': 'coordinate_unconfirmed', 'index': 1, 'reason': 'coordinate_units_unknown_or_out_of_bounds'}
+    assert 'observations[1].bbox: 좌표 단위를 확인할 수 없거나 변환 후 범위를 벗어남' in geometry_warning_summary([issue])
+
+
+def test_wardrobe_log_distinguishes_missing_media_metadata_and_scene_clothing(caplog):
+    import logging
+    from .character_direction import match_wardrobe_references
+
+    asset = {'id': 'costume', 'role': 'object', 'name': '루돌프.png'}
+    subjects = [{'id': 'requested_female_1', 'kind': 'human'}]
+    with caplog.at_level(logging.INFO, logger='uvicorn.error'):
+        for stage in ('guide', 'event_delivery'):
+            assert match_wardrobe_references({'states': []}, [asset], subjects=subjects,
+                                            job_id='job', stage=stage) == {}
+        assert match_wardrobe_references({'states': [
+            {'object': 'requested_female_1', 'appearance': {'clothing': item}}
+            for item in ('루돌프', '정장')
+        ]}, [{**asset, 'purpose': 'wardrobe'}], subjects=subjects, job_id='job') == {}
+
+    assert caplog.text.count('등록 역할=object · 의상 용도 태그=없음 · 지정 착용자=없음') == 2
+    assert caplog.text.count('의상 상태 근거=장면 의상 정보 없음') == 2
+    assert caplog.text.count('장면 인물=["requested_female_1"]') == 3
+    assert '의상 용도 태그={"purpose":"wardrobe"}' in caplog.text
+    assert '의상 상태 근거=구간별 의상이 다르거나 일부 미확정' in caplog.text
+
+
 def test_added_costume_is_a_wardrobe_reference_for_the_existing_actor():
     from .character_direction import (match_wardrobe_references, recover_authored_appearance,
                                       resolve_scene_appearance)

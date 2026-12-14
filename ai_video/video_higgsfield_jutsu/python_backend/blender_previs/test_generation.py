@@ -72,7 +72,7 @@ def test_incomplete_analysis_continues_to_code(invalid):
     assert code_request['scenario'] == job['request']
     if invalid != 'truncated':
         assert code_request['analysisDraft'] == analysis
-    assert job['blenderScript']['code'] == 'import bpy\n'
+    assert job['blenderScript']['generatedCode'] == 'import bpy\n'
 
 
 def test_user_revision_combines_previous_script_and_new_request():
@@ -101,3 +101,217 @@ def test_analysis_call_failure_can_still_generate_code():
     asyncio.run(generation.generate_script(request, job, lambda *_: None))
     assert job['directBlenderAnalysis']['status'] == 'incomplete'
     assert request.await_args.kwargs['stage_label'] == generation.STAGE
+
+
+@pytest.mark.parametrize('ranges', [[(0, 60), (61, 120)], [(0, 59), (60, 119)]])
+def test_analysis_normalizes_zero_based_frames_before_calling_the_model_again(ranges):
+    job = make_job()
+    analysis = make_analysis()
+    phase = analysis['phases'][0]
+    analysis['phases'] = [dict(phase, firstFrame=start, lastFrame=end) for start, end in ranges]
+    request = AsyncMock(side_effect=[
+        {'structuredContent': analysis},
+        {'output_text': 'import bpy\n'},
+    ])
+
+    asyncio.run(generation.generate_script(request, job, lambda *_: None))
+
+    plan = job['directBlenderAnalysis']['plan']
+    assert [(p['firstFrame'], p['lastFrame']) for p in plan['phases']] == [(1, 60), (61, 120)]
+    assert analysis['phases'][0]['firstFrame'] == 0
+    assert request.await_count == 2
+
+
+@pytest.mark.parametrize('critical', [True, False])
+def test_exhausted_repairs_only_render_usable_shots(monkeypatch, critical):
+    from . import execution
+
+    job = make_job()
+    job.update(blenderScript={'code': 'import bpy'}, composition={'state': 'building'})
+    script = {'sha256': 'test', 'bytes': 10}
+    operation = {'status': 'succeeded', 'revisionAfter': 1, 'sceneSequenceAfter': 1}
+    issue = {'kind': 'focus_out_of_frame', 'object': 'Head', 'camera': 'Camera', 'frame': 1}
+    facts = {
+        'resolution': [512, 288], 'resolutionPercent': 100, 'engine': 'BLENDER_WORKBENCH',
+        'fps': 24, 'frames': [1, 120, 1], 'meshCount': 2, 'camera': 'Camera',
+        'compositionIssues': [issue],
+        'unusableShots': [{'camera': 'Camera', 'frame': 1, 'targets': ['Head']}] if critical else [],
+    }
+    finalizer = AsyncMock(return_value={})
+    for name, value in {
+        'generate_script': AsyncMock(return_value=script), 'ensure_project': AsyncMock(return_value='project'),
+        'submit_scene': AsyncMock(return_value=operation), 'inspect_scene': AsyncMock(return_value=(operation, facts)),
+        'render_review_frames': AsyncMock(return_value=(operation, [], [])),
+        'finalize_current_previs': finalizer, 'claim_code_repair': lambda *_: False,
+    }.items():
+        monkeypatch.setattr(execution, name, value)
+
+    result = execution.execute_direct_previs(None, None, job, None, lambda *_: None)
+    if critical:
+        with pytest.raises(RuntimeError, match='Camera'):
+            asyncio.run(result)
+        finalizer.assert_not_awaited()
+        assert job['sceneRenderGate']['status'] == 'blocked'
+    else:
+        asyncio.run(result)
+        finalizer.assert_awaited_once()
+        assert job['sceneRenderGate']['status'] == 'ready_with_warnings'
+
+
+def test_material_factory_reuses_material_and_still_accepts_rgba():
+    from types import SimpleNamespace
+
+    class Material:
+        pass
+
+    def new_material(name):
+        material = Material()
+        material.name = name
+        return material
+
+    source = '''import bpy
+def build_scene():
+    def make_surface(name, shade):
+        mat = bpy.data.materials.new(name=name)
+        mat.diffuse_color = shade
+        return mat
+    surface = make_surface("skin", (0.8, 0.6, 0.5, 1.0))
+    return surface, make_surface("limb", surface)
+'''
+    normalized = generation.extract_script({'output_text': source})
+    assert generation.extract_script({'output_text': normalized}) == normalized
+
+    bpy = SimpleNamespace(types=SimpleNamespace(Material=Material),
+                          data=SimpleNamespace(materials=SimpleNamespace(new=new_material)))
+    scope = {'bpy': bpy}
+    exec(normalized.removeprefix('import bpy\n'), scope)
+    original, reused = scope['build_scene']()
+    assert reused is original
+    assert original.diffuse_color == (0.8, 0.6, 0.5, 1.0)
+
+
+def test_material_factory_does_not_override_return_value_of_other_helpers():
+    source = '''import bpy
+def use_surface(name, shade):
+    obj = bpy.data.objects.new(name, None)
+    obj.diffuse_color = shade
+    return obj
+'''
+    assert generation.extract_script({'output_text': source}) == source
+
+
+@pytest.mark.parametrize('operator,args', [('light_add', "type='AREA'"), ('camera_add', "location=(0, 0, 2)")])
+def test_unnamespaced_blender_creation_is_normalized(operator, args):
+    src = f'import bpy\nbpy.ops.{operator}({args})\n'
+    fixed = generation.extract_script({'output_text': src})
+    assert fixed == f'import bpy\nbpy.ops.object.{operator}({args})\n'
+    assert generation.extract_script({'output_text': fixed}) == fixed
+
+
+@pytest.mark.parametrize('source', [
+    'bpy.ops.light_add',
+    'bpy.ops.light_add.poll()',
+    'bpy.ops.render.render()',
+])
+def test_operator_normalization_keeps_other_access_restricted(source):
+    with pytest.raises(ValueError, match='허용되지 않는'):
+        generation.extract_script({'output_text': f'import bpy\n{source}\n'})
+
+
+@pytest.mark.parametrize('path', ['bpy.scene.timeline_markers', 'bpy.data.markers', 'bpy.markers'])
+def test_marker_creation_uses_current_scene(path):
+    src = f'import bpy\n{path}.new("CUT", frame=1)\n'
+    fixed = generation.extract_script({'output_text': src})
+    assert fixed == "import bpy\nbpy.context.scene.timeline_markers.new('CUT', frame=1)\n"
+
+
+@pytest.mark.parametrize('changed', [True, False])
+def test_repeated_scene_headings_share_one_timeline(changed):
+    job = make_job()
+    original = ('# Example\n\n## Scene 1. Opening\nThe actor sits.\n\nCamera: wide.\n\n'
+                '## Scene 2. Closing\nThe actor stands.\n\nCamera: close.')
+    echoed = '# Example\n\n## Scene 1. Opening\nThe actor sits.\n\n## Scene 2. Closing\nThe actor stands.'
+    if changed:
+        echoed = echoed.replace('The actor stands.', 'The actor stays seated.')
+    job['request'] = original + '\n\n추가 요청사항:\n' + echoed
+
+    payload = generation.scene_input(job)
+
+    assert payload['sourceSectionCount'] == 2
+    assert payload['scenario'] == original
+    assert payload.get('additionalRequirements') == (echoed if changed else None)
+    assert job['request'].endswith(echoed)
+
+
+@pytest.mark.parametrize(('aspect', 'resolution'), [('9:16', [288, 512]), ('16:9', [512, 288]),
+                                                     ('1:1', [384, 384]), ('3:4', [330, 440])])
+def test_initial_code_uses_server_resolution(aspect, resolution):
+    from types import SimpleNamespace
+
+    job = make_job()
+    job['aspect'] = aspect
+    raw = 'import bpy\nbpy.context.scene.render.resolution_x = 512\nbpy.context.scene.render.resolution_y = 912\n'
+    request = AsyncMock(side_effect=[{'structuredContent': make_analysis()}, {'output_text': raw}])
+    asyncio.run(generation.generate_script(request, job, lambda *_: None))
+
+    payload = json.loads(request.await_args.args[1]['input'][0]['content'])
+    assert payload['renderResolution'] == resolution
+    record = job['blenderScript']
+    assert record['generatedCode'] == raw
+    render = SimpleNamespace()
+    bpy = SimpleNamespace(context=SimpleNamespace(scene=SimpleNamespace(render=render)))
+    exec(record['code'].removeprefix('import bpy\n'), {'bpy': bpy})
+    assert [render.resolution_x, render.resolution_y, render.resolution_percentage] == [*resolution, 100]
+
+
+def test_direct_script_preserves_primitive_geometry_on_empty_placeholder():
+    script = """import bpy
+mesh = bpy.data.meshes.new('HeadMesh')
+mesh.from_pydata([(0, 0, 0)], [], [])
+bpy.ops.mesh.primitive_uv_sphere_add()
+head = bpy.context.active_object
+head.name = 'Head'
+head.data = mesh
+other.data = mesh
+"""
+    fixed = generation.extract_script({'output_text': script})
+    assert 'mesh.edges or mesh.polygons' in fixed
+    assert 'not head.data.polygons' in fixed
+    assert '\n    head.data = mesh\n' in fixed
+    assert '\nother.data = mesh\n' in fixed
+
+
+def test_direct_script_binds_unassigned_explicit_cuts_in_camera_order():
+    script = """import bpy
+def build_scene():
+    bpy.ops.object.camera_add()
+    opening = bpy.context.active_object
+    bpy.context.scene.timeline_markers.new('START', 1)
+    bpy.ops.object.camera_add()
+    incoming = bpy.context.active_object
+    bpy.context.scene.timeline_markers.new('CUT_MEDIUM', 73)
+    bpy.context.scene.timeline_markers.new('CHECK:pose', 80)
+    bpy.context.scene.camera = opening
+build_scene()
+"""
+    fixed = generation.extract_script({'output_text': script})
+    assert "timeline_markers['START'].camera = opening" in fixed
+    assert "timeline_markers['CUT_MEDIUM'].camera = incoming" in fixed
+    assert "timeline_markers.new('CHECK:pose', frame=80)" in fixed
+    assert "timeline_markers['CHECK:pose'].camera" not in fixed
+    ambiguous = generation.extract_script({'output_text': script.replace(
+        'scene.camera = opening', 'scene.camera = incoming')})
+    assert "timeline_markers['START'].camera" not in ambiguous
+
+
+def test_direct_script_keeps_explicit_cut_bindings():
+    script = """import bpy
+bpy.ops.object.camera_add()
+opening = bpy.context.active_object
+bpy.ops.object.camera_add()
+incoming = bpy.context.active_object
+bpy.context.scene.timeline_markers.new('START', frame=1).camera = incoming
+bpy.context.scene.timeline_markers.new('CUT_MEDIUM', frame=73).camera = opening
+bpy.context.scene.camera = opening
+"""
+    assert generation.extract_script({'output_text': script}) == script

@@ -125,8 +125,15 @@ export function bindPrevisChatModel(mode, select) {
   };
 }
 
-export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSettings, previsChatModel}) {
+export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSettings, previsChatModel, refreshChatModels}) {
   const $ = id => document.getElementById(id);
+  const modeSelect = $('previs-mode');
+  const currentPrevisMode = () => modeSelect?.value || 'declarative';
+  function selectPrevisMode(mode) {
+    if (!modeSelect || !mode || modeSelect.value === mode) return;
+    modeSelect.value = mode;
+    modeSelect.dispatchEvent(new Event('change'));
+  }
   const previsTasks = createPrevisTasks(sessionStorage, 'previs.activeJobs.v2:' + location.pathname);
   const jobChoices = new Map();
   const jobPicker = document.createElement('select');
@@ -500,10 +507,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
 
   function restoreRetryDraft(draft) {
     if (!draft) return;
-    if (draft.previsMode && $('previs-mode').value !== draft.previsMode) {
-      $('previs-mode').value = draft.previsMode;
-      $('previs-mode').dispatchEvent(new Event('change'));
-    }
+    selectPrevisMode(draft.previsMode);
     scenarioPrompt = draft.scenarioPrompt;
     scenarioSessionId = draft.scenarioSessionId;
     pendingScenarioTitles = draft.scenarioTitles;
@@ -613,7 +617,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       message('시나리오가 수정되었습니다. 시나리오 탭에서 프리비즈 준비를 다시 눌러 주세요.', 'error');
       return;
     }
-    const previsMode = $('previs-mode').value;
+    const previsMode = currentPrevisMode();
     const directScript = previsMode === 'direct_blender';
     const revisionJob = (revisionSettings?.mode ?? 'declarative') === previsMode ? revisionSourceJobId : null;
     const duration = Number($('duration').value);
@@ -633,18 +637,31 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     }
     const text = revisionJob ? requirements : [scenarioPrompt, requirements && '추가 요청사항:\n' + requirements]
       .filter(Boolean).join('\n\n');
-    if (!text) return;
+    if (!text && !scenarioSessionId && !scenarioDraft) {
+      message('장면 내용을 입력하거나 시나리오를 프리비즈에 보내 주세요.', 'error');
+      $('input').focus();
+      return;
+    }
     if (text.length > 8000) {
       message('시나리오와 요청사항은 합계 8,000자 이내로 입력하세요.', 'error');
       return;
     }
+    if (refreshChatModels && (directScript ? !previsChatModel?.directReady() : !getWorkSettings().model)) {
+      setBusy(true);
+      try {
+        await refreshChatModels();
+      } finally {
+        setBusy(false);
+      }
+    }
+    if (currentPrevisMode() !== previsMode) return;
     const settings = getWorkSettings();
-    if (directScript && !previsChatModel.directReady()) {
-      message(previsChatModel.directError(), 'error');
+    if (directScript && !previsChatModel?.directReady()) {
+      message(previsChatModel?.directError() || 'Gemma 직접 생성 설정을 불러올 수 없습니다.', 'error');
       return;
     }
     if (!settings.model) {
-      message('채팅 모델 목록을 확인할 수 없습니다. 페이지를 새로고침하세요.', 'error');
+      message('채팅 모델 목록을 확인할 수 없습니다. 서버 연결을 확인해 주세요.', 'error');
       return;
     }
     const alongsideRunningPrevis = activePrevis?.jobId && previsTasks.watching.has(activePrevis.jobId);
@@ -690,7 +707,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       if (connection?.state === 'authorizing') {
         $('status').textContent = 'Higgsfield 연결을 눌러 별도 창에서 권한을 승인해 주세요.';
       }
-      // Connection and tool-discovery details are recorded by status(), never as chat messages.
+      message(connection?.message || 'Higgsfield 연결을 확인한 뒤 다시 보내 주세요.', 'error');
       chatSubmitting = false;
       setBusy(false);
       return;
@@ -861,8 +878,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
               previsTasks.dismissRetry();
               revisionSourceJobId = context.sourceJobId;
               revisionSettings = {duration: context.duration, aspect: context.aspect, mode: context.previsMode};
-              $('previs-mode').value = context.previsMode || 'declarative';
-              $('previs-mode').dispatchEvent(new Event('change'));
+              selectPrevisMode(context.previsMode || 'declarative');
               sessionId = context.sessionId;
               scenarioSessionId = null;
               scenarioDraft = null;
@@ -1002,10 +1018,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       if (item.kind === 'job' && media.length) {
         revisionSourceJobId = item.jobId;
         revisionSettings = item.duration ? {duration: item.duration, aspect: item.aspect, mode: item.previsMode} : null;
-        if (item.previsMode) {
-          $('previs-mode').value = item.previsMode;
-          $('previs-mode').dispatchEvent(new Event('change'));
-        }
+        selectPrevisMode(item.previsMode);
         sessionId = item.sessionId;
         scenarioSessionId = null;
         scenarioDraft = null;
@@ -1449,7 +1462,9 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       let trace;
       try {
         const selection = [...selectedAssets];
-        const {model: chatModel, db_name, chatbotid} = workSettings ?? {...getWorkSettings(), model:previsChatModel.declarativeModel() || undefined};
+        const settings = workSettings ?? getWorkSettings();
+        const {db_name, chatbotid} = settings;
+        const chatModel = !workSettings && previsChatModel ? previsChatModel.declarativeModel() || undefined : settings.model;
         const body = {
           usageLogEnabled: getWorkSettings().usageLogEnabled === true,
           contentFilterEnabled: getWorkSettings().contentFilterEnabled !== false,
@@ -1524,18 +1539,31 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       return;
     }
     if (!card.guides) {
-      card.guides = document.createElement('div');
-      card.container.append(card.guides);
+      const details = document.createElement('details');
+      details.className = 'wan-guide-preview';
+      details.addEventListener('toggle', () => {
+        if (!details.open) return;
+        for (const image of details.querySelectorAll('img[data-guide-src]')) {
+          image.src = image.dataset.guideSrc;
+          delete image.dataset.guideSrc;
+        }
+      });
+      card.guides = details;
+      card.container.append(details);
     }
-    card.guides.replaceChildren();
+    const availableGuides = (bundle.guides ?? []).filter(guide => guide.sha256
+      && ['generated', 'verified', 'unverified', 'invalid', 'excluded'].includes(guide.status));
+    const title = document.createElement('summary');
+    const label = job.options.identityComparison === 'B'
+      ? (job.options.referenceVideo ? '합성 구도 이미지' : '합성 시작 프레임')
+      : '공간 가이드 이미지';
+    title.textContent = label + (availableGuides.length ? ' · ' + availableGuides.length + '장' : '');
+    card.guides.replaceChildren(title);
     if (bundle.selection) {
       const summary = document.createElement('p');
       summary.textContent = 'AI 주요 씬 ' + bundle.selection.scenes.length + '개 / 최대 ' + bundle.selection.budget + '개 · ' + bundle.selection.coverageNotes;
       card.guides.append(summary);
     }
-    const title = document.createElement('p');
-    title.textContent = job.options.identityComparison === 'B' ? (job.options.referenceVideo ? '영상 생성에 사용할 합성 구도 이미지' : '영상 생성에 사용할 합성 시작 프레임') : '참조 이미지 구성';
-    card.guides.append(title);
     const fallback = job.metadata?.guideFallback;
     if (fallback) {
       const note = document.createElement('p');
@@ -1546,12 +1574,20 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       if (job.options.identityComparison === 'B') note.textContent += ' · 합성 이미지 보정 미완료';
       card.guides.append(note);
     }
-    for (const guide of bundle.guides ?? []) {
-      if (!['generated', 'verified', 'invalid', 'excluded'].includes(guide.status) || !guide.sha256) continue;
+    const guideStatuses = {
+      generated: '검증 중',
+      verified: '검증 완료',
+      unverified: '측정 미확정',
+      invalid: job.state === 'failed' ? '검증 실패' : '보정 중',
+      excluded: '가이드 미사용'
+    };
+    for (const guide of availableGuides) {
       const figure = document.createElement('figure'),
         image = document.createElement('img'),
         caption = document.createElement('figcaption');
-      image.src = apiUrl('/api/video/jobs/' + job.id + '/guides/' + guide.index);
+      const url = apiUrl('/api/video/jobs/' + job.id + '/guides/' + guide.index);
+      if (card.guides.open) image.src = url;
+      else image.dataset.guideSrc = url;
       image.alt = '공간 가이드 ' + (guide.index + 1);
       image.style.maxWidth = '100%';
       image.loading = 'lazy';
@@ -1562,7 +1598,11 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         staging_change: '배치 변화',
         final_framing: '최종 구도'
       };
-      caption.textContent = (guide.reasons ?? []).map(reason => reasonLabels[reason] ?? reason).join(' · ') + ' · ' + Number(guide.time).toFixed(2) + '초 구도 · ' + (guide.status === 'verified' ? '검증 완료' : guide.status === 'excluded' ? (job.options?.previsTranscript ? '보정 필요 · 생성에 사용' : '가이드 미사용') : guide.status === 'invalid' ? (job.state === 'failed' ? '검증 실패' : '보정 중') : '검증 중');
+      caption.textContent = [
+        ...(guide.reasons ?? []).map(reason => reasonLabels[reason] ?? reason),
+        Number(guide.time).toFixed(2) + '초 구도',
+        guideStatuses[guide.status]
+      ].join(' · ');
       figure.append(image, caption);
       card.guides.append(figure);
     }

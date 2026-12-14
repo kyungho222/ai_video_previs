@@ -11,6 +11,69 @@ logger = logging.getLogger("uvicorn.error")
 
 IMAGE_USE = {"identity": "외형", "wardrobe": "착용", "wear": "착용",
              "prop": "소품", "environment": "배경", "continuity": "이전 구간"}
+IMAGE_ROLE = {"character": "캐릭터", "background": "배경", "object": "사물·의상", "continuity": "이전 구간"}
+
+
+def _log_wan_visual_references(job_id, metadata, images, attachments, segment):
+    reference = metadata.get("referenceDelivery") or {}
+    backgrounds = [row["imageIndex"] for row, image in zip(attachments, images)
+                   if canonical_asset_role(image.get("role")) == "background"]
+    directed = [row["imageIndex"] for row in attachments if row["sceneBackground"]]
+    identity_owners = {}
+    bindings = {row.get("characterId"): row.get("objectIds") for row in metadata.get("executionAssetBindings", ())
+                if row.get("status") == "linked" and row.get("characterId")}
+    for actor in (metadata.get("characterDirection") or {}).get("cast", ()):
+        owners = bindings.get(actor.get("character_id")) or actor.get("source_object_ids", ())
+        for ref in actor.get("asset_refs", ()):
+            if ref.get("asset_id"):
+                identity_owners.setdefault(ref["asset_id"], set()).update(owners)
+    projection_notes = {row.get("assetId"): row for row in metadata.get("identityReferenceProjection", ())
+                        if row.get("status") in ("unverified", "skipped")}
+    scope = f" · 구간 {segment['index']}" if segment else ""
+    lines = [f"작업 {job_id}{scope} · 제출 참조 이미지 {len(images)}장"]
+    if segment is None and reference.get("startingImageCount"):
+        lines.append(f"시작 프레임 {reference['startingImageCount']}장")
+    if directed:
+        missing = sorted(set(backgrounds) - set(directed))
+        lines.append(f"장면 전체 배경 지시 이미지 {directed}"
+                     + (f" · 지시 미확인 이미지 {missing}" if missing else ""))
+    elif backgrounds:
+        lines.append(f"배경 이미지 {backgrounds} · 장면 전체 배경 지시 미확인")
+    else:
+        lines.append("별도 배경 참조 이미지 없음")
+    for row, image in zip(attachments, images):
+        asset_id = image.get("id")
+        role = canonical_asset_role(image.get("role")) or image.get("role")
+        digest = image.get("sha256") or ""
+        label = row["label"][:100]
+        fields = [f"이미지 {row['imageIndex']} {label}".rstrip(), IMAGE_ROLE.get(role, role or "역할 미확인"),
+                  f"assetId={asset_id or '-'}", f"sha256={digest[:12] or '-'}"]
+        prompt_links = row["promptLinks"]
+        if role == "character":
+            cast_targets = identity_owners.get(asset_id, set())
+            prompt_targets = {link["objectId"] for link in prompt_links if link["use"] in ("identity", "cast")}
+            fields.extend((f"내부 외형 대상 {', '.join(sorted(cast_targets)) or '미확인'}",
+                           f"제출문 외형 대상 {', '.join(sorted(prompt_targets)) or '미확인'}"))
+            if cast_targets and prompt_targets and cast_targets != prompt_targets:
+                fields.append("내부·제출 대상 불일치")
+            crop = row["identityProjection"]
+            note = projection_notes.get(asset_id, {})
+            if crop:
+                fields.append("얼굴 중심 파생 이미지")
+                fields.append(f"원본 sha256={(crop.get('sourceSha256') or '')[:12] or '-'}")
+            elif note:
+                if note.get("reason") == "multiple_scene_characters":
+                    fields.append(f"얼굴 크롭 미사용(인물 {note['characterCount']}명 · 원본 사용)")
+                else:
+                    fields.append(f"얼굴 크롭 미적용({note.get('reason', '사유 미기록')})")
+            else:
+                fields.append("얼굴 크롭 기록 없음")
+        elif prompt_links:
+            uses = ', '.join(dict.fromkeys(
+                f"{link['objectId']}({IMAGE_USE.get(link['use'], link['use'])})" for link in prompt_links))
+            fields.append(f"제출문 연결 {uses}")
+        lines.append(" · ".join(fields))
+    logger.info("[wan-visual-reference] %s", "\n  ".join(lines))
 
 
 def _prompt_cast_rows(prompt):
@@ -48,8 +111,8 @@ def log_object_delivery(job_id, provider, model, prompt, metadata, images, *,
             lines.append(f"참조 음원 {reference_audio_count}개")
         for obj in record["objects"]:
             ident, label = obj["objectId"], obj["label"]
-            fields = [f"{label} ({ident})" if label and label != ident else ident]
-            fields.extend(obj["images"] or ["연결 이미지 없음"])
+            lines.append(f"{label} ({ident})" if label and label != ident else ident)
+            fields = list(obj["images"] or ["연결 이미지 없음"])
             if obj["generateAppearance"]:
                 fields.append("WAN 배경 내 동일 객체 우선 활용 · 필요 시 생성")
             if obj["clothing"]:
@@ -59,63 +122,96 @@ def log_object_delivery(job_id, provider, model, prompt, metadata, images, *,
             if obj["cueCount"]:
                 times = ", ".join(f"{start:g}~{end:g}초" for start, end in obj["cueWindows"])
                 fields.append(f"대사 {obj['cueCount']}개" + (f" ({times})" if times else ""))
-            lines.append(" · ".join(fields))
+            lines.extend(f"  {field}" for field in fields)
         for image in record["images"]:
             if image["sceneBackground"]:
-                lines.append(f"이미지 {image['imageIndex']} {image['label']} · 첨부 · 장면 전체 배경 우선 적용 지시")
+                lines.append(f"이미지 {image['imageIndex']} {image['label']} · 첨부")
+                lines.append("  장면 전체 배경 우선 적용 지시")
             elif not image["promptLinks"]:
                 label = " " + image["label"] if image["label"] else ""
-                lines.append(f"이미지 {image['imageIndex']}{label} · 첨부 · 프롬프트에서 객체 연결 미확인")
+                bindings = ', '.join(dict.fromkeys(
+                    f"{row['objectId']}({IMAGE_USE.get(row['purpose'], row['purpose'] or '참조')})"
+                    for row in image["contractBindings"]
+                ))
+                lines.append(f"이미지 {image['imageIndex']}{label} · 첨부")
+                if bindings:
+                    lines.append(f"  내부 연결 {bindings}")
+                lines.append("  프롬프트에서 객체 연결 미확인")
         if len(lines) == 1:
             lines.append("연결 객체 없음")
+        if provider == "wan":
+            _log_wan_visual_references(job_id, metadata, images, record["images"], segment)
         logger.info("[video-object-delivery] %s", "\n  ".join(lines))
         unreferenced = submitted_unreferenced_objects(prompt)
         if unreferenced:
+            scope = f" · 구간 {segment['index']}" if segment is not None else ""
+            backgrounds = ", ".join(f"{row['imageIndex']}번" for row in record["images"] if row["sceneBackground"])
+            policy = (f"배경 참조 이미지 {backgrounds} · 대응 객체 우선 활용, 없으면 생성"
+                      if backgrounds else "배경 참조 이미지 없음 · 장면 지시에 따라 생성")
+            staging = {ident: (presence, position.split("/")) for ident, presence, position in re.findall(
+                r"\bopening ([\w-]+) ([\w-]+) ([\w/-]+)", prompt)}
+            visibility = {"in_frame": "화면 안", "out_of_frame": "화면 밖", "offscreen": "화면 밖",
+                          "occluded": "가려짐", "partial": "일부 보임"}
+            positions = {"left": "왼쪽", "center": "중앙", "right": "오른쪽",
+                         "upper": "상단", "middle": "중단", "lower": "하단"}
+            entries = [policy]
             for ident, label in unreferenced.items():
-                staging = re.findall(rf'\bopening {re.escape(ident)} [\w/-]+ [\w/-]+', prompt)
-                logger.info("[wan-unreferenced-object] job=%s stage=submission object=%s label=%s "
-                            "asset=none policy=background_match_or_generate backgroundImages=%s opening=%s",
-                            job_id, ident, label, [row["imageIndex"] for row in record["images"]
-                                                   if row["sceneBackground"]], staging)
+                presence, position = staging.get(ident, ("", ()))
+                visible = visibility.get(presence, "가시성 미확인")
+                location = " ".join(positions[part] for part in position if part in positions)
+                opening = f"시작 {visible}" + (f", {location}" if location else "") if presence else "시작 배치 지시 없음"
+                entries.append(f"{label} ({ident}) · {opening}")
+            logger.info("[wan-unreferenced-object] 작업 %s%s · 제출 · 전용 에셋 없는 객체 %d개\n  %s",
+                        job_id, scope, len(unreferenced), "\n  ".join(entries))
     except (AttributeError, KeyError, TypeError, ValueError) as error:
         logger.warning("[video-object-delivery] 작업 %s · 연결 로그 작성 실패 (%s)", job_id, type(error).__name__)
 
 
-def log_cast_review(job_id, metadata, report):
-    direction = metadata.get("characterDirection") or {}
-    subjects = ((metadata.get("executionContract") or {}).get("execution") or {}).get("subjects") or []
-    expected = {row["id"] for row in subjects if row.get("kind") == "human" and row.get("id")}
-    for actor in direction.get("cast", []):
-        if actor.get("casting_kind", "human") == "human":
-            expected.update(actor.get("source_object_ids") or [actor["character_id"]])
-    if not expected:
+def log_cast_review(job_id, report):
+    labels = {
+        "cast": ("인원", "인원수 불일치"),
+        "identity": ("외형·의상", "외형 또는 의상 불일치"),
+        "staging": ("공간·배치", "배치 불일치"),
+    }
+    issues = []
+    for check in report["checks"]:
+        category = check.get("category")
+        if category not in labels or check.get("status") != "issue":
+            continue
+        label, fallback = labels[category]
+        observed_times = ", ".join(f"{value:g}" for value in check.get("times", [])[:12])
+        detail = " ".join((check.get("detail") or "").split())
+        # A Korean filename embedded in an English finding is not a Korean description.
+        prose = re.sub(r"[\w.-]+\.(?:png|jpe?g|webp|gif|mp4)\b", "", detail, flags=re.I)
+        if not re.search(r"[가-힣]{2,}", prose):
+            detail = f"{fallback} 발견. 원문은 검수 결과 상세에서 확인할 수 있습니다."
+        issues.append(f"{label} · {observed_times + '초 · ' if observed_times else ''}{detail[:350]}")
+    if issues:
+        logger.warning("[video-cast-review] 작업 %s · 화면 표본 이슈 %d건\n  %s",
+                       job_id, len(issues), "\n  ".join(issues))
+
+
+def log_unreferenced_object_review(job_id, prompt, checks):
+    objects = submitted_unreferenced_objects(prompt)
+    if not objects:
         return
-
-    reference = metadata.get("referenceDelivery") or {}
-    status_labels = {"pass": "표본 일치", "issue": "불일치", "unknown": "미확인"}
-    checks = {row["category"]: row for row in report["checks"]
-              if row["category"] in ("cast", "identity")}
-    cast = checks.get("cast", {})
-    times = ", ".join(f"{value:g}" for value in report.get("sampledTimes", [])[:16])
-    lines = [
-        f"작업 {job_id} · 예상 인물 {len(expected)}명 · 검수 {status_labels.get(cast.get('status'), '미확인')}",
-        f"배역 {', '.join(sorted(expected))} · 영상 참조 {'있음' if reference.get('referenceVideoSent') else '없음'}"
-        f" · 참조 이미지 {reference.get('imageCount', 0)}장",
-    ]
-    if times:
-        lines.append(f"검수 표본 {times}초")
-    for category, label in (("cast", "인원"), ("identity", "외형·의상")):
-        check = checks.get(category, {})
-        if check.get("status") == "issue":
-            observed_times = ", ".join(f"{value:g}" for value in check.get("times", [])[:12])
-            detail = " ".join((check.get("detail") or "").split())[:350]
-            lines.append(f"{label} · {observed_times + '초 · ' if observed_times else ''}{detail}")
-
-    if cast.get("status") == "issue":
-        lines.append("근거는 생성 결과의 화면 표본이며 영상 모델 내부 원인은 미확인")
-        logger.warning("[video-cast-review] %s", "\n  ".join(lines))
-    else:
-        logger.info("[video-cast-review] %s", "\n  ".join(lines))
+    categories = {"staging": "공간·배치", "identity": "외형·의상"}
+    findings = {}
+    for check in checks:
+        label = categories.get(check.get("category"))
+        if label is None or check.get("status") != "issue":
+            continue
+        mentions = set(re.findall(r"[\w-]+", check.get("detail") or ""))
+        times = ", ".join(f"{time:g}" for time in check.get("times", []))
+        for ident in objects.keys() & mentions:
+            findings.setdefault(ident, []).append(f"{label} {times}초" if times else label)
+    lines = [f"{label} ({ident}) · {', '.join(dict.fromkeys(findings[ident]))}"
+             for ident, label in objects.items() if ident in findings]
+    unmatched = len(objects) - len(findings)
+    if unmatched:
+        lines.append(f"객체 ID가 명시된 개별 문제 기록 없음 {unmatched}개")
+    logger.info("[wan-unreferenced-object] 작업 %s · 결과 검수 · 전용 에셋 없는 객체 %d개\n  %s",
+                job_id, len(objects), "\n  ".join(lines))
 
 
 def _object_delivery_record(prompt, metadata, images, segment):
@@ -143,6 +239,9 @@ def _object_delivery_record(prompt, metadata, images, segment):
     wardrobe = {int(match[1]): set(match[2].split(', ')) for match in re.finditer(
         r'^Image (\d+): clothing worn by ([^\r\n;]+) throughout; do not stage it separately\.$',
         prompt, re.MULTILINE)}
+    identity_targets = {}
+    for match in re.finditer(r'^Image (\d+): character reference for ([^\r\n]+)\.$', prompt, re.MULTILINE):
+        identity_targets.setdefault(int(match[1]), set()).update(match[2].split(', '))
     projections = {(row.get("assetId"), row.get("derivedSha256")): row
                    for row in metadata.get("identityReferenceProjection") or ()
                    if row.get("status") == "identity_only" and row.get("derivedSha256")}
@@ -155,7 +254,7 @@ def _object_delivery_record(prompt, metadata, images, segment):
             use = None
             if ident in wardrobe.get(index, ()):
                 use = "wardrobe"
-            elif f"Image {index}: character reference for {ident}." in prompt_lines:
+            elif ident in identity_targets.get(index, ()):
                 use = "identity"
             elif index in cast_row.get("images", ()) or cast_row.get("image") == index:
                 use = cast_row.get("referenceUse") or ("identity" if asset.get("role") == "character" else "reference")
@@ -173,7 +272,8 @@ def _object_delivery_record(prompt, metadata, images, segment):
             or any(row.get("image") == index and row.get("referenceUse") == BACKGROUND_USE for row in submitted_rows))
         projection = projections.get((asset_id, asset.get("sha256")))
         attachments.append({"imageIndex": index, "label": label, "promptLinks": prompt_links,
-                            "sceneBackground": background, "identityProjection": projection})
+                            "sceneBackground": background, "identityProjection": projection,
+                            "contractBindings": bindings})
 
     objects = []
     for ident, subject in subjects.items():

@@ -9,9 +9,9 @@ scene = bpy.context.scene
 camera = scene.camera
 issues = {}
 
-def record_issue(kind, subject, shot, frame):
-    issues.setdefault((kind, subject, shot.name), {
-        'kind': kind, 'object': subject, 'camera': shot.name, 'frame': frame,
+def record_issue(kind, subject, shot, frame, **details):
+    issues.setdefault((kind, subject, shot.name, details.get('action')), {
+        'kind': kind, 'object': subject, 'camera': shot.name, 'frame': frame, **details,
     })
 
 def intersects_frame(target, shot):
@@ -20,8 +20,13 @@ def intersects_frame(target, shot):
     for mesh in meshes:
         points = [world_to_camera_view(scene, shot, mesh.matrix_world @ Vector(corner))
                   for corner in mesh.bound_box]
-        if (max(p.z for p in points) >= shot.data.clip_start and min(p.z for p in points) <= shot.data.clip_end
-                and min(p.x for p in points) <= 1 and max(p.x for p in points) >= 0
+        # The projections of corners behind the near plane cannot establish visibility.
+        visible_depth = [p for p in points if shot.data.clip_start <= p.z <= shot.data.clip_end]
+        if len(visible_depth) != len(points):
+            if any(0 <= p.x <= 1 and 0 <= p.y <= 1 for p in visible_depth):
+                return True
+            continue
+        if (min(p.x for p in points) <= 1 and max(p.x for p in points) >= 0
                 and min(p.y for p in points) <= 1 and max(p.y for p in points) >= 0):
             return True
     return False
@@ -141,6 +146,98 @@ result = {
     'resolutionPercent': scene.render.resolution_percentage,
     'sharedProxyCount': sum(bool(obj.get('previs_shared_geometry')) for obj in scene.objects),
 }
+
+def character_root(obj):
+    while obj is not None:
+        if obj.get('previs_character'):
+            return obj
+        obj = obj.parent
+    return None
+
+def has_bound_mesh(rig, meshes):
+    for mesh in meshes:
+        child = mesh
+        while child.parent is not None:
+            if child.parent == rig and child.parent_type in ('BONE', 'BONE_RELATIVE'):
+                return True
+            child = child.parent
+        for modifier in mesh.modifiers:
+            if (modifier.type == 'ARMATURE' and modifier.object == rig and modifier.show_render
+                    and ((modifier.use_vertex_groups and mesh.vertex_groups)
+                         or modifier.use_bone_envelopes)):
+                return True
+    return False
+
+def foreground_blocker(target, shot, depsgraph):
+    if target.type != 'MESH' or target.hide_render or shot.data.type not in ('PERSP', 'ORTHO'):
+        return None
+    mesh = target.evaluated_get(depsgraph)
+    corners = [mesh.matrix_world @ Vector(corner) for corner in mesh.bound_box]
+    center = sum(corners, Vector((0, 0, 0))) / len(corners)
+    points = [center, *(center.lerp(corner, .55) for corner in corners)]
+    owner = character_root(target)
+    blocker = None
+    origin = shot.matrix_world.translation
+    forward = shot.matrix_world.to_quaternion() @ Vector((0, 0, -1))
+    for point in points:
+        ray_start = origin
+        if shot.data.type == 'ORTHO':
+            ray_start = point - forward * (point - origin).dot(forward)
+        ray = point - ray_start
+        if ray.length <= shot.data.clip_start:
+            return None
+        direction = ray.normalized()
+        hit, _, _, _, hit_obj, _ = scene.ray_cast(
+            depsgraph, ray_start + direction * shot.data.clip_start, direction,
+            distance=ray.length - shot.data.clip_start,
+        )
+        if not hit or hit_obj == target or hit_obj.hide_render or (owner and character_root(hit_obj) == owner):
+            return None
+        if blocker is not None and hit_obj != blocker:
+            return None
+        blocker = hit_obj
+    return blocker
+
+def local_mesh_bounds(mesh):
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    geometry = mesh.evaluated_get(depsgraph)
+    root = character_root(mesh)
+    matrix = geometry.matrix_world
+    if root is not None and root != mesh:
+        matrix = root.evaluated_get(depsgraph).matrix_world.inverted_safe() @ matrix
+    return [matrix @ Vector(corner) for corner in geometry.bound_box]
+
+def inspect_motion_markers():
+    groups = {}
+    for marker in scene.timeline_markers:
+        if (marker.camera or not scene.frame_start <= marker.frame <= scene.frame_end
+                or not marker.name.startswith('CHECK:MOTION|')):
+            continue
+        parts = marker.name.split('|', 2)
+        if len(parts) == 3:
+            groups.setdefault((parts[1], parts[2]), set()).add(marker.frame)
+    for (name, action), samples in list(groups.items())[:24]:
+        frame = min(samples)
+        scene.frame_set(frame)
+        shot = scene.camera
+        if shot is None:
+            continue
+        mesh = scene.objects.get(name)
+        if mesh is None or mesh.type != 'MESH' or mesh.hide_render:
+            record_issue('motion_mesh_missing', name, shot, frame, action=action)
+            continue
+        if len(samples) < 2:
+            record_issue('motion_samples_missing', name, shot, frame, action=action)
+            continue
+        initial = local_mesh_bounds(mesh)
+        for later in sorted(samples - {frame}):
+            scene.frame_set(later)
+            if any((before - after).length > .005
+                   for before, after in zip(initial, local_mesh_bounds(mesh))):
+                break
+        else:
+            record_issue('motion_mesh_static', name, shot, frame, action=action)
+
 heads = []
 for root in scene.objects:
     if not root.get('previs_shared_geometry'):
@@ -150,22 +247,51 @@ for root in scene.objects:
         head = head_parts[0]
         heads.append((head, nose_parts[0], 1.5 * max(Vector(corner).length for corner in head.bound_box)))
 original_frame = scene.frame_current
+unusable_shots = []
 for index, start in enumerate(starts):
     shot = cuts[start]
     if shot is None:
         continue
     targets = shot_targets(shot, start)
-    for frame in shot_frames(index):
+    frames = shot_frames(index)
+    visible_targets = set()
+    for frame in frames:
         scene.frame_set(frame)
+        depsgraph = bpy.context.evaluated_depsgraph_get()
         for target in targets:
             if not intersects_frame(target, shot):
                 record_issue('focus_out_of_frame', target.name, shot, frame)
+            else:
+                blocker = foreground_blocker(target, shot, depsgraph)
+                if blocker is not None:
+                    record_issue('focus_occluded', target.name, shot, frame, occluder=blocker.name)
+                else:
+                    visible_targets.add(target.name)
         for head, nose, face_radius in heads:
             if nose and (head.matrix_world.inverted_safe() @ nose.matrix_world.translation).length > face_radius:
                 record_issue('face_cue_detached', head.name, shot, frame)
+    focus = shot.get('previs_focus_objects')
+    if isinstance(focus, str) and focus.strip():
+        missing = [target.name for target in targets if target.name not in visible_targets]
+        missing.extend(issue['object'] for issue in issues.values()
+                       if issue['camera'] == shot.name and issue['frame'] == start
+                       and issue['kind'] in {'focus_object_missing', 'focus_object_ambiguous'})
+        if missing:
+            unusable_shots.append({'camera': shot.name, 'frame': start, 'sampleFrames': frames,
+                                   'targets': missing})
+if camera is not None:
+    for root in scene.objects:
+        if not root.get('previs_character'):
+            continue
+        meshes = [obj for obj in (root, *root.children_recursive) if obj.type == 'MESH' and not obj.hide_render]
+        for rig in (obj for obj in root.children_recursive if obj.type == 'ARMATURE'):
+            if not has_bound_mesh(rig, meshes):
+                record_issue('character_rig_unbound', root.name, camera, scene.frame_start, rig=rig.name)
+    inspect_motion_markers()
 scene.frame_set(original_frame)
 scene.camera = camera
 result['compositionIssues'] = list(issues.values())[:12]
+result['unusableShots'] = unusable_shots
 result['shotFrames'] = [shot_frames(index) for index in range(len(starts))]
 result['actionFrames'] = sorted({m.frame for m in scene.timeline_markers
                                  if not m.camera and m.name.startswith('CHECK:')

@@ -203,6 +203,11 @@ async def _prepare_spatial_guides(
                     Path('runtime/wan')/row['jobId']/'guides')}
                 for row in candidates
                 if facts(row.get('assets',[]))==facts(asset_files)]
+    authored_entrances = None
+    if capabilities.provider == 'wan' and options.get('scenarioDirection'):
+        from .event_delivery import _production_source, event_opening_entrances
+        story, latest = _production_source(options['scenarioDirection'], options.get('prompt', ''))
+        authored_entrances = event_opening_entrances(story, latest, confirmed)
     bundle = await builder.build(
         reference,
         asset_files,
@@ -222,6 +227,7 @@ async def _prepare_spatial_guides(
         ),
         scene_manifest=native,
         execution_contract=confirmed,
+        authored_entrances=authored_entrances,
         reuse_lookup=reuse_lookup,
         binding_store=AssetObjectBindings(self.root / 'runtime/data/asset-object-bindings.sqlite3') if native or confirmed else None,
         binding_source=json.dumps(job['source'],sort_keys=True),

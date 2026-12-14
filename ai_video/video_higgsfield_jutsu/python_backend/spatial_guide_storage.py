@@ -82,7 +82,7 @@ async def prepare_guide_bundle(builder, *, source, assets, directory, brief, inp
         user_request, job_id, appearance_contract, appearance_repairs, casting_scope,
         casting_order, execution_contract, reuse_lookup, implementation_digest,
         guide_version, asset_authority_rules, activity_space_rules, single_character_rule,
-        reuse_guide_bundle):
+        reuse_guide_bundle, authored_entrances=None):
     reuse_policy = hashlib.sha256(json.dumps({
         'implementation':implementation_digest,
         'presentation':getattr(builder.image_editor, 'presentation_rules', ''),
@@ -99,6 +99,7 @@ async def prepare_guide_bundle(builder, *, source, assets, directory, brief, inp
         "castingOrder": casting_order,
         "castingExplicit": [a.get("sourceObjectIds") or a.get("sourceObjectId") for a in assets],
         "openingState": opening_state,
+        "authoredEntranceCards": authored_entrances,
         "executionContract": execution_contract.get('sha256') if execution_contract else None,
         "mappingRequest": mapping_request,
         "model": builder.model,

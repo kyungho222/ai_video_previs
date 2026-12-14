@@ -154,10 +154,11 @@ class OpenAIGuideImageEditor:
             raise GuideError("공간 가이드 이미지 결과를 확인할 수 없습니다.") from None
 
 
-def guide_mapping_for_frame(mapping, requested_appearance, wardrobe_links=None):
+def guide_mapping_for_frame(mapping, requested_appearance, wardrobe_links=None, *,
+                            hidden_objects=(), omitted_assets=(), frame_index=None):
     """Project resolved attributes for delivery; preserve original asset analysis."""
     result = deepcopy(mapping)
-    attached = set()
+    attached = set(omitted_assets)
     for index, wearers in (wardrobe_links or {}).items():
         for wearer in wearers:
             targets = [entity for entity in result['entities']
@@ -172,6 +173,12 @@ def guide_mapping_for_frame(mapping, requested_appearance, wardrobe_links=None):
         result['entities'] = [entity for entity in result['entities'] if entity['assetIndices']]
     for entity in result['entities']:
         resolved = requested_appearance.get(entity['id'])
+        roots = entity.get('executionObjectIds') or entity.get('sourceObjectIds') or ()
+        ident = resolved['objectId'] if resolved else roots[0] if len(roots) == 1 else None
+        if ident in hidden_objects:
+            entity['frames'] = [{**sample, 'visible': False, 'bbox': [0, 0, 0, 0]}
+                                if sample['index'] == frame_index else sample for sample in entity['frames']]
+            entity['label'] = ident
         if resolved:
             # requestedAppearance carries the complete resolved state once. Do not
             # repeat either the old description or its replacement in mapping.
@@ -221,7 +228,8 @@ def guide_scene_context(scene_brief, user_request, mapping, requested_appearance
 async def generate_guide_frames(self, *, frames, bundle, directory, assets, original_assets,
         generation_limit, requested_appearance, appearance_repairs, execution_contract,
         opening_state, brief, user_request, save, check_owner, image_data_url,
-        create_analysis_sheets, verify_guide_response, guide_measurement_format_only):
+        create_analysis_sheets, verify_guide_response, guide_measurement_format_only,
+        entrance_cards=None, omitted_wardrobe=()):
     for frame in frames:
         index = frame["index"]
         entry = next((item for item in bundle["guides"] if item["index"] == index), None)
@@ -238,12 +246,25 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
         wardrobe_links = {}
         for row in bundle.get('wardrobeBindings', []):
             wardrobe_links.setdefault(row['assetIndex'], []).append(row['objectId'])
-        frame_mapping = guide_mapping_for_frame(bundle["mapping"], expected_appearance, wardrobe_links)
+        scenes = ((execution_contract or {}).get('execution') or {}).get('scenes', ())
+        scene = next((shot for shot in scenes if shot['start'] <= frame['time'] < shot['end']), {})
+        card = scene.get('sourceCard', frame.get('scenarioSceneIndex', 0 if frame['time'] == 0 else None))
+        hidden_objects = {ident for ident, entrance in (entrance_cards or {}).items()
+                          if isinstance(card, int) and card < entrance}
+        frame_mapping = guide_mapping_for_frame(bundle["mapping"], expected_appearance, wardrobe_links,
+            hidden_objects=hidden_objects, omitted_assets=omitted_wardrobe, frame_index=index)
+        visible_appearance = {key: row for key, row in expected_appearance.items()
+                              if row['objectId'] not in hidden_objects}
         snapshot = guide_snapshot_context(execution_contract, frame['time'])
+        if hidden_objects:
+            entry['authoredOffscreenObjects'] = sorted(hidden_objects)
+            if snapshot is not None:
+                snapshot['subjects'] = [row for row in snapshot['subjects'] if row['id'] not in hidden_objects]
+                snapshot['authoredOffscreenObjects'] = sorted(hidden_objects)
         scene_context = guide_scene_context(
             snapshot if snapshot is not None else scene_brief_for_frame(index, opening_state, brief),
             '' if snapshot is not None else brief if user_request is None else user_request,
-            bundle['mapping'], expected_appearance)
+            frame_mapping, visible_appearance)
         if snapshot is not None:
             delivered_snapshot = scene_context['sceneBrief'].get('storyContext', snapshot)
             entry['snapshotDelivery'] = {'version': 'instant-state-v1', 'time': frame['time'],
@@ -254,7 +275,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
             entry['appearanceAuthority'] = deepcopy(authority['appearanceAuthority'])
         else:
             entry.pop('appearanceAuthority', None)
-        allowed = {(row['objectId'], key, value) for row in expected_appearance.values()
+        allowed = {(row['objectId'], key, value) for row in visible_appearance.values()
                    for key, value in row['attributes'].items() if isinstance(value, str)}
         corrections = [deepcopy(row) for row in (appearance_repairs or []) if isinstance(row, dict)
                        and type(row.get('index')) is int and row['index'] == index
@@ -398,6 +419,8 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     ASSET_DELIVERY_AUTHORITY_RULES + ' ' + ACTIVITY_SPACE_RULES +
                     "Edit Image 1 as an exact camera-layout reconstruction at this SINGLE instant. "
                     "Resolve input conflicts by these separate authorities, before considering scene descriptions: "
+                    "Authored offscreen exclusions override projected visibility. Remove those actors from this frame "
+                    "even if the rough layout contains a partial proxy or an earlier reference shows them. "
                     "1. APPEARANCE: Preserve each linked character's face from its assigned asset image. Apply the resolved styling attributes in requestedAppearance from this frame; use the asset for other features. Unbound subjects follow the prompt. "
                     "Rebuild each visible story entity from its assetReferences/editImageNumbers. "
                     "A wardrobe reference shows the named person's clothing. Dress that person in it; never stage it as a separate object or copy clothing from the identity reference. "
@@ -432,7 +455,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                             **({} if snapshot is not None else {"activityContext": guide_activity_context(execution_contract, frame['time'])}),
                             "sceneBrief": scene_context["sceneBrief"],
                             "userAppearanceRequest": appearance_request,
-                            "requestedAppearance": expected_appearance,
+                            "requestedAppearance": visible_appearance,
                             "visibleEntities": entities,
                             'environmentAppearanceReferences':[
                                 {**({'image':edit_indices[ref['assetIndex']]} if ref['assetIndex'] in edit_indices else {}),
@@ -441,7 +464,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                                  'label':ref.get('label',''), 'appearance':ref.get('appearance',''),
                                  'spatialStatus':'not_applicable; environment reference, reconstruct for current layout and scene brief, not a foreground bbox object'}
                                 for ref in environment_refs],
-                            "excludedEntities": hidden,
+                            "excludedEntities": sorted(set(hidden) | hidden_objects),
                         },
                         ensure_ascii=False, separators=(',', ':'),
                     )
@@ -531,11 +554,14 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                         "Reject an actual wrong or swapped asset identity. Check resolved styling attributes in requestedAppearance at this timestamp and report observed style mismatches in sceneStatePreserved and issues. "
                         "For unbound roles and other entities, check their resolved requestedAppearance where supplied and use the scenario for the remaining attributes. "
                         "Check only entities expected visible in this frame; preserve hidden/offscreen state. Judge asset identity/proportions/materials, camera composition/positions, removal of proxy geometry, and intended cast count. "
+                        "An authoredOffscreenObjects actor visible before their entrance is a sceneStatePreserved failure. "
                         "Use registered character references and requestedAppearance for assigned role appearance; use source layout for geometry/camera, not character identity. "
                         "For assigned backgrounds check setting and atmosphere; source photo framing only matters for explicit exact reproduction. "
                         "Check environmental perspective, human scale, support/contact and lighting together with actor staging; report observed contradictions in sceneStatePreserved and issues. "
                         + "Use mapping appearance as a default where requestedAppearance has no resolved state. Check facial identity against the asset and explicit styling against requestedAppearance when provided. "
                         + "For an assigned wardrobe, report a clearly observed garment mismatch as APPEARANCE_CONFLICT with the expected and observed clothing. Do not use this code for uncertainty. "
+                        "Compare visible garment features against the assigned outfit image and any specified attributes. "
+                        "Different generic labels for the same visually matching outfit are not a mismatch. "
                         +
                         "A textured proxy or extra mannequin is a failure. Do not require an off-screen entity to appear. For each issue specify the correction needed from the original layout, including perspective and overlap when relevant. "
                         "Check locationContinuityPreserved against the scene brief and source layout: retain the indoor/outdoor "
@@ -554,7 +580,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                              **({} if snapshot is not None else {"activityContext": guide_activity_context(execution_contract, frame['time'])}),
                              "sceneBrief": scene_context["sceneBrief"],
                              "userAppearanceRequest": scene_context["userAppearanceRequest"],
-                             "requestedAppearance": expected_appearance,
+                             "requestedAppearance": visible_appearance,
                              "previousSceneIncluded": previous_path is not None,
                              "previousSceneIndex": previous["index"] if previous else None},
                             ensure_ascii=False,
@@ -563,8 +589,9 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                         + ([previous_path] if previous_path else [])
                         + [target], model=self.model, index=index,
                         expected_geometry=[{'id':entity['id'],
+                            **({'authoredOffscreen': True} if entity['label'] in hidden_objects else {}),
                             **{k:next(s for s in entity['frames'] if s['index']==index)[k] for k in ('visible','bbox')}}
-                            for entity in bundle['mapping']['entities']
+                            for entity in frame_mapping['entities']
                             if any(assets[i-1].get('role')=='character' for i in entity['assetIndices'])],
                     )
                     entry['verificationAttempts'] = verification_attempts
@@ -613,10 +640,25 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                             'code':'geometry_measurement_unconfirmed','failedFields':[],
                             'geometryReview':verification['geometryReview']}
                         geometry_issues = verification['geometryReview'].get('issues', [])
+                        subject_names = {row['id']: row.get('label') for row in
+                                         ((execution_contract or {}).get('execution') or {}).get('subjects', ())}
+                        subject_labels = {}
+                        for entity in bundle['mapping']['entities']:
+                            ident = entity['id']
+                            objects = entity.get('executionObjectIds') or entity.get('sourceObjectIds') or ()
+                            object_id = expected_appearance.get(ident, {}).get('objectId')
+                            if not object_id and len(objects) == 1:
+                                object_id = objects[0]
+                            label = subject_names.get(object_id) or entity.get('label')
+                            subject_labels[ident] = (f'{label} ({object_id})' if label and object_id and label != object_id
+                                                     else label or object_id or ident)
                         logging.getLogger('uvicorn.error').warning(
-                            '[spatial-guide-verification] 측정 불확실 · job=%s · index=%s · 항목=%s · %s',
-                            bundle.get('jobId') or '-', index, len(geometry_issues),
-                            geometry_warning_summary(geometry_issues))
+                            '[spatial-guide-verification] 측정 불확실 · job=%s · index=%s · %g초 · 항목=%s · '
+                            '프리비즈 투영과 AI 관측 비교(정규화 xyxy) · %s',
+                            bundle.get('jobId') or '-', index, frame['time'], len(geometry_issues),
+                            geometry_warning_summary(geometry_issues, subject_labels,
+                                model_camera_composition_preserved=verification['geometryReview'].get(
+                                    'modelCameraCompositionPreserved')))
                         logging.getLogger('uvicorn.error').debug('[spatial-guide-verification] 측정 상세 · %s',
                             json.dumps(entry['verificationDiagnostic'], ensure_ascii=False))
                 save()

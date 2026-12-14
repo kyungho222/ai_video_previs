@@ -36,9 +36,10 @@ def test_seedance_mp4_uses_selected_direction_policy(monkeypatch, timing_mode):
     monkeypatch.setattr(adapter, 'submit', AsyncMock(return_value='mock-id'))
     monkeypatch.setattr(adapter, 'upload', AsyncMock(side_effect=['mock-video', 'mock-image']))
 
-    def project(assets, timeline, bindings, directory):
+    def project(assets, timeline, bindings, directory, *, subjects):
         assert any(row['appearance'].get('clothing') == clothing for row in timeline['states'])
         assert bindings[0]['objectIds'] == [subject['id']]
+        assert any(row['id'] == subject['id'] for row in subjects)
         return [{**assets[0], 'path': Path('identity.png')}], [{'status': 'derived'}]
 
     monkeypatch.setattr(character_direction, 'project_identity_references', project)

@@ -1,7 +1,9 @@
 """Mix attached background music into the completed video."""
 
 import asyncio
+from array import array
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 
 from .reference_audio import audio_clips
@@ -79,6 +81,72 @@ async def inspect_native_audio(candidate):
         "-show_entries", "stream=index", "-of", "csv=p=0", str(candidate),
     )
     return bool(streams.strip())
+
+
+def audio_activity_windows(pcm, allowed_windows, *, sample_rate=8000):
+    """Estimate audible energy; this does not classify words, voices or music."""
+    samples = array('h')
+    samples.frombytes(pcm)
+    if sys.byteorder != 'little':
+        samples.byteswap()
+    # 20 ms stereo blocks. Use combined energy so opposite-phase channels
+    # cannot cancel each other as they would in a mono downmix.
+    block_size = sample_rate * 2 // 50
+    threshold = (32768 * 10 ** (-45 / 20)) ** 2
+    activity = []
+    start = None
+    for offset in range(0, len(samples), block_size):
+        block = samples[offset:offset + block_size]
+        level_is_audible = sum(value * value for value in block) >= threshold * len(block)
+        if level_is_audible and start is None:
+            start = offset
+        elif start is not None and not level_is_audible:
+            activity.append((start / (2 * sample_rate), offset / (2 * sample_rate)))
+            start = None
+    if start is not None:
+        activity.append((start / (2 * sample_rate), len(samples) / (2 * sample_rate)))
+
+    intervals = []
+    for left, right in activity:
+        if intervals and left - intervals[-1][1] < .12:
+            intervals[-1][1] = right
+        else:
+            intervals.append([left, right])
+    intervals = [pair for pair in intervals if pair[1] - pair[0] >= .10]
+    outside = []
+    for left, right in intervals:
+        cursor = left
+        for allowed_start, allowed_end in sorted(allowed_windows):
+            # Ignore codec/frame boundary bleed within 100 ms.
+            if allowed_end + .10 <= cursor:
+                continue
+            if allowed_start - .10 >= right:
+                break
+            if allowed_start - .10 - cursor >= .10:
+                outside.append([cursor, allowed_start - .10])
+            cursor = max(cursor, allowed_end + .10)
+        if right - cursor >= .10:
+            outside.append([cursor, right])
+    def rounded(rows):
+        return [[round(left, 3), round(right, 3)] for left, right in rows[:20]]
+
+    return {'status': 'measured', 'scope': 'audio_energy_only', 'thresholdDbfs': -45,
+            'duration': round(len(samples) / (2 * sample_rate), 3),
+            'firstActivity': round(intervals[0][0], 3) if intervals else None,
+            'activityWindows': rounded(intervals), 'outsideDialogueWindows': rounded(outside),
+            'outsideDialogueCount': len(outside)}
+
+
+async def inspect_audio_activity(candidate, allowed_windows):
+    try:
+        pcm = await _run_audio_tool(
+            'ffmpeg', '-nostdin', '-v', 'error', '-i', str(candidate), '-map', '0:a:0',
+            '-ac', '2', '-ar', '8000', '-t', '120', '-f', 's16le', 'pipe:1')
+    except VideoError:
+        return {'status': 'unavailable', 'reason': 'audio_decode_failed'}
+    if not pcm:
+        return {'status': 'unavailable', 'reason': 'no_audio_samples'}
+    return audio_activity_windows(pcm, allowed_windows)
 
 
 async def extract_music_reference(source, duration, output):

@@ -249,7 +249,8 @@ async def prepare_segments(self, job, update, inputs, ratio):
         parts.append(part)
     assets = [{"path": str(Path(a["path"]).resolve().relative_to(self.root.resolve())),
                "role": a["role"], "mediaType": a.get("mediaType", "image/jpeg"),
-               "id": a.get("id"), "label": a.get("label") or a.get("name")} for a in inputs.asset_files]
+               "id": a.get("id"), "label": a.get("label") or a.get("name"),
+               "sha256": a.get("sha256")} for a in inputs.asset_files]
     delivery = metadata["referenceDelivery"]
     reference_kind = "segmented" if inputs.sends_video else None
     delivery.update(payloadStatus="prepared", referenceVideoKind=reference_kind,
@@ -522,7 +523,7 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
     voice = metadata.get("voiceContractValidation") or {}
     audio_delivery = await finish_video_audio(
         candidate, self.assets, options, voice_expected=bool(voice.get("utterances") or voice.get("performances")),
-        dialogue_windows=dialogue_windows)
+        dialogue_windows=dialogue_windows, job_id=job_id, audio_source='joined_provider_segments')
     if audio_delivery:
         current = self.store.get(job_id)["metadata"]
         update(metadata={**current, "audioDelivery": audio_delivery})

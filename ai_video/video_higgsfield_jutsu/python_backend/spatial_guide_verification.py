@@ -78,9 +78,12 @@ VERIFY_SCHEMA = {
 }
 
 
-def geometry_warning_summary(issues):
+def geometry_warning_summary(issues, subject_labels=None, *, model_camera_composition_preserved=None):
     """Keep production warnings short while naming the measurements that were uncertain."""
     from .pipeline_log import log_message
+
+    def percent(value):
+        return f'{value * 100:.3f}'.rstrip('0').rstrip('.') + '%'
 
     details = []
     for issue in issues[:5]:
@@ -88,15 +91,54 @@ def geometry_warning_summary(issues):
         if kind == 'estimated_geometry_disagreement' and all(key in issue for key in (
                 'id', 'centerDelta', 'allowedCenterDelta', 'heightRatio', 'allowedHeightRatio')):
             lower, upper = issue['allowedHeightRatio']
-            label = log_message(issue['id'])[:48]
-            details.append(f"{label}: 중심차이={issue['centerDelta']}/{issue['allowedCenterDelta']}, "
-                           f"높이비={issue['heightRatio']}/{lower}~{upper}")
+            ident = log_message(issue['id'])[:48]
+            name = log_message((subject_labels or {}).get(issue['id'], ''))[:100]
+            label = f'{name} · 에셋 {ident}' if name and name != ident else ident
+            exceeded = []
+            if issue['centerDelta'] > issue['allowedCenterDelta']:
+                exceeded.append('중심 위치')
+            if not lower <= issue['heightRatio'] <= upper:
+                exceeded.append('화면 높이')
+            fields = [label]
+            if exceeded:
+                fields.append('허용 범위 이탈 ' + '·'.join(exceeded))
+            fields.extend((f"중심차이 {percent(issue['centerDelta'])} (허용 {percent(issue['allowedCenterDelta'])})",
+                           f"높이비 {percent(issue['heightRatio'])} (허용 {percent(lower)[:-1]}~{percent(upper)})"))
+            for key, description in (('sourceBox', '프리비즈 박스'), ('observedBox', 'AI 추정 박스')):
+                if isinstance(box := issue.get(key), list) and len(box) == 4:
+                    fields.append(f"{description} {json.dumps(box, separators=(',', ':'))}")
+            if '화면 높이' in exceeded and all(
+                isinstance(box, list) and len(box) == 4 and all(type(edge) in (int, float) for edge in box)
+                for box in (issue.get('sourceBox'), issue.get('observedBox'))
+            ):
+                _, source_top, _, source_bottom = issue['sourceBox']
+                _, observed_top, _, observed_bottom = issue['observedBox']
+                top_delta = round(observed_top - source_top, 6)
+                bottom_delta = round(observed_bottom - source_bottom, 6)
+
+                def signed_points(delta):
+                    return ('+' if delta > 0 else '') + percent(delta) + 'p'
+
+                fields.extend((
+                    f'화면 높이 {percent(source_bottom - source_top)} → {percent(observed_bottom - observed_top)}',
+                    f'윗변 {percent(source_top)} → {percent(observed_top)} ({signed_points(top_delta)})',
+                    f'아랫변 {percent(source_bottom)} → {percent(observed_bottom)} ({signed_points(bottom_delta)})',
+                ))
+                if issue['heightRatio'] < lower:
+                    fields.append(f'높이 감소 기여: 윗변 {percent(top_delta)}p, 아랫변 {percent(-bottom_delta)}p')
+                if type(model_camera_composition_preserved) is bool:
+                    fields.append('AI 구도 판정 유지' if model_camera_composition_preserved else 'AI 구도 판정 불일치')
+                fields.append('실제 크기 축소와 관측 박스 누락은 좌표만으로 구분 불가')
+            details.append(' · '.join(fields))
         elif kind == 'observation_identity_mismatch':
             details.append(f"객체 ID 불일치: 기대 {len(issue['expectedIds'])}/관측 {len(issue['receivedIds'])}")
         elif kind == 'coordinate_unconfirmed':
             index = issue.get('index')
             path = f'observations[{index}].bbox' if type(index) is int else 'observations.bbox'
-            details.append(f"{path}: {log_message(issue.get('reason', kind))[:80]}")
+            reason = issue.get('reason', kind)
+            message = ('좌표 단위를 확인할 수 없거나 변환 후 범위를 벗어남'
+                       if reason == 'coordinate_units_unknown_or_out_of_bounds' else log_message(reason)[:80])
+            details.append(f"{path}: {message}")
         else:
             path = log_message(issue.get('path', 'observations'))[:80]
             message = log_message(issue.get('message', kind or 'unknown'))[:80]
@@ -134,6 +176,7 @@ async def verify_guide_response(analyze, prompt, images, *, model, index, expect
             '[y_min,x_min,y_max,x_max], four integers on 0..1000, the SAME contract as asset mapping. '
             'Declare bboxFormat="yxyx" and coordinateSpace="0..1000". '
             'These are scaled image coordinates, never pixels. Python converts them to internal normalized xyxy. '
+            'For a subject absent from the generated guide, return visible=false and bbox=[0,0,0,0]. '
             'Enclose the ENTIRE VISIBLE person, '
             'including hair/head, shoulders, torso and every visible limb; never measure only trousers or a lower-body panel. '
             'Do not copy source boxes. '
@@ -230,6 +273,10 @@ async def verify_guide_response(analyze, prompt, images, *, model, index, expect
                     'evidence':'model_estimated_result_bbox_vs_python_projection_not_calibrated_result_measurement'}
                 for source in expected_geometry:
                     row=observed.get(source['id']);issue=None
+                    if source.get('authoredOffscreen') and row is not None and row['visible']:
+                        value['sceneStatePreserved'] = False
+                        value['issues'].append(source['id'] + ': visible before its authored entrance')
+                        continue
                     if row is None or row['visible']!=source['visible']:
                         issue='visibility or observation missing'
                     elif row['visible']:

@@ -9,12 +9,12 @@ from fastapi import HTTPException
 from .errors import AssetError, VideoError
 
 from .validation import validate_video_result
-from .submission_diagnostics import log_cast_review
+from .submission_diagnostics import log_cast_review, log_unreferenced_object_review
 from ..ai_usage import TERMINAL_VIDEO_STATES, report_usage, usage_row
 from ..usage_registration import record_video_usage
 from ..work_settings import video_analysis_model
 from ..openai_accounts import openai_accounts
-from ..bgm import inspect_native_audio, keep_audio_in_windows, mix_background_music, remove_native_audio
+from ..bgm import inspect_audio_activity, inspect_native_audio, keep_audio_in_windows, mix_background_music, remove_native_audio
 from ..camera_reference import source_scene_reference
 from ..previs_timeline import bind_source_identity
 
@@ -31,13 +31,18 @@ def finalize_video_usage(self, job_id):
     record_video_usage(self, job_id)
 
 
-async def finish_video_audio(candidate, assets, options, *, voice_expected=False, dialogue_windows=None):
+async def finish_video_audio(candidate, assets, options, *, voice_expected=False, dialogue_windows=None,
+                             job_id=None, audio_source='provider_result'):
     voice_enabled = options.get("voiceEnabled")
     native_audio = await inspect_native_audio(candidate) if voice_enabled is not None or dialogue_windows is not None else None
+    native_activity = await inspect_audio_activity(candidate, dialogue_windows) if native_audio and dialogue_windows is not None else None
+    mute_action = 'none'
     if voice_enabled is False and native_audio:
         await remove_native_audio(candidate)
+        mute_action = 'remove_track'
     elif dialogue_windows is not None and native_audio:
         await keep_audio_in_windows(candidate, dialogue_windows)
+        mute_action = 'mute_outside_windows' if dialogue_windows else 'remove_track'
     if options.get("audioMode") == "bgm":
         await mix_background_music(candidate, assets, options["audioAssets"],
                                    mix_mode=options.get("audioMixMode", "sequential"))
@@ -45,6 +50,15 @@ async def finish_video_audio(candidate, assets, options, *, voice_expected=False
         return None
     music_enabled = options.get("musicEnabled", False)
     final_audio = await inspect_native_audio(candidate)
+    final_activity = await inspect_audio_activity(candidate, dialogue_windows) if final_audio and dialogue_windows is not None else None
+    if dialogue_windows is not None:
+        logger = logging.getLogger('uvicorn.error')
+        logger.info(
+            '[video-audio-timing] job=%s · 소스=%s · 허용 발화 구간=%s · 음소거 정책=%s · '
+            '후처리 전 오디오=%s · 후처리 후 오디오=%s · 음성 내용·입모양 미판정',
+            job_id or '-', audio_source, dialogue_windows, mute_action,
+            json.dumps(native_activity or {'status': 'no_track'}, ensure_ascii=False),
+            json.dumps(final_activity or {'status': 'no_track'}, ensure_ascii=False))
     issues = []
     if music_enabled and not final_audio:
         issues.append("soundtrack_missing")
@@ -58,6 +72,10 @@ async def finish_video_audio(candidate, assets, options, *, voice_expected=False
         "nativeAudioTrack": native_audio, "finalAudioTrack": final_audio,
         "nativeAudioRemoved": (voice_enabled is False or dialogue_windows == []) and native_audio,
         **({"dialogueAudioWindows": dialogue_windows} if dialogue_windows is not None else {}),
+        **({"audioTimingEvidence": {'source': audio_source, 'muteAction': mute_action,
+                                    'before': native_activity or {'status': 'no_track'},
+                                    'after': final_activity or {'status': 'no_track'}}}
+           if dialogue_windows is not None else {}),
         "voiceContent": "not_assessed" if voice_enabled else "disabled",
         "generatedMusic": "not_assessed" if voice_enabled else "disabled",
         "lipSync": "not_assessed", "issues": issues,
@@ -74,7 +92,11 @@ async def _review_completed_video(self, job, owner, reference, candidate, folder
     current = self.store.get(job_id)
     output_images = []
     missing_assets = []
+    omitted_wardrobe = {row.get('assetId') for row in current['metadata'].get('omittedWardrobeReferences', ())
+                        if row.get('assetId')}
     for asset in options.get("assets", []):
+        if asset['id'] in omitted_wardrobe:
+            continue
         try:
             asset_info, asset_path = self.assets.get(asset["id"])
             output_images.append({**asset_info, "path": asset_path})
@@ -122,6 +144,7 @@ async def _review_completed_video(self, job, owner, reference, candidate, folder
         execution_contract=None if event_review else current['metadata'].get('executionContract'),
         output_duration=options['duration'],
         appearance_timeline=delivery.get('appearanceTimeline'),
+        audio_timing=current["metadata"].get("audioDelivery"),
     )
     audio_delivery = current["metadata"].get("audioDelivery")
     if audio_delivery:
@@ -181,16 +204,16 @@ async def _review_completed_video(self, job, owner, reference, candidate, folder
     parts.append(f"audio={request_compliance['audio']}")
     logger = logging.getLogger('uvicorn.error')
     logger.info('[video-validation] job=%s %s', job_id, ' '.join(parts))
-    log_cast_review(job_id, current['metadata'], output_report)
-    from .policy import submitted_unreferenced_objects
-
-    for ident in submitted_unreferenced_objects(current['metadata'].get('submittedPrompt') or ''):
-        findings = [{'category': check['category'], 'status': check['status'],
-                     'times': check.get('times', []), 'detail': (check.get('detail') or '')[:500]}
-                    for check in output_report['checks'] if check['category'] in ('staging', 'identity')
-                    and ident in (check.get('detail') or '')]
-        logger.info('[wan-unreferenced-object] job=%s stage=result object=%s evidence=%s', job_id, ident,
-                    json.dumps(findings or {'status': 'no_object_specific_finding'}, ensure_ascii=False))
+    layout = output_report.get('frameLayout') or {}
+    layout_check = next((row for row in output_report['checks'] if row['category'] == 'frame_layout'), {})
+    if layout:
+        logger.info('[video-frame-layout] job=%s · 판정=%s · 화면 분할 요청=%s · 결과 표본=%s · 경계 후보=%s · %s',
+                    job_id, layout_check.get('status', 'unknown'), layout['explicitMultiViewRequested'],
+                    layout_check.get('times', []), json.dumps(layout['seamCandidates'], ensure_ascii=False),
+                    ' '.join(layout_check.get('detail', '').split())[:400])
+    log_cast_review(job_id, output_report)
+    log_unreferenced_object_review(job_id, current['metadata'].get('submittedPrompt') or '',
+                                   output_report['checks'])
     if logger.isEnabledFor(logging.DEBUG):
         logger.debug('[video-validation-details] job=%s evidence=%s findings=%s', job_id,
                      json.dumps({'reasons': reasons, 'coverage': coverage,
@@ -259,6 +282,7 @@ async def _wait_for_result(self, job, owner, reference, candidate, folder, updat
                     candidate, self.assets, options,
                     voice_expected=bool(voice.get("utterances") or voice.get("performances")),
                     dialogue_windows=(metadata.get("deliveryDirection") or {}).get("dialogueAudioWindows"),
+                    job_id=job_id,
                 )
             if audio_delivery:
                 update(metadata={**metadata, "audioDelivery": audio_delivery})

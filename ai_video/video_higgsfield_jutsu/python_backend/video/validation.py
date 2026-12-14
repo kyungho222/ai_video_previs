@@ -21,9 +21,9 @@ from ..previs_reference import (verify_execution_contract, execution_contract_pr
                                 valid_result_bbox)
 
 VALIDATION_VERSION = "video-validation-v12-screen-text" + "-appearance-repair-v2-semantic-attributes"
-OUTPUT_VALIDATION_VERSION = VALIDATION_VERSION + '-partial-checks-v1-boundary-cuts-v3-frame-evidence-prop-ownership-v1-display-evidence-v1-camera-evidence-v2-cast-evidence-v1'
+OUTPUT_VALIDATION_VERSION = VALIDATION_VERSION + '-partial-checks-v1-boundary-cuts-v3-frame-evidence-prop-ownership-v1-display-evidence-v1-camera-evidence-v2-cast-evidence-v2-frame-layout-v1-ko-findings-v1'
 INPUT_REVIEW_LIMIT = 1
-CHECK_NAMES = ("cast", "identity", "anatomy", "motion", "staging", "camera", "screen_text")
+CHECK_NAMES = ("cast", "identity", "anatomy", "motion", "staging", "camera", "frame_layout", "screen_text")
 
 IMAGE_CORRECTION_SCHEMA = {"type": "array", "items": {
     "type": "object", "properties": {
@@ -96,15 +96,26 @@ def ground_cast_checks(checks, result_times):
     return rejected
 
 
-def output_review_cast(character_direction, appearance_timeline):
+def output_review_cast(character_direction, appearance_timeline, images=()):
     resolved_clothing = {state.get('object') for state in (appearance_timeline or {}).get('states', [])
                          if (state.get('appearance') or {}).get('clothing')}
     cast = []
+    image_indices = {}
+    for index, image in enumerate(images, 1):
+        if image.get('id') and image.get('role') == 'character':
+            image_indices.setdefault(image['id'], []).append(index)
     for actor in character_direction.get('cast', []):
         row = {key: actor.get(key) for key in ('character_id', 'label', 'source_object_ids', 'appearance')}
         appearance = row['appearance']
         if isinstance(appearance, dict) and resolved_clothing.intersection(actor.get('source_object_ids') or ()):
             row['appearance'] = {key: value for key, value in appearance.items() if key != 'clothing'}
+        references = []
+        for ref in actor.get('asset_refs', ()):
+            matches = image_indices.get(ref.get('asset_id'), ())
+            if len(matches) == 1:
+                references.append({'imageIndex': matches[0], **({'panel': ref['bbox']} if ref.get('bbox') else {})})
+        if references:
+            row['registeredIdentityImages'] = references
         cast.append(row)
     return cast
 
@@ -323,6 +334,66 @@ def local_video_metrics(path):
         capture.release()
 
 
+def frame_layout_candidates(samples):
+    """Find persistent strong seams. A line alone is not evidence of split-screen."""
+    import cv2
+    import numpy as np
+
+    candidates = []
+    for time, path in sorted({row['time']: row['path'] for row in samples}.items()):
+        frame = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+        if frame is None:
+            continue
+        gray = cv2.resize(frame, (160, 128), interpolation=cv2.INTER_AREA).astype(np.int16)
+        for axis, image in (('horizontal', gray), ('vertical', gray.T)):
+            change = np.abs(np.diff(image, axis=0))
+            strength = change.mean(axis=1)
+            coverage = (change >= 12).mean(axis=1)
+            first, last = round(len(change) * .15), round(len(change) * .85)
+            for line in range(first, last):
+                neighbors = np.r_[strength[line-5:line-1], strength[line+2:line+6]]
+                if coverage[line] < .85 or strength[line] < max(26, 3 * np.median(neighbors)):
+                    continue
+                position = round((line + 1) / len(image), 3)
+                group = next((item for item in candidates if item['axis'] == axis
+                              and abs(item['position'] - position) <= .018), None)
+                if group is None:
+                    group = {'axis': axis, 'position': position, 'times': []}
+                    candidates.append(group)
+                if time not in group['times']:
+                    group['times'].append(time)
+    return sorted((row for row in candidates if len(row['times']) >= 2),
+                  key=lambda row: -len(row['times']))[:6]
+
+
+def explicit_split_layout_request(text):
+    from ..scenario.sections import mask_dialogue
+
+    allowed = False
+    for clause in re.split(r'[.。\n;]', mask_dialogue(str(text or ''))):
+        if not re.search(r'화면\s*(?:분할|나누)|(?:상하|좌우|[2-9])\s*분할|분할\s*화면|멀티\s*뷰|\bPIP\b|split[- ]screen|picture[- ]in[- ]picture',
+                         clause, re.I):
+            continue
+        allowed = not bool(re.search(r'금지|하지\s*마|말고|없이|않|\b(?:no|not|never|avoid|without)\b', clause, re.I))
+    return allowed
+
+
+def ground_frame_layout_check(checks, result_times, candidates, *, split_requested):
+    row = next(check for check in checks if check['category'] == 'frame_layout')
+    times = row['times']
+    if row['status'] == 'issue' and (not row['detail'].strip() or not times
+            or any(not any(abs(time - sample) <= .05 for sample in result_times) for time in times)):
+        original = dict(row)
+        row.update(status='unknown', detail='화면 분할 판정의 결과 영상 표본 근거가 부족합니다.', times=[])
+        return original
+    if row['status'] == 'pass' and candidates and not split_requested:
+        original = dict(row)
+        row.update(status='unknown', detail='여러 결과 프레임에서 경계선이 반복되어 화면 분할 여부를 추가 확인해야 합니다.',
+                   times=sorted({time for candidate in candidates for time in candidate['times']}))
+        return original
+    return None
+
+
 def apply_frame_continuity_evidence(report,contract,output_duration=None):
     """Do not certify continuous shooting from a model pass over a measured jump."""
     if not contract:return
@@ -426,12 +497,21 @@ def partial_output_review(response):
 async def analyze(request, model, name, schema, instructions, context, images):
     def encode_images():
         if len(images) > 4:
-            packed, references = pack_review_images(images, limit=4)
-            return [{"type": "input_text", "text": json.dumps({**context,
+            standalone = next((item for item in images if item[0].startswith('RESULT ')), None) if name == 'video_output_review' else None
+            rest = [item for item in images if item != standalone]
+            packed, references = pack_review_images(rest, limit=3 if standalone else 4)
+            content = [{"type": "input_text", "text": json.dumps({**context,
                 'reviewImageLayout': references,
                 'reviewImageInstructions': 'Each SAMPLE tile is a separate original image or timestamped frame. '
                     'Use its source label and timestamp from reviewImageLayout. Do not interpret a contact sheet '
-                    'as one scene or count the same person across different tiles as different people.'}, ensure_ascii=False)}, *packed]
+                    'as one scene or count the same person across different tiles as different people.'}, ensure_ascii=False)}]
+            if standalone:
+                label, path = standalone
+                content.extend((
+                    {"type": "input_text", "text": f"{label} · standalone full video frame for layout check"},
+                    {"type": "input_image", "image_url": image_data_url(path, 1024)},
+                ))
+            return [*content, *packed]
         content = [{"type": "input_text", "text": json.dumps(context, ensure_ascii=False)}]
         for label, path in images:
             content.append({"type": "input_text", "text": label})
@@ -869,11 +949,15 @@ async def validate_video_request(
 
 
 def result_samples(reference, result, directory, *, critical_moments=(), execution_contract=None,
-                   output_duration=None, result_metrics=None):
+                   output_duration=None, result_metrics=None, silent_opening_end=None):
     """Compare shot coverage and dense sequences near each quarter of the video."""
     import cv2
 
     directory = Path(directory)
+    # Keep a short consecutive run around the middle of the silent opening.
+    # Still frames can show articulation changes but cannot establish lip-sync.
+    silent_probe = [max(0, silent_opening_end * .4 + offset) for offset in (-.24, 0, .24)
+                    if silent_opening_end is not None and silent_opening_end >= 1.5]
     if execution_contract:
         verify_execution_contract(execution_contract)
         source_duration = execution_contract['duration']
@@ -906,7 +990,7 @@ def result_samples(reference, result, directory, *, critical_moments=(), executi
             return review_frames(path, folder, len(indices), frame_indices=indices)
         metrics = result_metrics or local_video_metrics(result)
         candidates = sorted(metrics.get('abruptFrameChanges', []), key=lambda row: row['lumaDifference'], reverse=True)[:3]
-        adjacent = [time for row in candidates for time in (row['time'] - 1 / metrics['fps'], row['time'])]
+        adjacent = [*silent_probe, *(time for row in candidates for time in (row['time'] - 1 / metrics['fps'], row['time']))]
         return (timed(reference, selected, directory/'previs', source_duration) if reference else [],
                 timed(result, [t*target_duration/source_duration for t in selected], directory/'result', metrics=metrics),
                 timed(result, adjacent, directory/'motion', metrics=metrics) if adjacent else [])
@@ -927,7 +1011,7 @@ def result_samples(reference, result, directory, *, critical_moments=(), executi
             max(0, min(total - 1, round((moment["time"] + offset) * fps)))
             for moment in critical_moments[:3]
             for offset in (0,)
-        })
+        } | {max(0, min(total - 1, round(time * fps))) for time in silent_probe})
     finally:
         capture.release()
     dense = review_frames(result, directory / "motion", len(indices), frame_indices=indices) if indices else []
@@ -952,6 +1036,7 @@ async def validate_video_result(
     execution_contract=None,
     output_duration=None,
     appearance_timeline=None,
+    audio_timing=None,
 ):
     contract_error = None
     if execution_contract:
@@ -1032,21 +1117,30 @@ async def validate_video_result(
         apply_frame_continuity_evidence(report,execution_contract,output_duration)
         return report
     try:
-        sample_options = {'critical_moments': critical_moments}
+        dialogue_windows = (audio_timing or {}).get('dialogueAudioWindows')
+        sample_options = {'critical_moments': critical_moments,
+                          'silent_opening_end': min(start for start, _ in dialogue_windows) if dialogue_windows else None}
         if execution_contract:
             sample_options.update(execution_contract=execution_contract, output_duration=output_duration,
                                   result_metrics=report['pythonMetrics'])
         original, final, dense = await asyncio.to_thread(result_samples, reference, result, directory, **sample_options)
         display_requested = explicit_screen_text_request(user_prompt)
+        split_requested = explicit_split_layout_request(user_prompt)
+        layout_candidates = await asyncio.to_thread(frame_layout_candidates, [*final, *dense])
+        report['frameLayout'] = {'explicitMultiViewRequested': split_requested, 'seamCandidates': layout_candidates,
+                                 'scope': 'sampled_frame_seams_not_semantic_proof'}
         context = {
             "sceneFlowRules": SCENE_FLOW_RULES if scene_flow_policy == FIRST_SCENE_CONTINUITY and not execution_contract else "",
             "currentUserRequest": user_prompt,
             "explicitScreenTextDisplay": display_requested,
+            "explicitMultiViewRequested": split_requested,
+            "frameLayoutSeamCandidates": layout_candidates,
+            "dialogueAudioWindows": dialogue_windows,
             "appearanceTimeline": appearance_timeline,
             "originalConcept": "Current user request is authoritative; source images show staging.",
             "submittedPrompt": "See authoritative current user request, cast and source samples; no full prompt rewrite.",
             "criticalMoments": critical_moments,
-            "characterDirection": ({'cast':output_review_cast(character_direction, appearance_timeline),
+            "characterDirection": ({'cast':output_review_cast(character_direction, appearance_timeline, images),
                 'actions':(character_direction.get('plan') or {}).get('actions',[])} if character_direction else None),
             "actualAssets": image_context(images),
             "previsTimes": [frame["time"] for frame in original],
@@ -1079,9 +1173,15 @@ async def validate_video_result(
             context['priority'] = 'Confirmed measured execution is the structural authority; only explicit user edits override it. Deferred details are not implemented evidence.'
         for label, frames in (("PREVIS", original), ("RESULT", final), ("DENSE RESULT", dense)):
             review_images += [(f'{label} {frame["time"]:.3f}s', frame["path"]) for frame in frames]
-        report['imageTransport'] = {'sourceImageCount': len(review_images),
-            'submittedImageCount': min(4, len(review_images)),
-            'method': 'labelled_contact_sheets' if len(review_images) > 4 else 'individual_images'}
+        image_count = len(review_images)
+        if image_count > 4 and final:
+            transport_count = 1 + math.ceil((image_count - 1) / math.ceil((image_count - 1) / 3))
+            transport_method = 'standalone_result_and_labelled_contact_sheets'
+        else:
+            transport_count = min(4, image_count)
+            transport_method = 'labelled_contact_sheets' if image_count > 4 else 'individual_images'
+        report['imageTransport'] = {'sourceImageCount': image_count, 'submittedImageCount': transport_count,
+                                    'method': transport_method}
         result = await analyze(
             request,
             model,
@@ -1094,6 +1194,9 @@ async def validate_video_result(
             "coordinates or poses may differ without an issue if actions/events and physical continuity are preserved. "
             "When characterDirection is supplied, identify each visible actor by character_id and check its "
             "assigned appearance, action, contacts and staging. "
+            "For registeredIdentityImages, compare each actor with its named ASSET panel at the first visible "
+            "RESULT sample and after cuts. Evaluate facial identity independently of wardrobe, age styling "
+            "and cast count. Describe which visible facial feature differs, or mark unknown if obscured. "
             "Check each actor's body facing, initial posture, prop ownership/release and action order against the source, not only cast positions. "
             "ASSET and PREVIS panels are references, never observations of the generated video. Cite only "
             "the timestamp printed on a RESULT or DENSE RESULT panel, never a panel or sample number. "
@@ -1113,7 +1216,17 @@ async def validate_video_result(
             "Reference character IDs in observed findings. Audio speaker count, timbre and audible dialogue require "
             "audio analysis; report only visual evidence from these images. Return one check for each "
             "category: cast count/duplication, identity/wardrobe/proxy residue, complete anatomy, "
-            "natural movement, character staging/travel/occlusion, camera framing/viewpoint, and screen_text. "
+            "natural movement, character staging/travel/occlusion, camera framing/viewpoint, frame_layout, and screen_text. "
+            "For frame_layout, inspect within each RESULT frame for unrequested side-by-side or stacked views, "
+            "inset picture-in-picture, duplicated backgrounds in separate regions, asset-sheet panels, and "
+            "overlapping compositions that persist into the start of a shot. The standalone RESULT is one "
+            "full video frame. Contact-sheet tile borders are transport only. A natural doorway, horizon, "
+            "letterboxing, or an ordinary brief dissolve is not a split-screen. Seam candidates only suggest "
+            "where to look. If reporting a split, cite result timestamps, boundary direction, and what is "
+            "visible in each region. Respect an explicit user-requested split. "
+            "For motion, use adjacent RESULT samples and dialogueAudioWindows to flag clearly repeated "
+            "speech-like mouth changes outside scheduled dialogue, distinguishing smiles and breathing. "
+            "If the samples are insufficient, do not infer speech or lip-sync. "
             "For cast, count distinct visible people in each RESULT sample, including people behind the leads "
             "and supporting performers. Check whether a second copy of a character appears while the original "
             "is still visible, including after a cut or wearing the asset's default clothing. Distinguish actual "
@@ -1148,9 +1261,13 @@ async def validate_video_result(
             "especially exact camera paths and smoothness outside the dense interval. For wardrobe, require a visible "
             "contradiction to a resolved attribute or a clearly observed garment change, not a color or detail inferred "
             "from only lighting, crop or angle. Background assets guide atmosphere, not exact "
-            "photo geometry unless requested; assess actor/environment scale, support, perspective and lighting "
-            "and continuity of the reconstructed setting. Produce Korean summary and "
-            "details and a concise repairPrompt grounded only in the observed problems. Do not "
+            "photo geometry unless requested; assess actor/environment scale, support, perspective and lighting. "
+            "Within a scene, compare the earliest and later RESULT samples for continuity of the setting, "
+            "including when there is no background asset. In staging detail cite the visible background change "
+            "and sample times, or respect an explicit location change. Write every checks[].detail "
+            "and summary as complete Korean sentences, including issue explanations. Preserve object IDs "
+            "and asset filenames as written. Use English only for machine-readable keys and enum values "
+            "where required by the schema. Return a concise repairPrompt grounded only in the observed problems. Do not "
             "claim every frame passed or invent missing actions. "
             "When confirmedExecution is present, compare its measured structure without applying any later-intent restaging exemption. "
             "Treat consecutive scenes as one evolving situation unless an explicit time/location change is requested. "
@@ -1185,6 +1302,10 @@ async def validate_video_result(
             review_images,
         )
         checks, normalization = normalize_output_checks(result.get("checks"))
+        layout_rejection = ground_frame_layout_check(checks, context['resultTimes'] + context['denseTimes'],
+                                                     layout_candidates, split_requested=split_requested)
+        if layout_rejection:
+            report['frameLayout']['originalCheck'] = layout_rejection
         screen_text_rejection = ground_screen_text_check(checks, result.get('screenTextFinding'), display_requested)
         if screen_text_rejection:
             report['screenTextReview'] = screen_text_rejection
@@ -1226,9 +1347,10 @@ async def validate_video_result(
             summary=('유효한 프레임 좌표가 없는 카메라 판정을 제외했습니다.' if camera_rejection
                      else '화면 표시 요청의 근거가 없는 판정을 제외했습니다.' if screen_text_rejection
                      else '인원·외형 판정 중 결과 프레임 근거가 부족한 항목은 미확인입니다.' if cast_rejections
+                     else '화면 경계 후보 또는 표본 근거를 확인해 화면 분할 판정을 보류했습니다.' if layout_rejection
                      else result.get("summary", "")),
             checks=checks,
-            repairPrompt='' if screen_text_rejection or camera_rejection or cast_rejections else result.get("repairPrompt", ""),
+            repairPrompt='' if screen_text_rejection or camera_rejection or cast_rejections or layout_rejection else result.get("repairPrompt", ""),
             sampledTimes=context["resultTimes"],
             denseTimes=context["denseTimes"],
         )
@@ -1283,7 +1405,7 @@ async def validate_video_result(
             if 'durationCheck' in report['directionCompliance']:
                 compliance['durationCheck'] = report['directionCompliance']['durationCheck']
             for check in checks:
-                if check['status'] == 'issue' and check['category'] in ('cast', 'identity', 'motion', 'staging', 'camera', 'screen_text'):
+                if check['status'] == 'issue' and check['category'] in ('cast', 'identity', 'motion', 'staging', 'camera', 'frame_layout', 'screen_text'):
                     compliance['issues'].append({'kind': 'visual_'+check['category'], 'times': check['times'], 'detail': check['detail']})
             if compliance['status']=='matched_samples' and (any(c['status']=='unknown' for c in checks if c['category']!='anatomy')
                     or any(b.get('status')!='linked' for b in execution_contract.get('bindings',[]))):

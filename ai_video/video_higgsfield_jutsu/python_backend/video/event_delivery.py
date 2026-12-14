@@ -14,6 +14,7 @@ from ..scenario.sections import COMMON_HEADINGS, mask_dialogue
 from .audio_controls import video_audio_rule
 from .errors import VideoError
 from ..asset_roles import canonical_asset_role
+from ..scene_intent import authored_entrance_cards
 from .policy import BACKGROUND_REBUILD_RULES, BACKGROUND_USE, wan_unlinked_object_directions
 
 
@@ -42,9 +43,11 @@ _WAN_EVENT_OUTPUT = ('Only assigned scripted dialogue may be spoken, exactly onc
                      'No unrequested voices, captions or music.')
 
 _DIALOGUE_ONLY_AUDIO = (
-    'Only the assigned speaker articulates the exact written line once. Keep all other times silent '
-    'and keep non-speaking mouths naturally at rest. Breathing, preparation to speak, smiles and nods '
-    'are visual only. Generate no vocal fillers, narration, music, ambience or sound effects.'
+    'Only the assigned speaker articulates the exact written line once. Keep all other times silent. '
+    "Outside each character's own assigned dialogue windows, keep their lips closed and add no speech-like "
+    'mouth movements, even while another character is speaking. Preserve natural expressions and '
+    'mouth movements required by explicitly requested non-verbal actions. '
+    'Generate no vocal fillers, narration, music, ambience or sound effects.'
 )
 
 
@@ -70,19 +73,24 @@ def _fill_dialogue_times(cues, contract, cast, duration):
 
 def _dialogue_audio_text(windows, *, clip=False):
     if windows == []:
-        return ('This clip is entirely silent. Keep mouths naturally at rest.' if clip else
-                'This video is entirely silent. Keep mouths naturally at rest.')
+        scope = 'clip' if clip else 'video'
+        return (f'This {scope} is entirely silent. Keep every character’s lips closed throughout '
+                'and add no speech-like mouth movements. Preserve natural expressions and mouth '
+                'movements required by explicitly requested non-verbal actions.')
     if windows is None:
         return _DIALOGUE_ONLY_AUDIO
     ranges = ', '.join(f'{left:g}–{right:g}s' for left, right in windows)
     return f'Allowed dialogue windows on the global clock: {ranges}. {_DIALOGUE_ONLY_AUDIO}'
 
 
-def _event_references(story, request, contract, assets, images_sent, cast, bindings, duration, *, wan=False):
+def _event_references(story, request, contract, assets, images_sent, cast, bindings, duration, *, wan=False,
+                      job_id=None, selection=None):
     from ..character_direction import (match_wardrobe_references, project_cast_appearance,
-                                       recover_authored_appearance, resolve_scene_appearance, wardrobe_reference_line)
+                                       recover_authored_appearance, resolve_scene_appearance,
+                                       unassigned_wardrobe_indices, wardrobe_reference_line)
 
     execution = (contract or {}).get('execution') or {}
+    scene_bindings = (contract or {}).get('assetBindings') or ()
     by_character = {row['characterId']: row['objectIds'] for row in bindings}
     identities, descriptions, image_targets = {}, [], {}
     asset_objects = set()
@@ -100,16 +108,41 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
                 asset_objects.add(ident)
                 if images_sent:
                     image_targets.setdefault(matches[0], []).append(ident)
-                    identities[ident] = f'Image {matches[0]}'
+
+    timeline = {'states': [], 'scenes': [], 'changes': []}
+    wearers = {}
+    design = execution
+    if execution.get('scenes'):
+        original = scenario_prompt(story, include_direction=True)
+        design, recovery = recover_authored_appearance(execution, original, change_sources=(request,), asset_objects=asset_objects)
+        if request and request != original:
+            design, latest_recovery = recover_authored_appearance(design, request, change_sources=(original,), asset_objects=asset_objects)
+            recovery.extend(latest_recovery)
+        if (images_sent or wan) and assets:
+            authored = resolve_scene_appearance(design, [], duration)
+            wearers = match_wardrobe_references(authored, assets, subjects=design.get('subjects', []),
+                bindings=scene_bindings, appearance_recovery=recovery, previs_samples=(contract or {}).get('samples', ()),
+                job_id=job_id, stage='event_delivery')
+    excluded = unassigned_wardrobe_indices(assets, wearers, bindings=scene_bindings) if wan else set()
+    retained = [index for index in range(1, len(assets) + 1) if index not in excluded]
+    if selection is not None:
+        selection.update(indices=retained, omitted=[{'index': index, 'assetId': assets[index-1].get('id'),
+                          'reason': 'wardrobe_without_confirmed_wearer'} for index in sorted(excluded)])
     refs = []
     has_background_reference = False
-    for i, asset in enumerate(assets if images_sent else (), 1):
+    for i, original_index in enumerate(retained if images_sent else (), 1):
+        asset = assets[original_index - 1]
         if canonical_asset_role(asset.get('role')) == 'background':
             refs.append(f"Image {i}: {BACKGROUND_USE}.")
             has_background_reference = True
             continue
-        targets = list(image_targets.get(i, ()))
-        for link in (contract or {}).get('assetBindings', ()):
+        if original_index in wearers:
+            refs.append(wardrobe_reference_line(i, wearers[original_index]))
+            continue
+        targets = list(image_targets.get(original_index, ()))
+        for ident in targets:
+            identities[ident] = f'Image {i}'
+        for link in scene_bindings:
             if asset.get('id') and link.get('assetId') == asset['id'] and link.get('objectId'):
                 targets.append(f"{link['objectId']} ({link.get('purpose', 'reference')})")
         name = ', '.join(dict.fromkeys(targets)) or asset.get('label') or asset.get('name') or ''
@@ -119,33 +152,19 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
     if refs:
         refs.append('Use character views for identity and unchanged styling. Apply directed styling to the same person. '
                     'Never reproduce reference panels.')
-    timeline = {'states': [], 'scenes': [], 'changes': []}
     if execution.get('scenes'):
-        original = scenario_prompt(story, include_direction=True)
-        design, recovery = recover_authored_appearance(execution, original, change_sources=(request,), asset_objects=asset_objects)
-        if request and request != original:
-            design, latest_recovery = recover_authored_appearance(design, request, change_sources=(original,), asset_objects=asset_objects)
-            recovery.extend(latest_recovery)
         _, timeline, _ = project_cast_appearance(design, descriptions, duration,
                                                 identity_references=identities, asset_objects=asset_objects)
-        if (images_sent or wan) and assets:
-            authored = resolve_scene_appearance(design, [], duration)
-            wearers = match_wardrobe_references(authored, assets,
-                subjects=design.get('subjects', []), bindings=(contract or {}).get('assetBindings') or (),
-                appearance_recovery=recovery, previs_samples=(contract or {}).get('samples', ()))
-            for index, owners in wearers.items():
-                asset_objects.update(owners)
-                if not images_sent:
-                    continue
-                refs[index-1] = wardrobe_reference_line(index, owners)
-                for owner in owners:
-                    if owner in identities:
-                        refs.append(f"For {owner}, preserve the face, apparent age, hair and build from "
-                                    f"{identities[owner]}; replace its clothing with the outfit from Image {index}. "
-                                    "Use the outfit image for clothing only.")
+    for i, original_index in enumerate(retained, 1):
+        for owner in wearers.get(original_index, ()):
+            asset_objects.add(owner)
+            if images_sent and owner in identities:
+                refs.append(f"For {owner}, preserve the face, apparent age, hair and build from "
+                            f"{identities[owner]}; replace its clothing with the outfit from Image {i}. "
+                            "Use the outfit image for clothing only.")
     if wan:
         refs.extend(wan_unlinked_object_directions(execution.get('subjects', ()), asset_objects,
-                    assets, (contract or {}).get('assetBindings', ())))
+                    [assets[index-1] for index in retained], scene_bindings))
     return refs, timeline
 
 
@@ -187,7 +206,7 @@ def _sequence_appearance(timeline, duration, *, start=0, end=None):
             + '\n'.join(lines))
 
 
-def _add_execution_staging(contract, duration, scene_rows, video_reference):
+def _add_execution_staging(contract, duration, scene_rows, video_reference, entrances):
     if not contract or 'samples' not in contract:
         return
     from ..previs_reference import select_video_direction
@@ -203,18 +222,25 @@ def _add_execution_staging(contract, duration, scene_rows, video_reference):
         facts = []
         if index == 0:
             for obj in data['opening']:
-                if obj.get('evidence') == 'measured':
+                if obj.get('evidence') == 'measured' and obj['id'] not in entrances:
                     facts.append('opening ' + ' '.join(str(obj[k]) for k in
                         ('id', 'presence', 'screen', 'posture') if obj.get(k)))
         for action in data['actions']:
             # Authored cues already specify speech; proxy speaking motion cannot add a turn.
             if action.get('action') == 'speak':
                 continue
+            if isinstance(card, int) and any(entrances.get(action.get(key), card) > card
+                                             for key in ('object', 'target')):
+                continue
             if action.get('evidence') == 'sampled' and left <= action['time'][0] < right:
                 facts.append(' '.join(str(action[k]) for k in ('object', 'action', 'target', 'travel')
                                       if action.get(k)))
         for change in data['changes']:
             state = change.get('state', {})
+            owners = state.get('ownership') or []
+            if (isinstance(card, int) and any(entrances.get(ident, card) > card
+                                              for ident in (change.get('object'), *owners))):
+                continue
             if 'ownership' in state and left <= change['time'] < right:
                 owners = ', '.join(state['ownership']) or 'released'
                 facts.append(f"{change['object']} ownership: {owners}")
@@ -253,6 +279,17 @@ def _production_source(story, request):
             overview = script[len(SCENARIO_INTRO):headings[0].start()].strip()
             return {**story, 'summary': overview, 'scenes': cards}, extra.strip()
     return story, latest
+
+
+def event_opening_entrances(story, latest, contract):
+    return authored_entrance_cards(
+        [row['prompt'] for row in story['scenes']], ((contract or {}).get('execution') or {}).get('subjects', ()),
+        latest=latest)
+
+
+def _entrance_direction(ident, card):
+    return (f"Keep {ident} offscreen until the entrance described in scene {card+1}. "
+            "Do not reveal that character early from a video or image reference.")
 
 
 def _speaker_key(label):
@@ -357,7 +394,7 @@ def _distinct_scene_direction(body, direction):
 
 
 def build_event_delivery(options, contract=None, *, provider, mode, spatial_input='references',
-                         assets=(), guides=(), cast=(), presentation='', asset_bindings=()):
+                         assets=(), guides=(), cast=(), presentation='', asset_bindings=(), job_id=None):
     story, latest = _production_source(options['scenarioDirection'], options.get('prompt', ''))
     # Bilingual execution labels also identify the authored speaker by their
     # localized full label. Preserve ambiguity checks across cast members.
@@ -438,25 +475,30 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
     if latest and latest not in [row['text'] for row in sections]:
         add('latest_request', 'Additional user direction (takes precedence):\n' + latest)
     images_sent = mode not in ('spatial', 'spatial_motion') or spatial_input == 'references'
+    selection = {}
     refs, appearance = _event_references(story, latest or scenario_prompt(story, include_direction=True),
         contract, assets, images_sent, cast, asset_bindings or (contract or {}).get('bindings', ()), duration,
-        wan=provider == 'wan')
+        wan=provider == 'wan', job_id=job_id, selection=selection)
+    entrances = event_opening_entrances(story, latest, contract) if provider == 'wan' else {}
     if mode in ('video', 'spatial_motion'):
         refs.append('Video 1 guides framing, camera moves, spatial layout, paths and verified support/contact. '
                     'Follow authored action and expression. Render every requested character at their specified '
                     'times even when the video has no visible performers. Rebuild the setting from the background '
                     'image or authored setting. Use temporary floor shadows for placement only; exclude proxy scenery and markings.')
+        if provider == 'wan' and not any(BACKGROUND_USE in line for line in refs):
+            refs.append('Keep the established setting and its recognizable layout across cuts, close-ups and '
+                        'character entrances. Rebuild a new setting only for an explicit location change.')
     add('sequence_appearance', _sequence_appearance(appearance, duration))
     scene_rows = {row['name']: row for row in sections}
     _add_execution_staging(contract, duration,
                            {key: row for key, row in scene_rows.items() if key.startswith('scene_')},
-                           mode in ('video', 'spatial_motion'))
+                           mode in ('video', 'spatial_motion'), entrances)
     if guides and spatial_input == 'first_frame':
         refs.append('Begin with the supplied first frame. Keep each person and their assigned clothing '
                     'from that frame consistent throughout the video, subject to explicit timed changes.')
     elif guides:
         if provider == 'wan' and images_sent:
-            opening_index = len(assets) + 1
+            opening_index = len(selection['indices']) + 1
             refs.append(f'Image {opening_index}: opening composition reference. At the start, reproduce its '
                         'requested cast visibility, relative placement and framing. Use the dedicated character '
                         'and outfit images for identity and clothing. Keep the opening environment continuous '
@@ -464,6 +506,7 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
         else:
             refs.append('Use the supplied guide frame(s) for their composition and framing.')
     add('references', '\n'.join(refs))
+    add('cast_entrance', '\n'.join(_entrance_direction(ident, card) for ident, card in entrances.items()))
     voices = []
     for identity, labels in spoken_labels.items():
         actor = cast_by_id[identity]
@@ -501,8 +544,10 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
     add('presentation', presentation)
     voice_cast, bindings, warnings = _voice_contract(cues, cast, duration)
     record = {'sceneBlocks': scene_blocks, 'eventVoiceCast': voice_cast, 'vocalVoiceBindings': bindings, 'timingMode': 'event', 'sourceContractSha256': (contract or {}).get('sha256'),
+              'referenceAssetIndices': selection['indices'],
               'appearanceTimeline': appearance, 'sections': sections, 'prompt': _event_prompt(sections), 'vocalCueContract': cues,
               'diagnostics': {'timingWarnings': warnings, 'timingMode': 'event', 'requiredSceneCount': len(story['scenes']),
+                              'authoredEntranceCards': entrances, 'omittedReferenceAssets': selection['omitted'],
                               'sectionCharacters': {r['name']: len(r['text']) for r in sections}}}
     if dialogue_windows is not None:
         record['dialogueAudioWindows'] = dialogue_windows
@@ -578,6 +623,7 @@ def event_segment_prompt(delivery, contract, windows, start, end, duration):
                     if lines:
                         group += '\n' + '\n'.join(dict.fromkeys(lines))
                 local[f'scene_{card}'] = group
+    local_cards = {card for card, owners in ownership.items() if (start, end) in owners}
     rows = []
     for row in delivery['sections']:
         if row['name'] == 'timing':
@@ -592,6 +638,19 @@ def event_segment_prompt(delivery, contract, windows, start, end, duration):
                 rows.append({'text': text})
         elif row['name'] == 'overview':
             rows.append({'text': 'Whole-story context only; perform only the assigned scenes:\n'+row['text']})
+        elif row['name'] == 'cast_entrance':
+            directions = []
+            for ident, card in delivery['diagnostics'].get('authoredEntranceCards', {}).items():
+                if local_cards and max(local_cards) < card:
+                    directions.append(f"Keep {ident} offscreen throughout this clip.")
+                elif card in local_cards:
+                    if len(ownership[card]) == 1:
+                        directions.append(_entrance_direction(ident, card))
+                    else:
+                        directions.append(f"Show {ident} at the first assigned entrance only. If a preceding clip "
+                                          "already showed the entrance, retain that state without replaying it.")
+            if directions:
+                rows.append({'text': '\n'.join(directions)})
         elif row['name'].startswith('scene_'):
             if row['name'] in local:
                 rows.append({'text': local[row['name']]})

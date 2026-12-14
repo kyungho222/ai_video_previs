@@ -33,6 +33,33 @@ def dotted_name(node):
     return ''
 
 
+def normalize_scene_calls(tree):
+    """Resolve unambiguous shorthand paths for scene creation calls."""
+    paths = {
+        'bpy.ops.light_add': 'bpy.ops.object.light_add',
+        'bpy.ops.light.add': 'bpy.ops.object.light_add',
+        'bpy.ops.camera.add': 'bpy.ops.object.camera_add',
+        'bpy.ops.camera_add': 'bpy.ops.object.camera_add',
+        'bpy.scene.timeline_markers.clear': 'bpy.context.scene.timeline_markers.clear',
+        'bpy.scene.timeline_markers.new': 'bpy.context.scene.timeline_markers.new',
+        'bpy.data.markers.new': 'bpy.context.scene.timeline_markers.new',
+        'bpy.markers.new': 'bpy.context.scene.timeline_markers.new',
+    }
+    changed = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            path = paths.get(dotted_name(node.func))
+            if path:
+                node.func = ast.copy_location(ast.parse(path, mode='eval').body, node.func)
+                changed = True
+            if (dotted_name(node.func) == 'bpy.context.scene.timeline_markers.new'
+                    and len(node.args) == 2 and not node.keywords
+                    and not any(isinstance(arg, ast.Starred) for arg in node.args)):
+                node.keywords.append(ast.keyword(arg='frame', value=node.args.pop()))
+                changed = True
+    return changed
+
+
 def _object_type_comparison(node, parent):
     if not isinstance(parent, ast.Compare) or len(parent.ops) != 1:
         return False
@@ -78,6 +105,14 @@ def validate_remote_surface(tree):
                 )
             elif path.startswith('bpy.data.'):
                 forbidden |= path.split('.')[2] not in DATA_COLLECTIONS
+            elif path == 'bpy.types':
+                attr = parents.get(node)
+                call = parents.get(attr)
+                forbidden |= not (
+                    dotted_name(attr) == 'bpy.types.Material' and isinstance(call, ast.Call)
+                    and dotted_name(call.func) == 'isinstance' and len(call.args) == 2
+                    and call.args[1] is attr and not call.keywords
+                )
             elif path.startswith('bpy.'):
                 forbidden |= not path.startswith(('bpy.context.', 'bpy.types.')) and path != 'bpy.context'
             if node.attr == 'context':
@@ -105,6 +140,152 @@ def _scope_nodes(statements):
             yield from (child.target for child in ast.walk(node) if isinstance(child, ast.NamedExpr))
         if not isinstance(node, _LEXICAL_SCOPES):
             stack.extend(reversed(list(ast.iter_child_nodes(node))))
+
+
+
+def _assigned_operator_objects(body):
+    """Find directly captured operator results without inferring arbitrary aliases."""
+    for previous, statement in zip(body, body[1:]):
+        if not (isinstance(previous, ast.Expr) and isinstance(previous.value, ast.Call)
+                and isinstance(statement, ast.Assign) and len(statement.targets) == 1
+                and isinstance(statement.targets[0], ast.Name)
+                and dotted_name(statement.value) in {'bpy.context.active_object', 'bpy.context.object'}):
+            continue
+        yield statement, dotted_name(previous.value.func)
+
+
+def preserve_primitive_meshes(tree):
+    """Keep a visible primitive when a local placeholder would erase its geometry."""
+    changed = False
+    for scope in (node for node in ast.walk(tree) if isinstance(node, (ast.Module, ast.FunctionDef))):
+        captures = {id(statement) for statement, operator in _assigned_operator_objects(scope.body)
+                    if operator.removeprefix('bpy.ops.mesh.') in PRIMITIVE_OPS - {'primitive_circle_add'}}
+        primitives, meshes = set(), set()
+        for index, statement in enumerate(scope.body):
+            if not isinstance(statement, ast.Assign) or len(statement.targets) != 1:
+                rebound = {node.id for node in _scope_nodes([statement])
+                           if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))}
+                primitives.difference_update(rebound)
+                meshes.difference_update(rebound)
+                continue
+            target, value = statement.targets[0], statement.value
+            if isinstance(target, ast.Name):
+                primitives.discard(target.id)
+                meshes.discard(target.id)
+                if id(statement) in captures:
+                    primitives.add(target.id)
+                if isinstance(value, ast.Call) and dotted_name(value.func) == 'bpy.data.meshes.new':
+                    meshes.add(target.id)
+            elif (isinstance(target, ast.Attribute) and target.attr == 'data'
+                  and isinstance(target.value, ast.Name) and target.value.id in primitives
+                  and isinstance(value, ast.Name) and value.id in meshes):
+                # Keep deliberate replacements that contain faces or wire geometry.
+                guard = ast.parse(
+                    f'if {value.id}.edges or {value.id}.polygons or not {target.value.id}.data.polygons:\n'
+                    '    pass'
+                ).body[0]
+                guard.body = [statement]
+                scope.body[index] = ast.copy_location(guard, statement)
+                changed = True
+    return changed
+
+
+def bind_unassigned_camera_cuts(tree):
+    """Connect a complete, unbound START/CUT sequence to its declared cameras."""
+    marker_path = 'bpy.context.scene.timeline_markers'
+    camera_path = 'bpy.context.scene.camera'
+    changed = False
+    for scope in (node for node in ast.walk(tree) if isinstance(node, (ast.Module, ast.FunctionDef))):
+        nodes = list(_scope_nodes(scope.body))
+        # Leave scripts with named camera bindings, dynamic marker creation or indirect setup alone.
+        if any(isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
+               and node.attr == 'camera' and dotted_name(node) != camera_path for node in nodes):
+            continue
+        cameras = [stmt.targets[0].id for stmt, operator in _assigned_operator_objects(scope.body)
+                   if operator == 'bpy.ops.object.camera_add']
+        camera_calls = [node for node in nodes if isinstance(node, ast.Call)
+                        and dotted_name(node.func) in {'bpy.ops.object.camera_add', 'bpy.data.cameras.new'}]
+        active = [dotted_name(stmt.value) for stmt in scope.body if isinstance(stmt, ast.Assign)
+                  and any(dotted_name(target) == camera_path for target in stmt.targets)]
+        if (len(cameras) < 2 or len(set(cameras)) != len(cameras)
+                or len(camera_calls) != len(cameras) or active != [cameras[0]]):
+            continue
+        markers = []
+        marker_calls = []
+        for node in nodes:
+            if not isinstance(node, ast.Call) or dotted_name(node.func) != marker_path + '.new':
+                continue
+            name = node.args[0] if len(node.args) == 1 else None
+            frame = node.keywords[0].value if len(node.keywords) == 1 and node.keywords[0].arg == 'frame' else None
+            if isinstance(name, ast.Constant) and isinstance(name.value, str) and name.value.startswith('CHECK:'):
+                continue
+            if not (isinstance(name, ast.Constant) and isinstance(name.value, str)
+                    and isinstance(frame, ast.Constant) and type(frame.value) is int
+                    and (name.value == 'START' or name.value.startswith('CUT_'))):
+                markers = []
+                break
+            if not any(isinstance(stmt, ast.Expr) and stmt.value is node
+                       or isinstance(stmt, ast.Assign) and stmt.value is node for stmt in scope.body):
+                markers = []
+                break
+            markers.append((frame.value, name.value))
+            marker_calls.append(node)
+        frames = [frame for frame, _ in markers]
+        names = [name for _, name in markers]
+        if (len(markers) != len(cameras) or markers[0] != (1, 'START')
+                or frames != sorted(set(frames)) or len(set(names)) != len(names)
+                or any(not name.startswith('CUT_') for name in names[1:])):
+            continue
+        insertion = next(index for index, stmt in enumerate(scope.body) if isinstance(stmt, ast.Assign)
+                         and any(dotted_name(target) == camera_path for target in stmt.targets))
+        # All names must already exist before the opening camera is set.
+        if any(node.lineno > scope.body[insertion].lineno for node in (*camera_calls, *marker_calls)):
+            continue
+        bindings = [ast.parse(f'{marker_path}[{name!r}].camera = {camera}').body[0]
+                    for name, camera in zip(names, cameras)]
+        scope.body[insertion:insertion] = bindings
+        changed = True
+    return changed
+
+
+def normalize_material_factories(tree):
+    """Reuse a Material passed to a simple material factory's color parameter."""
+    changed = False
+    for definition in [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]:
+        nodes = list(_scope_nodes(definition.body))
+        returns = [node for node in nodes if isinstance(node, ast.Return)]
+        if len(returns) != 1 or definition.body[-1] is not returns[0]:
+            continue
+        returned = returns[0].value
+        if not isinstance(returned, ast.Name):
+            continue
+        creators = [stmt for stmt in definition.body if isinstance(stmt, ast.Assign)
+                    and len(stmt.targets) == 1 and dotted_name(stmt.targets[0]) == returned.id
+                    and isinstance(stmt.value, ast.Call)
+                    and dotted_name(stmt.value.func) == 'bpy.data.materials.new']
+        if len(creators) != 1:
+            continue
+        parameters = {arg.arg for arg in (*definition.args.posonlyargs, *definition.args.args,
+                                          *definition.args.kwonlyargs)}
+        colors = set()
+        for stmt in nodes:
+            if not isinstance(stmt, ast.Assign) or not isinstance(stmt.value, ast.Name):
+                continue
+            for target in stmt.targets:
+                if dotted_name(target) == returned.id + '.diffuse_color' or (
+                    isinstance(target, ast.Attribute) and target.attr == 'default_value'
+                    and isinstance(target.value, ast.Subscript)
+                    and isinstance(target.value.slice, ast.Constant)
+                    and target.value.slice.value == 'Base Color'
+                ):
+                    colors.add(stmt.value.id)
+        if len(colors) != 1 or not colors <= parameters:
+            continue
+        color = colors.pop()
+        guard = ast.parse(f'if isinstance({color}, bpy.types.Material):\n    return {color}').body[0]
+        definition.body.insert(definition.body.index(creators[0]), guard)
+        changed = True
+    return changed
 
 
 def _signature(args):

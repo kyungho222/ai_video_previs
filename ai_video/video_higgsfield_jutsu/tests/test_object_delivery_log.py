@@ -2,7 +2,7 @@ import json
 import logging
 
 from ai_video.video_higgsfield_jutsu.python_backend.video.camera_mp4 import wan_reference_trace
-from ai_video.video_higgsfield_jutsu.python_backend.video.submission_diagnostics import log_object_delivery
+from ai_video.video_higgsfield_jutsu.python_backend.video.submission_diagnostics import log_cast_review, log_object_delivery
 from ai_video.video_higgsfield_jutsu.python_backend.voice_diagnostics import record_voice_trace
 
 
@@ -50,9 +50,16 @@ def test_submission_log_distinguishes_sent_wardrobe_from_a_generic_reference(cap
                             native_audio=True, reference_audio_count=0)
     assert caplog.records[-1].getMessage().splitlines() == [
         '[video-object-delivery] 작업 job · WAN wan3.0-video · 오디오 생성 켬',
-        '  woman · 착용 이미지 1 · 외형 이미지 2 (얼굴 크롭 미사용) · 의상 한복 · 보이스 설명 원문 확인 · 대사 1개 (1~3초)',
-        '  mirror · 연결 이미지 없음',
-        '  이미지 3 Unlinked clothing · 첨부 · 프롬프트에서 객체 연결 미확인',
+        '  woman',
+        '    착용 이미지 1',
+        '    외형 이미지 2 (얼굴 크롭 미사용)',
+        '    의상 한복',
+        '    보이스 설명 원문 확인',
+        '    대사 1개 (1~3초)',
+        '  mirror',
+        '    연결 이미지 없음',
+        '  이미지 3 Unlinked clothing · 첨부',
+        '    프롬프트에서 객체 연결 미확인',
     ]
 
 
@@ -66,6 +73,47 @@ def test_wan_reference_summary_uses_korean_lines_without_raw_metadata(caplog):
         '  카메라·배치 영상 · 구간 2 (15~25초)',
         '  참조 이미지 2장 · 시작 이미지 1장',
     ]
+
+
+def test_submission_log_reports_contract_binding_missing_from_prompt(caplog):
+    metadata = {'executionContract': {'assetBindings': [
+        {'assetId': 'coat', 'objectId': 'woman', 'purpose': 'wear'},
+    ]}}
+    with caplog.at_level(logging.INFO, logger='uvicorn.error'):
+        log_object_delivery('job', 'wan', 'wan3.0-video', 'Image 1: object reference for Coat.',
+                            metadata, [{'id': 'coat', 'role': 'object', 'label': 'Coat'}],
+                            native_audio=True, reference_audio_count=0)
+    assert '내부 연결 woman(착용)\n    프롬프트에서 객체 연결 미확인' in caplog.text
+
+
+def test_wan_visual_trace_reports_reference_bytes_and_unconfirmed_background(caplog):
+    metadata = {'characterDirection': {'cast': [{'character_id': 'char', 'source_object_ids': ['man'],
+                 'asset_refs': [{'asset_id': 'portrait'}]}]},
+                'identityReferenceProjection': [{'assetId': 'portrait', 'status': 'unverified',
+                                                 'reason': 'face_identity_ambiguous'}]}
+    images = [{'id': 'room', 'role': 'background', 'sha256': 'a' * 64},
+              {'id': 'portrait', 'role': 'character', 'sha256': 'b' * 64}]
+    with caplog.at_level(logging.INFO, logger='uvicorn.error'):
+        log_object_delivery('job', 'wan', 'wan3.0-video', 'Image 2: character reference for man.',
+                            metadata, images, native_audio=True, reference_audio_count=0)
+    assert '[wan-visual-reference]' in caplog.text
+    assert '배경 이미지 [1] · 장면 전체 배경 지시 미확인' in caplog.text
+    assert 'assetId=portrait' in caplog.text and 'sha256=bbbbbbbbbbbb' in caplog.text
+    assert '내부 외형 대상 man · 제출문 외형 대상 man' in caplog.text
+    assert '얼굴 크롭 미적용(face_identity_ambiguous)' in caplog.text
+
+
+def test_output_review_uses_actual_panel_order_for_face_and_resolved_clothes():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.validation import output_review_cast
+
+    cast = {'cast': [{'character_id': 'profile', 'source_object_ids': ['man'],
+                     'asset_refs': [{'asset_id': 'portrait', 'bbox': [0, 0, .5, 1]}],
+                     'appearance': {'clothing': '교복', 'hair': '검은 머리'}}]}
+    appearance = {'states': [{'object': 'man', 'appearance': {'clothing': '코트'}}]}
+    images = [{'id': 'room', 'role': 'background'}, {'id': 'portrait', 'role': 'character'}]
+    result = output_review_cast(cast, appearance, images)
+    assert result[0]['registeredIdentityImages'] == [{'imageIndex': 2, 'panel': [0, 0, .5, 1]}]
+    assert result[0]['appearance'] == {'hair': '검은 머리'}
 
 
 def test_event_background_is_scene_wide_even_with_an_object_binding(caplog):
@@ -82,7 +130,7 @@ def test_event_background_is_scene_wide_even_with_an_object_binding(caplog):
     with caplog.at_level(logging.INFO, logger='uvicorn.error'):
         log_object_delivery('job', 'wan', 'wan3.0-video', delivery['prompt'], {}, images,
                             native_audio=True, reference_audio_count=0)
-    assert '이미지 1 living room · 첨부 · 장면 전체 배경 우선 적용 지시' in caplog.text
+    assert '이미지 1 living room · 첨부\n    장면 전체 배경 우선 적용 지시' in caplog.text
 
 
 def test_wan_generates_only_the_unreferenced_scene_object(caplog):
@@ -108,7 +156,67 @@ def test_wan_generates_only_the_unreferenced_scene_object(caplog):
                                     {'executionContract': contract}, images, native_audio=True, reference_audio_count=0)
             assert 'Reuse a matching object already in the background' in delivery['prompt']
             assert 'Count reused objects toward the authored total. Never add a duplicate.' in delivery['prompt']
-            assert '트리 (tree) · 연결 이미지 없음 · WAN 배경 내 동일 객체 우선 활용 · 필요 시 생성' in caplog.text
-            assert 'job=job stage=submission object=tree label=트리' in caplog.text
-            assert 'asset=none policy=background_match_or_generate backgroundImages=[3]' in caplog.text
-            assert 'stage=submission object=cup' not in caplog.text
+            assert '트리 (tree)\n    연결 이미지 없음\n    WAN 배경 내 동일 객체 우선 활용 · 필요 시 생성' in caplog.text
+            entries = [row.getMessage() for row in caplog.records
+                       if row.getMessage().startswith('[wan-unreferenced-object]')]
+            assert len(entries) == 1
+            assert '트리 (tree)' in entries[0]
+            assert '배경 참조 이미지 3번' in entries[0]
+            assert 'cup' not in entries[0]
+
+
+def test_cast_review_logs_only_issues_in_korean_without_repeating_sample_context(caplog):
+    checks = [
+        {'category': 'cast', 'status': 'pass', 'detail': '인원수 일치', 'times': [0, 5]},
+        {'category': 'identity', 'status': 'issue', 'detail': '5초에 여성 1의 얼굴이 바뀌었습니다.', 'times': [5]},
+        {'category': 'staging', 'status': 'issue',
+         'detail': 'The costume (루돌프.png) is floating behind the character.', 'times': [0, 5]},
+    ]
+    with caplog.at_level(logging.INFO, logger='uvicorn.error'):
+        log_cast_review('pass', {'checks': checks[:1], 'sampledTimes': [0, 5]})
+        log_cast_review('issue', {'checks': checks, 'sampledTimes': [0, 5]})
+
+    assert [record.getMessage().splitlines() for record in caplog.records] == [[
+        '[video-cast-review] 작업 issue · 화면 표본 이슈 2건',
+        '  외형·의상 · 5초 · 5초에 여성 1의 얼굴이 바뀌었습니다.',
+        '  공간·배치 · 0, 5초 · 배치 불일치 발견. 원문은 검수 결과 상세에서 확인할 수 있습니다.',
+    ]]
+    assert checks[2]['detail'] == 'The costume (루돌프.png) is floating behind the character.'
+
+
+def test_unreferenced_submission_groups_positions_and_common_policy(caplog):
+    prompt = ('Previs staging: opening keyboard in_frame right/middle; opening mouse in_frame center/middle\n'
+              'Unreferenced object keyboard: 키보드 1.\nUnreferenced object mouse: 마우스 1.\n'
+              'Image 1: primary scene-wide setting; takes precedence over conflicting setting descriptions and previs scenery.')
+    with caplog.at_level(logging.INFO, logger='uvicorn.error'):
+        log_object_delivery('job', 'wan', 'wan3.0-video', prompt, {},
+                            [{'id': 'office', 'role': 'background'}], native_audio=False,
+                            reference_audio_count=0, segment={'index': 2, 'start': 5, 'end': 10})
+
+    entries = [row.getMessage().splitlines() for row in caplog.records
+               if row.getMessage().startswith('[wan-unreferenced-object]')]
+    assert entries == [[
+        '[wan-unreferenced-object] 작업 job · 구간 2 · 제출 · 전용 에셋 없는 객체 2개',
+        '  배경 참조 이미지 1번 · 대응 객체 우선 활용, 없으면 생성',
+        '  키보드 1 (keyboard) · 시작 화면 안, 오른쪽 중단',
+        '  마우스 1 (mouse) · 시작 화면 안, 중앙 중단',
+    ]]
+
+
+def test_unreferenced_result_groups_findings_and_uses_exact_object_ids(caplog):
+    from ai_video.video_higgsfield_jutsu.python_backend.video.submission_diagnostics import (
+        log_unreferenced_object_review,
+    )
+
+    prompt = 'Unreferenced object candidate_2: 키보드 2.\nUnreferenced object candidate_20: 마우스 2.'
+    checks = [
+        {'category': 'staging', 'status': 'issue', 'detail': 'candidate_20 moved.', 'times': [5]},
+        {'category': 'identity', 'status': 'pass', 'detail': 'candidate_2 matches.', 'times': [0]},
+    ]
+    with caplog.at_level(logging.INFO, logger='uvicorn.error'):
+        log_unreferenced_object_review('job', prompt, checks)
+    assert [record.getMessage().splitlines() for record in caplog.records] == [[
+        '[wan-unreferenced-object] 작업 job · 결과 검수 · 전용 에셋 없는 객체 2개',
+        '  마우스 2 (candidate_20) · 공간·배치 5초',
+        '  객체 ID가 명시된 개별 문제 기록 없음 1개',
+    ]]

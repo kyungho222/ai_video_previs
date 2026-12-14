@@ -65,9 +65,15 @@ def test_wan_dialogue_only_uses_the_single_matching_previs_speech_track():
     assert direction['prompt'].count('A: "hello"') == 1
     assert '7.5–11.25s' in direction['prompt']
     assert 'Keep all other times silent' in direction['prompt']
+    assert direction['prompt'].count("Outside each character's own assigned dialogue windows") == 1
+    assert 'keep their lips closed and add no speech-like mouth movements' in direction['prompt']
+    assert 'even while another character is speaking' in direction['prompt']
+    assert 'The speaker breathes and waits.' in direction['prompt']
     silent = segments.segment_prompt(direction, direction['prompt'], 0, 5, 15,
                                      execution=contract, windows=[(0, 5), (5, 15)])
     assert 'This clip is entirely silent' in silent
+    assert 'Keep every character’s lips closed throughout' in silent
+    assert 'Outside each character' not in silent
     assert 'A: "hello"' not in silent
 
 
@@ -285,3 +291,47 @@ def test_wan_scene_direction_drops_only_literal_echoes_and_keeps_script_occurren
     assert 'Keep the window in frame.\n카메라: 정면' in r['prompt']
     assert '발성: 밝고 빠르게' in r['prompt']
     assert scene['direction'].startswith('She raises her cup.')
+def test_wan_event_resolves_entrance_and_filters_unassigned_costumes_at_reference_boundary():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery, event_segment_prompt
+
+    male, female = 'requested_male_1', 'requested_female_1'
+    options = {'duration': 10, 'scenarioDirection': {'title': '인사', 'summary': '', 'scenes': [
+        {'title': '인사', 'prompt': '거실, 루돌프 옷을 입은 남자가 손을 흔든다.'},
+        {'title': '합류', 'prompt': '남자의 옆으로 여자가 다가와 나란히 선다.'},
+    ]}}
+    subjects = [{'id': male, 'kind': 'human', 'label': '남성 1'},
+                {'id': female, 'kind': 'human', 'label': '여성 1'}]
+    contract = {'execution': {'subjects': subjects, 'scenes': [
+        {'start': 0, 'end': 5, 'sourceCard': 0}, {'start': 5, 'end': 10, 'sourceCard': 1},
+    ]}, 'duration': 10}
+    cast = [{'character_id': ident, 'source_object_ids': [ident], 'asset_refs': [{'asset_id': ident}]}
+            for ident in (male, female)]
+    assets = [{'id': 'rudolph', 'role': 'object', 'name': '루돌프.png'},
+              {'id': 'santa', 'role': 'object', 'name': '산타복_여성.png'},
+              *({'id': ident, 'role': 'character'} for ident in (male, female)),
+              {'id': 'gift', 'role': 'object', 'name': '선물상자.png'}]
+    result = build_event_delivery(options, contract, provider='wan', mode='video', assets=assets, cast=cast)
+    assert result['referenceAssetIndices'] == [1, 3, 4, 5]
+    assert result['diagnostics']['authoredEntranceCards'] == {female: 1}
+    prompt = result['prompt']
+    assert 'Keep requested_female_1 offscreen until the entrance described in scene 2' in prompt
+    assert 'Image 1: clothing worn by requested_male_1' in prompt
+    assert 'Image 2: character reference for requested_male_1.' in prompt
+    assert 'Image 3: character reference for requested_female_1.' in prompt
+    assert 'Image 4: object reference for 선물상자.png.' in prompt
+    assert '산타복_여성.png' not in prompt
+    windows = [(0, 5), (5, 10)]
+    earlier = event_segment_prompt(result, contract, windows, 0, 5, 10)
+    entrance = event_segment_prompt(result, contract, windows, 5, 10, 10)
+    assert f'Keep {female} offscreen throughout this clip.' in earlier
+    assert f'Keep {female} offscreen until the entrance described in scene 2.' in entrance
+
+
+def test_entrance_projection_keeps_an_actor_already_established_in_an_earlier_card():
+    from ai_video.video_higgsfield_jutsu.python_backend.scene_intent import authored_entrance_cards
+
+    cast = [{'id': 'requested_male_1', 'kind': 'human'}, {'id': 'requested_female_1', 'kind': 'human'}]
+    later = '남자의 옆으로 여자가 천천히 다가와 나란히 선다.'
+    assert authored_entrance_cards(['남자가 손을 흔든다.', later], cast) == {'requested_female_1': 1}
+    assert authored_entrance_cards(['두 사람이 나란히 서 있다.', later], cast) == {}
+    assert authored_entrance_cards(['여자가 커피를 마신다.', later], cast) == {}

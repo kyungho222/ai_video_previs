@@ -12,9 +12,30 @@ from .generation import FPS, MAX_REVIEW_IMAGES, STAGE, limit_review_images
 
 MAX_IMAGE_BYTES = 512 * 1024
 PREVIEW_ENGINE = 'BLENDER_WORKBENCH'
+WORKBENCH_MATERIALS = """
+for material in bpy.data.materials:
+    if not material.use_nodes or not material.node_tree:
+        continue
+    default_color = material.bl_rna.properties['diffuse_color'].default_array
+    if any(abs(channel - default) > 1e-6 for channel, default in zip(material.diffuse_color, default_color)):
+        continue
+    for output in material.node_tree.nodes:
+        if output.type != 'OUTPUT_MATERIAL' or not output.is_active_output:
+            continue
+        links = output.inputs['Surface'].links
+        if not links or links[0].from_node.type != 'BSDF_PRINCIPLED':
+            continue
+        base = links[0].from_node.inputs['Base Color']
+        if not base.is_linked:
+            material.diffuse_color = base.default_value
+        break
+"""
+
 REVIEW = """Review the supplied Blender previs frames against the user's scenario. This is blocking
 and animation review, so judge actual framing, connected limbs, visible contacts, character and prop
-continuity and the requested actions at the supplied frames. Respect intentional crops, low-poly
+continuity and the requested actions at the supplied frames. Check that costumes, props and setting
+read in color where relevant, the hands and feet follow the intended poses, and foreground geometry
+does not unintentionally obscure actors or dominate the composition. Respect intentional crops, low-poly
 proxies and entering or exiting the frame. Avoid inferences about action intervals you cannot see.
 Reply PASS if no material discrepancy is visible. Otherwise start with FAIL on its own line and
 list up to five concrete visible defects with the corresponding frame numbers and expected state.
@@ -22,6 +43,7 @@ Use UNVERIFIED on its own line when the images are unavailable or unusable. Do n
 
 RENDER_STILLS = """
 import bpy
+""" + WORKBENCH_MATERIALS + """
 scene = bpy.context.scene
 render = scene.render
 image = render.image_settings

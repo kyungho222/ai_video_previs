@@ -680,7 +680,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                           supports_reference_edit=False, camera_staging=False, requirements=(), object_links=None, asset_bindings=None,
                           max_length=None, opening_conflicts=(), wan_dialogue=False, compact_profile="",
                           scoped_wan_mp4=False, excluded_camera_objects=(), audio_driven=False,
-                          replicate_prompt_limit=None):
+                          replicate_prompt_limit=None, job_id=None):
     """Assemble selected direction once; all integrity/provenance stays internal."""
     from ..previs_reference import select_video_direction, _contract_json, continuous_shot_groups
     from ..character_direction import resolve_scene_appearance
@@ -929,7 +929,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         authored_appearance = resolve_scene_appearance(appearance_design, [], output_duration)
         wardrobe = match_wardrobe_references(authored_appearance, asset_files,
             subjects=appearance_design['subjects'], bindings=scene_bindings,
-            appearance_recovery=appearance_recovery, previs_samples=contract.get('samples', ()))
+            appearance_recovery=appearance_recovery, previs_samples=contract.get('samples', ()),
+            job_id=job_id, stage='fixed_delivery')
         if wardrobe and asset_images:
             reference_section = next(section for section in sections if section['name'] == 'references')
             reference_section['text'] += '\n' + '\n'.join(

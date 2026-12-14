@@ -12,6 +12,7 @@ const categoryLabels = {
   motion: '동작',
   staging: '위치·배치',
   camera: '카메라·구도',
+  frame_layout: '화면 분할·중첩',
   screen_text: '자막·화면 문구',
 };
 

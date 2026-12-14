@@ -335,9 +335,9 @@ tabs.forEach((tab, index) => {
 
 const [{initUsageHistory}, {renderVideoValidation}, {createApiClient}, {initPrevis, bindPrevisChatModel}] = await Promise.all([
   import(apiBase + '/usage-history.js?v=20261210-video-delete'),
-  import(apiBase + '/video-validation.js'),
+  import(apiBase + '/video-validation.js?v=20261214-frame-layout'),
   import(apiBase + '/api-client.js'),
-  import(apiBase + '/previs-console.js?v=20261214-history-duration')
+  import(apiBase + '/previs-console.js?v=20261214-guide-details')
 ]);
 const {
   apiUrl,
@@ -415,7 +415,7 @@ const getWorkSettings = (modelId = 'sf-model') => ({
   chatbotid: $('sf-chatbotid').value.trim()
 });
 
-const previs = initPrevis({request, apiUrl, renderVideoValidation, previsChatModel,
+const previs = initPrevis({request, apiUrl, renderVideoValidation, previsChatModel, refreshChatModels: loadChatModels,
   getWorkSettings: () => getWorkSettings('chat-model')});
 activatePrevis = previs.activateWorkspace;
 if (document.querySelector('[data-console-view="chat"][aria-selected="true"]')) activatePrevis();
@@ -448,11 +448,19 @@ if (['localhost', '127.0.0.1', '[::1]', '::1'].includes(location.hostname)) {
   });
 }
 
-async function loadChatModels() {
+let loadingChatModels;
+function loadChatModels() {
+  if (loadingChatModels) return loadingChatModels;
+  loadingChatModels = refreshModelOptions().finally(() => { loadingChatModels = null; });
+  return loadingChatModels;
+}
+
+async function refreshModelOptions() {
   try {
-    const config = await request('/api/chat/models');
+    const config = await request('/api/chat/models', {cache: 'no-store'});
     const choices = config.options ?? config.models.map(value => ({value, label: value}));
     for (const select of modelSelects) {
+      const previous = select.id === 'chat-model' ? previsChatModel.declarativeModel() : select.value;
       select.replaceChildren(...choices.map(item => {
         const option = new Option(item.label + (item.configured === false ? ' · API 키 미설정' : ''), item.value);
         option.disabled = item.configured === false;
@@ -461,7 +469,8 @@ async function loadChatModels() {
       const scenarioDefault = choices.find(item =>
         item.value === 'google/gemma-4-26B-A4B-it' && item.configured !== false
       )?.value ?? config.default;
-      select.value = select.id === 'sf-model' ? scenarioDefault : config.default;
+      const availablePrevious = choices.some(item => item.value === previous && item.configured !== false);
+      select.value = availablePrevious ? previous : select.id === 'sf-model' ? scenarioDefault : config.default;
       select.disabled = false;
     }
     previsChatModel.configure(config);

@@ -68,6 +68,57 @@ def source_scene_sections(request):
                          'timingEvidence': evidence.strip()})
     return sections
 
+
+def authored_entrance_cards(scene_texts, subjects, *, latest=''):
+    """Return source card indices only for uniquely identifiable later entrances."""
+    from .asset_object_bindings import character_role_terms
+    from .scene_relations import object_reference_candidates
+    from .scenario.sections import mask_dialogue
+
+    people = [subject for subject in subjects if subject.get('kind') == 'human']
+    roles = {person['id']: character_role_terms(person['id'] + ' ' + (person.get('label') or ''))
+             for person in people}
+    entrance = re.compile(
+        r'(?<![\w-])(?P<label>[\w-]+(?:[ \t]+\d+)?)(?:은|는|이|가)\s*'
+        r'(?:(?:[가-힣]{1,9}(?:게|히|스레)|곧|막|이윽고)\s+){0,2}'
+        r'(?:등장(?:한|하|해)|들어(?:와|오|온)|합류(?:한|하|해)|'
+        r'다가(?:와|오|온)[^\r\n,.!?]{0,35}(?:나란히|합류|옆에))'
+        r'|(?<![\w-])(?P<english>[\w-]+(?:[ \t]+\d+)?)\s+(?:enters|joins|walks in)\b',
+        re.I)
+
+    def resolve(label):
+        exact = object_reference_candidates(people, label, kind='human')
+        if exact:
+            return exact
+        terms = character_role_terms(label)
+        return {ident for ident, value in roles.items() if terms and terms <= value}
+
+    seen, result = set(), {}
+    pieces = [mask_dialogue(re.sub(r'(?m)^#{1,6}[^\n]*', '', text)) for text in scene_texts]
+    for index, text in enumerate(pieces):
+        for match in entrance.finditer(text):
+            clause = text[match.start():].split('\n', 1)[0].split('.', 1)[0]
+            if re.search(r'않|말고|척|경우|\b(?:not|if)\b', clause, re.I):
+                continue
+            candidates = resolve(match['label'] or match['english'])
+            if index and len(candidates) == 1:
+                ident = next(iter(candidates))
+                if ident not in seen:
+                    result.setdefault(ident, index)
+        for token in re.finditer(r'[\w-]+(?:[ \t]+\d+)?', text):
+            word = token[0]
+            stripped = re.sub(r'(?:에게|한테|은|는|이|가|을|를|의|와|과|도|만)$', '', word)
+            seen.update(resolve(word) | (resolve(stripped) if stripped != word else set()))
+        if (len(people) == 2 and re.search(r'두\s*(?:사람|인물)|남녀|\bboth\b', text, re.I)) or re.search(
+                r'모든\s*(?:인물|사람|캐릭터)|\ball (?:actors|characters)\b', text, re.I):
+            seen.update(roles)
+    if re.search(r'처음|시작|첫\s*(?:씬|장면|프레임)|\b(?:start|opening|first scene)\b', latest, re.I):
+        for word in re.findall(r'[\w-]+', mask_dialogue(latest)):
+            for ident in resolve(word) | resolve(re.sub(r'(?:은|는|이|가|도|만)$', '', word)):
+                result.pop(ident, None)
+    return result
+
+
 def _source_time_range(text):
     matches = list(re.finditer(r'(\d+(?:\.\d+)?)\s*(?:초|seconds?\b|secs?\b|s\b)?\s*(?:[~～–—-]|\bto\b)\s*'
                               r'(\d+(?:\.\d+)?)\s*(?:초|seconds?\b|secs?\b|s\b)', str(text or ''), re.I))

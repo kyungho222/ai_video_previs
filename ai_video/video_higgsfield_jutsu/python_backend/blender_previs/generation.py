@@ -3,16 +3,28 @@ import ast
 import json
 import re
 from hashlib import sha256
+from math import gcd, isqrt
 
 from ..cloud_python import check_cloud_python_size
 from ..object_union import build_object_registry
-from .validation import INVALID_FUNCTION_CALL, validate_function_calls, validate_remote_surface
+from ..scenario.sessions import ADDITIONAL_REQUIREMENTS, SCENARIO_INTRO
 from ..scene_intent import source_scene_sections, source_timing_windows
+from .validation import (
+    INVALID_FUNCTION_CALL,
+    bind_unassigned_camera_cuts,
+    normalize_material_factories,
+    normalize_scene_calls,
+    preserve_primitive_meshes,
+    validate_function_calls,
+    validate_remote_surface,
+)
 
 MODE = 'direct_blender'
 ANALYSIS_STAGE = '프리비즈 Blender 상황 분석'
 STAGE = '프리비즈 Blender 설계 코드'
 ANALYSIS_ATTEMPTS = 2
+RENDER_MAX_SIDE = 512
+RENDER_MAX_PIXELS = 512 * 288
 
 MISSING_DETAIL_POLICY = """Fill in unspecified production details with specific, physically plausible choices.
 Choose starting placement, facing, distances and supports. Connect actions through approach,
@@ -27,14 +39,18 @@ Resolve spatial staging and continuity before writing any Blender implementation
 identify the same registered actors and props across scenes, establish their starting placement,
 facing, support and visibility, then describe action phases and their start and end states.
 For each phase specify the actor, target, movement path, meaningful contact and release, and
-what should remain unchanged. Keep fine hand motions and faces at previs detail.
+what should remain unchanged. For visible actions specify the working joints, support foot
+or contact point and the key poses. Keep fingers and facial detail at previs level.
+Choose a readable palette for the requested outfits, identifying props and setting.
 Specify the camera subject, framing, angle, motion and cut timing independently from actor motion.
 Describe visible acting at dialogue cues while preserving silent intervals. Keep the authored
-action order, camera intent and timing. Honor supplied sceneWindows; fill gaps with appropriate
+action order, camera intent and timing. Apply additionalRequirements to the matching existing
+sections. Honor supplied sceneWindows; fill gaps with appropriate
 continuous staging. When timing is unspecified, allocate it within the requested duration.
 Each contiguous phase covers inclusive frames and belongs to one sourceSection, numbered
 1 through sourceSectionCount in order. Use 0 when the scenario has no numbered sections.
-Cover every source section and the whole timeline. In verification describe an observable
+Start the first phase on frame 1. Each next phase starts one frame after the previous phase ends.
+End the last phase on durationSeconds times fps. Cover every source section. In verification describe an observable
 condition and when to check it. Use unresolved only for incompatible explicit constraints
 or a missing dependency that cannot be substituted without changing the request.
 Use concise but concrete descriptions; never output code.""" + '\n\n' + MISSING_DETAIL_POLICY
@@ -87,38 +103,67 @@ Build each character and prop once, and keep
 its identity and dimensions across shots. Use the supplied object IDs for their root objects via
 root["previs_entity_id"], and set root["previs_character"] = True for each character. Parent the
 character's geometry to that root so downstream camera references can recognize it.
+Use bracket syntax for these IDs, e.g. root["previs_entity_id"] = entity_id. Link objects created
+by bpy.data.objects.new exactly once. Objects created by bpy.ops.object.camera_add or light_add
+are already linked; retrieve bpy.context.object and use it directly.
+Keep the mesh created by each primitive operator on the same object that receives material,
+parenting and keyframes. Reuse that object directly. Never assign an empty mesh or a vertex-only
+placeholder to a visible primitive. For a separate copy, use source.data.copy(); from_pydata
+requires numeric vertex coordinates and vertex-index sequences, not Blender RNA collections.
 Build editable recognizably human figures with a torso,
 pelvis, head and connected limbs, and furniture with physically usable seats and surfaces.
-Use consistent body proportions and enough color contrast to read the motion. Use BLENDER_WORKBENCH
-with readable studio lighting and material colors, or BLENDER_EEVEE with suitable lighting.
+Use consistent body proportions and readable colors for skin, costume, key props and environment.
+Assign flat RGBA colors to Material.diffuse_color for Workbench and match the Principled Base Color
+if using nodes. Pass RGBA values to color setters. If a mesh already has a selected Material,
+append it directly to mesh.data.materials. The preview and final MP4 use BLENDER_WORKBENCH.
 
 Use a parent hierarchy or connected segments with fixed lengths and coherently moving endpoints.
+Build the visible upper arms, forearms, hands, thighs, shins and feet. If using an armature,
+bind the visible meshes through bone parenting or weighted Armature modifiers. Adding a modifier
+alone does not bind geometry: assign vertices to groups named for the driving bones and verify
+the mesh follows the posed joint. For a wave, animate
+the shoulder lift, elbow bend and hand swing, then settle. For walking, use alternating hip, knee
+and ankle poses, keeping each support foot planted while advancing the pelvis. Key pose changes
+on the rendered geometry or its driving joints, including a transition into and out of the action.
 For sitting use the actual seat position and place the pelvis, knees and feet together, then
 hold the seated state. For a reach, grip or release, use the evaluated hand and prop geometry.
 Animate the same object through approach, contact, action and release, with a clear world-space
 contact at the specified frame. Keep a stationary object's scale and dimensions constant.
 After scene.frame_set(frame) and a view layer update, use evaluated world transforms for
 contact and camera targets. Convert between world and local space with matrix transforms.
-Convert tuples to Vector before vector arithmetic. Write display colors as RGBA for diffuse_color.
+Convert tuples to Vector before vector arithmetic.
 Use obj["key"] for custom properties. Key supported transforms with keyframe_insert; do not key
 parenting or inspect animation_data, actions or curves.
 
 Set frame_start=1, frame_end=durationSeconds*fps, frame_step=1, fps and fps_base=1.0.
-Choose render resolution for the supplied aspect, at most 512 pixels on the long side and
-512*288 pixels total; set scene.render.resolution_percentage=100. Keep the requested shot windows.
+Use renderResolution [width, height] exactly as supplied. The server applies these dimensions
+at 100 percent before validating or rendering. Keep the requested shot windows.
 For each camera, aim -Z toward the posed
 subject with direction.to_track_quat('-Z','Y'). Recompute the aim from that key's camera position
-during movement. Show both faces in a dialogue two-shot unless the scenario calls for an
-intentional crop. Bind each cut to marker.camera using the first incoming frame, then set the
-opening camera as scene.camera and evaluate frame 1. Set camera["previs_focus_objects"] to
+during movement. For example, set rotation_euler from
+(target_world - camera_world).to_track_quat('-Z', 'Y').to_euler(). Check the shot at its
+start, midpoint and end with the actor posed. Show both faces in a dialogue two-shot unless the scenario calls for an
+intentional crop. Bind a camera marker for the opening shot at frame 1 and one for each subsequent
+cut at its first incoming frame. Create the camera first, then use
+marker = scene.timeline_markers.new('CUT_SHOT', frame=shot_start)
+followed immediately by marker.camera = shot_camera. A marker name alone never switches cameras.
+After creating every camera and marker, set the opening camera
+as scene.camera and evaluate frame 1. Set camera["previs_focus_objects"] to
 newline-separated exact Blender object names. For a face or upper-body view use actual head mesh
 names, and for a prop insert use the prop name. Use an empty string for an intentional empty view.
+Check actor entrances at the incoming cut and through the shot using the posed positions. Aim the
+camera or stage the approach so the planned visible actors remain in frame. Keep foreground objects
+out of the sightline to required faces, hands and contact points unless the user requests occlusion.
 Add camera-free timeline markers with names beginning "CHECK:" on the key visible moments of
 important actions (e.g. seat contact, hand-off or a look) for still-frame review.
+For a visible articulated action add two or three markers named "CHECK:MOTION|MeshName|action-id"
+at distinct poses. Use the exact name of the rendered hand or foot mesh, or the deforming mesh
+for a skinned character. Give each action interval its own ID and use the same ID across its samples.
 
 Use mesh primitive operators and bpy data APIs for meshes, armatures, camera, materials and
 lighting. Allowed object operators are select_all, delete, mode_set, armature_add,
-transform_apply, camera_add and light_add. Camera and light operators are under bpy.ops.object.
+transform_apply, camera_add and light_add. Use bpy.ops.object.camera_add(...) and
+bpy.ops.object.light_add(...). Create and clear markers through bpy.context.scene.timeline_markers.
 Filter scene objects using direct type comparisons such as obj.type == 'MESH'.
 Do not use external files or assets, network, shell commands, dynamic execution, render operations
 or artifact publication. You may assign a concise JSON-serializable inventory to the top-level result.
@@ -164,10 +209,22 @@ def extract_script(response):
     if invalid:
         details = ', '.join(f'{(module or "상대 import")[:80]} ({line}행)' for module, line in invalid[:3])
         raise ValueError(f'{UNSUPPORTED_IMPORT} · {details}')
+    calls_changed = normalize_scene_calls(tree)
+    if calls_changed:
+        ast.fix_missing_locations(tree)
     validate_remote_surface(tree)
     if not any(module == 'bpy' for module, _ in import_locations):
         raise ValueError(MISSING_BPY)
     validate_function_calls(tree)
+    materials_changed = normalize_material_factories(tree)
+    meshes_changed = preserve_primitive_meshes(tree)
+    cuts_changed = bind_unassigned_camera_cuts(tree)
+    if calls_changed or materials_changed or meshes_changed or cuts_changed:
+        ast.fix_missing_locations(tree)
+        validate_remote_surface(tree)
+        compile(tree, 'previs.py', 'exec')
+        source = ast.unparse(tree) + '\n'
+        check_cloud_python_size(source)
     return source
 
 
@@ -191,18 +248,56 @@ def limit_review_images(parts):
     return parts[:last_image + 1]
 
 
+def render_resolution(aspect):
+    width, height = map(int, aspect.split(':'))
+    divisor = gcd(width, height)
+    width, height = width // divisor, height // divisor
+    scale = min(RENDER_MAX_SIDE // max(width, height), isqrt(RENDER_MAX_PIXELS // (width * height)))
+    scale -= scale % 2  # H.264 requires even dimensions.
+    return [width * scale, height * scale]
+
+
+def _scene_plan_source(scenario):
+    sections = source_scene_sections(scenario)
+    if sections:
+        return scenario, sections, ''
+    original, marker, revision = scenario.replace('\r\n', '\n').partition(ADDITIONAL_REQUIREMENTS)
+    if not marker:
+        return scenario, sections, ''
+    base_sections = source_scene_sections(original)
+    revision_sections = source_scene_sections(revision)
+    if not base_sections or [row['heading'] for row in base_sections] != [
+        row['heading'] for row in revision_sections
+    ]:
+        return scenario, sections, ''
+    original_title = original.split(base_sections[0]['heading'], 1)[0].removeprefix(SCENARIO_INTRO).strip()
+    revision_title = revision.split(revision_sections[0]['heading'], 1)[0].strip()
+    echoed = revision_title == original_title and all(
+        (base['text'].strip() + '\n\n').startswith(updated['text'].strip() + '\n\n')
+        for base, updated in zip(base_sections, revision_sections, strict=True)
+    )
+    timed_sections = [
+        updated if updated['range'] is not None else base
+        for base, updated in zip(base_sections, revision_sections, strict=True)
+    ]
+    return original, timed_sections, '' if echoed else revision.strip()
+
+
 def scene_input(job):
     baseline = job.get('baseSnapshot') or {}
     scenario = job.get('scenePrompt') or job['request']
     duration = job['duration']
-    payload = {'scenario': scenario, 'durationSeconds': duration, 'aspect': job['aspect'], 'fps': FPS}
+    plan_source, sections, requirements = _scene_plan_source(scenario)
+    payload = {'scenario': plan_source, 'durationSeconds': duration, 'aspect': job['aspect'], 'fps': FPS,
+               'renderResolution': render_resolution(job['aspect'])}
+    if requirements:
+        payload['additionalRequirements'] = requirements
     if 'objectRegistry' not in job:
         job['objectRegistry'] = build_object_registry(scenario, assets=job.get('previsCharacterAssets') or ())
     payload['registeredObjects'] = [
         {key: row[key] for key in ('id', 'label', 'kind', 'role') if row.get(key) is not None}
         for row in job['objectRegistry']['objects'] if row.get('required')
     ]
-    sections = source_scene_sections(scenario)
     payload['sourceSectionCount'] = len(sections)
     windows = source_timing_windows(sections)
     frame_ranges = [(round(start * FPS) + 1, round(end * FPS))
@@ -231,15 +326,23 @@ def validate_analysis(analysis, payload):
     if not isinstance(phases, list) or not phases:
         raise ValueError('행동 및 카메라 구간 누락')
     final_frame = payload['durationSeconds'] * payload['fps']
-    next_frame = 1
-    used_sections = []
     for index, phase in enumerate(phases, 1):
         if (not isinstance(phase, dict) or any(type(phase.get(key)) is not int for key in PHASE_FRAMES)
                 or not all(nonempty(phase.get(key)) for key in PHASE_DETAILS)):
             raise ValueError(f'구간 {index}의 프레임 또는 연출 정보 누락')
+    if phases[0]['firstFrame'] == 0:
+        if phases[-1]['lastFrame'] == final_frame - 1:
+            phases = [dict(p, firstFrame=p['firstFrame'] + 1, lastFrame=p['lastFrame'] + 1)
+                      for p in phases]
+        elif phases[-1]['lastFrame'] == final_frame and phases[0]['lastFrame'] >= 1:
+            phases = [dict(phases[0], firstFrame=1), *phases[1:]]
+        analysis = dict(analysis, phases=phases)
+    next_frame = 1
+    used_sections = []
+    for index, phase in enumerate(phases, 1):
         first, last, section = (phase[key] for key in PHASE_FRAMES)
         if first != next_frame or not first <= last <= final_frame:
-            raise ValueError(f'구간 {index}의 프레임 범위 불연속 또는 초과 · 다음 프레임 {next_frame}')
+            raise ValueError(f'구간 {index}의 프레임 범위 불연속 또는 초과 · 반환 {first}~{last} · 다음 프레임 {next_frame} · 전체 1~{final_frame}')
         next_frame = last + 1
         if not used_sections or used_sections[-1] != section:
             used_sections.append(section)
@@ -305,6 +408,9 @@ async def analyze_scene(request, job, emit, payload):
             }, ensure_ascii=False)}]
             continue
         state.update(status='completed', plan=plan, model=response.get('model') or job['chatModel'])
+        if plan is not candidate:
+            state['frameNormalization'] = {'firstFrameBefore': 0, 'firstFrameAfter': 1}
+            emit('log', '[previs-blender-script] 상황 분석 프레임 보정 · 0 시작을 1 시작으로 변환')
         state.pop('issue', None)
         emit('checkpoint', None)
         emit('log', f"[previs-blender-script] 상황 분석 완료 · 연출 구간 {len(plan['phases'])}개")
@@ -374,11 +480,18 @@ async def generate_script(request, job, emit, *, repair=None, images=()):
             if repair is not None:
                 correction['remoteError'] = repair
             add_correction(correction)
-    encoded = source.encode('utf-8')
+    width, height = payload['renderResolution']
+    code = source + (
+        f"\nbpy.context.scene.render.resolution_x = {width}\n"
+        f"bpy.context.scene.render.resolution_y = {height}\n"
+        "bpy.context.scene.render.resolution_percentage = 100\n"
+    )
+    check_cloud_python_size(code)
+    encoded = code.encode('utf-8')
     script = {'name': 'previs-' + job['id'] + '.py', 'bytes': len(encoded),
               'sha256': sha256(encoded).hexdigest(), 'status': 'syntax_checked',
               'model': response.get('model') or job['chatModel']}
-    job['blenderScript'] = {**script, 'code': source, 'generatedCode': source}
+    job['blenderScript'] = {**script, 'code': code, 'generatedCode': source}
     emit('checkpoint', None)
     emit('log', f"[previs-blender-script] 코드 생성·검사 완료 · {len(encoded)}바이트")
     return {**script, 'url': '/api/jobs/' + job['id'] + '/blender-script'}

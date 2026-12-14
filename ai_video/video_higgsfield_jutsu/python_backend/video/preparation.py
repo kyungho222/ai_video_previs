@@ -549,12 +549,8 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
                 validate_video_input(client, 'spatial', 'first_frame', options['duration'],
                                      options['resolution'], options['region'], 0)
                 metadata['executionAssetBindings'] = bindings
-                guide_delivery = build_event_delivery(options, confirmed, provider='wan', mode='images',
-                    assets=asset_files, cast=direction['cast'], asset_bindings=bindings)
-                guide_references = next(row['text'] for row in guide_delivery['sections']
-                                        if row['name'] == 'references')
-                generation_prompt = (generation_prompt + '\n\nOpening image references:\n' + guide_references
-                    + '\nRender the actual opening shot with the assigned people wearing their resolved garments. '
+                generation_prompt = (generation_prompt
+                    + '\n\nRender the actual opening shot with the assigned people wearing their resolved garments. '
                       'Never show a separate garment reference, portrait panel or an intermediate reveal.')
                 metadata['cameraReferenceFallback'].update(effectiveMode='spatial', spatialInput='first_frame')
                 update(metadata=metadata, message='카메라 MP4 대신 첫 장면의 인물과 의상을 담은 시작 이미지를 준비합니다.')
@@ -856,6 +852,7 @@ def _assemble_fixed_delivery(job, update, *, metadata, contract, direction, asse
             excluded_camera_objects=metadata.get('excludedCameraReferenceObjects', ()),
             max_length=video_prompt_target(client.capabilities.prompt_limit, client.capabilities.prompt_target),
             compact_profile=client.capabilities.prompt_profile,
+            job_id=job['id'],
             replicate_prompt_limit=(client.capabilities.prompt_limit
                                     if client.capabilities.provider == 'replicate_video' else None))
     except VoiceContractError as error:
@@ -914,10 +911,24 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
         source_scene=source_scene_reference(self.service,job['source']) or {}
     event_mode = is_event_job(options, getattr(client.capabilities, 'provider', None))
     if event_mode:
+        guide_assets = asset_files
         delivery = build_event_delivery(options, contract, provider=client.capabilities.provider, mode=mode,
             spatial_input=spatial_input, assets=asset_files, guides=(bundle or {}).get('guides', ()),
-            cast=direction['cast'], presentation=presentation, asset_bindings=metadata.get('executionAssetBindings', ()))
+            cast=direction['cast'], presentation=presentation, asset_bindings=metadata.get('executionAssetBindings', ()),
+            job_id=job['id'])
         diagnostics = delivery['diagnostics']
+        asset_files = [asset_files[index-1] for index in delivery['referenceAssetIndices']]
+        if mode == 'images' and not asset_files and not (bundle or {}).get('guides'):
+            mode = 'text'
+        omissions = diagnostics['omittedReferenceAssets']
+        if omissions:
+            previous = metadata.get('omittedWardrobeReferences', ())
+            metadata['omittedWardrobeReferences'] = [*previous, *(row for row in omissions if row not in previous)]
+        if omissions or diagnostics['authoredEntranceCards']:
+            logging.getLogger('uvicorn.error').info(
+                '[wan-event-projection] job=%s · 등장 씬 %s · 미확정 의상 제외 %s',
+                job['id'], {ident: card+1 for ident, card in diagnostics['authoredEntranceCards'].items()},
+                [row['assetId'] for row in omissions])
         metadata.update(deliveryDirection=delivery, submittedPrompt=delivery['prompt'],
             deliveryDiagnostics=diagnostics, executionPolicyVersion='confirmed-event-v1',
             promptTimeline={'method': 'confirmed_event_direction', 'aiCalls': 0})
@@ -930,8 +941,14 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
     protected=tuple(s['text'] for s in delivery['sections'] if s['protected'])
     if not spatial or spatial_input=='references':
         from ..character_direction import project_identity_references
+        subjects = ((contract or {}).get('execution') or {}).get('subjects') or [
+            {'id': ident, 'kind': 'human'} for actor in direction['cast']
+            if actor.get('casting_kind', 'human') == 'human'
+            for ident in (actor.get('source_object_ids') or [actor['character_id']])
+        ]
         asset_files,identity_projection=await asyncio.to_thread(project_identity_references,
-            asset_files,delivery.get('appearanceTimeline'),metadata.get('executionAssetBindings'),guide_directory/'identity')
+            asset_files,delivery.get('appearanceTimeline'),metadata.get('executionAssetBindings'),
+            guide_directory/'identity', subjects=subjects)
         metadata['identityReferenceProjection']=identity_projection
         update(metadata=metadata)
     if event_mode and uses_seedance_user_template(client.capabilities, mode):
@@ -1008,7 +1025,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
 
         async def repair_appearance_guides(findings):
             repaired, repaired_mode, repaired_input = await self._prepare_spatial_guides(
-                job=job, owner=owner, reference=model_reference, asset_files=asset_files,
+                job=job, owner=owner, reference=model_reference, asset_files=guide_assets if event_mode else asset_files,
                 guide_directory=guide_directory, scene_prompt=options.get('scenePrompt', ''),
                 generation_prompt=(generation_prompt if metadata.get('cameraReferenceFallback', {}).get('spatialInput')
                                    == 'first_frame' else options['prompt']), metadata=metadata, update=update,
