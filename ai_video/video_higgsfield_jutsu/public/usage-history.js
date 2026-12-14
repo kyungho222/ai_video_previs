@@ -77,8 +77,8 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
     try { sessionStorage.setItem(batchStorageKey, JSON.stringify([...deletionBatches])); } catch {}
   }
 
-  function scheduleDeletionPoll() {
-    if (!deletionPoll && deletionBatches.size) deletionPoll = setTimeout(pollDeletions, 2000);
+  function scheduleDeletionPoll(delayMs = 2000) {
+    if (!deletionPoll && deletionBatches.size) deletionPoll = setTimeout(pollDeletions, delayMs);
   }
 
   async function pollDeletions() {
@@ -118,7 +118,7 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
       status.textContent = [completed ? completed + '개 기록 삭제 완료' : '', ...errors].filter(Boolean).join(' · ');
     }
     deletionPoll = undefined;
-    scheduleDeletionPoll();
+    scheduleDeletionPoll(30000);
   }
 
   async function submitDeletion(inputs) {

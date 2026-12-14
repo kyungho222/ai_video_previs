@@ -10,7 +10,7 @@ from ..cloud_python import check_cloud_python_size
 from ..object_union import build_object_registry
 from ..scenario.sessions import ADDITIONAL_REQUIREMENTS, SCENARIO_INTRO
 from ..scene_intent import source_scene_sections, source_timing_windows
-from .composition import BIND_GENERATED_TARGETS
+from .composition import BIND_GENERATED_TARGETS, RECOVER_CAMERA_AIM
 from .validation import (
     INVALID_FUNCTION_CALL,
     bind_unassigned_camera_cuts,
@@ -19,6 +19,7 @@ from .validation import (
     normalize_scene_calls,
     preserve_bone_midpoint_placement,
     preserve_primitive_meshes,
+    preserve_pose_bindings,
     validate_function_calls,
     validate_remote_surface,
 )
@@ -67,6 +68,17 @@ Use concise but concrete descriptions; never output code.""" + '\n\n' + MISSING_
 
 PHASE_DETAILS = ('staging', 'action', 'camera', 'verification')
 PHASE_FRAMES = ('firstFrame', 'lastFrame', 'sourceSection')
+ACTION_PROBES = ('stride', 'support', 'gaze', 'contact', 'in_shot')
+ACTION_PROBE_GUIDE = """For each phase list actionChecks for its requested physical actions. first/last are inclusive
+measurement frames inside that phase. a and b are exact names of visible mesh objects agreed across phases;
+prefix character parts with the actor ID, and name the actual support surface rather than a group root.
+Use stride(left foot,right foot) during walking, support(foot,path surface) at planted contact,
+gaze(head,target) when looking at a visible target, support(pelvis,seat) once seated,
+contact(hand,knee) separately on both sides if requested, and in_shot(mesh,'') for each required
+subject extremity and prop in a full shot. For static checks use first=last at the intended pose.
+Use [] for phases without applicable actions. Never require an invisible sound source as a mesh."""
+ANALYSIS_INSTRUCTIONS += '\n' + ACTION_PROBE_GUIDE
+
 ANALYSIS_SCHEMA = {
     'type': 'object', 'additionalProperties': False,
     'required': ['setting', 'continuity', 'phases', 'unresolved', 'textRequirements'],
@@ -75,10 +87,17 @@ ANALYSIS_SCHEMA = {
         'continuity': {'type': 'string'},
         'phases': {'type': 'array', 'items': {
             'type': 'object', 'additionalProperties': False,
-            'required': [*PHASE_FRAMES, *PHASE_DETAILS],
+            'required': [*PHASE_FRAMES, *PHASE_DETAILS, 'actionChecks'],
             'properties': {
                 **{key: {'type': 'integer'} for key in PHASE_FRAMES},
                 **{key: {'type': 'string'} for key in PHASE_DETAILS},
+                'actionChecks': {'type': 'array', 'items': {
+                    'type': 'object', 'additionalProperties': False,
+                    'required': ['kind', 'a', 'b', 'first', 'last'],
+                    'properties': {'kind': {'type': 'string', 'enum': list(ACTION_PROBES)},
+                                   'a': {'type': 'string'}, 'b': {'type': 'string'},
+                                   'first': {'type': 'integer'}, 'last': {'type': 'integer'}},
+                }},
             },
         }},
         'unresolved': {'type': 'array', 'items': {'type': 'string'}},
@@ -123,6 +142,24 @@ def previs_aim(camera, targets, frame):
     camera.keyframe_insert(data_path='rotation_euler', frame=frame)
     camera['previs_focus_objects'] = chr(10).join(obj.name for obj in targets)
 
+def previs_shape_section(mesh, sections, squareness):
+    # Each section is (normalized height, half-width, half-depth). Keep joint anchors fixed.
+    for vertex in mesh.data.vertices:
+        x, y, z = vertex.co
+        horizontal = (x*x + y*y)**0.5
+        if horizontal < 1e-6:
+            continue
+        for lower, upper in zip(sections, sections[1:]):
+            if z <= upper[0]:
+                t = (z - lower[0]) / (upper[0] - lower[0])
+                width = lower[1] + t * (upper[1] - lower[1])
+                depth = lower[2] + t * (upper[2] - lower[2])
+                dx, dy = x / horizontal, y / horizontal
+                vertex.co.x = width * abs(dx)**squareness * (-1 if dx < 0 else 1)
+                vertex.co.y = depth * abs(dy)**squareness * (-1 if dy < 0 else 1)
+                break
+    mesh.data.update()
+
 def previs_limb(rig, bone_name, radius, material):
     bpy.context.view_layer.update()
     bone = rig.pose.bones[bone_name]
@@ -131,6 +168,8 @@ def previs_limb(rig, bone_name, radius, material):
     axis = end - start
     bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=10, radius=1, location=(start + end) / 2)
     mesh = bpy.context.object
+    previs_shape_section(mesh, ((-1,0,0),(-.93,.78,.8),(-.65,1,1),
+                               (.15,.92,.94),(.85,.67,.72),(1,0,0)), .94)
     mesh.scale = (radius, radius, axis.length / 2)
     for face in mesh.data.polygons:
         face.use_smooth = True
@@ -164,6 +203,27 @@ def previs_part(rig, bone_name, label, fraction, offset, radii, material):
     mesh = bpy.context.object
     mesh.name = rig.name + '_' + label
     mesh.rotation_euler = rig.matrix_world.to_quaternion().to_euler()
+    role = label.lower().replace('-', '_').split('_')
+    if 'head' in role:
+        previs_shape_section(mesh, ((-1,0,0),(-.83,.53,.65),(-.43,.80,.87),
+                                   (.08,.96,1),(.52,.95,.92),(.82,.70,.68),(1,0,0)), .91)
+    elif 'torso' in role or 'chest' in role:
+        previs_shape_section(mesh, ((-1,0,0),(-.91,.64,.65),(-.52,.67,.77),
+                                   (.28,.88,1),(.68,.98,.88),(.88,.75,.63),(1,0,0)), .76)
+    elif 'pelvis' in role or 'hips' in role:
+        previs_shape_section(mesh, ((-1,0,0),(-.80,.67,.72),(-.12,.88,1),
+                                   (.76,.86,.84),(1,0,0)), .80)
+    elif 'neck' in role:
+        previs_shape_section(mesh, ((-1,0,0),(-.88,.95,.88),(.66,.72,.78),
+                                   (.92,.70,.76),(1,0,0)), .98)
+    elif 'hand' in role or 'palm' in role:
+        # A spherical hand carries no authored orientation. Align its long axis to the wrist.
+        if max(radii) - min(radii) < 1e-6:
+            axis = rig.matrix_world.to_3x3() @ (bone.tail - bone.head)
+            mesh.rotation_euler = axis.to_track_quat('Z', 'Y').to_euler()
+            radii = (radii[0] * .80, radii[1] * .46, radii[2] * 1.22)
+        previs_shape_section(mesh, ((-1,0,0),(-.84,.55,.68),(-.27,.95,.94),
+                                   (.45,1,1),(.81,.79,.72),(1,0,0)), .75)
     mesh.scale = radii
     for face in mesh.data.polygons:
         face.use_smooth = True
@@ -199,6 +259,18 @@ aims the bone from joint to tip in world space. Key parent before child, alterna
 shoulder/elbow motion during steps and settle on arrival. For interiors build floor and intersecting
 walls with thickness, real door/window openings, jambs and reveals at actor scale. Place cameras
 in clear space. Use depth appropriate to the requested environment outdoors.
+For a rigid human build both arms and legs even in a close shot; animate only the requested side.
+Group the armature under the character root only; keep its bone-bound meshes on the armature.
+Set pose-bone rotation_mode before keying the matching rotation channel.
+Construct the visible body with previs_part and previs_limb. Bone.head on rig.data.bones is
+parent-relative; never place a mesh from it as if it were an armature or world position.
+For a custom rigid shape attach it to its driving bone with previs_attach_mesh.
+Implement every sceneAnalysis actionChecks item with actual visible, animated mesh targets.
+Set mesh.name to the exact a/b identifier after creation. For gaze use a head whose local front is -Y.
+Build and animate the working joints before placing cameras. Preserve planted feet, load-bearing
+surface contact and stopping distance. Aim and frame evaluated geometry at action endpoints.
+Use anatomical part labels Head, Neck, Torso, Pelvis, Hand_L, Hand_R, Foot_L and Foot_R.
+Build both hands and feet, including the resting side. Use a small nose at the front of the head to show facing.
 Build a neck connecting the head to a wider clothed torso, pelvis, distinct hands
 at the wrists and feet aligned with the lower legs. Attach those parts so they follow their
 own driving bones. Give each requested prop or set piece its defining visible parts and proportions;
@@ -367,8 +439,9 @@ def extract_script(response):
     materials_changed = normalize_material_factories(tree)
     meshes_changed = preserve_primitive_meshes(tree)
     bone_placement_changed = preserve_bone_midpoint_placement(tree)
+    pose_changed = preserve_pose_bindings(tree)
     cuts_changed = bind_unassigned_camera_cuts(tree)
-    if calls_changed or materials_changed or meshes_changed or bone_placement_changed or cuts_changed:
+    if calls_changed or materials_changed or meshes_changed or bone_placement_changed or pose_changed or cuts_changed:
         ast.fix_missing_locations(tree)
         validate_remote_surface(tree)
         compile(tree, 'previs.py', 'exec')
@@ -439,9 +512,16 @@ def validate_scene_helpers(tree):
     required = set()
     called = set()
     reserved = {'previs_aim', 'previs_limb', 'previs_part', 'previs_attach_mesh', 'previs_point_bone'}
+    human = False
+    articulated = False
     for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == 'bones':
+            articulated |= isinstance(node.value, ast.Attribute) and node.value.attr == 'pose'
         if isinstance(node, ast.Assign):
             validate_vector_assignment(node)
+            if isinstance(node.value, ast.Constant) and node.value.value is True:
+                human |= any(isinstance(t, ast.Subscript) and isinstance(t.slice, ast.Constant)
+                             and t.slice.value == 'previs_character' for t in node.targets)
         if isinstance(node, ast.FunctionDef) and node.name in reserved:
             raise ValueError(f'{HELPER_CONTRACT_ERROR} · use the supplied {node.name} without redefining it')
         if isinstance(node, ast.Call):
@@ -450,37 +530,25 @@ def validate_scene_helpers(tree):
                 called.add(name)
             elif name in ('bpy.data.cameras.new', 'bpy.ops.object.camera_add'):
                 required.add('previs_aim')
-        if isinstance(node, ast.FunctionDef):
-            # Inspect this builder only. Bone-parenting separate head or accessory meshes is valid.
-            statements = list(node.body)
-            cylinder = False
-            bone_parent = False
-            while statements:
-                stmt = statements.pop()
-                if isinstance(stmt, (ast.FunctionDef, ast.ClassDef, ast.Lambda)):
-                    continue
-                if isinstance(stmt, ast.Call) and dotted_name(stmt.func) == 'bpy.ops.mesh.primitive_cylinder_add':
-                    for kw in stmt.keywords:
-                        if kw.arg == 'depth':
-                            depths = [kw.value]
-                            while depths:
-                                depth = depths.pop()
-                                if isinstance(depth, ast.IfExp):
-                                    depths.extend((depth.body, depth.orelse))
-                                elif not isinstance(depth, ast.Constant):
-                                    break
-                            else:
-                                cylinder = True
-                if isinstance(stmt, ast.Assign):
-                    bone_parent |= any(isinstance(t, ast.Attribute) and t.attr == 'parent_bone' for t in stmt.targets)
-                statements.extend(ast.iter_child_nodes(stmt))
-            if cylinder and bone_parent:
-                raise ValueError(f'{HELPER_CONTRACT_ERROR} · {node.name} uses fixed-depth bone cylinders. '
-                                 'Replace limb construction with previs_limb(rig, bone_name, radius, material). '
-                                 'Build the head as a separate fitted mesh.')
+    # A bone may carry a fixed-size accessory. Geometry dimensions alone cannot
+    # identify a limb; enforce the articulated-character contract below instead.
+    if human and articulated:
+        missing = {'previs_part', 'previs_limb'} - called
+        if missing:
+            raise ValueError(f'{HELPER_CONTRACT_ERROR} · articulated human missing {", ".join(sorted(missing))}. '
+                             'Build the head, torso and hands with previs_part and both arms and legs with '
+                             'previs_limb on their own pose bones. Replace root-parented body spheres. '
+                             'Preserve entity IDs, shot targets and motion marker names.')
     if required - called:
+        # An exact focus declaration can be resolved after Gemma constructs and names the meshes.
+        if any(isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store)
+               and isinstance(n.slice, ast.Constant) and n.slice.value == 'previs_focus_objects'
+               for n in ast.walk(tree)):
+            return True
         raise ValueError(f'{HELPER_CONTRACT_ERROR} · call previs_aim(camera, visible_meshes, frame) '
-                         'at each shot and movement key using evaluated subject meshes')
+                         'at each shot and movement key using evaluated subject meshes, or declare each shot camera target via '
+                         'camera["previs_focus_objects"] = subject_mesh.name. Use the mesh created for that shot.')
+    return False
 
 
 def claim_code_repair(job, emit, reason):
@@ -591,6 +659,13 @@ def validate_analysis(analysis, payload):
                       for p in phases]
         elif phases[-1]['lastFrame'] == final_frame and phases[0]['lastFrame'] >= 1:
             phases = [dict(phases[0], firstFrame=1), *phases[1:]]
+        if analysis['phases'][-1]['lastFrame'] == final_frame - 1:
+            for phase in phases:
+                if isinstance(phase.get('actionChecks'), list):
+                    phase['actionChecks'] = [
+                        dict(c, first=c['first'] + 1, last=c['last'] + 1)
+                        if isinstance(c, dict) and all(type(c.get(k)) is int for k in ('first', 'last')) else c
+                        for c in phase['actionChecks']]
         analysis = dict(analysis, phases=phases)
     next_frame = 1
     used_sections = []
@@ -598,6 +673,17 @@ def validate_analysis(analysis, payload):
         first, last, section = (phase[key] for key in PHASE_FRAMES)
         if first != next_frame or not first <= last <= final_frame:
             raise ValueError(f'구간 {index}의 프레임 범위 불연속 또는 초과 · 반환 {first}~{last} · 다음 프레임 {next_frame} · 전체 1~{final_frame}')
+        checks = phase.get('actionChecks', [])
+        if not isinstance(checks, list) or len(checks) > 32:
+            raise ValueError(f'구간 {index}의 동작 측정 목록 오류')
+        for check in checks:
+            if (not isinstance(check, dict) or check.get('kind') not in ACTION_PROBES
+                    or not nonempty(check.get('a')) or not isinstance(check.get('b'), str)
+                    or (check['kind'] != 'in_shot' and (not nonempty(check['b']) or check['a'] == check['b']))
+                    or any(type(check.get(k)) is not int for k in ('first', 'last'))
+                    or not first <= check['first'] <= check['last'] <= last
+                    or (check['kind'] == 'stride' and check['first'] == check['last'])):
+                raise ValueError(f'구간 {index}의 동작 측정 대상 또는 프레임 오류')
         next_frame = last + 1
         if not used_sections or used_sections[-1] != section:
             used_sections.append(section)
@@ -742,7 +828,7 @@ async def generate_script(request, job, emit, *, repair=None, images=()):
         try:
             source = extract_script(response)
             source = use_supplied_scene_helpers(source)
-            validate_scene_helpers(ast.parse(source))
+            recover_aim = validate_scene_helpers(ast.parse(source))
             if submitted_tree is not None and ast.dump(ast.parse(source)) == submitted_tree:
                 raise ValueError(f'{UNCHANGED_REPAIR} · 기존 실행 오류: {repair}')
             break
@@ -783,12 +869,15 @@ async def generate_script(request, job, emit, *, repair=None, images=()):
     uses_helpers = any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                        and node.func.id in ('previs_aim', 'previs_limb', 'previs_part', 'previs_attach_mesh', 'previs_point_bone')
                        for node in ast.walk(ast.parse(source)))
-    code = (DIRECT_SCENE_HELPERS if uses_helpers else '') + source + (
+    code = (DIRECT_SCENE_HELPERS if uses_helpers or recover_aim else '') + source + (
         f"\nbpy.context.scene.render.resolution_x = {width}\n"
         f"bpy.context.scene.render.resolution_y = {height}\n"
         "bpy.context.scene.render.resolution_percentage = 100\n"
     )
     code += BIND_GENERATED_TARGETS
+    if recover_aim:
+        code += RECOVER_CAMERA_AIM
+        emit('log', '[previs-blender-script] 카메라 조준 함수 누락 · 생성된 샷별 대상과 구도 확인 후 복원')
     check_cloud_python_size(code)
     encoded = code.encode('utf-8')
     script = {'name': 'previs-' + job['id'] + '.py', 'bytes': len(encoded),

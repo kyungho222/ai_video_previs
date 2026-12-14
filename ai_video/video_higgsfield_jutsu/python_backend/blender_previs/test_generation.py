@@ -467,13 +467,11 @@ def test_direct_previs_skips_render_quality_checks_by_default(monkeypatch):
     assert output['directBlenderVisualReview']['status'] == 'disabled'
     assert job['sceneRenderGate']['status'] == 'ready'
 
-def test_direct_helpers_catch_unimplemented_camera_and_fixed_bone_geometry():
+def test_direct_helpers_catch_missing_camera_aim_and_shadowed_helpers():
     import ast
 
     for source in (
         'camera = bpy.data.cameras.new("shot")',
-        'def segment():\n    bpy.ops.mesh.primitive_cylinder_add(depth=0.4)\n    mesh.parent_bone = bone',
-        'def segment(head):\n    bpy.ops.mesh.primitive_cylinder_add(depth=0.4 if not head else 0.3)\n    mesh.parent_bone = bone',
         'def previs_aim(camera, targets, frame): pass',
     ):
         with pytest.raises(ValueError, match=generation.HELPER_CONTRACT_ERROR):
@@ -531,3 +529,138 @@ def test_remote_vector_error_logged_at_repair_limit(monkeypatch, line, label):
     with pytest.raises(RuntimeError, match='렌더링 가능한 장면 없음'):
         asyncio.run(execution.execute_direct_previs(None, None, job, None, lambda _, value: logs.append(value)))
     assert any(f'필요 3개, 입력 1개 · {label} · 원격 작업 op-test' in msg for msg in logs if msg)
+
+
+def test_animated_human_with_only_root_parented_parts_requires_rig_helpers():
+    import ast
+
+    source = '''rig['previs_character'] = True
+bone = rig.data.bones[name]
+mesh.location = Vector(bone.head) + offset
+mesh.parent = rig
+rig.pose.bones[name].keyframe_insert(data_path="rotation_euler")
+'''
+    with pytest.raises(ValueError, match="articulated human missing previs_limb, previs_part"):
+        generation.validate_scene_helpers(ast.parse(source))
+    generation.validate_scene_helpers(ast.parse(source.replace("previs_character", "articulated_prop")))
+
+
+def test_character_group_preserves_bone_children_and_loose_objects():
+    import ast
+    from types import SimpleNamespace
+    from .validation import preserve_pose_bindings
+
+    source = '''def group(rig, head, prop):
+    root = {}
+    root['previs_character'] = True
+    for obj in (head, prop, rig):
+        obj.parent = root
+    return root
+'''
+    tree = ast.parse(source)
+    assert preserve_pose_bindings(tree)
+    env = {}
+    exec(compile(ast.fix_missing_locations(tree), 'generated.py', 'exec'), env)
+    rig = SimpleNamespace(parent_type='OBJECT')
+    head = SimpleNamespace(parent_type='BONE', parent=rig)
+    prop = SimpleNamespace(parent_type='OBJECT')
+    root = env['group'](rig, head, prop)
+    assert head.parent is rig
+    assert prop.parent is root and rig.parent is root
+
+
+def test_euler_pose_defaults_leave_explicit_and_mixed_channels_untouched():
+    import ast
+    from .validation import preserve_pose_bindings
+
+    source = '''def animate(rig):
+    arm = rig.pose.bones['arm']
+    head = rig.pose.bones['head']
+    hand = rig.pose.bones['hand']
+    arm.rotation_euler[1] = 0.3
+    head.rotation_mode = 'ZYX'
+    head.rotation_euler = (0, 0.2, 0)
+    hand.rotation_quaternion = (1, 0, 0, 0)
+    hand.rotation_euler = (0, 0, 0)
+'''
+    tree = ast.parse(source)
+    assert preserve_pose_bindings(tree)
+    result = ast.unparse(ast.fix_missing_locations(tree))
+    assert "arm.rotation_mode = 'XYZ'" in result
+    assert result.count('.rotation_mode =') == 2
+    assert "head.rotation_mode = 'ZYX'" in result
+
+
+def test_phase_action_checks_are_scoped_and_old_plans_are_readable():
+    from .composition import action_inspection_code
+
+    plan = make_analysis()
+    payload = {'durationSeconds': 5, 'fps': 24, 'sourceSectionCount': 0}
+    assert action_inspection_code('BASE', plan['phases']) == 'BASE'
+    check = {'kind': 'support', 'first': 70, 'last': 70, 'a': 'pelvis', 'b': 'seat'}
+    plan['phases'][0]['actionChecks'] = [check]
+    assert generation.validate_analysis(plan, payload) == plan
+    assert 'seat' in action_inspection_code('BASE', plan['phases'])
+    check['last'] = 121
+    with pytest.raises(ValueError, match='동작 측정'):
+        generation.validate_analysis(plan, payload)
+
+
+def test_measured_action_failure_reaches_existing_repair(monkeypatch):
+    from . import execution
+
+    op = {'status':'succeeded', 'revisionAfter': 1, 'sceneSequenceAfter': 1}
+    facts = {'resolution':[512,288], 'resolutionPercent':100, 'engine':'BLENDER_WORKBENCH',
+             'meshCount':3, 'camera':'shot', 'frames':[1,120,1], 'fps':24}
+    defect = {'kind':'stride','reason':'feet_move_as_one'}
+    inspect = AsyncMock(side_effect=[(op, dict(facts, actionIssues=[defect])), (op, dict(facts, actionIssues=[]))])
+    generate = AsyncMock(return_value={'sha256':'test'})
+    for name, value in {'ensure_project': AsyncMock(return_value='project'), 'generate_script':generate,
+                        'submit_scene':AsyncMock(return_value=op), 'inspect_scene':inspect,
+                        'finalize_current_previs':AsyncMock(return_value={})}.items():
+        monkeypatch.setattr(execution,name,value)
+    job = dict(make_job(), composition={}, blenderScript={})
+    asyncio.run(execution.execute_direct_previs(None,None,job,None,lambda *_:None))
+    assert 'feet_move_as_one' in generate.await_args.kwargs['repair']
+    assert job['directBlenderRepairCount'] == 1
+
+
+def test_camera_focus_metadata_uses_existing_targets_without_model_retry():
+    job = make_job()
+    source = '''import bpy
+bpy.ops.object.camera_add()
+cam = bpy.context.object
+cam['previs_focus_objects'] = 'subject'
+'''
+    request = AsyncMock(side_effect=[{'structuredContent': make_analysis()}, {'output_text': source}])
+    asyncio.run(generation.generate_script(request, job, lambda *_: None))
+    code = job['blenderScript']['code']
+    assert 'def previs_aim(' in code and 'def previs_recover_camera_aim()' in code
+    assert request.await_count == 2
+    assert not job.get('directBlenderRepairCount')
+
+
+@pytest.mark.parametrize('depth', ['0.4', '0.4 if long else 0.3'])
+def test_fixed_length_cylinder_can_be_attached_to_a_bone(depth):
+    source = f'''import bpy
+def add_part(rig, bone, long):
+    bpy.ops.mesh.primitive_cylinder_add(depth={depth})
+    prop = bpy.context.object
+    prop.parent = rig
+    prop.parent_type = "BONE"
+    prop.parent_bone = bone
+'''
+    job = make_job()
+    request = AsyncMock(side_effect=[{'structuredContent': make_analysis()}, {'output_text': source}])
+    asyncio.run(generation.generate_script(request, job, lambda *_: None))
+    assert 'primitive_cylinder_add' in job['blenderScript']['generatedCode']
+    assert request.await_count == 2
+    assert not job.get('directBlenderRepairCount')
+
+
+def test_duplicate_context_marker_call_normalized_before_remote_validation():
+    source = "import bpy\nbpy.context.context.scene.timeline_markers.new('CUT', 32)"
+    result = generation.extract_script({'output_text': source})
+    assert "bpy.context.scene.timeline_markers.new('CUT', frame=32)" in result
+    with pytest.raises(ValueError, match='허용되지 않는'):
+        generation.extract_script({'output_text': 'import bpy\nbpy.context.context.unknown()'})

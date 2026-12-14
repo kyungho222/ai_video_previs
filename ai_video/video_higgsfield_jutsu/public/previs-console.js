@@ -101,14 +101,8 @@ export function bindPrevisChatModel(mode, select) {
       ? (directReady ? 'Blender 직접 설계는 Gemma로 실행합니다.' : directError)
       : '';
   };
-  const preferenceKey = 'previs.generation-mode.v1';
-  try {
-    if (localStorage.getItem(preferenceKey) === 'direct_blender') mode.value = 'direct_blender';
-  } catch { /* The HTML default applies when storage is unavailable. */ }
-  mode.addEventListener('change', () => {
-    try { localStorage.setItem(preferenceKey, mode.value); } catch {}
-    sync();
-  });
+  mode.value = 'declarative';
+  mode.addEventListener('change', sync);
   sync();
   select.addEventListener('change', () => {
     if (mode.value !== 'direct_blender') declarativeModel = select.value;
@@ -129,7 +123,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   const $ = id => document.getElementById(id);
   const modeSelect = $('previs-mode');
   const currentPrevisMode = () => modeSelect?.value || 'declarative';
-  function selectPrevisMode(mode) {
+  function selectPrevisMode(mode = 'declarative') {
     if (!modeSelect || !mode || modeSelect.value === mode) return;
     modeSelect.value = mode;
     modeSelect.dispatchEvent(new Event('change'));
@@ -263,6 +257,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     if (chatSubmitting || shortformBusy || wanSubmitting.size) return;
     editorVersion++;
     previsTasks.dismissRetry();
+    selectPrevisMode();
     sourceLoadEpoch++;
     sourcesLoading = false;
     if ($('load-previs')) $('load-previs').disabled = false;
@@ -507,7 +502,6 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
 
   function restoreRetryDraft(draft) {
     if (!draft) return;
-    selectPrevisMode(draft.previsMode);
     scenarioPrompt = draft.scenarioPrompt;
     scenarioSessionId = draft.scenarioSessionId;
     pendingScenarioTitles = draft.scenarioTitles;

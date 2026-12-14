@@ -41,6 +41,54 @@ _previs_bind_generated_targets()
 """
 
 
+# Trusted fallback for direct scripts that declare focus without calling previs_aim.
+RECOVER_CAMERA_AIM = """
+from bpy_extras.object_utils import world_to_camera_view
+
+def previs_recover_camera_aim():
+    scene = bpy.context.scene
+    original = scene.frame_current
+    try:
+        scene.frame_set(scene.frame_start)
+        cuts = {scene.frame_start: scene.camera}
+        cuts.update({m.frame: m.camera for m in scene.timeline_markers if m.camera
+                     and scene.frame_start <= m.frame <= scene.frame_end})
+        starts = sorted(cuts)
+        for i, start in enumerate(starts):
+            end = starts[i+1]-1 if i+1 < len(starts) else scene.frame_end
+            cam = cuts[start]
+            if cam is None:
+                raise ValueError(f"No active camera at frame {start}")
+            declaration = cam.get('previs_focus_objects')
+            names = []
+            for line in declaration.splitlines() if isinstance(declaration, str) else ():
+                names.extend([line.strip()] if scene.objects.get(line.strip()) else
+                             [n.strip() for n in line.split(',') if n.strip()])
+            targets = [scene.objects.get(n) for n in names]
+            if not targets or any(obj is None or obj.type != 'MESH' or obj.hide_render for obj in targets):
+                raise ValueError(f"Camera {cam.name} frames {start}-{end}: declare exact visible mesh names; got {names}")
+            def framed(frame):
+                scene.frame_set(frame)
+                for obj in targets:
+                    uv = world_to_camera_view(scene, cam, obj.matrix_world.translation)
+                    if not (cam.data.clip_start <= uv.z <= cam.data.clip_end and 0 <= uv.x <= 1 and 0 <= uv.y <= 1):
+                        return False
+                return True
+            frames = range(start, end+1)
+            if all(framed(f) for f in frames):
+                continue
+            for f in frames:
+                previs_aim(cam, targets, f)
+            for f in frames:
+                if not framed(f):
+                    raise ValueError(f"Camera {cam.name} frame {f}: focus {names} still outside view; correct distance, lens or path")
+    finally:
+        scene.frame_set(original)
+
+previs_recover_camera_aim()
+"""
+
+
 COMPOSITION_RUNTIME = """import bpy
 import json
 from bpy_extras.object_utils import world_to_camera_view
@@ -447,4 +495,100 @@ for index, start in enumerate(starts):
 scene.frame_set(original_frame)
 scene.camera = camera
 scene['_previs_composition_adjustments'] = json.dumps(adjustments)
+"""
+
+
+def action_inspection_code(base, phases):
+    """Measure the existing analysis inside the same read-only scene inspection."""
+    checks = [c for phase in phases for c in phase.get('actionChecks', [])]
+    if not checks:
+        return base
+    return base + '\nchecks = ' + repr(checks) + '\n' + ACTION_INSPECTION
+
+
+ACTION_INSPECTION = """
+from mathutils import Vector
+from bpy_extras.object_utils import world_to_camera_view
+
+def sample_bounds(mesh):
+    points = [mesh.matrix_world @ Vector(c) for c in mesh.bound_box]
+    low = Vector(tuple(min(p[i] for p in points) for i in range(3)))
+    high = Vector(tuple(max(p[i] for p in points) for i in range(3)))
+    return low, high
+
+def check_action(c):
+    names = [c['a']] if c['kind'] == 'in_shot' else [c['a'], c['b']]
+    objects = [scene.objects.get(name) for name in names]
+    missing = [name for name, obj in zip(names, objects)
+               if obj is None or obj.type != 'MESH' or obj.hide_render or not obj.data.polygons]
+    if missing:
+        return {'reason': 'missing_visible_mesh', 'objects': missing}
+    start, end = c['first'], c['last']
+    steps = min(8, end - start) if c['kind'] == 'stride' else min(2, end - start)
+    frames = sorted({start + round((end-start)*i/max(1,steps)) for i in range(steps+1)})
+    separations = []
+    for f in frames:
+        scene.frame_set(f)
+        dg = bpy.context.evaluated_depsgraph_get()
+        a = objects[0].evaluated_get(dg)
+        lo, hi = sample_bounds(a)
+        center = (lo + hi) / 2
+        if c['kind'] == 'in_shot':
+            if scene.camera is None:
+                return {'reason': 'missing_camera', 'frame': f}
+            cam = scene.camera
+            corners = [a.matrix_world @ Vector(pt) for pt in a.bound_box]
+            for pt in corners:
+                uv = world_to_camera_view(scene, cam, pt)
+                if not (cam.data.clip_start <= uv.z <= cam.data.clip_end and 0 <= uv.x <= 1 and 0 <= uv.y <= 1):
+                    return {'reason': 'outside_camera', 'frame': f}
+            # Report occlusion only when the same foreign mesh blocks all three sightlines.
+            blockers = []
+            forward = cam.matrix_world.to_quaternion() @ Vector((0,0,-1))
+            for pt in (center, center.lerp(corners[0], .6), center.lerp(corners[6], .6)):
+                origin = cam.matrix_world.translation
+                if cam.data.type == 'ORTHO':
+                    origin = pt - forward * (pt-origin).dot(forward)
+                direction = (pt-origin).normalized()
+                origin = origin + direction * cam.data.clip_start
+                hit, _, _, _, obj, _ = scene.ray_cast(dg, origin, direction, distance=(pt-origin).length)
+                if hit and obj.original != objects[0]:
+                    blockers.append(obj.name)
+            if len(blockers) == 3 and len(set(blockers)) == 1:
+                return {'reason': 'mesh_occluded', 'frame': f, 'by': blockers[0]}
+            continue
+        b = objects[1].evaluated_get(dg)
+        bl, bh = sample_bounds(b)
+        dest = (bl + bh) / 2
+        if c['kind'] == 'stride':
+            separations.append(center-dest)
+        elif c['kind'] == 'gaze':
+            front = a.matrix_world.to_quaternion() @ Vector((0,-1,0))
+            if front.dot((dest-center).normalized()) < 0.70:
+                return {'reason': 'head_faces_away', 'frame': f}
+        elif c['kind'] == 'support':
+            tolerance = max(.03, min(.10, (hi-lo).length * .2))
+            origin = Vector((center.x,center.y,lo.z+tolerance))
+            inv = b.matrix_world.inverted_safe()
+            hit, pt, normal, _ = b.ray_cast(inv @ origin, inv.to_3x3() @ Vector((0,0,-1)))
+            if (not hit or abs((b.matrix_world @ pt).z-lo.z) > tolerance
+                    or abs((inv.to_3x3().transposed() @ normal).normalized().z) < .55):
+                return {'reason': 'no_support_surface', 'frame': f}
+        elif c['kind'] == 'contact':
+            gap = Vector(tuple(max(0, bl[i]-hi[i], lo[i]-bh[i]) for i in range(3))).length
+            if gap > max(.025, min(.07, (hi-lo).length*.2)):
+                return {'reason': 'parts_separated', 'frame': f, 'gap': round(gap,3)}
+    if separations and max((x-y).length for x in separations for y in separations) < .04:
+        return {'reason': 'feet_move_as_one', 'frame': start}
+    return None
+
+original_frame = scene.frame_current
+result['actionIssues'] = []
+try:
+    for c in checks:
+        issue = check_action(c)
+        if issue:
+            result['actionIssues'].append(dict(c, **issue))
+finally:
+    scene.frame_set(original_frame)
 """

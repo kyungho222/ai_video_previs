@@ -40,6 +40,8 @@ def normalize_scene_calls(tree):
         'bpy.ops.light.add': 'bpy.ops.object.light_add',
         'bpy.ops.camera.add': 'bpy.ops.object.camera_add',
         'bpy.ops.camera_add': 'bpy.ops.object.camera_add',
+        'bpy.context.context.scene.timeline_markers.new': 'bpy.context.scene.timeline_markers.new',
+        'bpy.context.context.scene.timeline_markers.clear': 'bpy.context.scene.timeline_markers.clear',
         'bpy.scene.timeline_markers.clear': 'bpy.context.scene.timeline_markers.clear',
         'bpy.scene.timeline_markers.new': 'bpy.context.scene.timeline_markers.new',
         'bpy.data.markers.new': 'bpy.context.scene.timeline_markers.new',
@@ -229,6 +231,63 @@ def preserve_primitive_meshes(tree):
                 changed = True
     return changed
 
+
+
+def preserve_pose_bindings(tree):
+    """Keep rigid bone children attached during character grouping and activate Euler-only poses."""
+    changed = False
+    for scope in (node for node in ast.walk(tree) if isinstance(node, (ast.Module, ast.FunctionDef))):
+        nodes = list(_scope_nodes(scope.body))
+        writes = Counter(n.id for n in nodes if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+        roots = set()
+        pose_bindings = {}
+        euler_writes = set()
+        explicit_rotation = set()
+        for node in nodes:
+            if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+                continue
+            target = node.targets[0]
+            value = node.value
+            if (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name)
+                    and isinstance(target.slice, ast.Constant) and target.slice.value == 'previs_character'
+                    and isinstance(value, ast.Constant) and value.value is True):
+                roots.add(target.value.id)
+            if (isinstance(target, ast.Name) and isinstance(value, ast.Subscript)
+                    and dotted_name(value.value).endswith('.pose.bones') and writes[target.id] == 1):
+                pose_bindings[target.id] = node
+            attr = target.value if isinstance(target, ast.Subscript) else target
+            if isinstance(attr, ast.Attribute) and isinstance(attr.value, ast.Name):
+                if attr.attr == 'rotation_euler':
+                    euler_writes.add(attr.value.id)
+                elif attr.attr in ('rotation_mode', 'rotation_quaternion', 'rotation_axis_angle'):
+                    explicit_rotation.add(attr.value.id)
+
+        # Insert only at unambiguous bindings. Explicit mode and mixed-channel animation stay authored.
+        modes = {pose_bindings[name]: name for name in euler_writes - explicit_rotation if name in pose_bindings}
+        for block in [scope, *nodes]:
+            if block is not scope and isinstance(block, _LEXICAL_SCOPES):
+                continue
+            for field in ('body', 'orelse'):
+                body = getattr(block, field, None)
+                if not isinstance(body, list):
+                    continue
+                for index in range(len(body) - 1, -1, -1):
+                    stmt = body[index]
+                    if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+                        continue
+                    if stmt in modes:
+                        name = modes[stmt]
+                        body.insert(index + 1, ast.parse(f"{name}.rotation_mode = 'XYZ'").body[0])
+                        changed = True
+                    target = stmt.targets[0]
+                    if (isinstance(target, ast.Attribute) and target.attr == 'parent'
+                            and isinstance(target.value, ast.Name) and isinstance(stmt.value, ast.Name)
+                            and stmt.value.id in roots and writes[stmt.value.id] == 1):
+                        # A root groups the rig and loose objects. Bone children already inherit it via the rig.
+                        test = ast.parse(f"{target.value.id}.parent_type != 'BONE'", mode='eval').body
+                        body[index] = ast.If(test=test, body=[stmt], orelse=[])
+                        changed = True
+    return changed
 
 
 def preserve_bone_midpoint_placement(tree):

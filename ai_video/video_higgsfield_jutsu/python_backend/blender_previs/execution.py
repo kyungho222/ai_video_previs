@@ -5,7 +5,7 @@ from uuid import uuid4
 from ..previs.projects import ensure_project, invoke
 from ..previs.rendering import finalize_current_previs
 from ..remote_tools import operation_recovery_needed
-from .composition import INSPECT, INSPECT_RENDER_STATE
+from .composition import INSPECT, INSPECT_RENDER_STATE, action_inspection_code
 from .generation import (FPS, MAX_REPAIRS, RENDER_MAX_PIXELS, RENDER_MAX_SIDE, CodeRepairExhausted,
                          claim_code_repair, generate_script)
 from .visual_review import PREVIEW_ENGINE, WORKBENCH_MATERIALS, render_review_frames, review_scene
@@ -70,9 +70,13 @@ async def submit_scene(client, job, project_id, script, emit, *, inspected_versi
 
 async def inspect_scene(client, job, project_id, operation, emit):
     query_id = 'direct-inspect-' + uuid4().hex[:12]
+    analysis = job.get('directBlenderAnalysis') or {}
+    phases = (analysis.get('plan') or {}).get('phases', []) if analysis.get('status') == 'completed' else []
+    base = INSPECT if RENDER_QUALITY_CHECK_ENABLED else INSPECT_RENDER_STATE
+    inspection_code = action_inspection_code(base, phases)
     inspected = await invoke(client, 'query_python', {
         'projectId': project_id, 'operationId': query_id, 'waitSeconds': 8,
-        'code': INSPECT if RENDER_QUALITY_CHECK_ENABLED else INSPECT_RENDER_STATE,
+        'code': inspection_code,
     }, emit)
     observed = inspected.get('operation') or {}
     facts = observed.get('result') or {}
@@ -84,6 +88,7 @@ async def inspect_scene(client, job, project_id, operation, emit):
             or observed.get('revisionBefore') != operation['revisionAfter']
             or type(observed.get('sceneSequenceAfter')) is not int
             or not isinstance(facts, dict)
+            or (inspection_code != base and not isinstance(facts.get('actionIssues'), list))
             or not isinstance(resolution, list) or len(resolution) != 2
             or any(type(side) is not int or side <= 0 for side in resolution)
             or type(facts.get('meshCount')) is not int or facts['meshCount'] < 0):
@@ -123,6 +128,9 @@ async def execute_direct_previs(request, client, job, history, emit):
                 detail = (f"Measured engine={facts.get('engine')}, resolution={facts.get('resolution')}, "
                           f"scale={facts.get('resolutionPercent')}. Use BLENDER_WORKBENCH or BLENDER_EEVEE, keep the required "
                           "aspect and resolution limits, and set resolution_percentage=100.")
+            elif facts.get('actionIssues'):
+                reason = 'Blender 행동·지지 실측 불일치'
+                detail = f"Correct the measured phase actions and target geometry: {facts['actionIssues'][:12]}"
             elif not RENDER_QUALITY_CHECK_ENABLED:
                 job['directBlenderVisualReview'] = {'status': 'disabled', 'sampleCount': 0, 'sampleFrames': []}
                 emit('log', '[previs-blender-script] 렌더링 품질 검사 생략 · 현재 장면 렌더링 계속')

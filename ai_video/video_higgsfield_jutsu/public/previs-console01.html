@@ -324,10 +324,10 @@ tabs.forEach((tab, index) => {
 });
 
 const [{initUsageHistory}, {renderVideoValidation}, {createApiClient}, {initPrevis, bindPrevisChatModel}] = await Promise.all([
-  import(apiBase + '/usage-history.js?v=20261210-video-delete'),
+  import(apiBase + '/usage-history.js?v=20261214-delete-poll'),
   import(apiBase + '/video-validation.js?v=20261214-frame-layout'),
   import(apiBase + '/api-client.js'),
-  import(apiBase + '/previs-console.js?v=20261214-guide-details')
+  import(apiBase + '/previs-console.js?v=20261214-json-default')
 ]);
 const {
   apiUrl,
