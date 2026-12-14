@@ -24,3 +24,35 @@ def test_camera_bow_turns_the_body_before_bending():
         assert report["changes"][-1]["reason"] == "camera_bow_body_alignment"
     result, _ = prepare_execution_links(plan, relations=[], request=prefix + "여성이 거울 앞에서 고개를 숙인다.", duration=10)
     assert not any(t.get("faceCamera") for t in result["tracks"])
+
+
+def test_explicit_front_camera_keeps_stage_axis_and_turns_focused_actor():
+    from ai_video.video_higgsfield_jutsu.python_backend.resources.scene_motion import sample_track
+    from ai_video.video_higgsfield_jutsu.python_backend.resources.scene_runtime import _scene_view_angles
+    from ai_video.video_higgsfield_jutsu.python_backend.scene_direction import direction_candidate
+
+    actors = [
+        {'id': name, 'kind': 'human', 'position': [x, 0, 0], 'size': [1, 1, 1], 'yaw': 70}
+        for name, x in [('a', -1), ('b', 1)]
+    ]
+    camera = {'framing': 'medium', 'movement': 'locked', 'azimuth': 0, 'end_azimuth': 0,
+              'elevation': 8, 'focus': ['a']}
+    plan = direction_candidate(
+        {'subjects': actors, 'beats': [{'card': 0, 'actions': [], 'camera': camera}]},
+        4, source_text='## Scene 1. Greeting\nA waves.\n\nAdditional requirements:\nCamera is directly in front.')
+    setup = plan['scenes'][0]['camera']
+    assert _scene_view_angles(setup, [{'yaw': 70}]) == [0]
+    assert sample_track(plan, 'a', 1)['yaw'] == 0
+    assert sample_track(plan, 'b', 1)['yaw'] == 70
+
+
+def test_stage_front_preserves_authored_turn_towards_another_subject():
+    from ai_video.video_higgsfield_jutsu.python_backend.resources.scene_motion import sample_track
+
+    a = {'id': 'a', 'kind': 'human', 'position': [0, 0, 0], 'size': [1, 1, 1], 'yaw': -90,
+         'initialState': {'facingTarget': 'b', 'facingPart': 'body'}}
+    b = {'id': 'b', 'kind': 'human', 'position': [1, 0, 0], 'size': [1, 1, 1], 'yaw': 90}
+    plan = {'subjects': [a, b], 'scenes': [{'start': 0, 'end': 5, 'camera': {
+        'focus': ['a', 'b'], 'directionPolicy': {'stageFront': True}}}], 'tracks': []}
+    assert sample_track(plan, 'a', 1)['yaw'] == -90
+    assert sample_track(plan, 'b', 1)['yaw'] == 0

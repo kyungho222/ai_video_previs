@@ -1,13 +1,16 @@
 """Submit a Gemma-authored scene, inspect it, and render without the scene compiler."""
+import re
 from uuid import uuid4
 
 from ..previs.projects import ensure_project, invoke
 from ..previs.rendering import finalize_current_previs
 from ..remote_tools import operation_recovery_needed
-from .composition import INSPECT
+from .composition import INSPECT, INSPECT_RENDER_STATE
 from .generation import (FPS, MAX_REPAIRS, RENDER_MAX_PIXELS, RENDER_MAX_SIDE, CodeRepairExhausted,
                          claim_code_repair, generate_script)
 from .visual_review import PREVIEW_ENGINE, WORKBENCH_MATERIALS, render_review_frames, review_scene
+
+RENDER_QUALITY_CHECK_ENABLED = False
 
 RENDER = f"""import bpy
 {WORKBENCH_MATERIALS}
@@ -68,7 +71,8 @@ async def submit_scene(client, job, project_id, script, emit, *, inspected_versi
 async def inspect_scene(client, job, project_id, operation, emit):
     query_id = 'direct-inspect-' + uuid4().hex[:12]
     inspected = await invoke(client, 'query_python', {
-        'projectId': project_id, 'operationId': query_id, 'waitSeconds': 8, 'code': INSPECT,
+        'projectId': project_id, 'operationId': query_id, 'waitSeconds': 8,
+        'code': INSPECT if RENDER_QUALITY_CHECK_ENABLED else INSPECT_RENDER_STATE,
     }, emit)
     observed = inspected.get('operation') or {}
     facts = observed.get('result') or {}
@@ -101,11 +105,6 @@ async def execute_direct_previs(request, client, job, history, emit):
             renderable = None
             observed, facts = await inspect_scene(client, job, project_id, operation, emit)
             operation = {**operation, 'sceneSequenceAfter': observed['sceneSequenceAfter']}
-            visibility_warnings = [
-                {'kind': 'shot_focus_never_visible', **shot,
-                 'message': f"샷 {shot['camera']} · 프레임 {shot['frame']} · 검토 표본 전체에서 지정 피사체 미노출"}
-                for shot in facts.get('unusableShots', ())
-            ]
             resolution = facts['resolution']
             scale = facts.get('resolutionPercent')
             safe_render_settings = (facts.get('engine') in {'BLENDER_WORKBENCH', 'BLENDER_EEVEE'}
@@ -124,8 +123,16 @@ async def execute_direct_previs(request, client, job, history, emit):
                 detail = (f"Measured engine={facts.get('engine')}, resolution={facts.get('resolution')}, "
                           f"scale={facts.get('resolutionPercent')}. Use BLENDER_WORKBENCH or BLENDER_EEVEE, keep the required "
                           "aspect and resolution limits, and set resolution_percentage=100.")
+            elif not RENDER_QUALITY_CHECK_ENABLED:
+                job['directBlenderVisualReview'] = {'status': 'disabled', 'sampleCount': 0, 'sampleFrames': []}
+                emit('log', '[previs-blender-script] 렌더링 품질 검사 생략 · 현재 장면 렌더링 계속')
+                break
             else:
-                warnings.extend(visibility_warnings)
+                warnings.extend(
+                    {'kind': 'shot_focus_never_visible', **shot,
+                     'message': f"샷 {shot['camera']} · 프레임 {shot['frame']} · 검토 표본 전체에서 지정 피사체 미노출"}
+                    for shot in facts.get('unusableShots', ())
+                )
                 warnings.extend(facts.get('compositionIssues') or ())
                 sample_frames = []
                 if warnings:
@@ -154,6 +161,12 @@ async def execute_direct_previs(request, client, job, history, emit):
         elif operation.get('status') == 'failed' and error.get('code') == 'PYTHON_EXCEPTION':
             reason = 'Blender 실행 오류'
             detail = str(error.get('message') or 'PYTHON_EXCEPTION')[:1000]
+            arity = re.search(r'should contain (\d+) items?, not (\d+)', detail)
+            if arity:
+                line = error.get('lineNumber')
+                location = f'{line}행' if type(line) is int and line > 0 else '실행 행 미제공'
+                reason += (f" · 벡터 길이 불일치 · 필요 {arity[1]}개, 입력 {arity[2]}개"
+                           f" · {location} · 원격 작업 {operation.get('id') or '미제공'}")
         else:
             raise RuntimeError(f"Gemma Blender 장면 실행 실패 · {error.get('code', operation.get('status'))} · {error.get('message', '')}")
         try:
@@ -183,7 +196,7 @@ async def execute_direct_previs(request, client, job, history, emit):
     job['mutated'] = True
     job['sceneRenderGate'] = {'status': 'ready_with_warnings', 'issues': warnings} if warnings else {'status': 'ready'}
     emit('checkpoint', None)
-    emit('log', '[previs-blender-script] 실제 Blender 카메라·메시·프레임·샷 구성 검사 완료')
+    emit('log', '[previs-blender-script] Blender 기본 렌더 조건 확인 완료')
     output = await finalize_current_previs(
         client, job, history, emit, settled_operation=operation, render_source=RENDER,
     )

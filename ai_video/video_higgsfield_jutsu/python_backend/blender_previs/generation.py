@@ -1,6 +1,7 @@
 """Generate and statically check the standalone Blender scene source."""
 import ast
 import json
+import inspect
 import re
 from hashlib import sha256
 from math import gcd, isqrt
@@ -13,6 +14,7 @@ from .composition import BIND_GENERATED_TARGETS
 from .validation import (
     INVALID_FUNCTION_CALL,
     bind_unassigned_camera_cuts,
+    dotted_name,
     normalize_material_factories,
     normalize_scene_calls,
     preserve_bone_midpoint_placement,
@@ -45,6 +47,12 @@ what should remain unchanged. For visible actions specify the working joints, su
 or contact point and the key poses. Keep fingers and facial detail at previs level.
 Choose a readable palette for the requested outfits, identifying props and setting.
 Specify the camera subject, framing, angle, motion and cut timing independently from actor motion.
+Classify authored words by scene context in textRequirements. Use dialogue for intentionally audible
+words, typed_text for words entered by a character, screen_text for words shown by a device, and
+text_unresolved for ambiguity. Use the exact words as value and copy a verbatim sourceQuote that
+contains the words and the nearby delivery evidence. Use registered actor or display IDs in subjects
+when known. Return [] if there are no authored words. When explicitly both spoken and typed,
+record both. Animate speech only for audible dialogue. Keep typing and displayed text visual.
 Describe visible acting at dialogue cues while preserving silent intervals. Keep the authored
 action order, camera intent and timing. Apply additionalRequirements to the matching existing
 sections. Honor supplied sceneWindows; fill gaps with appropriate
@@ -61,7 +69,7 @@ PHASE_DETAILS = ('staging', 'action', 'camera', 'verification')
 PHASE_FRAMES = ('firstFrame', 'lastFrame', 'sourceSection')
 ANALYSIS_SCHEMA = {
     'type': 'object', 'additionalProperties': False,
-    'required': ['setting', 'continuity', 'phases', 'unresolved'],
+    'required': ['setting', 'continuity', 'phases', 'unresolved', 'textRequirements'],
     'properties': {
         'setting': {'type': 'string'},
         'continuity': {'type': 'string'},
@@ -74,6 +82,15 @@ ANALYSIS_SCHEMA = {
             },
         }},
         'unresolved': {'type': 'array', 'items': {'type': 'string'}},
+        'textRequirements': {'type': 'array', 'items': {
+            'type': 'object', 'additionalProperties': False,
+            'required': ['kind', 'value', 'sourceQuote', 'subjects'],
+            'properties': {
+                'kind': {'type': 'string', 'enum': ['dialogue', 'typed_text', 'screen_text', 'text_unresolved']},
+                'value': {'type': 'string'}, 'sourceQuote': {'type': 'string'},
+                'subjects': {'type': 'array', 'items': {'type': 'string'}},
+            },
+        }},
     },
 }
 MODEL = 'gemma4-26b-a4b-it'
@@ -86,10 +103,110 @@ class CodeRepairExhausted(ValueError):
     """The latest draft still fails preflight after using the repair budget."""
 
 
+DIRECT_SCENE_HELPERS = """
+import bpy
+from mathutils import Vector
+
+def previs_aim(camera, targets, frame):
+    scene = bpy.context.scene
+    scene.frame_set(frame)
+    bpy.context.view_layer.update()
+    if not targets or any(obj.type != "MESH" for obj in targets):
+        raise ValueError("previs_aim requires visible subject meshes, not rig origins")
+    center = sum((obj.matrix_world.translation for obj in targets), Vector()) / len(targets)
+    direction = center - camera.matrix_world.translation
+    rotation = direction.to_track_quat('-Z', 'Y')
+    if camera.parent:
+        rotation = (camera.parent.matrix_world @ camera.matrix_parent_inverse).to_quaternion().inverted() @ rotation
+    camera.rotation_mode = 'XYZ'
+    camera.rotation_euler = rotation.to_euler()
+    camera.keyframe_insert(data_path='rotation_euler', frame=frame)
+    camera['previs_focus_objects'] = chr(10).join(obj.name for obj in targets)
+
+def previs_limb(rig, bone_name, radius, material):
+    bpy.context.view_layer.update()
+    bone = rig.pose.bones[bone_name]
+    start = rig.matrix_world @ bone.head
+    end = rig.matrix_world @ bone.tail
+    axis = end - start
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=10, radius=1, location=(start + end) / 2)
+    mesh = bpy.context.object
+    mesh.scale = (radius, radius, axis.length / 2)
+    for face in mesh.data.polygons:
+        face.use_smooth = True
+    mesh.name = rig.name + '_' + bone_name
+    mesh.rotation_euler = axis.to_track_quat('Z', 'Y').to_euler()
+    return previs_attach_mesh(mesh, rig, bone_name, material)
+
+def previs_point_bone(rig, bone_name, direction_world, frame):
+    bpy.context.scene.frame_set(frame)
+    bpy.context.view_layer.update()
+    bone = rig.pose.bones[bone_name]
+    direction = Vector(direction_world)
+    if direction.length < 1e-6:
+        raise ValueError("previs_point_bone requires a nonzero world direction")
+    basis = rig.matrix_world @ bone.matrix
+    local = (basis.to_3x3().inverted() @ direction).normalized()
+    current = bone.matrix_basis.to_quaternion()
+    turn = Vector((0, 1, 0)).rotation_difference(local)
+    rotation = current @ turn
+    rotation.make_compatible(current)
+    bone.rotation_mode = 'QUATERNION'
+    bone.rotation_quaternion = rotation
+    bone.keyframe_insert(data_path='rotation_quaternion', frame=frame)
+    bpy.context.view_layer.update()
+
+def previs_part(rig, bone_name, label, fraction, offset, radii, material):
+    bpy.context.view_layer.update()
+    bone = rig.pose.bones[bone_name]
+    center = rig.matrix_world @ (bone.head.lerp(bone.tail, fraction) + Vector(offset))
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=20, ring_count=12, radius=1, location=center)
+    mesh = bpy.context.object
+    mesh.name = rig.name + '_' + label
+    mesh.rotation_euler = rig.matrix_world.to_quaternion().to_euler()
+    mesh.scale = radii
+    for face in mesh.data.polygons:
+        face.use_smooth = True
+    return previs_attach_mesh(mesh, rig, bone_name, material)
+
+def previs_attach_mesh(mesh, rig, bone_name, material):
+    mesh.data.materials.append(material)
+    bpy.context.view_layer.update()
+    world = mesh.matrix_world.copy()
+    mesh.parent = rig
+    mesh.parent_type = 'BONE'
+    mesh.parent_bone = bone_name
+    bpy.context.view_layer.update()
+    mesh.matrix_world = world
+    return mesh
+
+"""
+
 INSTRUCTIONS = """Write one complete, standalone Python script for Blender 5.2 headless in Higgsfield
 3D Jutsu. Return only Python source. Use import bpy, math and mathutils as needed, with no aliases.
-No project helper functions or assets are available. Define your own geometry, posing and camera
-functions in this script. Where sceneAnalysis is provided, use its validated staging, camera,
+Scene helpers are supplied before your code. Use previs_aim(camera, [visible_mesh, ...], frame)
+after keying camera and subject positions at each shot endpoint and movement change. Use unparented cameras.
+Use previs_limb(rig, bone_name, radius, material) in Object Mode to create each visible rigid limb
+along its bone in the rest pose. Use previs_part(rig, bone_name, label, fraction, offset, radii, material)
+for a fitted head, nose, neck, clothed torso, pelvis, hands and feet. Fraction 0..1 anchors along the
+bone; offset is in rig space and radii are world metres. Build in neutral pose. For two actors making
+contact, stage their roots within arm reach by contact time and frame both contact surfaces. Build a readable human silhouette at shot scale: a rounded head
+with a small nose and plain face. Omit eyes, pupils, eye textures and gaze arrows from previs,
+including when revising old scripts. Show gaze with head orientation and body facing.
+For articulated movement distinguish root travel, torso facing, head turn and limb direction.
+Use previs_point_bone(rig, bone_name, direction_world, frame) for unconstrained limbs: its vector
+aims the bone from joint to tip in world space. Key parent before child, alternate hip/knee and
+shoulder/elbow motion during steps and settle on arrival. For interiors build floor and intersecting
+walls with thickness, real door/window openings, jambs and reveals at actor scale. Place cameras
+in clear space. Use depth appropriate to the requested environment outdoors.
+Build a neck connecting the head to a wider clothed torso, pelvis, distinct hands
+at the wrists and feet aligned with the lower legs. Attach those parts so they follow their
+own driving bones. Give each requested prop or set piece its defining visible parts and proportions;
+for an opening show the frame and opening in the wall plane. Keep these details on the same
+object or parent them to the same moving assembly. For a two-shot, pass both visible upper-body meshes. Do not target rig origins. Attach head and torso to their respective bones. Animate pose bones
+for head turns and reaches. For a contact, key the reaching hand at its partner's evaluated world
+position and hold it there for the requested interval. A CHECK marker only labels the event.
+Do not redefine these helpers. Define any other geometry and posing functions you need. Where sceneAnalysis is provided, use its validated staging, camera,
 phase frames and verification conditions. When analysisIssue or analysisDraft is supplied,
 repair the indicated gaps while writing the script. Preserve usable draft details that agree
 with the scenario and choose concrete staging for every missing phase. With no usable draft,
@@ -98,6 +215,7 @@ frames for the server's still-frame review. For a user revision, treat previousS
 to revise. Apply latestRevision to the relevant portions of the code and preserve unrelated
 working geometry, action and camera choices. Return the complete standalone script.
 
+Assign location, scale, dimensions and rotation_euler as three components (x, y, z). For uniform scale use (s, s, s); for a single Euler axis set rotation_euler[index].
 Import bpy explicitly and call your scene-building function at module level, for example build_scene().
 Do not use an if __name__ == "__main__" guard. Start by selecting and deleting objects, and clear
 scene.timeline_markers. Rebuild the full scene on every revision. Use named entities at metre scale.
@@ -185,12 +303,23 @@ Only import bpy, mathutils or math. Set result to a dictionary directly if repor
 Filter scene objects using direct type comparisons such as obj.type == 'MESH'.
 Do not use external files or assets, network, shell commands, dynamic execution, render operations
 or artifact publication. You may assign a concise JSON-serializable inventory to the top-level result.
-Check every call to a function you define against its signature, including required arguments.
+Use short functions and plain Python expressions. Check that every block ends with complete
+statements, balanced delimiters and consistent indentation. Return only the standalone Python
+script. Check every call to a function you define against its signature, including required arguments.
 Visualize acting cues as requested and preserve all speech and audio requirements in the scenario.""" + '\n\n' + MISSING_DETAIL_POLICY
 FENCE = re.compile(r'```(?:python|py)?[ \t]*\r?\n(.*?)\r?\n```', re.IGNORECASE | re.DOTALL)
 UNSUPPORTED_IMPORT = 'Blender 설계 코드에 허용되지 않은 모듈이 포함되어 있습니다.'
 MISSING_BPY = 'Blender 설계 코드에 import bpy가 필요합니다.'
 UNCHANGED_REPAIR = '이전 Blender 코드와 동일한 보정 결과'
+
+
+class ScriptSyntaxError(ValueError):
+    def __init__(self, error):
+        line = error.lineno or 1
+        column = error.offset or 1
+        self.location = {'line': line, 'column': column, 'sourceLine': (error.text or '').rstrip()[:320]}
+        reason = ' '.join(error.msg.split())[:180]
+        super().__init__(f'Blender 설계 코드의 Python 문법 오류 · {line}행 {column}열 · {reason}')
 
 
 def extract_script(response):
@@ -212,9 +341,10 @@ def extract_script(response):
     try:
         tree = ast.parse(source, filename='previs.py')
         compile(tree, 'previs.py', 'exec')
-    except (SyntaxError, ValueError, RecursionError) as error:
-        line = getattr(error, 'lineno', None) or 1
-        raise ValueError(f'Blender 설계 코드의 Python 문법 오류 · {line}행') from None
+    except SyntaxError as error:
+        raise ScriptSyntaxError(error) from None
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f'Blender 설계 코드의 Python 문법 오류 · {type(error).__name__}') from None
     allowed = {'bpy', 'mathutils', 'math'}
     import_locations = [
         (alias.name, node.lineno) for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names
@@ -247,10 +377,116 @@ def extract_script(response):
     return source
 
 
+HELPER_CONTRACT_ERROR = 'Blender 공통 함수 적용 누락'
+
+
+def use_supplied_scene_helpers(source):
+    tree = ast.parse(source)
+    signatures = {
+        node.name: inspect.Signature([
+            inspect.Parameter(arg.arg, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            for arg in node.args.args
+        ])
+        for node in ast.parse(DIRECT_SCENE_HELPERS).body if isinstance(node, ast.FunctionDef)
+    }
+
+    class RemoveDuplicateHelpers(ast.NodeTransformer):
+        changed = False
+
+        def visit_FunctionDef(self, node):
+            if node.name in signatures:
+                self.changed = True
+                return ast.copy_location(ast.Pass(), node)
+            return self.generic_visit(node)
+
+    normalizer = RemoveDuplicateHelpers()
+    normalizer.visit(tree)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            continue
+        signature = signatures.get(node.func.id)
+        if signature is None:
+            continue
+        try:
+            if any(isinstance(arg, ast.Starred) for arg in node.args) or any(
+                kw.arg is None for kw in node.keywords
+            ):
+                raise TypeError('use explicit arguments')
+            signature.bind(*node.args, **{kw.arg: kw.value for kw in node.keywords})
+        except TypeError as error:
+            raise ValueError(f'{HELPER_CONTRACT_ERROR} · {node.lineno}행 · '
+                             f'{node.func.id}{signature} · {error}') from None
+    return ast.unparse(tree) + '\n' if normalizer.changed else source
+
+
+VECTOR_ARITY_ERROR = 'Blender 3축 속성 길이 오류'
+
+
+def validate_vector_assignment(node):
+    if not isinstance(node.value, (ast.Tuple, ast.List)):
+        return
+    elements = node.value.elts
+    if len(elements) == 3 or any(isinstance(item, ast.Starred) for item in elements):
+        return
+    for target in node.targets:
+        if isinstance(target, ast.Attribute) and target.attr in {'location', 'dimensions', 'scale', 'rotation_euler'}:
+            raise ValueError(f'{VECTOR_ARITY_ERROR} · {target.lineno}행 · {ast.unparse(target)} · '
+                             f'필요 3개, 입력 {len(elements)}개. Supply (x, y, z) or assign one axis by index.')
+
+
+def validate_scene_helpers(tree):
+    """Check the direct generator's camera and rigid skeleton implementation before submission."""
+    required = set()
+    called = set()
+    reserved = {'previs_aim', 'previs_limb', 'previs_part', 'previs_attach_mesh', 'previs_point_bone'}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            validate_vector_assignment(node)
+        if isinstance(node, ast.FunctionDef) and node.name in reserved:
+            raise ValueError(f'{HELPER_CONTRACT_ERROR} · use the supplied {node.name} without redefining it')
+        if isinstance(node, ast.Call):
+            name = dotted_name(node.func)
+            if name in reserved:
+                called.add(name)
+            elif name in ('bpy.data.cameras.new', 'bpy.ops.object.camera_add'):
+                required.add('previs_aim')
+        if isinstance(node, ast.FunctionDef):
+            # Inspect this builder only. Bone-parenting separate head or accessory meshes is valid.
+            statements = list(node.body)
+            cylinder = False
+            bone_parent = False
+            while statements:
+                stmt = statements.pop()
+                if isinstance(stmt, (ast.FunctionDef, ast.ClassDef, ast.Lambda)):
+                    continue
+                if isinstance(stmt, ast.Call) and dotted_name(stmt.func) == 'bpy.ops.mesh.primitive_cylinder_add':
+                    for kw in stmt.keywords:
+                        if kw.arg == 'depth':
+                            depths = [kw.value]
+                            while depths:
+                                depth = depths.pop()
+                                if isinstance(depth, ast.IfExp):
+                                    depths.extend((depth.body, depth.orelse))
+                                elif not isinstance(depth, ast.Constant):
+                                    break
+                            else:
+                                cylinder = True
+                if isinstance(stmt, ast.Assign):
+                    bone_parent |= any(isinstance(t, ast.Attribute) and t.attr == 'parent_bone' for t in stmt.targets)
+                statements.extend(ast.iter_child_nodes(stmt))
+            if cylinder and bone_parent:
+                raise ValueError(f'{HELPER_CONTRACT_ERROR} · {node.name} uses fixed-depth bone cylinders. '
+                                 'Replace limb construction with previs_limb(rig, bone_name, radius, material). '
+                                 'Build the head as a separate fitted mesh.')
+    if required - called:
+        raise ValueError(f'{HELPER_CONTRACT_ERROR} · call previs_aim(camera, visible_meshes, frame) '
+                         'at each shot and movement key using evaluated subject meshes')
+
+
 def claim_code_repair(job, emit, reason):
     used = job.get('directBlenderRepairCount', int(bool(job.get('directBlenderRepairUsed'))))
     if used >= MAX_REPAIRS:
-        emit('log', f'[previs-blender-script] 코드 보정 한도 소진 · {used}/{MAX_REPAIRS}회')
+        emit('log', f'[previs-blender-script] 코드 보정 한도 소진 · {used}/{MAX_REPAIRS}회 · {reason}')
         return False
     job['directBlenderRepairCount'] = used + 1
     emit('checkpoint', None)
@@ -377,6 +613,32 @@ def validate_analysis(analysis, payload):
     return analysis
 
 
+def usable_analysis_draft(raw):
+    """Keep complete leading JSON fields when the model truncates a later field."""
+    decoder = json.JSONDecoder()
+    rest = raw.lstrip()
+    if not rest.startswith('{'):
+        return raw[:12000]
+    rest = rest[1:].lstrip()
+    fields = {}
+    try:
+        while rest:
+            key, end = decoder.raw_decode(rest)
+            rest = rest[end:].lstrip()
+            if not isinstance(key, str) or not rest.startswith(':'):
+                break
+            value, end = decoder.raw_decode(rest[1:].lstrip())
+            fields[key] = value
+            # Continue from the same string used by raw_decode.
+            rest = rest[1:].lstrip()[end:].lstrip()
+            if not rest.startswith(','):
+                break
+            rest = rest[1:].lstrip()
+    except ValueError:
+        pass
+    return fields or raw[:12000]
+
+
 async def analyze_scene(request, job, emit, payload):
     body = {
         'model': job['chatModel'], 'instructions': ANALYSIS_INSTRUCTIONS,
@@ -415,7 +677,7 @@ async def analyze_scene(request, job, emit, payload):
         except ValueError as error:
             issue = 'JSON 형식 불일치' if isinstance(error, json.JSONDecodeError) else str(error)
             state.update(status='incomplete', issue=issue)
-            draft = candidate if candidate is not None else raw[:12000]
+            draft = candidate if candidate is not None else usable_analysis_draft(raw)
             if draft and (isinstance(draft, dict) or not isinstance(state.get('draft'), dict)):
                 state.update(draft=draft, draftIssue=issue)
             emit('checkpoint', None)
@@ -474,10 +736,13 @@ async def generate_script(request, job, emit, *, repair=None, images=()):
             'remoteError': repair, 'previousSource': previous_source,
             'request': 'Correct the measured issue while preserving valid entity IDs, poses, phase timing, contacts and shots. Return complete Blender 5.2 Python source.',
         })
+    syntax_failures = 0
     while True:
         response = await request('responses', body, stage_label=STAGE)
         try:
             source = extract_script(response)
+            source = use_supplied_scene_helpers(source)
+            validate_scene_helpers(ast.parse(source))
             if submitted_tree is not None and ast.dump(ast.parse(source)) == submitted_tree:
                 raise ValueError(f'{UNCHANGED_REPAIR} · 기존 실행 오류: {repair}')
             break
@@ -485,7 +750,7 @@ async def generate_script(request, job, emit, *, repair=None, images=()):
             diagnostic = str(error)
             if not any(reason in diagnostic for reason in (
                 '허용되지 않는 구문', 'Python 문법 오류', MISSING_BPY, UNSUPPORTED_IMPORT,
-                INVALID_FUNCTION_CALL, UNCHANGED_REPAIR,
+                INVALID_FUNCTION_CALL, UNCHANGED_REPAIR, HELPER_CONTRACT_ERROR, VECTOR_ARITY_ERROR,
             )):
                 raise
             if not claim_code_repair(job, emit, '코드 검사 · ' + diagnostic):
@@ -496,11 +761,29 @@ async def generate_script(request, job, emit, *, repair=None, images=()):
             )
             correction = {'validatorError': diagnostic, 'previousSource': candidate,
                           'request': 'Correct each reported call or validation issue in the source. Return the complete corrected Python source.'}
+            syntax_failures = syntax_failures + 1 if isinstance(error, ScriptSyntaxError) else 0
+            if syntax_failures >= 2:
+                correction.pop('previousSource')
+                correction['request'] = (
+                    'Write a fresh, complete Python script from the supplied scenario and scene analysis. '
+                    'Preserve the same entities, timing, actions and camera intent. Use simple, small functions.'
+                )
+                syntax_failures = 0
+                emit('log', '[previs-blender-script] 문법 오류 연속 발생 · 기존 장면 설계로 새 코드 작성')
+            elif isinstance(error, ScriptSyntaxError):
+                correction['syntaxLocation'] = error.location
+                correction['request'] = (
+                    'Fix the syntax error at the reported location and check the surrounding statement. '
+                    'Preserve unrelated staging and return the complete corrected Python script.'
+                )
             if repair is not None:
                 correction['remoteError'] = repair
             add_correction(correction)
     width, height = payload['renderResolution']
-    code = source + (
+    uses_helpers = any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                       and node.func.id in ('previs_aim', 'previs_limb', 'previs_part', 'previs_attach_mesh', 'previs_point_bone')
+                       for node in ast.walk(ast.parse(source)))
+    code = (DIRECT_SCENE_HELPERS if uses_helpers else '') + source + (
         f"\nbpy.context.scene.render.resolution_x = {width}\n"
         f"bpy.context.scene.render.resolution_y = {height}\n"
         "bpy.context.scene.render.resolution_percentage = 100\n"

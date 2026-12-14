@@ -125,17 +125,24 @@ def _inline_wardrobe_evidence(text, humans):
             continue
         wearing = re.match(
             r'^\s*(?P<clothing>[\w-]+(?:[ \t]+[\w-]+){0,3}?)(?:을|를)\s*'
-            r'(?:차려입은|입은|착용한)\s+(?P<role>남자|남성|여자|여성)'
+            r'(?P<verb>차려입은|입은|착용한|한)\s+'
+            r'(?:(?P<count>두|세|네|[1-9]\d*)\s*(?:명의?\s*)?)?'
+            r'(?P<role>남자|남성|여자|여성)(?:들)?'
             r'(?:은|는|이|가|와|과|도)?(?=\s|$)', clause)
         if not wearing or re.match(r'\s*\d', clause[wearing.end():]):
+            continue
+        if wearing['verb'] == '한' and not re.search(r'(?:복장|의상|옷|차림|코스튬|착장)$', wearing['clothing']):
             continue
         if re.search(r'(?:에서|에게|한테|보며|하면서)\s', wearing['clothing']):
             continue
         role = character_role_terms(wearing['role'])
         candidates = [subject['id'] for subject in humans if role and role <= character_role_terms(
             subject['id'] + ' ' + subject.get('label', ''))]
-        if len(candidates) == 1:
-            wardrobe.setdefault(candidates[0], set()).add(wearing['clothing'])
+        count = wearing['count']
+        expected = int(count) if count and count.isdigit() else {None: 1, '두': 2, '세': 3, '네': 4}[count]
+        if len(candidates) == expected:
+            for ident in candidates:
+                wardrobe.setdefault(ident, set()).add(wearing['clothing'])
     return [(ident, next(iter(values))) for ident, values in wardrobe.items() if len(values) == 1]
 
 
@@ -946,8 +953,53 @@ def match_wardrobe_references(timeline, assets, *, subjects, bindings=(),
     return matches
 
 
-def wardrobe_reference_line(index, wearers):
-    return f"Image {index}: clothing worn by {', '.join(wearers)} throughout; do not stage it separately."
+def apply_bound_wardrobe_defaults(design, authored, wardrobe, *, latest='', original=''):
+    """Let a confirmed outfit own baseline clothing without rewriting source data."""
+    wearers = {ident for owners in wardrobe.values() for ident in owners}
+    if not wearers:
+        return design, {}
+    timed = {row['subject'] for row in authored_wardrobe_events(
+        design, latest, original, design['scenes'][-1]['end']) if row['subject'] in wearers}
+    timing = re.compile(
+        r'\d+(?:\.\d+)?\s*(?:초|s(?:ec(?:onds?)?)?)\s*(?:부터|이후|까지|[~–—-])'
+        r'|(?:씬|장면)\s*\d+\s*(?:부터|에서부터|이후|까지)'
+        r'|갈아입|갈아\s*입|벗(?:고|어|는|는다)|탈의'
+        r'|\b(?:from|after|until|at)\s+(?:(?:scene|shot)\s+\d+|\d+(?:\.\d+)?\s*(?:s|seconds?)\b)'
+        r'|\b(?:put(?:s|ting)? on|take(?:s)? off|chang(?:e|es|ing) into)\b', re.I)
+    for row in authored['changes']:
+        if (row['subject'] in wearers and timing.search(row.get('sourceQuote') or '')
+                and any(style_attribute(a.get('name')) == 'clothing' for a in row['attributes'])):
+            timed.add(row['subject'])
+    values = {}
+    for row in authored['states']:
+        if row['object'] in wearers and (clothing := row['appearance'].get('clothing')):
+            values.setdefault(row['object'], set()).add(clothing)
+    defaults = {ident: next(iter(garments)) for ident, garments in values.items()
+                if ident not in timed and len(garments) == 1}
+    if not defaults:
+        return design, defaults
+
+    resolved = deepcopy(design)
+    for owner in (resolved, *resolved['scenes']):
+        for field in ('appearanceDefaults', 'appearanceChanges'):
+            if field not in owner:
+                continue
+            for row in owner[field]:
+                if row['subject'] in defaults:
+                    row['attributes'] = [a for a in row['attributes'] if style_attribute(a['name']) != 'clothing']
+            owner[field] = [row for row in owner[field] if row['attributes']]
+    resolved.setdefault('appearanceDefaults', []).extend(
+        {'subject': ident, 'attributes': [{'name': 'clothing', 'value': clothing}]}
+        for ident, clothing in defaults.items())
+    return resolved, defaults
+
+
+def wardrobe_reference_line(index, wearers, *, full_sequence=None):
+    if full_sequence is None or all(wearer in full_sequence for wearer in wearers):
+        when = "throughout"
+    else:
+        when = "according to their resolved wardrobe timeline"
+    return f"Image {index}: clothing worn by {', '.join(wearers)} {when}; do not stage it separately."
 
 
 def unassigned_wardrobe_indices(assets, matched, *, bindings=()):

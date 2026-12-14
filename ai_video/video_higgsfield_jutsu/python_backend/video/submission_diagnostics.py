@@ -237,7 +237,7 @@ def _object_delivery_record(prompt, metadata, images, segment):
     prompt_lines = set(prompt.splitlines())
     generated = submitted_unreferenced_objects(prompt)
     wardrobe = {int(match[1]): set(match[2].split(', ')) for match in re.finditer(
-        r'^Image (\d+): clothing worn by ([^\r\n;]+) throughout; do not stage it separately\.$',
+        r'^Image (\d+): clothing worn by ([^\r\n;]+?) (?:throughout|according to their resolved wardrobe timeline); do not stage it separately\.$',
         prompt, re.MULTILINE)}
     identity_targets = {}
     for match in re.finditer(r'^Image (\d+): character reference for ([^\r\n]+)\.$', prompt, re.MULTILINE):

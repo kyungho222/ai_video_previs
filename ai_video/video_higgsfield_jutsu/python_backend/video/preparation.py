@@ -21,6 +21,7 @@ from .camera_mp4 import (
 from .media import inspect_video
 from ..bgm import VOICE_ONLY
 from ..character_voice import vocal_overlap_contract
+from ..audio_policy import scene_text_requirements, visual_text_instructions
 from .audio_controls import music_drives_lip_sync, video_audio_rule
 from ..voice_diagnostics import build_voice_diagnostics
 from ..scene_flow import FIRST_SCENE_CONTINUITY, SCENE_FLOW_RULES
@@ -88,7 +89,8 @@ def selected_delivery_preflight(contract, options, source_scene, presentation, c
     if is_event_job(options, capabilities.provider):
         return build_event_delivery(options, contract, provider=capabilities.provider,
             mode=options.get('referenceMode', 'video'), spatial_input=options.get('spatialInput', 'references'),
-            assets=options.get('assets', ()), presentation=presentation)
+            assets=options.get('assets', ()), presentation=presentation,
+            text_requirements=scene_text_requirements(source_scene))
     args = dict(output_duration=options['duration'], user_prompt=options['prompt'],
         scene_prompt=options.get('scenePrompt', ''), reference_mode=options.get('referenceMode', 'video'),
         spatial_input=options.get('spatialInput', 'references'), presentation=presentation,
@@ -111,7 +113,8 @@ def selected_delivery_preflight(contract, options, source_scene, presentation, c
             for actor in contract['execution']['subjects'] if actor.get('kind') == 'human']
     vocal = vocal_overlap_contract(cast, options['prompt'], {}, options['duration'],
         execution_contract=contract, source_prompt=source_scene.get('request') or source_scene.get('scenePrompt'),
-        preserve_source_overlap=True)
+        preserve_source_overlap=True,
+        text_requirements=scene_text_requirements(source_scene))
     args.update(
         requirements=(source_scene.get('intentQuality') or {}).get('requirements', []))
     if vocal.get('cues') or vocal.get('performances'):
@@ -611,10 +614,13 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
     vocal_cues = vocal_overlap_contract(direction['cast'], options['prompt'],
                                         character_context, options['duration'],
                                         source_duration=metadata.get('previsTranscript', {}).get('sourceDuration'), execution_contract=confirmed,
-                                        wan_language=capabilities.provider == 'wan')
+                                        wan_language=capabilities.provider == 'wan',
+                                        text_requirements=scene_text_requirements(scene_reference))
     metadata['vocalOverlap'] = vocal_cues
     if vocal_cues['prompt']:
         character_contract += '\n' + vocal_cues['prompt']
+    if text_direction := visual_text_instructions(vocal_cues.get('textDirections', ())):
+        character_contract = '\n'.join(filter(None, (character_contract, 'IN-SCENE TEXT\n' + text_direction)))
     scene_budget = capabilities.prompt_limit
     metadata["promptBudget"] = {
         "limit": capabilities.prompt_limit, "scope": "combined", "commonRules": shared_overhead,
@@ -831,7 +837,8 @@ def _assemble_fixed_delivery(job, update, *, metadata, contract, direction, asse
         source_prompt=source_scene.get('request') or source_scene.get('scenePrompt'),
         dialogue_field_only=client.capabilities.provider == 'wan',
         wan_language=client.capabilities.provider == 'wan',
-        preserve_source_overlap=client.capabilities.prompt_profile == 'seedance-v2')
+        preserve_source_overlap=client.capabilities.prompt_profile == 'seedance-v2',
+        text_requirements=scene_text_requirements(source_scene))
     audio_rule=video_audio_rule(client.capabilities.provider, options)
     from ..character_voice import VoiceContractError
     metadata['vocalOverlap']=vocal
@@ -915,7 +922,8 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
         delivery = build_event_delivery(options, contract, provider=client.capabilities.provider, mode=mode,
             spatial_input=spatial_input, assets=asset_files, guides=(bundle or {}).get('guides', ()),
             cast=direction['cast'], presentation=presentation, asset_bindings=metadata.get('executionAssetBindings', ()),
-            job_id=job['id'])
+            job_id=job['id'],
+            text_requirements=scene_text_requirements(source_scene))
         diagnostics = delivery['diagnostics']
         asset_files = [asset_files[index-1] for index in delivery['referenceAssetIndices']]
         if mode == 'images' and not asset_files and not (bundle or {}).get('guides'):

@@ -64,22 +64,23 @@ def test_wan_dialogue_only_uses_the_single_matching_previs_speech_track():
              'voice_description': 'Clear and calm', 'voice_profile_id': 'voice-a'}]
     direction = build_event_delivery(opts, contract, provider='wan', mode='video', cast=cast)
     assert direction['dialogueAudioWindows'] == [[7.5, 11.25]]
-    assert direction['prompt'].count('A: "hello"') == 1
+    assert direction['prompt'].count('actor (7.5–11.25s): "hello"') == 1
     assert direction['prompt'].count('7.5–11.25s') == 1
     assert 'Assigned speaker and exact line once' in direction['prompt']
     assert 'Only assigned scripted dialogue may be spoken' not in direction['prompt']
     assert '7.5–11.25s' in direction['prompt']
-    assert 'Keep all other times silent' in direction['prompt']
+    assert 'No speech outside assigned windows' in direction['prompt']
     assert direction['prompt'].count("Outside each character's own assigned dialogue windows") == 1
     assert 'keep their lips closed' in direction['prompt']
     assert len(next(row['text'] for row in direction['sections'] if row['name'] == 'dialogue_audio').splitlines()[0]) < 360
     assert 'The speaker breathes and waits.' in direction['prompt']
     silent = segments.segment_prompt(direction, direction['prompt'], 0, 5, 15,
                                      execution=contract, windows=[(0, 5), (5, 15)])
-    assert 'This clip is entirely silent' in silent
+    assert 'No character voices in this clip' in silent
+    assert 'quiet ambience matching the setting' in silent
     assert 'Keep every character’s lips closed throughout' in silent
     assert 'Outside each character' not in silent
-    assert 'A: "hello"' not in silent
+    assert '"hello"' not in silent
     assert 'Voice profile:' not in silent
     spoken = segments.segment_prompt(direction, direction['prompt'], 5, 15, 15,
                                      execution=contract, windows=[(0, 5), (5, 15)])
@@ -90,7 +91,7 @@ def test_wan_unresolved_dialogue_time_is_not_guessed_or_cut():
     from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
     delivery = build_event_delivery(options(), provider='wan', mode='text')
     assert 'dialogueAudioWindows' not in delivery
-    assert 'Keep all other times silent' in delivery['prompt']
+    assert 'No speech outside assigned windows' in delivery['prompt']
 
 
 def test_event_model_input_retains_confirmed_order_overlap_and_user_time():
@@ -379,7 +380,7 @@ def test_wan_event_delivers_voice_and_audio_policy_in_one_section():
              ('voices', 'audio', 'reference_audio', 'dialogue_audio')]
     assert [row['name'] for row in audio] == ['dialogue_audio']
     assert 'A is the on-screen character actor-a. Voice profile: Clear and calm' in audio[0]['text']
-    assert delivery['prompt'].count('A (1~3초): "hello"') == 1
+    assert delivery['prompt'].count('actor-a (1–3s): "hello"') == 1
     assert delivery['vocalCueContract'][0]['speakers'] == ['cast-a']
     assert delivery['dialogueAudioWindows'] == [[1, 3]]
     assert 'voices' not in next(row['text'] for row in delivery['sections'] if row['name'] == 'output_policy')
@@ -429,3 +430,129 @@ def test_wan_reference_section_keeps_wearer_binding_without_repeating_identity_r
     assert not any(row['name'] == 'sequence_appearance' for row in result['sections'])
     assert request in result['prompt']
     assert result['appearanceTimeline']['states'][0]['appearance']['identityReference'] == 'Image 2'
+
+def test_ai_text_modes_keep_typed_and_displayed_words_out_of_vocal_cues():
+    from ai_video.video_higgsfield_jutsu.python_backend.audio_policy import vocal_overlap_contract
+
+    request = (
+        '## 씬 1. 창\n남자가 창에 입력한다.\n남자: "테스트 문장"\n'
+        '모니터에 답이 표시된다.\n남자: "화면 답변"\n'
+        '## 씬 2. 인사\n남자가 소리 내어 말한다.\n남자: "테스트 문장"'
+    )
+    requirements = [
+        {'kind': 'typed_text', 'sourceQuote': '남자가 창에 입력한다.\n남자: "테스트 문장"',
+         'value': '테스트 문장', 'subjects': ['man']},
+        {'kind': 'screen_text', 'sourceQuote': '모니터에 답이 표시된다.\n남자: "화면 답변"',
+         'value': '화면 답변', 'subjects': ['monitor']},
+    ]
+    cast = [{'character_id': 'man', 'label': '남자', 'source_object_ids': ['man']}]
+    result = vocal_overlap_contract(cast, request, {}, 10, previs_script=True,
+                                    text_requirements=requirements)
+    assert [(cue['sourceScene'], cue['text']) for cue in result['cues']] == [(1, '테스트 문장')]
+    assert [(item['kind'], item['value']) for item in result['textDirections']] == [
+        ('typed_text', '테스트 문장'), ('screen_text', '화면 답변')]
+
+def test_wan_event_delivery_distinguishes_typing_screen_text_and_audible_speech():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+
+    data = options()
+    data['duration'] = 10
+    data['scenarioDirection'] = {'title': 'Desk', 'summary': '', 'scenes': [
+        {'title': 'Entry', 'prompt': 'A types into the chat.\nA: "Same words"\n'
+         'The monitor shows the reply.\nA: "Screen reply"'},
+        {'title': 'Speech', 'prompt': 'A says "Same words" aloud.'},
+    ]}
+    data['prompt'] = scenario_prompt(data['scenarioDirection'], include_direction=True)
+    cast = [{'character_id': 'man', 'label': 'A', 'source_object_ids': ['man'], 'voice_language': 'en',
+             'voice_description': 'An even voice'}]
+    requirements = [
+        {'kind': 'typed_text', 'value': 'Same words', 'subjects': ['man'],
+         'sourceQuote': 'A types into the chat.\nA: "Same words"'},
+        {'kind': 'screen_text', 'value': 'Screen reply', 'subjects': ['monitor'],
+         'sourceQuote': 'The monitor shows the reply.\nA: "Screen reply"'},
+        {'kind': 'dialogue', 'value': 'Same words', 'subjects': ['man'],
+         'sourceQuote': 'A says "Same words" aloud.'},
+    ]
+    delivery = build_event_delivery(data, provider='wan', mode='images', cast=cast,
+                                    text_requirements=requirements)
+    assert [(row['text'], row['sourceCard']) for row in delivery['vocalCueContract']] == [('Same words', 1)]
+    assert 'Show the typing or text entry of "Same words"' in delivery['prompt']
+    assert 'Display the exact in-scene text "Screen reply"' in delivery['prompt']
+
+
+def test_explicit_same_occurrence_can_be_typed_and_spoken():
+    from ai_video.video_higgsfield_jutsu.python_backend.audio_policy import vocal_overlap_contract
+
+    line = 'A types and says "Exactly this." aloud.'
+    request = '## Scene 1. Chat\n' + line
+    requirements = [{'kind': kind, 'value': 'Exactly this.', 'sourceQuote': line, 'subjects': ['a']}
+                    for kind in ('typed_text', 'dialogue')]
+    cast = [{'character_id': 'a', 'label': 'A', 'source_object_ids': ['a']}]
+    result = vocal_overlap_contract(cast, request, {}, 5, dialogue_field_only=True,
+                                    text_requirements=requirements)
+    assert [(cue['speaker_ids'], cue['text']) for cue in result['cues']] == [(['a'], 'Exactly this.')]
+    assert result['textDirections'][0]['kind'] == 'typed_text'
+
+def test_wan_generates_shared_text_wardrobe_without_outfit_asset():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+
+    actors = [{'id': f'requested_female_{index}', 'kind': 'human', 'label': f'여성 {index}'}
+              for index in (1, 2)]
+    assets = [{'id': actor['id'], 'role': 'character'} for actor in actors]
+    cast = [{'character_id': actor['id'], 'source_object_ids': [actor['id']],
+             'label': actor['label'], 'asset_refs': [{'asset_id': actor['id']}],
+             'appearance': {'description': '검은 머리', 'clothing': '파란 스웨터'}} for actor in actors]
+    opts = {'duration': 5, 'scenarioDirection': {'title': '인사', 'summary': '',
+            'scenes': [{'title': '시작', 'prompt': '산타 복장을 한 두 여성이 나란히 선다.'}]}}
+    contract = {'duration': 5, 'execution': {'subjects': actors,
+                                           'scenes': [{'sourceCard': 0, 'start': 0, 'end': 5}]}}
+    result = build_event_delivery(opts, contract, provider='wan', mode='video', assets=assets, cast=cast)
+
+    assert '파란 스웨터' not in result['prompt']
+    assert all(state['appearance']['clothing'] == '산타 복장' for state in result['appearanceTimeline']['states'])
+    assert len(result['appearanceTimeline']['states']) == 2
+    assert 'Generate the requested clothing from the scene directions' in result['prompt']
+    assert 'Image 1: character reference for requested_female_1.' in result['prompt']
+    assert cast[0]['appearance']['clothing'] == '파란 스웨터'
+
+@pytest.mark.parametrize('source_evidence', [False, True])
+def test_wan_places_bound_speaker_and_clock_on_each_repeated_line(source_evidence):
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+
+    opts = options()
+    opts.update(prompt='', duration=15)
+    opts['scenarioDirection']['scenes'] = [
+        {'title': 'First', 'prompt': 'A: "Merry Christmas!" (brightly)'},
+        {'title': 'Second', 'prompt': 'B: "Merry Christmas!" [gently]'},
+        {'title': 'Close', 'prompt': 'Both smile and wave.'},
+    ]
+    cast = [{'character_id': ident + '_cast', 'label': ident if source_evidence else label,
+             'source_object_ids': [ident]} for label, ident in (('A', 'woman_1'), ('B', 'woman_2'))]
+    requirements = [
+        {'kind': 'dialogue', 'sourceQuote': f'{label}: "Merry Christmas!"',
+         'subjects': [f'woman_{index}'], 'value': 'Merry Christmas!'}
+        for index, label in enumerate(('A', 'B'), 1)
+    ] if source_evidence else []
+    scenes = [{'sourceCard': index, 'start': start, 'end': end}
+              for index, (start, end) in enumerate([(0, 4), (4, 7.5), (7.5, 15)])]
+    tracks = [{**scene, 'subject': f'woman_{index + 1}', 'action': 'speak'}
+              for index, scene in enumerate(scenes[:2])]
+    contract = {'duration': 15, 'execution': {'scenes': scenes, 'tracks': tracks}}
+    result = build_event_delivery(opts, contract, provider='wan', mode='video', cast=cast,
+                                  text_requirements=requirements)
+
+    first = 'woman_1 (0–4s): "Merry Christmas!" (brightly)'
+    second = 'woman_2 (4–7.5s): "Merry Christmas!" [gently]'
+    prompt = result['prompt']
+    assert first in prompt and second in prompt
+    assert prompt.count('"Merry Christmas!"') == 2
+    assert 'Dialogue timing, global clock: line' not in prompt
+    assert result['sceneBlocks'][0]['story'] == opts['scenarioDirection']['scenes'][0]['prompt']
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import verify_event_delivery
+    verify_event_delivery(contract, result, prompt)
+
+    windows = [(0, 4), (4, 15)]
+    opening = segments.segment_prompt(result, prompt, *windows[0], 15, execution=contract, windows=windows)
+    ending = segments.segment_prompt(result, prompt, *windows[1], 15, execution=contract, windows=windows)
+    assert first in opening and 'Merry Christmas!' not in opening.replace(first, '')
+    assert second in ending and 'Merry Christmas!' not in ending.replace(second, '')

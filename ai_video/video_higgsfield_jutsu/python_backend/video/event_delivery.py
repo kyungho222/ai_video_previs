@@ -8,10 +8,12 @@ from ..scenario.sessions import (ADDITIONAL_REQUIREMENTS, SCENARIO_INTRO, scenar
                                  _strip_scenario_echo)
 from ..character_voice import bind_voice_cues, validate_vocal_contract
 from ..audio_policy import (is_music_performance, registered_speaker_aliases,
-                            resolve_speaker_labels, resolve_wan_vocal_language)
+                            project_text_channels, resolve_speaker_labels, resolve_wan_vocal_language,
+                            visual_text_instructions)
 from .camera_mp4 import REFERENCE_CLIP_FPS
 from ..scenario.sections import COMMON_HEADINGS, mask_dialogue
 from .audio_controls import video_audio_rule
+from .policy import WAN_QUIET_AMBIENCE
 from .errors import VideoError
 from ..asset_roles import canonical_asset_role
 from ..scene_intent import authored_entrance_cards
@@ -22,8 +24,8 @@ def is_event_job(options, provider):
     return options.get('timingMode') == 'event' and provider in ('wan', 'replicate_video')
 
 
-# Speaker lines are retained verbatim. Only a time written on that very line is
-# an authored speech window. Blender tracks and estimated durations never enter it.
+# Speaker text is retained verbatim. Only a time written on the line is an
+# authored window; an unambiguous execution track can supply unassigned times.
 _SPEECH = re.compile(
     r'(?m)^[ \t]*(?:[-*][ \t]*)?(?:대사[ \t]*[:：][ \t]*)?'
     r'(?P<speaker>[^\r\n:："“]{1,100}?)(?:[ \t]*\((?P<start>\d+(?:\.\d+)?)\s*(?:초|s)?\s*'
@@ -44,9 +46,10 @@ _WAN_SCRIPTED_AUDIO = (
 )
 
 _DIALOGUE_ONLY_AUDIO = (
-    'Assigned speaker and exact line once, with stated pace, delivery and lip sync. Keep all other times silent. '
+    'Assigned speaker and exact line once, with stated pace, delivery and lip sync. No speech outside assigned windows. '
     "Outside each character's own assigned dialogue windows, keep their lips closed except for requested "
-    'nonverbal actions. No speech-like mouth motion, filler, narration, stretched words, spoken directions, music or effects.'
+    'nonverbal actions. No extra speech, narration, or spoken directions. '
+    'Preserve requested effects. No unrequested music or foreground effects.'
 )
 
 
@@ -73,17 +76,18 @@ def _fill_dialogue_times(cues, contract, cast, duration):
 def _dialogue_audio_text(windows, *, clip=False):
     if windows == []:
         scope = 'clip' if clip else 'video'
-        return (f'This {scope} is entirely silent. Keep every character’s lips closed throughout '
-                'except for requested nonverbal actions. No speech-like mouth movement.')
+        return (f'No character voices in this {scope}. Keep every character’s lips closed throughout '
+                'except for requested nonverbal actions. No speech-like mouth movement. '
+                'Preserve requested effects. No unrequested music or foreground effects. ' + WAN_QUIET_AMBIENCE)
     if windows is None or not clip:
-        return _DIALOGUE_ONLY_AUDIO
+        return _DIALOGUE_ONLY_AUDIO + '\n' + WAN_QUIET_AMBIENCE
     ranges = ', '.join(f'{left:g}–{right:g}s' for left, right in windows)
-    return f'Allowed dialogue windows on the global clock: {ranges}. {_DIALOGUE_ONLY_AUDIO}'
+    return f'Allowed dialogue windows on the global clock: {ranges}. {_DIALOGUE_ONLY_AUDIO}\n{WAN_QUIET_AMBIENCE}'
 
 
 def _event_references(story, request, contract, assets, images_sent, cast, bindings, duration, *, wan=False,
                       job_id=None, selection=None):
-    from ..character_direction import (match_wardrobe_references, project_cast_appearance,
+    from ..character_direction import (apply_bound_wardrobe_defaults, match_wardrobe_references, project_cast_appearance,
                                        recover_authored_appearance, resolve_scene_appearance,
                                        unassigned_wardrobe_indices, wardrobe_reference_line)
 
@@ -108,7 +112,7 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
                     image_targets.setdefault(matches[0], []).append(ident)
 
     timeline = {'states': [], 'scenes': [], 'changes': []}
-    wearers = {}
+    wearers, wardrobe_defaults = {}, {}
     design = execution
     if execution.get('scenes'):
         original = scenario_prompt(story, include_direction=True)
@@ -121,6 +125,8 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
             wearers = match_wardrobe_references(authored, assets, subjects=design.get('subjects', []),
                 bindings=scene_bindings, appearance_recovery=recovery, previs_samples=(contract or {}).get('samples', ()),
                 job_id=job_id, stage='event_delivery')
+            design, wardrobe_defaults = apply_bound_wardrobe_defaults(
+                design, authored, wearers, latest=request, original=original)
     excluded = unassigned_wardrobe_indices(assets, wearers, bindings=scene_bindings) if wan else set()
     retained = [index for index in range(1, len(assets) + 1) if index not in excluded]
     if selection is not None:
@@ -136,7 +142,7 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
             has_background_reference = True
             continue
         if original_index in wearers:
-            refs.append(wardrobe_reference_line(i, wearers[original_index]))
+            refs.append(wardrobe_reference_line(i, wearers[original_index], full_sequence=wardrobe_defaults))
             continue
         targets = list(image_targets.get(original_index, ()))
         for ident in targets:
@@ -166,6 +172,16 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
     if execution.get('scenes'):
         _, timeline, _ = project_cast_appearance(design, descriptions, duration,
                                                 identity_references=identities, asset_objects=asset_objects)
+    if wan and identities and design.get('scenes'):
+        bound_wearers = {ident for owners in wearers.values() for ident in owners}
+        text_wardrobe = list(dict.fromkeys(
+            state['object'] for state in authored['states']
+            if state['object'] in identities and state['object'] not in bound_wearers
+            and state['appearance'].get('clothing')
+        ))
+        if text_wardrobe:
+            refs.append('Generate the requested clothing from the scene directions for '
+                        + ', '.join(text_wardrobe) + '; character images provide identity and unchanged features.')
     if wan and images_sent and wearers:
         refs.append('Character images define face, age, hair and build; outfit images replace clothing only.')
     for i, original_index in enumerate(retained, 1):
@@ -419,7 +435,7 @@ def _distinct_scene_direction(body, direction):
 
 
 def build_event_delivery(options, contract=None, *, provider, mode, spatial_input='references',
-                         assets=(), guides=(), cast=(), presentation='', asset_bindings=(), job_id=None):
+                         assets=(), guides=(), cast=(), presentation='', asset_bindings=(), job_id=None, text_requirements=()):
     story, latest = _production_source(options['scenarioDirection'], options.get('prompt', ''))
     # Bilingual execution labels also identify the authored speaker by their
     # localized full label. Preserve ambiguity checks across cast members.
@@ -437,6 +453,7 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
     cues = []
     conditions = []
     scene_blocks = []
+    speech_spans = {}
     def add(name, text):
         if text.strip():
             sections.append({'name': name, 'text': text.strip(), 'protected': True})
@@ -457,18 +474,40 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
     overview_index = len(sections)
     confirmed_lines = set()
     for index, scene in enumerate(story['scenes']):
-        body = scene['prompt'].strip()
+        body = scene['prompt'].replace('\r\n', '\n').strip()
         shared = _SHARED.search(mask_dialogue(body))
         if shared:
             conditions.append(body[shared.start():])
             body = re.sub(r'\n---\s*$', '', body[:shared.start()]).strip()
-        for match in _marked_speech(body, speaker_aliases):
+        voice_body, text_directions, explicit_speech = project_text_channels(body, text_requirements)
+        source_body = voice_body
+        evidenced_speakers = {}
+        for source_line, row in explicit_speech:
+            subjects = row.get('subjects') or ()
+            if len(subjects) != 1 or len(speaker_aliases.get(_speaker_key(subjects[0]), ())) != 1:
+                continue
+            parsed = list(_marked_speech(source_line, speaker_aliases))
+            if any(resolve_speaker_labels(_speaker_key(match['speaker']), speaker_aliases)
+                   for match in parsed):
+                continue
+            if voice_body.count(source_line) != 1:
+                continue
+            if (provider == 'wan' and len(parsed) == 1 and row['value'] == (parsed[0]['plain'] or parsed[0]['curly'])
+                    and voice_body.count(parsed[0][0].lstrip()) == 1):
+                # Bind the quoted turn in place, preserving the source suffix.
+                evidenced_speakers.setdefault(parsed[0][0].lstrip(), set()).update(
+                    speaker_aliases[_speaker_key(subjects[0])])
+            else:
+                voice_body = voice_body.replace(source_line, f"{subjects[0]}: \u201c{row['value']}\u201d", 1)
+        search_start = 0
+        for match in _marked_speech(voice_body, speaker_aliases):
             label = match['speaker'].strip()
             key = _speaker_key(label)
             if len(speaker_aliases.get(key, ())) > 1:
                 raise VideoError(f'씬 {index+1}의 화자 {label}에 여러 목소리가 연결되어 있습니다.')
             aliases = resolve_speaker_labels(key, speaker_aliases)
-            identity = next(iter(speaker_aliases[aliases[0]])) if len(aliases) == 1 else None
+            matched = speaker_aliases[aliases[0]] if len(aliases) == 1 else evidenced_speakers.get(match[0].lstrip(), ())
+            identity = next(iter(matched)) if len(matched) == 1 else None
             who = identity if identity in cast_by_id else label
             cue = {'text': match['plain'] if match['plain'] is not None else match['curly'],
                    'speakers': [who], 'sourceCard': index}
@@ -483,9 +522,28 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
                     raise VideoError(f'씬 {index+1}의 지정 발화 시간이 전체 영상 길이를 벗어납니다.')
                 cue.update(start=start, end=end)
             cues.append(cue)
+            if provider != 'wan':
+                continue
+            # Find the same occurrence on the source copy (visual-only text
+            # stays masked here). The parser may add quotes to unquoted lines.
+            raw = match[0].lstrip()
+            words_group = 'plain' if match['plain'] is not None else 'curly'
+            opening_quote = len(raw) - (match.end() - match.start(words_group)) - 1
+            spoken = raw[opening_quote:]
+            offset = source_body.find(raw, search_start)
+            if offset < 0 and words_group == 'curly' and not match['delivery']:
+                raw = raw[:opening_quote] + cue['text']
+                offset = source_body.find(raw, search_start)
+            if offset >= 0:
+                search_start = offset + len(raw)
+                objects = cast_by_id.get(identity, {}).get('source_object_ids', ())
+                if len(objects) == 1:
+                    speech_spans.setdefault(index, []).append((offset, search_start, cue, objects[0], spoken))
         direction = scene.get('direction', '').strip()
         if provider == 'wan' and direction:
             direction = _distinct_scene_direction(body, direction)
+        if text_direction := visual_text_instructions(text_directions):
+            direction = '\n'.join(filter(None, (direction, text_direction)))
         scene_blocks.append({'story': body, 'direction': direction})
         if not re.match(r'^#{1,3}\s+', body):
             body = f"{scene['title']}\n{body}"
@@ -564,12 +622,6 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
         _fill_dialogue_times(cues, contract, cast, duration)
         if all('start' in cue and 'end' in cue for cue in cues):
             dialogue_windows = [list(window) for window in sorted({(cue['start'], cue['end']) for cue in cues})]
-        # Keep each spoken line in its scene only. Timing annotations contain no dialogue text.
-        for card in range(len(scene_blocks)):
-            numbered = enumerate((cue for cue in cues if cue['sourceCard'] == card), 1)
-            times = [f"line {index} at {cue['start']:g}–{cue['end']:g}s" for index, cue in numbered if 'start' in cue]
-            if times:
-                scene_rows[f'scene_{card}']['text'] += '\nDialogue timing, global clock: ' + '; '.join(times) + '.'
         add('dialogue_audio', '\n'.join([_dialogue_audio_text(dialogue_windows), *voices.values()]))
     elif provider == 'wan':
         audio = [video_audio_rule(provider, options), *voices.values()]
@@ -581,6 +633,27 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
         add('audio', '\n'.join(audio))
     else:
         add('audio', video_audio_rule(provider, options))
+    if wan and options.get('voiceEnabled', True):
+        for card, block in enumerate(scene_blocks):
+            source = block['story']
+            rendered = source
+            projected = set()
+            for left, right, cue, subject, spoken in reversed(speech_spans.get(card, ())):
+                if 'start' in cue:
+                    left_sec, right_sec = (str(cue[key]).removesuffix('.0') for key in ('start', 'end'))
+                    subject += f' ({left_sec}–{right_sec}s)'
+                rendered = rendered[:left] + f'{subject}: {spoken}' + rendered[right:]
+                projected.add(id(cue))
+            row = scene_rows[f'scene_{card}']
+            if rendered != source:
+                block['deliveryStory'] = rendered
+                row['text'] = row['text'].replace(source, rendered, 1)
+            if dialogue_only:
+                numbered = enumerate((cue for cue in cues if cue['sourceCard'] == card), 1)
+                times = [f"line {index} at {cue['start']:g}–{cue['end']:g}s"
+                         for index, cue in numbered if 'start' in cue and id(cue) not in projected]
+                if times:
+                    row['text'] += '\nDialogue timing, global clock: ' + '; '.join(times) + '.'
     add('presentation', presentation)
     voice_cast, bindings, warnings = _voice_contract(cues, cast, duration)
     record = {'sceneBlocks': scene_blocks, 'eventVoiceCast': voice_cast, 'vocalVoiceBindings': bindings, 'timingMode': 'event', 'sourceContractSha256': (contract or {}).get('sha256'),
@@ -590,6 +663,8 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
                               **({'wanCompact': True, 'wanReferenceAppearance': True} if wan else {}),
                               'authoredEntranceCards': entrances, 'omittedReferenceAssets': selection['omitted'],
                               'sectionCharacters': {r['name']: len(r['text']) for r in sections}}}
+    if text_requirements:
+        record['textRequirements'] = list(text_requirements)
     if dialogue_only:
         record['eventVoiceLines'] = voices
     if dialogue_windows is not None:
@@ -638,7 +713,7 @@ def event_segment_prompt(delivery, contract, windows, start, end, duration):
             block = delivery['sceneBlocks'][card]
             # Paragraph breaks are authored event boundaries. Keep adjacent
             # speaker lines, actions and notes inside each paragraph together.
-            paragraphs = re.split(r'\n\s*\n', block['story'])
+            paragraphs = re.split(r'\n\s*\n', block.get('deliveryStory', block['story']))
             if len(paragraphs) < len(ordered):
                 raise VideoError(f'씬 {card+1}의 사건을 자르지 않고 분할할 수 없습니다. 완료되는 사건 사이에 문단을 나눠 주세요.')
             # Pick whole paragraphs proportionally to the technical clip lengths.

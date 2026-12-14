@@ -14,7 +14,7 @@ from ..ai_usage import TERMINAL_VIDEO_STATES, report_usage, usage_row
 from ..usage_registration import record_video_usage
 from ..work_settings import video_analysis_model
 from ..openai_accounts import openai_accounts
-from ..bgm import inspect_audio_activity, inspect_native_audio, keep_audio_in_windows, mix_background_music, remove_native_audio
+from ..bgm import inspect_audio_activity, inspect_native_audio, mix_background_music, remove_native_audio
 from ..camera_reference import source_scene_reference
 from ..previs_timeline import bind_source_identity
 
@@ -40,23 +40,26 @@ async def finish_video_audio(candidate, assets, options, *, voice_expected=False
     if voice_enabled is False and native_audio:
         await remove_native_audio(candidate)
         mute_action = 'remove_track'
-    elif dialogue_windows is not None and native_audio:
-        await keep_audio_in_windows(candidate, dialogue_windows)
-        mute_action = 'mute_outside_windows' if dialogue_windows else 'remove_track'
-    if options.get("audioMode") == "bgm":
+    mix_music = options.get("audioMode") == "bgm"
+    if mix_music:
         await mix_background_music(candidate, assets, options["audioAssets"],
                                    mix_mode=options.get("audioMixMode", "sequential"))
     if voice_enabled is None and dialogue_windows is None:
         return None
     music_enabled = options.get("musicEnabled", False)
-    final_audio = await inspect_native_audio(candidate)
-    final_activity = await inspect_audio_activity(candidate, dialogue_windows) if final_audio and dialogue_windows is not None else None
+    audio_changed = mute_action != 'none' or mix_music
+    final_audio = await inspect_native_audio(candidate) if audio_changed else native_audio
+    final_activity = native_activity
+    if audio_changed:
+        final_activity = (await inspect_audio_activity(candidate, dialogue_windows)
+                          if final_audio and dialogue_windows is not None else None)
     if dialogue_windows is not None:
         logger = logging.getLogger('uvicorn.error')
         logger.info(
-            '[video-audio-timing] job=%s · 소스=%s · 허용 발화 구간=%s · 음소거 정책=%s · '
-            '후처리 전 오디오=%s · 후처리 후 오디오=%s · 음성 내용·입모양 미판정',
-            job_id or '-', audio_source, dialogue_windows, mute_action,
+            '[video-audio-timing] job=%s · 소스=%s · 허용 발화 구간=%s · 오디오 처리=%s · '
+            '후처리 전 오디오=%s · 후처리 후 오디오=%s · 구간 밖 활동은 환경음 포함 · 음성 내용·입모양 미판정',
+            job_id or '-', audio_source, dialogue_windows,
+            '오디오 끔으로 원본 트랙 제거' if mute_action == 'remove_track' else '발화 구간 밖 소리 유지',
             json.dumps(native_activity or {'status': 'no_track'}, ensure_ascii=False),
             json.dumps(final_activity or {'status': 'no_track'}, ensure_ascii=False))
     issues = []
@@ -70,7 +73,7 @@ async def finish_video_audio(candidate, assets, options, *, voice_expected=False
         "status": "issues_found" if issues else "track_checked",
         "voiceEnabled": voice_enabled, "musicEnabled": music_enabled,
         "nativeAudioTrack": native_audio, "finalAudioTrack": final_audio,
-        "nativeAudioRemoved": (voice_enabled is False or dialogue_windows == []) and native_audio,
+        "nativeAudioRemoved": mute_action == "remove_track",
         **({"dialogueAudioWindows": dialogue_windows} if dialogue_windows is not None else {}),
         **({"audioTimingEvidence": {'source': audio_source, 'muteAction': mute_action,
                                     'before': native_activity or {'status': 'no_track'},

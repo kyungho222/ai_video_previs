@@ -22,28 +22,26 @@ def test_audio_energy_distinguishes_early_signal_from_allowed_window():
     assert evidence['scope'] == 'audio_energy_only'
 
 
-def test_audio_log_evidence_is_measured_before_and_after_mute(monkeypatch):
-    order = []
-
+def test_native_audio_outside_dialogue_windows_is_retained(monkeypatch):
     async def inspect_track(_candidate):
         return True
 
     async def measure(_candidate, _windows):
-        order.append('measure')
-        return {'status': 'measured', 'firstActivity': 3 if len(order) == 1 else 7.54}
+        return {'status': 'measured', 'firstActivity': 3, 'outsideDialogueCount': 1}
 
-    async def mute(_candidate, _windows):
-        order.append('mute')
+    async def remove(_candidate):
+        raise AssertionError('native ambience was removed')
 
     monkeypatch.setattr(results, 'inspect_native_audio', inspect_track)
     monkeypatch.setattr(results, 'inspect_audio_activity', measure)
-    monkeypatch.setattr(results, 'keep_audio_in_windows', mute)
-    evidence = asyncio.run(results.finish_video_audio('video.mp4', None, {'voiceEnabled': True},
-                            dialogue_windows=[[7.5, 11.25]], job_id='job'))
-    assert order == ['measure', 'mute', 'measure']
-    assert evidence['audioTimingEvidence']['before']['firstActivity'] == 3
-    assert evidence['audioTimingEvidence']['after']['firstActivity'] == 7.54
-    assert evidence['lipSync'] == 'not_assessed'
+    monkeypatch.setattr(results, 'remove_native_audio', remove)
+    for windows in ([[7.5, 11.25]], []):
+        evidence = asyncio.run(results.finish_video_audio('video.mp4', None, {'voiceEnabled': True},
+                                dialogue_windows=windows, job_id='job'))
+        assert evidence['audioTimingEvidence']['muteAction'] == 'none'
+        assert evidence['audioTimingEvidence']['after']['firstActivity'] == 3
+        assert not evidence['nativeAudioRemoved']
+        assert evidence['lipSync'] == 'not_assessed'
 
 
 def test_repeated_seam_requires_layout_review_and_retains_requested_split(monkeypatch):

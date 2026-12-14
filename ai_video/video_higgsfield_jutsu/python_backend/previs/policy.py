@@ -241,7 +241,7 @@ Use open_door/close_door, open_drawer/close_drawer and press_button with the reg
 Use use_phone, answer_phone, read_book, turn_page, write, type_keyboard, use_mouse, drink, eat, pour
 or wear_bag with the registered prop as target. The writing surface or pour recipient goes in
 interactionTarget. Establish the required held tool, cup, phone or bag first. Allow clearance and physical reach.
-Set unused interactionTarget fields to null.
+For type_keyboard set target to the keyboard and interactionTarget to null. Set unused interactionTarget fields to null.
 Environment combinations (use registered objects and preserve authored intervals):
 - Bed/bath: start lying on the bed; sit_up targets it and stand_up follows. Use remove_blanket and
   two-arm stretch; wash_face, wash_hands targeting the sink, or brush_teeth/wipe_face with the held tool.
@@ -287,7 +287,17 @@ and zero-based beats implementing it, value (framing/transition/action enum or n
 For a verbatim prohibition of a supported action use value=forbid:<action enum>, list every
 affected beat and actor, and omit the prohibited action itself from those beats.
 For individual close-ups list a separate camera requirement value=close per speaker. For a cut request
-use value=cut. Setting/appearance/dialogue requirements use value=null and remain semantically unverified.
+use value=cut. Setting and appearance requirements use value=null.
+Classify each authored line from scene context by how its words reach the audience. Use dialogue
+only for audible words, including explicitly requested narration or offscreen speech. A speaker-like
+label or quotation alone does not authorize speech. Use typed_text for typing or entering words,
+screen_text for displayed words, and text_unresolved when the channel is ambiguous. For these text
+requirements, set value to the exact words, and sourceQuote to a verbatim span containing both the
+words and the surrounding evidence, within one scene. Link the typist or the display object in
+subjects and the relevant beat in beats. For dialogue with shared wording, also set value to the
+exact words and include the audible delivery evidence. If the same occurrence is explicitly both
+said and typed or displayed, record both requirements. Add speak actions only for audible delivery.
+Keep screen content as scene text, separate from subtitles and voices.
 Include all named performers, sequential acts, required props,
 framing and transition instructions. Use [] only when there are no explicit requirements.
 Do not write start/end times; Python assigns contiguous intervals starting at 0.

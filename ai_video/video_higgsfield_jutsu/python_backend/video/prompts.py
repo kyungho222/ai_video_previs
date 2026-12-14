@@ -903,7 +903,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             if asset.get('appearance'):row['appearance']=asset['appearance']
         if asset_images:row['image']=index
         cast_rows.append(row)
-    from ..character_direction import (match_wardrobe_references, project_cast_appearance,
+    from ..character_direction import (apply_bound_wardrobe_defaults, match_wardrobe_references, project_cast_appearance,
                                        recover_authored_appearance, resolve_scene_appearance, wardrobe_reference_line)
     identity_references = {}
     opening_ids = {item['id'] for item in data['opening'] if item.get('presence') == 'in_frame'
@@ -931,10 +931,12 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             subjects=appearance_design['subjects'], bindings=scene_bindings,
             appearance_recovery=appearance_recovery, previs_samples=contract.get('samples', ()),
             job_id=job_id, stage='fixed_delivery')
+        appearance_design, wardrobe_defaults = apply_bound_wardrobe_defaults(
+            appearance_design, authored_appearance, wardrobe, latest=user_prompt, original=scene_prompt)
         if wardrobe and asset_images:
             reference_section = next(section for section in sections if section['name'] == 'references')
             reference_section['text'] += '\n' + '\n'.join(
-                wardrobe_reference_line(index, owners) for index, owners in wardrobe.items())
+                wardrobe_reference_line(index, owners, full_sequence=wardrobe_defaults) for index, owners in wardrobe.items())
             cast_rows = [row for row in cast_rows if row.get('id') or row.get('image') not in wardrobe]
     if wan_dialogue or scoped_wan_mp4:
         linked = asset_objects | set(identity_references)
@@ -1556,6 +1558,10 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             asset_rules = asset_rules.replace(ASSET_AUTHORITY_RULES, ASSET_DELIVERY_AUTHORITY_RULES)
         policies = delivery_common_policies(asset_rules=asset_rules, presentation=presentation,
             audio_rule=audio_rule, reference_edit=sends_video and supports_reference_edit)
+    from ..audio_policy import visual_text_instructions
+    text_directions = visual_text_instructions((vocal_cues or {}).get('textDirections', ()))
+    if text_directions:
+        add('in_scene_text', 'IN-SCENE TEXT\n' + text_directions)
     add('common_policies', '\n'.join(policies))
     sections[:] = normalize_sections(sections)
     prompt='\n\n'.join(s['text'] for s in sections)
@@ -1618,6 +1624,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         'requiredLiterals':list(dict.fromkeys(literals)),
         'requiredSourceTexts':list(dict.fromkeys(
             [compact_context_blank_lines(block,literals) for _,block in retained] + visual_completion_texts)),
+        **({'inSceneText': deepcopy(vocal_cues['textDirections'])} if text_directions else {}),
         'vocalCueContract':deepcopy(cues),
         'vocalDeliveryDefaults':deepcopy(object_delivery_defaults),
         'vocalVoiceBindings':deepcopy(cue_voices),

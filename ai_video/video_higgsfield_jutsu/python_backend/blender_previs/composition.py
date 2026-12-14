@@ -175,7 +175,7 @@ def shot_targets(shot, start):
 """
 
 
-INSPECT = COMPOSITION_RUNTIME + """
+RENDER_STATE_FACTS = """
 result = {
     'frames': [scene.frame_start, scene.frame_end, scene.frame_step],
     'fps': scene.render.fps / scene.render.fps_base,
@@ -187,6 +187,11 @@ result = {
     'resolutionPercent': scene.render.resolution_percentage,
     'sharedProxyCount': sum(bool(obj.get('previs_shared_geometry')) for obj in scene.objects),
 }
+"""
+
+
+INSPECT_RENDER_STATE = "import bpy\nscene = bpy.context.scene\ncamera = scene.camera\n" + RENDER_STATE_FACTS
+INSPECT = COMPOSITION_RUNTIME + RENDER_STATE_FACTS + """
 
 def character_root(obj):
     while obj is not None:

@@ -67,7 +67,7 @@ def _schedule_previs_cues(groups, start, end):
     return result
 
 
-def prepare_source_dialogue(design, source, duration, registry=()):
+def prepare_source_dialogue(design, source, duration, registry=(), *, text_requirements=()):
     """Bind literal, named dialogue to the existing silent vocal channel."""
     from ..audio_policy import vocal_overlap_contract
     from ..scene_intent import source_scene_sections
@@ -83,7 +83,16 @@ def prepare_source_dialogue(design, source, duration, registry=()):
         cast.append({'character_id': ident, 'source_object_ids': [ident], 'label': subject.get('label'),
                      'aliases': list(dict.fromkeys(name for label in aliases if label
                                                    for name in (label, label.replace(' ', ''))))})
-    vocal = vocal_overlap_contract(cast, source, {}, duration, previs_script=True)
+    vocal = vocal_overlap_contract(cast, source, {}, duration, previs_script=True,
+                                   text_requirements=text_requirements)
+    nonspoken_cards = {
+        index for index, section in enumerate(sections)
+        if any(index in row['sourceCards'] for row in vocal.get('textDirections', ()))
+        and not any(cue.get('sourceScene') == index for cue in vocal['cues'])
+        and not any(row.get('kind') == 'dialogue' and row.get('sourceQuote')
+                    and row['sourceQuote'] in section['text'] for row in text_requirements)
+        and not any(row.get('sourceScene') == index for row in vocal['unresolved'])
+    }
     issues = [row for row in vocal['unresolved'] if row['kind'] != 'vocal_duration_mismatch']
     def card_for(shot,index):
         if not sections:
@@ -94,7 +103,7 @@ def prepare_source_dialogue(design, source, duration, registry=()):
             row.get('sourceCard') is None for row in design['scenes']) else None
 
     silent_shots = [shot for index,shot in enumerate(design['scenes'])
-                    if card_for(shot,index) in vocal['silentSourceScenes']]
+                    if card_for(shot,index) in set(vocal['silentSourceScenes']) | nonspoken_cards]
     changes=[]
     changed=0
     kept=[]
@@ -199,6 +208,7 @@ def prepare_source_dialogue(design, source, duration, registry=()):
         tracks = [track for track in design['tracks'] if track not in replaced]
         design = validate_scene({**design, 'tracks': sorted([*tracks, *added], key=lambda t: t['start'])}, duration)
     return design, {'cues': scheduled, 'issues': issues, 'recoveredTracks': len(added),
+                    'textDirections': vocal.get('textDirections', []),
                     'replacedTracks': len(replaced), 'removedSilentTracks': changed, 'changes':changes, 'additionalAiCalls': 0}
 
 
@@ -366,7 +376,8 @@ def prepare_execution(design, job, emit):
                 design['executionConstraints']={'distances':distances}
                 job['sceneState']['validationConditionRecovery']={'reason':'source_confirmed_distance_conditions','distances':distances,'aiCalls':0}
     design, dialogue = prepare_source_dialogue(design, source, job['duration'],
-        (job.get('objectRegistry') or {}).get('objects', []))
+        (job.get('objectRegistry') or {}).get('objects', []),
+        text_requirements=(job.get('sceneDirection') or {}).get('requirements', ()))
     job['sceneAdapter']['dialogue'] = dialogue
     if dialogue['cues'] or dialogue['issues'] or dialogue.get('removedSilentTracks'):
         emit('log', f"[previs-dialogue] 연결 {len(dialogue['cues'])}건 · "

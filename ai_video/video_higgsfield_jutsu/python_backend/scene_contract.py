@@ -41,6 +41,7 @@ CAMERA['properties']['directionPolicy'] = obj({
 })
 CAMERA['properties']['directionPolicy']['properties']['offset'] = NUMBER
 CAMERA['properties']['directionPolicy']['properties']['requireFacing'] = {'type': 'boolean'}
+CAMERA['properties']['directionPolicy']['properties']['stageFront'] = {'type': 'boolean'}
 CAMERA['properties']['directionPolicy']['properties']['frontAnchor'] = {'type': 'string', 'enum': ['body']}
 SCENE_SCHEMA = obj({
     'description': TEXT,

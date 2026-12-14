@@ -65,13 +65,13 @@ def test_submission_log_distinguishes_sent_wardrobe_from_a_generic_reference(cap
 
 def test_wan_reference_summary_uses_korean_lines_without_raw_metadata(caplog):
     with caplog.at_level(logging.INFO, logger='uvicorn.error'):
-        wan_reference_trace('job', {'jobId': 'previs'}, image_count=2, first_frame_count=1,
+        wan_reference_trace('job', {'jobId': 'previs'}, image_count=2,
                             segment={'index': 2, 'start': 15, 'end': 25})
     assert caplog.records[-1].getMessage().splitlines() == [
         '[wan-reference] 작업 job · 참조 영상 제출',
         '  원본 프리비즈 previs',
         '  카메라·배치 영상 · 구간 2 (15~25초)',
-        '  참조 이미지 2장 · 시작 이미지 1장',
+        '  참조 이미지 2장',
     ]
 
 
@@ -220,3 +220,17 @@ def test_unreferenced_result_groups_findings_and_uses_exact_object_ids(caplog):
         '  마우스 2 (candidate_20) · 공간·배치 5초',
         '  객체 ID가 명시된 개별 문제 기록 없음 1개',
     ]]
+
+def test_wan_mp4_log_shows_guide_without_missing_first_frame_notice(caplog):
+    with caplog.at_level(logging.INFO, logger='uvicorn.error'):
+        wan_reference_trace('job', {'jobId': 'previs'}, image_count=3,
+                            guide_image_index=3, guide_status='unverified')
+    assert '시작 프레임 미지정' not in caplog.text
+    assert '공간가이드 Image 3 · reference_image · 첫 장면 구도 참조 · 검증 미확정' in caplog.text
+
+
+def test_wan_first_frame_log_identifies_explicit_opening_input(caplog):
+    with caplog.at_level(logging.INFO, logger='uvicorn.error'):
+        wan_reference_trace('job', {}, image_count=0, first_frame_count=1, has_video=False)
+    assert '시작 프레임 지정 · first_frame 1장' in caplog.text
+    assert 'MP4 참조와 first_frame 동시 제출 불가' not in caplog.text

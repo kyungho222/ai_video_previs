@@ -172,14 +172,88 @@ def registered_speaker_aliases(cast):
     return aliases
 
 
+_VISUAL_TEXT_KINDS = {'typed_text', 'screen_text', 'text_unresolved'}
+
+
+def project_text_channels(source, requirements):
+    """Mask only source-backed word occurrences when parsing them as speech."""
+    source = (source or '').replace('\r\n', '\n')
+    spans = []
+    directions = []
+    explicit_speech = []
+    for row in requirements:
+        kind, quote, words = row.get('kind'), row.get('sourceQuote'), row.get('value')
+        if kind not in _VISUAL_TEXT_KINDS | {'dialogue'} or not all(
+                isinstance(value, str) and value.strip() for value in (quote, words)):
+            continue
+        quote = quote.replace('\r\n', '\n')
+        if source.count(quote) != 1 or quote.count(words) != 1:
+            continue
+        start = source.index(quote) + quote.index(words)
+        end = start + len(words)
+        spans.append((start, end, kind))
+        if kind == 'dialogue':
+            line = source[source.rfind('\n', 0, start) + 1:source.find('\n', end)
+                          if '\n' in source[end:] else len(source)]
+            explicit_speech.append((line, row))
+        elif row not in directions:
+            directions.append(row)
+    audible = {(start, end) for start, end, kind in spans if kind == 'dialogue'}
+    chars = list(source)
+    for start, end, kind in spans:
+        if kind == 'dialogue' or (start, end) in audible:
+            continue
+        if start and end < len(source) and (source[start - 1], source[end]) in (
+                ('"', '"'), ('\u201c', '\u201d'), ("'", "'"), ('\u2018', '\u2019')):
+            start, end = start - 1, end + 1
+        suffix = re.match(r'[ \t]*(?:\([^()\r\n]*\)|\[[^\]\r\n]*\])[.!?]?[ \t]*(?=\n|$)',
+                          source[end:])
+        if suffix:
+            end += suffix.end()
+        chars[start:end] = [char if char in '\r\n' else ' ' for char in chars[start:end]]
+    return ''.join(chars), directions, explicit_speech
+
+
+def scene_text_requirements(source):
+    direction = source.get('sceneDirection') or {}
+    direct_plan = (source.get('directBlenderAnalysis') or {}).get('plan') or {}
+    return direction.get('requirements') or direct_plan.get('textRequirements') or ()
+
+
+def visual_text_instructions(directions):
+    instructions = {
+        'typed_text': 'Show the typing or text entry of',
+        'screen_text': 'Display the exact in-scene text',
+        'text_unresolved': 'Preserve as text context without inventing a voice for',
+    }
+    return '\n'.join(dict.fromkeys(
+        f"{instructions[row['kind']]} {json.dumps(row['value'], ensure_ascii=False)}"
+        + (f" (objects {', '.join(row['subjects'])})" if row.get('subjects') else '')
+        + '. This visual instruction does not authorize speech.'
+        for row in directions
+    ))
+
+
 def vocal_overlap_contract(cast, request, context, duration, *, source_duration=None, execution_contract=None,
                            source_prompt=None, dialogue_field_only=False, previs_script=False, preserve_source_overlap=False,
-                           wan_language=False):
+                           wan_language=False, text_requirements=()):
     """Recover explicit vocal cues without assigning guessed speakers or times."""
     from .scenario.sessions import deduplicate_scenario_echo
     from .character_voice import character_delivery_defaults
     request = deduplicate_scenario_echo(request) if isinstance(request, str) else request
     source_prompt = deduplicate_scenario_echo(source_prompt) if isinstance(source_prompt, str) else source_prompt
+    from .scene_intent import source_scene_sections, source_timing_windows, _source_time_range
+
+    authored_request = (request or '').replace('\r\n', '\n')
+    original_sections = source_scene_sections(authored_request)
+    request, text_directions, explicit_speech = project_text_channels(authored_request, text_requirements)
+    text_directions = [
+        {**row, 'sourceCards': [index for index, section in enumerate(original_sections)
+                                if row['sourceQuote'].replace('\r\n', '\n') in section['text']]}
+        for row in text_directions
+    ]
+    if source_prompt is not None:
+        source_prompt, _, _ = project_text_channels(source_prompt, text_requirements)
     aliases = registered_speaker_aliases(cast)
     delivery_defaults,delivery_defaults_diagnostics=character_delivery_defaults(cast,request,aliases)
     cues, unresolved = [], []
@@ -229,7 +303,17 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                         for key in ('start', 'end'):
                             if type(timed.get(key)) in (int, float):
                                 timed[key] *= scale
-                        add(timed)
+                        card = row.get('sourceScene')
+                        words = row.get('text')
+                        visual_only = any(words == direction['value'] and card in direction['sourceCards']
+                                          for direction in text_directions)
+                        also_spoken = any(words == required['value'] and type(card) is int
+                                          and 0 <= card < len(original_sections)
+                                          and required['sourceQuote'].replace('\r\n', '\n') in
+                                              original_sections[card]['text']
+                                          for _, required in explicit_speech)
+                        if not visual_only or also_spoken:
+                            add(timed)
             for key, child in value.items():
                 if key != 'dialogues':
                     if key == 'previsTimeline' and child:
@@ -245,7 +329,6 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
 
     if not dialogue_field_only and not previs_script:
         visit(context)
-    from .scene_intent import source_scene_sections, source_timing_windows, _source_time_range
     from .scenario.contract import DIALOGUE_SPEAKER_PREFIX, scene_directive, scenario_sections
     source_sections=source_scene_sections(request)
     def normalized_source(value):
@@ -527,6 +610,19 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 active=None;in_dialogue=False;joint_members=set();joint_group=None
                 delivery_context=None;context_speakers=set();continue
             inline = inline_pattern.fullmatch(line)
+            analyzed = [
+                row for source_line, row in explicit_speech
+                if source_line.strip() == line.strip()
+                and row['sourceQuote'].replace('\r\n', '\n') in (
+                    original_sections[section_index]['text'] if section_index < len(original_sections)
+                    else authored_request or '').replace('\r\n', '\n')
+                and len(row.get('subjects') or ()) == 1
+                and len(aliases.get(row['subjects'][0], ())) == 1
+            ]
+            analyzed_cue = analyzed[0] if len(analyzed) == 1 else None
+            if not inline and analyzed_cue:
+                inline = inline_pattern.fullmatch(f"{analyzed_cue['subjects'][0]}: "
+                                                  f"\u201c{analyzed_cue['value']}\u201d")
             if not inline and in_dialogue and lyrics_block:
                 # A generated lyrics field may contain an unquoted speaker row.
                 # Keep prose and stage directions outside the vocal contract.
@@ -575,7 +671,8 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                                  and (line_index in legacy_delivery_rows or (
                                      len(members := aliases.get(inline[1].strip(), ())) == 1
                                      and set(members) <= legacy_speakers)))
-            if dialogue_field_only and ((not in_dialogue and not legacy_named_line and not standalone_timed and not standalone_named) or re.match(r'^\s*#{1,6}\s', line)):
+            if dialogue_field_only and ((not in_dialogue and not legacy_named_line and not standalone_timed
+                                         and not standalone_named and not analyzed_cue) or re.match(r'^\s*#{1,6}\s', line)):
                 in_dialogue = False
                 active = None
                 continue
@@ -591,6 +688,8 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             line_language=None
             if inline:
                 label, words = speaker_label, inline[2]
+                if analyzed_cue and words == analyzed_cue['value']:
+                    label = analyzed_cue['subjects'][0]
                 if timed_label and not cue_interval:
                     unresolved.append({'kind': 'vocal_timing_unresolved', 'sourceScene': section_index})
                     continue
@@ -892,6 +991,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             **({'confirmedAuthoredDuration': confirmed_authored_span} if confirmed_authored_span else {}),
             **({'silentSourceScenes': silent_scenes} if previs_script else {}),
             'unresolved': unresolved, 'prompt': prompt, 'additionalAiCalls': 0,
+            **({'textDirections': text_directions} if text_directions else {}),
             'deliveryDefaults':delivery_defaults,'deliveryDefaultsDiagnostics':delivery_defaults_diagnostics}
 
 def schedule_scene_dialogue(cues, source, silence_intervals):

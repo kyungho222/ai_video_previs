@@ -412,9 +412,37 @@ def sample_track(plan, subject_id, time, *, gaze_observer=None):
                             'duration':prior['end']-prior['start']}
                         u=sample['phase'] if lowering else min(1.,sample['seconds']/min(.15,primary['gesture_duration']/3))
                         primary['gesture_blend']=u*u*(3-2*u)
+    front = scene_stage_front_actor(plan, subject, tracks, time)
+    if front:
+        primary['yaw'] = 0.
     primary.update(scene_sample_gaze(plan, subject, tracks, time, primary, gaze_observer))
+    if front and gaze_observer and 'headYaw' not in primary and primary.get('gesture_action') != 'bow':
+        if points := gaze_observer(subject_id, 'camera', time):
+            origin, target = points
+            primary.update(headYaw=0., headWorldAim=scene_gaze_angles(
+                [b-a for a,b in zip(origin,target)]), gazeTarget='camera', gazeObservedAt=time, gazeActive=True)
     primary.update(scene_sample_expression(tracks,time))
     return primary
+
+
+def scene_stage_front_actor(plan, actor, tracks, time):
+    if actor['kind'] != 'human' or not plan.get('scenes'):
+        return False
+    camera = plan['scenes'][execution_shot_index(plan, time)]['camera']
+    if not (camera.get('directionPolicy', {}).get('stageFront') and actor['id'] in camera['focus']):
+        return False
+    initial = actor.get('initialState') or {}
+    if initial.get('facingPart') == 'body' and initial.get('facingTarget') not in (None, 'camera'):
+        return False
+    if initial.get('posture') in ('sitting', 'lying', 'prone') and initial.get('supportTarget'):
+        return False
+    return not any(
+        track['start'] <= time < track['end']
+        and (track.get('channel') == 'movement' and track['action'] not in ('idle', 'stand')
+             or track['action'] in PAIR_ACTIONS + ('handshake',)
+             or track.get('bodyPart') == 'body' and track.get('target') not in (None, 'camera'))
+        for track in tracks
+    )
 
 
 HEAD_ACTIONS = ('listen','look_forward','head_down','head_up','nod','shake_head',
@@ -963,10 +991,13 @@ def validate_execution_continuity(plan,frames):
             intentional=policy.get('allowOcclusion',False)
             if subjects[ident]['kind']=='human' and not intentional and (shot['framing'] in ('close','medium') or len(shot['focus'])>1):
                 check('focus_head_visibility',time,'observed' if actor and actor.get('headVisible') is True else 'unverified' if not actor or actor.get('headVisible') is None else 'missing',subject=ident)
-            if (subjects[ident]['kind']=='human' and len(shot['focus'])==1 and
-                    policy.get('reference')=='subject' and policy.get('view')=='front' and
-                    policy.get('requireFacing', True) and blend >= 1):
-                body_front=policy.get('frontAnchor')=='body'
+            stage_front = policy.get('stageFront') and scene_stage_front_actor(
+                plan, subjects[ident], [t for t in plan['tracks'] if t['subject'] == ident], time)
+            if (blend >= 1 and (stage_front or
+                    (subjects[ident]['kind']=='human' and len(shot['focus'])==1 and
+                     policy.get('reference')=='subject' and policy.get('view')=='front' and
+                     policy.get('requireFacing', True)))):
+                body_front=stage_front or policy.get('frontAnchor')=='body'
                 angle=(actor or {}).get('bodyAngle' if body_front else 'faceAngle')
                 limit=30 if body_front else 70
                 check('body_direction' if body_front else 'face_direction',time,

@@ -411,10 +411,6 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
             audio_args = {}
             if "voiceEnabled" in options:
                 audio_args["generate_audio"] = options["voiceEnabled"]
-            if dialogue_windows is not None and not any(
-                left < part["end"] and part["start"] < right for left, right in dialogue_windows
-            ):
-                audio_args["generate_audio"] = False
             segment_audio = audio
             if music_drives_lip_sync(options):
                 segment_audio = await upload_music_reference(
@@ -448,9 +444,9 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                 )
             part["state"] = "submitting"
             checkpoint(provider_id=None, state="submitting", message=f"영상 구간 {index}/{len(parts)} 제출 중")
-            if has_video:
+            if client.capabilities.provider == "wan":
                 wan_reference_trace(
-                    job_id, job.get("source") or {}, image_count=len(segment_images),
+                    job_id, job.get("source") or {}, image_count=len(segment_images), has_video=has_video,
                     segment={"index": index, "start": part["start"], "end": part["end"]},
                 )
             mode = "video" if has_video else "images" if segment_images else "text"

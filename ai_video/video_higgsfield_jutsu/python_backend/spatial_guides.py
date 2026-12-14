@@ -1445,6 +1445,12 @@ class SpatialGuideBuilder:
                 *((execution_contract or {}).get('assetBindings') or []), *bundle.get('assetObjectBindings', [])],
             appearance_recovery=appearance_recovery, previs_samples=(execution_contract or {}).get('samples', ()),
             job_id=job_id)
+        from .character_direction import apply_bound_wardrobe_defaults
+        appearance_design, wardrobe_defaults = apply_bound_wardrobe_defaults(
+            appearance_design, requested_timeline, wardrobe_links, latest=user_request or brief,
+            original=mapping_request)
+        if wardrobe_defaults:
+            requested_timeline = resolve_scene_appearance(appearance_design, [], appearance_scenes[-1]['end'])
         bundle['wardrobeBindings'] = [{'assetIndex': index, 'assetId': assets[index-1]['id'],
                                       'objectId': wearer, 'purpose': 'wear'}
                                      for index, wearers in wardrobe_links.items() for wearer in wearers]

@@ -58,7 +58,7 @@ DIRECTION_SCHEMA['properties']['relations'] = {**array(obj({
 DIRECTION_SCHEMA['properties']['relations']['items']['properties']['referenceFrame'] = {
     'type': 'string', 'enum': ['screen', 'world', 'object']}
 DIRECTION_SCHEMA['properties']['requirements'] = array(obj({
-    'id': {'type': 'string'}, 'kind': {'type': 'string', 'enum': ['camera', 'action', 'setting', 'appearance', 'dialogue']},
+    'id': {'type': 'string'}, 'kind': {'type': 'string', 'enum': ['camera', 'action', 'setting', 'appearance', 'dialogue', 'typed_text', 'screen_text', 'text_unresolved']},
     'sourceQuote': {'type': 'string'}, 'beats': array({'type': 'integer', 'minimum': 0}),
 }))
 DIRECTION_SCHEMA['properties']['requirements']['items']['properties'].update({
@@ -719,6 +719,7 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
             if (policy['reference'] == 'subject' and policy['view'] == 'front' and 'offset' not in policy
                     and camera['focus'][0] in humans and camera['focus'][0] in (requirement.get('subjects') or [])):
                 policy.update(frontAnchor='body', requireFacing=True)
+    _apply_stage_front_camera(scenes, source_text)
     _resolve_object_actions(tracks, subjects, source.get('initialOwnership') or [], adjustments,
                             source_text=source_text)
     return {'description': source.get('description'), 'subjects': deepcopy(subjects),
@@ -849,6 +850,43 @@ def compile_camera_phases(scene, shots):
         compiled.append(row)
         at = finish
     return compiled
+
+
+def _apply_stage_front_camera(scenes, source_text):
+    from .scene_intent import source_scene_sections
+
+    source_text = source_text or ''
+    parts = re.split(r'(?im)^\s*(?:#{1,6}\s*)?(?:추가\s*요청사항|additional requirements)\s*[:：]\s*',
+                     source_text)
+    sections = source_scene_sections(parts[0])
+    first_heading = sections[0]['heading'] if sections else ''
+    preamble = parts[0].split(first_heading, 1)[0] if first_heading else parts[0]
+
+    def wants_stage_front(text):
+        for line in text.splitlines():
+            if re.search(r'정면.{0,10}(?:아닌|아니라|금지|제외|않)|\b(?:not|no|avoid)\b', line, re.I):
+                continue
+            if re.search(
+                r'카메라(?:는|가|의\s*(?:위치|각도)|\s*위치)?\s*[:：]?\s*정면'
+                r'|정면\s*(?:카메라|(?:미디엄\s*)?샷|구도|촬영)'
+                r'|\b(?:front[- ]facing camera|camera\s+(?:is\s+)?(?:directly\s+)?(?:in front|frontal)'
+                r'|frontal (?:shot|camera))\b', line, re.I
+            ):
+                return True
+        return False
+
+    globally_front = wants_stage_front(parts[-1] if len(parts) > 1 else preamble)
+    for shot in scenes:
+        camera = shot['camera']
+        card = shot.get('sourceCard')
+        if camera.get('interior'):
+            continue
+        if not globally_front and not (type(card) is int and 0 <= card < len(sections)
+                                       and wants_stage_front(sections[card]['text'])):
+            continue
+        camera.update(azimuth=0, end_azimuth=0,
+                      directionPolicy={'reference': 'world', 'view': 'front',
+                                       'allowOcclusion': False, 'stageFront': True})
 
 
 def camera_execution_policy(camera, focus):

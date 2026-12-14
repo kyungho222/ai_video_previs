@@ -126,6 +126,7 @@ def test_analysis_normalizes_zero_based_frames_before_calling_the_model_again(ra
 def test_quality_warnings_render_without_ai_repair(monkeypatch, problem):
     from . import execution
 
+    monkeypatch.setattr(execution, 'RENDER_QUALITY_CHECK_ENABLED', True, raising=False)
     job = make_job()
     job.update(blenderScript={'code': 'import bpy'}, composition={'state': 'building'})
     script = {'sha256': 'test', 'bytes': 10}
@@ -402,3 +403,131 @@ def test_direct_script_still_rejects_unproven_type_changes(change):
               "dawn_light_obj = bpy.data.objects.new('Dawn', dawn_light_data)\n" + change)
     with pytest.raises(ValueError, match=r'\.type'):
         generation.extract_script({'output_text': script})
+
+
+def test_repeated_syntax_errors_restart_code_from_the_same_analysis():
+    from copy import deepcopy
+
+    job = make_job()
+    calls = []
+    events = []
+    drafts = iter(("import bpy\nvalue = )", "import bpy\nvalue = (", "import bpy\nresult = {}"))
+
+    async def request(path, body, *, stage_label):
+        calls.append(deepcopy(body))
+        if stage_label == generation.ANALYSIS_STAGE:
+            return {'structuredContent': make_analysis()}
+        return {'output_text': next(drafts)}
+
+    asyncio.run(generation.generate_script(request, job, lambda kind, value: events.append((kind, value))))
+    targeted = json.loads(calls[2]['input'][1]['content'])
+    assert "unmatched ')'" in targeted['validatorError']
+    assert targeted['syntaxLocation'] == {'line': 2, 'column': 9, 'sourceLine': 'value = )'}
+    clean = json.loads(calls[3]['input'][1]['content'])
+    assert 'previousSource' not in clean
+    assert json.loads(calls[3]['input'][0]['content'])['sceneAnalysis'] == make_analysis()
+    assert any(kind == 'log' and '새 코드 작성' in value for kind, value in events)
+
+
+def test_direct_previs_skips_render_quality_checks_by_default(monkeypatch):
+    from . import execution
+
+    job = make_job()
+    job.update(blenderScript={'code': 'import bpy'}, composition={'state': 'building'})
+    operation = {'status': 'succeeded', 'revisionAfter': 1, 'sceneSequenceAfter': 1}
+    facts = {
+        'resolution': [512, 288], 'resolutionPercent': 100, 'engine': 'BLENDER_WORKBENCH',
+        'fps': 24, 'frames': [1, 120, 1], 'meshCount': 2, 'camera': 'Camera',
+    }
+    requests = []
+
+    async def invoke(client, name, arguments, emit):
+        requests.append(arguments['code'])
+        return {'operation': {**operation, 'id': arguments['operationId'],
+                              'projectId': 'project', 'revisionBefore': 1, 'result': facts}}
+
+    finalizer = AsyncMock(return_value={})
+    stills = AsyncMock()
+    visual_review = AsyncMock()
+    for name, value in {
+        'generate_script': AsyncMock(return_value={'sha256': 'test'}),
+        'ensure_project': AsyncMock(return_value='project'),
+        'submit_scene': AsyncMock(return_value=operation),
+        'invoke': invoke, 'render_review_frames': stills, 'review_scene': visual_review,
+        'finalize_current_previs': finalizer,
+    }.items():
+        monkeypatch.setattr(execution, name, value)
+    output = asyncio.run(execution.execute_direct_previs(None, None, job, None, lambda *_: None))
+    assert len(requests) == 1
+    assert "'meshCount'" in requests[0]
+    assert 'compositionIssues' not in requests[0]
+    stills.assert_not_awaited()
+    visual_review.assert_not_awaited()
+    finalizer.assert_awaited_once()
+    assert output['directBlenderVisualReview']['status'] == 'disabled'
+    assert job['sceneRenderGate']['status'] == 'ready'
+
+def test_direct_helpers_catch_unimplemented_camera_and_fixed_bone_geometry():
+    import ast
+
+    for source in (
+        'camera = bpy.data.cameras.new("shot")',
+        'def segment():\n    bpy.ops.mesh.primitive_cylinder_add(depth=0.4)\n    mesh.parent_bone = bone',
+        'def segment(head):\n    bpy.ops.mesh.primitive_cylinder_add(depth=0.4 if not head else 0.3)\n    mesh.parent_bone = bone',
+        'def previs_aim(camera, targets, frame): pass',
+    ):
+        with pytest.raises(ValueError, match=generation.HELPER_CONTRACT_ERROR):
+            generation.validate_scene_helpers(ast.parse(source))
+    generation.validate_scene_helpers(ast.parse(
+        'camera = bpy.data.cameras.new("shot")\nprevis_aim(camera, [head], 1)'))
+
+def test_duplicate_scene_helper_uses_supplied_function_without_ai_retry():
+    source = """import bpy
+def build(camera, head):
+    def previs_aim(cam, meshes, at):
+        pass
+    previs_aim(camera, [head], 1)
+"""
+    job = make_job()
+    request = AsyncMock(side_effect=[{'structuredContent': make_analysis()}, {'output_text': source}])
+    asyncio.run(generation.generate_script(request, job, lambda *_: None))
+    assert request.await_count == 2
+    assert job['blenderScript']['code'].count('def previs_aim(') == 1
+    assert 'previs_aim(camera, [head], 1)' in job['blenderScript']['generatedCode']
+
+
+def test_duplicate_scene_helper_with_incompatible_call_identifies_missing_argument():
+    with pytest.raises(ValueError, match='missing a required argument.*frame'):
+        generation.use_supplied_scene_helpers(
+            'def previs_aim(cam, pos): pass\nprevis_aim(cam, pos)')
+
+
+def test_direct_vector_assignment_reports_axis_count_and_preserves_valid_forms():
+    import ast
+    from . import generation
+
+    for name in ('location', 'dimensions', 'scale', 'rotation_euler'):
+        with pytest.raises(ValueError, match=rf'1행 · obj\.{name} · 필요 3개, 입력 1개'):
+            generation.validate_scene_helpers(ast.parse(f'obj.{name} = (0.5,)'))
+    generation.validate_scene_helpers(ast.parse(
+        'obj.scale = (s, s, s)\nobj.rotation_euler[2] = angle\nobj.location = (*xy, z)'
+    ))
+
+
+@pytest.mark.parametrize('line, label', [(None, '실행 행 미제공'), (72, '72행')])
+def test_remote_vector_error_logged_at_repair_limit(monkeypatch, line, label):
+    from . import execution
+
+    error = {'code': 'PYTHON_EXCEPTION', 'message': 'sequences of dimension 0 should contain 3 items, not 1'}
+    if line is not None:
+        error['lineNumber'] = line
+    operation = {'id': 'op-test', 'status': 'failed', 'error': error}
+    monkeypatch.setattr(execution, 'generate_script', AsyncMock(return_value={}))
+    monkeypatch.setattr(execution, 'ensure_project', AsyncMock(return_value='project'))
+    monkeypatch.setattr(execution, 'submit_scene', AsyncMock(return_value=operation))
+    job = make_job()
+    job['directBlenderRepairCount'] = generation.MAX_REPAIRS
+    logs = []
+    with pytest.raises(RuntimeError, match='렌더링 가능한 장면 없음'):
+        asyncio.run(execution.execute_direct_previs(None, None, job, None, lambda _, value: logs.append(value)))
+    assert any(f'필요 3개, 입력 1개 · {label} · 원격 작업 op-test' in msg for msg in logs if msg)

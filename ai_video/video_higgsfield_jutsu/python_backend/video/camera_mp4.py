@@ -37,18 +37,31 @@ def inspect_camera_mp4(path, provider):
     return inspect_video(path, max_duration=REFERENCE_CLIP_SECONDS)
 
 
-def wan_reference_trace(job_id, source, *, image_count, first_frame_count=0, segment=None):
-    lines = [f"작업 {job_id} · 참조 영상 제출"]
+def wan_reference_trace(job_id, source, *, image_count, first_frame_count=0, has_video=True,
+                        guide_image_index=None, guide_status=None, segment=None):
+    title = "참조 영상 제출" if has_video else "영상 입력 제출"
+    lines = [f"작업 {job_id} · {title}"]
     if source_job := source.get("jobId"):
         lines.append(f"원본 프리비즈 {source_job}")
     if segment is not None:
-        lines.append(f"카메라·배치 영상 · 구간 {segment['index']} ({segment['start']:g}~{segment['end']:g}초)")
-    else:
+        label = "카메라·배치 영상 · " if has_video else ""
+        lines.append(f"{label}구간 {segment['index']} ({segment['start']:g}~{segment['end']:g}초)")
+    elif has_video:
         lines.append("카메라·배치 영상")
-    images = f"참조 이미지 {image_count}장"
+    lines.append(f"참조 이미지 {image_count}장")
     if first_frame_count:
-        images += f" · 시작 이미지 {first_frame_count}장"
-    lines.append(images)
+        lines.append(f"시작 프레임 지정 · first_frame {first_frame_count}장")
+    elif not has_video:
+        if image_count:
+            reason = "이미지 참조 방식으로 제출"
+        else:
+            reason = "시작 이미지 없이 제출"
+        lines.append(f"시작 프레임 미지정 · first_frame 0장 · {reason}")
+    if guide_image_index is not None:
+        status = {"verified": "검증 통과", "unverified": "검증 미확정",
+                  "rejected": "검증 불일치"}.get(guide_status)
+        lines.append(f"공간가이드 Image {guide_image_index} · reference_image · 첫 장면 구도 참조"
+                     + (f" · {status}" if status else ""))
     logging.getLogger("uvicorn.error").info("[wan-reference] %s", "\n  ".join(lines))
 
 

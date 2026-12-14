@@ -660,6 +660,12 @@ def _scene_resolve_gaze(scene,rigs,plan):
         initial=actor.get('initialState') or {}
         if actor['id'] in people and initial.get('facingPart')=='head' and initial.get('facingTarget'):
             targets.setdefault(actor['id'],set()).add(initial['facingTarget'])
+    for shot in plan['scenes']:
+        camera = shot['camera']
+        if camera.get('directionPolicy', {}).get('stageFront'):
+            for ident in camera['focus']:
+                if ident in people:
+                    targets.setdefault(ident, set()).add('camera')
     if not targets:
         return {}
     anchors={}
@@ -771,6 +777,7 @@ def _scene_representative_yaw(values, body):
 def _scene_view_angles(setup, actors):
     """Resolve once per shot from body heading; transient gaze never drives the camera."""
     policy=setup.get('directionPolicy') or {'reference':'world'}
+    if policy.get('stageFront'):return [0.]
     if setup.get('_continuousAzimuth') is not None:return [setup['_continuousAzimuth']]
     if setup.get('_interactionFraming') and policy['reference']!='world' and not policy.get('allowOcclusion') and policy.get('frontAnchor')!='body':
         return [(setup['azimuth']+a)%360 for a in (0,30,-30,60,-60,90,-90,120,-120,150,-150,180)]
@@ -1117,6 +1124,8 @@ def _scene_build_camera(scene, rigs, plan):
             target, target_velocity = camera_step(previous_target, target, target_velocity,
                                                    1 / 24, 3., 12.)
             position, target = Vector(position), Vector(target)
+        if setup.get('directionPolicy', {}).get('stageFront') and blend >= 1:
+            position.x = target.x
         camera.data.lens=12 if setup.get('interior') else 50
         smoothed_position = position.copy()
         # Fit the actual new subject as well as the interpolated region. Fitting

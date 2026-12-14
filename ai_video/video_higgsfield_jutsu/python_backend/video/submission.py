@@ -74,6 +74,7 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
             assets=asset_files, cast=(metadata.get('characterDirection') or {}).get('cast', ()),
             asset_bindings=metadata.get('executionAssetBindings', ()),
             presentation=metadata.get('promptFilter', {}).get('generationRules', ''),
+            text_requirements=(metadata.get('deliveryDirection') or {}).get('textRequirements', ()),
         )['prompt']
     if user_template and (
         not sends_video or model_reference != reference or spatial or bundle is not None
@@ -327,8 +328,6 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         extra["reference_audio"] = reference_audio
     if capabilities.provider == "wan" and "voiceEnabled" in options:
         extra["generate_audio"] = voice_master is None and options["voiceEnabled"]
-    if capabilities.provider == "wan" and direction.get("dialogueAudioWindows") == []:
-        extra["generate_audio"] = False
     if user_template:
         logging.getLogger("uvicorn.error").info(
             "[작업 %s] Seedance 사용자 템플릿 · %d/%d자 · MP4 1개 · 이미지 %d장",
@@ -343,10 +342,14 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
                 media_types.count("reference_video"), delivery["imageCount"], media_types.count("reference_audio"),
             )
     wan_reference_video = capabilities.provider == "wan" and delivery["referenceVideoSent"]
-    if wan_reference_video:
+    if capabilities.provider == "wan":
+        guide_as_reference = bool(guide_frames and spatial_input == "references")
         wan_reference_trace(
             job_id, job["source"],
             image_count=media_types.count("reference_image"), first_frame_count=delivery["startingImageCount"],
+            has_video=delivery["referenceVideoSent"],
+            guide_image_index=len(reference_images) + 1 if guide_as_reference else None,
+            guide_status=bundle["guides"][0].get("status") if guide_as_reference else None,
         )
     log_object_delivery(job_id, capabilities.provider, capabilities.model, submitted_prompt, metadata, image_assets,
                         native_audio=extra.get("generate_audio", True), reference_audio_count=len(reference_audio))

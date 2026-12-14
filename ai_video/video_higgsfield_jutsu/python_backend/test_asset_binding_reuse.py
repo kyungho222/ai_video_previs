@@ -405,3 +405,53 @@ def test_scenario_wearing_clauses_feed_system_per_wearer_without_changing_displa
     assert payload['request'] == request
     assert payload['sourceCards'][0]['wardrobeAssignments'] == cards[0]['wardrobeAssignments']
     assert 'wardrobeAssignments' not in payload['sourceCards'][1]
+
+
+def test_bound_wardrobe_overrides_portrait_clothing_from_opening():
+    from .video.event_delivery import build_event_delivery
+
+    note = '아름다운 한복을 입은 여성 1이 손을 흔든다.'
+    options = {'duration': 10, 'scenarioDirection': {'title': '인사', 'summary': '', 'scenes': [
+        {'title': '준비', 'prompt': '여성 1이 정면을 본다.'},
+        {'title': '인사', 'prompt': note},
+    ]}}
+    subject = {'id': 'woman', 'kind': 'human', 'label': '여성 1'}
+    contract = {'execution': {'subjects': [subject], 'scenes': [
+        {'start': 0, 'end': 5, 'sourceCard': 0},
+        {'start': 5, 'end': 10, 'sourceCard': 1,
+         'appearanceChanges': [{'subject': 'woman', 'sourceQuote': note, 'attributes': [
+             {'name': 'clothing', 'value': '아름다운 한복'},
+         ]}]},
+    ]}}
+    assets = [{'id': 'outfit', 'role': 'object', 'name': '여성한복.png'},
+              {'id': 'portrait', 'role': 'character', 'name': 'portrait.png'}]
+    cast = [{'character_id': 'person', 'source_object_ids': ['woman'], 'label': '여성 1',
+             'asset_refs': [{'asset_id': 'portrait'}], 'appearance': {'clothing': '청바지', 'hair': '긴 머리'}}]
+    result = build_event_delivery(options, contract, provider='wan', mode='spatial_motion', assets=assets, cast=cast)
+    timeline = result['appearanceTimeline']
+    assert [state['appearance']['clothing'] for state in timeline['states']] == ['한복']
+    assert not timeline['changes']
+    assert 'Image 1: clothing worn by woman throughout' in result['prompt']
+    assert '청바지' not in result['prompt']
+    assert contract['execution']['scenes'][1]['appearanceChanges'][0]['sourceQuote'] == note
+
+
+def test_bound_wardrobe_preserves_explicit_change_time():
+    from .character_direction import apply_bound_wardrobe_defaults, resolve_scene_appearance, wardrobe_reference_line
+
+    actor = {'id': 'woman', 'kind': 'human'}
+    design = {'subjects': [actor], 'scenes': [
+        {'start': 0, 'end': 5},
+        {'start': 5, 'end': 10, 'appearanceChanges': [
+            {'subject': 'woman', 'sourceQuote': '5초부터 여성은 한복을 착용한다.',
+             'attributes': [{'name': 'clothing', 'value': '한복'}]},
+        ]},
+    ]}
+    authored = resolve_scene_appearance(design, [], 10)
+    resolved, defaults = apply_bound_wardrobe_defaults(design, authored, {1: ('woman',)})
+    original_style = [{'id': 'woman', 'appearance': {'clothing': '청바지'}}]
+    assert defaults == {}
+    assert [s['appearance']['clothing'] for s in resolve_scene_appearance(resolved, original_style, 10)['states']] == [
+        '청바지', '한복',
+    ]
+    assert 'according to their resolved wardrobe timeline' in wardrobe_reference_line(1, ('woman',), full_sequence=defaults)

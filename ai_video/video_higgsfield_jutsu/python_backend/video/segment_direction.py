@@ -245,6 +245,13 @@ def segment_visual_sections(delivery, execution, start, end, duration):
             clipped[name] = text.split("\n", 1)[0] + "\n" + json.dumps(local, ensure_ascii=False, separators=(",", ":"))
         elif name == "screen_presence" and execution:
             clipped[name] = screen_presence_section(execution, duration, start=start, end=end)
+        elif name == "in_scene_text":
+            from ..audio_policy import visual_text_instructions
+            local_text = visual_text_instructions(
+                row for row in delivery.get('inSceneText', ())
+                if cards.intersection(row.get('sourceCards', ()))
+            )
+            clipped[name] = 'IN-SCENE TEXT\n' + local_text if local_text else ''
         elif name == "user_context" and cards:
             windows = card_windows if delivery.get("requestedReferenceUse") in (
                 WAN_CAMERA_ONLY_MP4_USE, WAN_CAMERA_ACTION_MP4_USE, WAN_CONTEXTUAL_MP4_USE, WAN_MP4_STAGING_USE,
