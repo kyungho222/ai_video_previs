@@ -9,11 +9,13 @@ from ..cloud_python import check_cloud_python_size
 from ..object_union import build_object_registry
 from ..scenario.sessions import ADDITIONAL_REQUIREMENTS, SCENARIO_INTRO
 from ..scene_intent import source_scene_sections, source_timing_windows
+from .composition import BIND_GENERATED_TARGETS
 from .validation import (
     INVALID_FUNCTION_CALL,
     bind_unassigned_camera_cuts,
     normalize_material_factories,
     normalize_scene_calls,
+    preserve_bone_midpoint_placement,
     preserve_primitive_meshes,
     validate_function_calls,
     validate_remote_surface,
@@ -119,7 +121,9 @@ append it directly to mesh.data.materials. The preview and final MP4 use BLENDER
 
 Use a parent hierarchy or connected segments with fixed lengths and coherently moving endpoints.
 Build the visible upper arms, forearms, hands, thighs, shins and feet. If using an armature,
-bind the visible meshes through bone parenting or weighted Armature modifiers. Adding a modifier
+bind the visible meshes through bone parenting or weighted Armature modifiers. If a primitive
+is placed at a rig-space midpoint before parenting it to a bone, preserve its world transform
+across parenting so the rest bone transform is not applied twice. Adding a modifier
 alone does not bind geometry: assign vertices to groups named for the driving bones and verify
 the mesh follows the posed joint. For a wave, animate
 the shoulder lift, elbow bend and hand swing, then settle. For walking, use alternating hip, knee
@@ -147,10 +151,17 @@ intentional crop. Bind a camera marker for the opening shot at frame 1 and one f
 cut at its first incoming frame. Create the camera first, then use
 marker = scene.timeline_markers.new('CUT_SHOT', frame=shot_start)
 followed immediately by marker.camera = shot_camera. A marker name alone never switches cameras.
+A source phase can contain multiple shots. If the user asks to alternate distinct close-up
+subjects, create separate camera shots within that phase, each focused on the mesh visible in
+that shot. Use simultaneous targets only for a framing that should show them together.
 After creating every camera and marker, set the opening camera
 as scene.camera and evaluate frame 1. Set camera["previs_focus_objects"] to
-newline-separated exact Blender object names. For a face or upper-body view use actual head mesh
-names, and for a prop insert use the prop name. Use an empty string for an intentional empty view.
+newline-separated actual Blender object names taken from the mesh objects' .name values after
+creating them. For a face or hand use the rendered part, not its bone name; do not reconstruct
+its name from a role or drop a generated prefix. Return these mesh objects from the rig builder
+when the camera builder needs them. For a face or upper-body view use actual head mesh
+names, and for a prop insert use the prop name. Evaluate the incoming frame with scene.frame_set
+and bpy.context.view_layer.update, then aim at the selected meshes' evaluated world positions. Use an empty string for an intentional empty view.
 Check actor entrances at the incoming cut and through the shot using the posed positions. Aim the
 camera or stage the approach so the planned visible actors remain in frame. Keep foreground objects
 out of the sightline to required faces, hands and contact points unless the user requests occlusion.
@@ -163,7 +174,14 @@ for a skinned character. Give each action interval its own ID and use the same I
 Use mesh primitive operators and bpy data APIs for meshes, armatures, camera, materials and
 lighting. Allowed object operators are select_all, delete, mode_set, armature_add,
 transform_apply, camera_add and light_add. Use bpy.ops.object.camera_add(...) and
-bpy.ops.object.light_add(...). Create and clear markers through bpy.context.scene.timeline_markers.
+bpy.ops.object.light_add(type='SUN', ...) or bpy.data.lights.new(name='Dawn', type='SUN')
+with the intended POINT, SUN, SPOT or AREA type supplied at creation. For lighting changes,
+keyframe energy and color on the existing light or use separately created lights of each type.
+Do not assign an object type on a camera or light Object. Create and clear markers through bpy.context.scene.timeline_markers.
+Use obj.parent = parent to set object parenting. Object.children is read-only; link only to a
+collection's objects. To create bones, add them to armature_data.edit_bones in Edit Mode and
+exit with bpy.ops.object.mode_set(mode='OBJECT'); no armature selection operator is needed.
+Only import bpy, mathutils or math. Set result to a dictionary directly if reporting an inventory.
 Filter scene objects using direct type comparisons such as obj.type == 'MESH'.
 Do not use external files or assets, network, shell commands, dynamic execution, render operations
 or artifact publication. You may assign a concise JSON-serializable inventory to the top-level result.
@@ -218,8 +236,9 @@ def extract_script(response):
     validate_function_calls(tree)
     materials_changed = normalize_material_factories(tree)
     meshes_changed = preserve_primitive_meshes(tree)
+    bone_placement_changed = preserve_bone_midpoint_placement(tree)
     cuts_changed = bind_unassigned_camera_cuts(tree)
-    if calls_changed or materials_changed or meshes_changed or cuts_changed:
+    if calls_changed or materials_changed or meshes_changed or bone_placement_changed or cuts_changed:
         ast.fix_missing_locations(tree)
         validate_remote_surface(tree)
         compile(tree, 'previs.py', 'exec')
@@ -486,6 +505,7 @@ async def generate_script(request, job, emit, *, repair=None, images=()):
         f"bpy.context.scene.render.resolution_y = {height}\n"
         "bpy.context.scene.render.resolution_percentage = 100\n"
     )
+    code += BIND_GENERATED_TARGETS
     check_cloud_python_size(code)
     encoded = code.encode('utf-8')
     script = {'name': 'previs-' + job['id'] + '.py', 'bytes': len(encoded),

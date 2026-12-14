@@ -1,5 +1,46 @@
 """Shared Blender shot measurement and bounded lens correction."""
 
+# Trusted postlude for scripts produced by the direct Gemma generator.
+BIND_GENERATED_TARGETS = """
+def _previs_bind_generated_targets():
+    scene = bpy.context.scene
+    rigs = [obj for obj in scene.objects if obj.type == 'ARMATURE']
+    if len(rigs) != 1:
+        return
+    rig = rigs[0]
+    by_bone = {}
+    for mesh in scene.objects:
+        if (mesh.type == 'MESH' and not mesh.hide_render and mesh.parent == rig
+                and mesh.parent_type == 'BONE' and mesh.parent_bone and mesh.data.polygons):
+            by_bone.setdefault(mesh.parent_bone, []).append(mesh.name)
+    entity_ids = {obj.get('previs_entity_id') for obj in scene.objects
+                  if isinstance(obj.get('previs_entity_id'), str)}
+
+    def actual_name(name):
+        matches = by_bone.get(name, ())
+        if len(matches) == 1 and name not in entity_ids and scene.objects.get(name) is None:
+            return matches[0]
+        return name
+
+    for shot in scene.objects:
+        focus = shot.get('previs_focus_objects')
+        if shot.type == 'CAMERA' and isinstance(focus, str):
+            resolved = '\\n'.join(actual_name(name.strip()) for name in focus.splitlines())
+            if resolved != focus:
+                shot['previs_focus_objects'] = resolved
+
+    for marker in scene.timeline_markers:
+        if not marker.camera and marker.name.startswith('CHECK:MOTION|'):
+            prefix, name, action = (marker.name.split('|', 2) + ['', ''])[:3]
+            if name and action:
+                resolved = actual_name(name)
+                if resolved != name:
+                    marker.name = '|'.join((prefix, resolved, action))
+
+_previs_bind_generated_targets()
+"""
+
+
 COMPOSITION_RUNTIME = """import bpy
 import json
 from bpy_extras.object_utils import world_to_camera_view

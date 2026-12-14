@@ -42,7 +42,7 @@ def test_wardrobe_reference_is_sent_once_for_two_previs_people():
     result = build_event_delivery(opts, contract, provider="wan", mode="video", assets=assets)
     assert result["prompt"].count("Image 1: clothing worn by a, b throughout") == 1
     assert "object reference for 한복.png" not in result["prompt"]
-    assert "Video 1 guides framing" in result["prompt"]
+    assert "Video 1: framing, camera moves, layout, paths and verified support/contact." in result["prompt"]
 
 
 @pytest.mark.parametrize("saved", [True, False])

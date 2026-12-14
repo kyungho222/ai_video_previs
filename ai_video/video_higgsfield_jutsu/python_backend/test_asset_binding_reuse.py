@@ -45,7 +45,7 @@ def test_unnumbered_wearing_phrase_after_setting_keeps_the_costume_throughout():
                                   mode='video', assets=assets, cast=cast)
     assert 'Image 1: clothing worn by actor_m throughout' in result['prompt']
     assert 'Image 2: character reference for actor_m' in result['prompt']
-    assert 'actor_m [0-10s]: clothing=루돌프 옷' in result['prompt']
+    assert 'Appearance throughout:\nactor_m: clothing=루돌프 옷' in result['prompt']
     assert '교복' not in result['prompt']
 
 

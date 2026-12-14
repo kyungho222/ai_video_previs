@@ -94,17 +94,14 @@ async def execute_direct_previs(request, client, job, history, emit):
     inspected_version = None
     renderable = None
     warnings = []
-    blocking_issues = []
-    previous_review_frames = []
     while True:
-        images = []
         operation = await submit_scene(client, job, project_id, script, emit, inspected_version=inspected_version)
         error = operation.get('error') or {}
         if operation.get('status') == 'succeeded':
             renderable = None
             observed, facts = await inspect_scene(client, job, project_id, operation, emit)
             operation = {**operation, 'sceneSequenceAfter': observed['sceneSequenceAfter']}
-            blocking_issues = [
+            visibility_warnings = [
                 {'kind': 'shot_focus_never_visible', **shot,
                  'message': f"샷 {shot['camera']} · 프레임 {shot['frame']} · 검토 표본 전체에서 지정 피사체 미노출"}
                 for shot in facts.get('unusableShots', ())
@@ -128,27 +125,27 @@ async def execute_direct_previs(request, client, job, history, emit):
                           f"scale={facts.get('resolutionPercent')}. Use BLENDER_WORKBENCH or BLENDER_EEVEE, keep the required "
                           "aspect and resolution limits, and set resolution_percentage=100.")
             else:
-                operation, images, sample_frames = await render_review_frames(
-                    client, job, project_id, operation, facts, emit, previous_frames=previous_review_frames,
-                )
-                if sample_frames:
-                    previous_review_frames = sample_frames
-                issues = [*blocking_issues, *(facts.get('compositionIssues') or ())]
-                visual = ({'status': 'geometry_issues'} if issues else await review_scene(request, job, images))
+                warnings.extend(visibility_warnings)
+                warnings.extend(facts.get('compositionIssues') or ())
+                sample_frames = []
+                if warnings:
+                    visual = {'status': 'geometry_issues'}
+                else:
+                    operation, images, sample_frames = await render_review_frames(
+                        client, job, project_id, operation, facts, emit,
+                    )
+                    visual = await review_scene(request, job, images)
+                    if visual['status'] == 'issues_found':
+                        warnings.append({'kind': 'direct_blender_visual_review', 'message': visual['detail']})
                 job['directBlenderVisualReview'] = {
                     **visual, 'sampleCount': len(sample_frames), 'sampleFrames': sample_frames,
                 }
-                emit('checkpoint', None)
                 emit('log', f"[previs-blender-script] 검토 프레임 판정 · {visual['status']}")
-                if not issues and visual['status'] != 'issues_found':
-                    break
-                reason = 'Blender 구도 또는 검토 프레임 불일치'
-                detail = f"Measured composition issues: {issues}" if issues else visual['detail']
-                if blocking_issues:
-                    detail += (" Aim each affected camera at the evaluated target positions at its sampled "
-                               "frames, verify visibility and preserve the requested cuts and framing.")
+                if warnings:
+                    emit('log', f'[previs-blender-script] 품질 검사 경고 {len(warnings)}건 기록 · 현재 장면 렌더링 계속')
+                break
             frames = facts.get('frames')
-            if (not blocking_issues and safe_render_settings and facts['meshCount']
+            if (safe_render_settings and facts['meshCount']
                     and facts.get('camera') and facts.get('fps')
                     and isinstance(frames, list) and len(frames) == 3 and all(type(n) is int for n in frames)
                     and frames[2] > 0 and 0 <= frames[1] - frames[0] < job['duration'] * FPS):
@@ -162,13 +159,9 @@ async def execute_direct_previs(request, client, job, history, emit):
         try:
             if not claim_code_repair(job, emit, reason):
                 raise CodeRepairExhausted(detail)
-            script = await generate_script(request, job, emit, repair=detail, images=images)
+            script = await generate_script(request, job, emit, repair=detail)
         except CodeRepairExhausted as exhausted:
             if renderable is None:
-                if blocking_issues:
-                    job['sceneRenderGate'] = {'status': 'blocked', 'issues': blocking_issues}
-                    emit('checkpoint', None)
-                    emit('log', '[previs-blender-script] 보정 한도 소진 · 지정 피사체 미노출 · MP4 렌더링 중단')
                 raise RuntimeError(f'Gemma Blender 보정 {MAX_REPAIRS}회 소진 · 렌더링 가능한 장면 없음 · {exhausted}') from exhausted
             settled, script, source, remaining = renderable
             if settled is not operation:

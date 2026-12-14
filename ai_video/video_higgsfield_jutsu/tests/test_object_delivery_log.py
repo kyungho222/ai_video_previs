@@ -154,7 +154,7 @@ def test_wan_generates_only_the_unreferenced_scene_object(caplog):
             with caplog.at_level(logging.INFO, logger='uvicorn.error'):
                 log_object_delivery('job', provider, 'wan3.0-video', delivery['prompt'],
                                     {'executionContract': contract}, images, native_audio=True, reference_audio_count=0)
-            assert 'Reuse a matching object already in the background' in delivery['prompt']
+            assert 'Reuse a matching background object for each role and position' in delivery['prompt']
             assert 'Count reused objects toward the authored total. Never add a duplicate.' in delivery['prompt']
             assert '트리 (tree)\n    연결 이미지 없음\n    WAN 배경 내 동일 객체 우선 활용 · 필요 시 생성' in caplog.text
             entries = [row.getMessage() for row in caplog.records

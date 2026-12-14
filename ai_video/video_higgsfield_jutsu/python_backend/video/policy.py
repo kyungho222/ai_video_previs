@@ -22,7 +22,7 @@ def submitted_unreferenced_objects(prompt):
     return dict(re.findall(r'^Unreferenced object ([\w-]+): (.+)\.$', prompt, re.MULTILINE))
 
 
-def wan_unlinked_object_directions(subjects, linked, assets, bindings):
+def wan_unlinked_object_directions(subjects, linked, assets, bindings, *, compact=False):
     """Give only existing scene subjects without an assigned visual asset an authored appearance."""
     from ..asset_roles import canonical_asset_role
 
@@ -36,11 +36,18 @@ def wan_unlinked_object_directions(subjects, linked, assets, bindings):
     missing = [s for s in subjects if s.get('id') and s['id'] not in linked]
     if not missing:
         return []
-    return ['The following objects have no dedicated asset. Reuse a matching object already in the background '
-            'when it can serve the authored role and placement; otherwise create it from the story. '
-            'Count reused objects toward the authored total. Never add a duplicate. '
-            'Keep authored count, placement, visibility and timing; preserve all other assigned references.',
-            *(f"Unreferenced object {s['id']}: {s.get('label') or s['id']}." for s in missing)]
+    policy = (
+        'Reuse a matching background object for each role and position; generate only what is missing. '
+        'Count reused objects toward the authored total. Never add a duplicate. '
+        'Preserve placement, visibility, timing and assigned references.'
+        if compact else
+        'The following objects have no dedicated asset. Reuse a matching object already in the background '
+        'when it can serve the authored role and placement; otherwise create it from the story. '
+        'Count reused objects toward the authored total. Never add a duplicate. '
+        'Keep authored count, placement, visibility and timing; preserve all other assigned references.'
+    )
+    return [policy, *(f"Unreferenced object {s['id']}: {s.get('label') or s['id']}." for s in missing)]
+
 
 BACKGROUND_REFERENCE_RULES = 'BACKGROUND REFERENCE: Use supplied background assets as the ' + BACKGROUND_USE + '. ' + BACKGROUND_REBUILD_RULES
 

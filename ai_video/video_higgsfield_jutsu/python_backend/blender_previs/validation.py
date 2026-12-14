@@ -75,8 +75,47 @@ def _object_type_comparison(node, parent):
     )
 
 
+
+def _light_type_writes(tree):
+    """Recognize literal updates on light data created in the same straight-line block."""
+    allowed = set()
+    light_types = {'POINT', 'SUN', 'SPOT', 'AREA'}
+    for block in ast.walk(tree):
+        for statements in (getattr(block, 'body', None), getattr(block, 'orelse', None)):
+            if not isinstance(statements, list) or not all(isinstance(stmt, ast.stmt) for stmt in statements):
+                continue
+            lights = set()
+            for stmt in statements:
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                    target = stmt.targets[0]
+                    name = dotted_name(target)
+                    value = stmt.value
+                    if (isinstance(target, ast.Attribute) and target.attr == 'type'
+                            and dotted_name(target.value) in lights
+                            and isinstance(value, ast.Constant) and isinstance(value.value, str)
+                            and value.value in light_types):
+                        allowed.add(target)
+                    lights.discard(name)
+                    if isinstance(target, ast.Name):
+                        lights.discard(name + '.data')
+                    if isinstance(target, ast.Name) and isinstance(value, ast.Call):
+                        factory = dotted_name(value.func)
+                        if factory == 'bpy.data.lights.new':
+                            lights.add(name)
+                        if factory == 'bpy.data.objects.new':
+                            data = next((arg.value for arg in value.keywords if arg.arg == 'object_data'),
+                                        value.args[1] if len(value.args) == 2 else None)
+                            if dotted_name(data) in lights:
+                                lights.add(name + '.data')
+                elif not isinstance(stmt, ast.Expr):
+                    # Branches or indirect assignments cannot prove the identity of this data.
+                    lights.clear()
+    return allowed
+
+
 def validate_remote_surface(tree):
     parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    light_type_writes = _light_type_writes(tree)
     for node in ast.walk(tree):
         name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ''
         forbidden = name.startswith('_') or name in DENIED
@@ -87,7 +126,8 @@ def validate_remote_surface(tree):
         if isinstance(node, (ast.ClassDef, ast.While, ast.AsyncFunctionDef, ast.Global, ast.Nonlocal)):
             forbidden = True
         if isinstance(node, ast.Attribute):
-            if node.attr == 'type' and _object_type_comparison(node, parents.get(node)):
+            if node.attr == 'type' and (
+                    node in light_type_writes or _object_type_comparison(node, parents.get(node))):
                 forbidden = False
             path = dotted_name(node)
             if path in {'bpy.ops', 'bpy.ops.mesh', 'bpy.ops.object', 'bpy.data'}:
@@ -187,6 +227,67 @@ def preserve_primitive_meshes(tree):
                 guard.body = [statement]
                 scope.body[index] = ast.copy_location(guard, statement)
                 changed = True
+    return changed
+
+
+
+def preserve_bone_midpoint_placement(tree):
+    """Keep a new primitive at its explicit rest-endpoint midpoint when bone parenting it."""
+    changed = False
+    for scope in (node for node in ast.walk(tree)
+                  if isinstance(node, (ast.Module, ast.FunctionDef, ast.For, ast.If))):
+        for capture, operator in _assigned_operator_objects(scope.body):
+            if operator.removeprefix('bpy.ops.mesh.') not in PRIMITIVE_OPS:
+                continue
+            name = capture.targets[0].id
+            index = scope.body.index(capture)
+            assignments = {}
+            for statement in scope.body[index + 1:]:
+                if not (isinstance(statement, ast.Assign) and len(statement.targets) == 1
+                        and isinstance(statement.targets[0], ast.Attribute)
+                        and dotted_name(statement.targets[0].value) == name):
+                    break
+                assignments[statement.targets[0].attr] = statement
+            keys = ('location', 'parent', 'parent_type', 'parent_bone')
+            if any(key not in assignments for key in keys):
+                continue
+            location, parent, parent_type, bone = [assignments[key] for key in keys]
+            if not (isinstance(parent_type.value, ast.Constant) and parent_type.value.value == 'BONE'
+                    and isinstance(location.value, ast.Tuple) and len(location.value.elts) == 3):
+                continue
+            # A tuple of three endpoint averages describes an already placed primitive.
+            endpoints = []
+            for axis, coordinate in enumerate(location.value.elts):
+                if not (isinstance(coordinate, ast.BinOp) and isinstance(coordinate.op, ast.Div)
+                        and isinstance(coordinate.right, ast.Constant) and coordinate.right.value == 2
+                        and isinstance(coordinate.left, ast.BinOp) and isinstance(coordinate.left.op, ast.Add)):
+                    break
+                pair = (coordinate.left.left, coordinate.left.right)
+                if not all(isinstance(item, ast.Subscript) and isinstance(item.value, ast.Name)
+                           and isinstance(item.slice, ast.Constant) and item.slice.value == axis for item in pair):
+                    break
+                endpoints.append(tuple(item.value.id for item in pair))
+            if len(endpoints) != 3 or len(set(endpoints)) != 1:
+                continue
+            start, end = scope.body.index(parent), scope.body.index(bone)
+            if not (scope.body.index(location) < start < scope.body.index(parent_type) < end):
+                continue
+            before = ast.parse(
+                f'bpy.context.view_layer.update()\n{name}.matrix_world.copy()'
+            ).body[:1]
+            # Preserve the world transform on the object during the intervening parent assignments.
+            key = 'previsBindWorldMatrix'
+            if any(isinstance(node, ast.Name) and node.id == key for node in ast.walk(scope)):
+                continue
+            before = ast.parse(
+                f'bpy.context.view_layer.update()\n{key} = {name}.matrix_world.copy()'
+            ).body
+            after = ast.parse(
+                f'bpy.context.view_layer.update()\n{name}.matrix_world = {key}'
+            ).body
+            scope.body[end + 1:end + 1] = after
+            scope.body[start:start] = before
+            changed = True
     return changed
 
 

@@ -60,14 +60,19 @@ def test_wan_dialogue_only_uses_the_single_matching_previs_speech_track():
         'scenes': [{'sourceCard': 0, 'start': 0, 'end': 5}, {'sourceCard': 1, 'start': 5, 'end': 15}],
         'tracks': [{'subject': 'actor', 'action': 'speak', 'sourceCard': 1, 'start': 7.5, 'end': 11.25}],
     }}
-    direction = build_event_delivery(opts, contract, provider='wan', mode='video')
+    cast = [{'character_id': 'cast-a', 'source_object_ids': ['actor'], 'label': 'A',
+             'voice_description': 'Clear and calm', 'voice_profile_id': 'voice-a'}]
+    direction = build_event_delivery(opts, contract, provider='wan', mode='video', cast=cast)
     assert direction['dialogueAudioWindows'] == [[7.5, 11.25]]
     assert direction['prompt'].count('A: "hello"') == 1
+    assert direction['prompt'].count('7.5–11.25s') == 1
+    assert 'Assigned speaker and exact line once' in direction['prompt']
+    assert 'Only assigned scripted dialogue may be spoken' not in direction['prompt']
     assert '7.5–11.25s' in direction['prompt']
     assert 'Keep all other times silent' in direction['prompt']
     assert direction['prompt'].count("Outside each character's own assigned dialogue windows") == 1
-    assert 'keep their lips closed and add no speech-like mouth movements' in direction['prompt']
-    assert 'even while another character is speaking' in direction['prompt']
+    assert 'keep their lips closed' in direction['prompt']
+    assert len(next(row['text'] for row in direction['sections'] if row['name'] == 'dialogue_audio').splitlines()[0]) < 360
     assert 'The speaker breathes and waits.' in direction['prompt']
     silent = segments.segment_prompt(direction, direction['prompt'], 0, 5, 15,
                                      execution=contract, windows=[(0, 5), (5, 15)])
@@ -75,6 +80,10 @@ def test_wan_dialogue_only_uses_the_single_matching_previs_speech_track():
     assert 'Keep every character’s lips closed throughout' in silent
     assert 'Outside each character' not in silent
     assert 'A: "hello"' not in silent
+    assert 'Voice profile:' not in silent
+    spoken = segments.segment_prompt(direction, direction['prompt'], 5, 15, 15,
+                                     execution=contract, windows=[(0, 5), (5, 15)])
+    assert spoken.count('Voice profile: Clear and calm') == 1
 
 
 def test_wan_unresolved_dialogue_time_is_not_guessed_or_cut():
@@ -335,3 +344,88 @@ def test_entrance_projection_keeps_an_actor_already_established_in_an_earlier_ca
     assert authored_entrance_cards(['남자가 손을 흔든다.', later], cast) == {'requested_female_1': 1}
     assert authored_entrance_cards(['두 사람이 나란히 서 있다.', later], cast) == {}
     assert authored_entrance_cards(['여자가 커피를 마신다.', later], cast) == {}
+
+
+def test_wan_silent_event_omits_unused_voice_policy_but_retains_visual_direction():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+
+    opts = options()
+    opts['prompt'] = ''
+    opts['scenarioDirection']['scenes'] = [
+        {'title': 'Opening', 'prompt': 'The pianist smiles and raises both hands in silence.'},
+    ]
+    result = build_event_delivery(opts, provider='wan', mode='video')
+    assert result['dialogueAudioWindows'] == []
+    prompt = result['prompt']
+    assert 'specified pace and delivery for each line' not in prompt
+    assert 'Only assigned scripted dialogue' not in prompt
+    assert 'Keep every character’s lips closed throughout' in prompt
+    assert 'The pianist smiles and raises both hands in silence.' in prompt
+    assert 'Video 1: framing, camera moves, layout, paths and verified support/contact.' in prompt
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import verify_event_delivery
+    assert verify_event_delivery(None, result, prompt)['status'] == 'passed'
+
+
+def test_wan_event_delivers_voice_and_audio_policy_in_one_section():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+
+    opts = options()
+    opts['prompt'] = ''
+    opts['scenarioDirection']['scenes'] = [{'title': 'Greeting', 'prompt': 'A (1~3초): "hello"'}]
+    cast = [{'character_id': 'cast-a', 'source_object_ids': ['actor-a'], 'label': 'A',
+             'voice_description': 'Clear and calm', 'voice_profile_id': 'voice-a'}]
+    delivery = build_event_delivery(opts, provider='wan', mode='text', cast=cast)
+    audio = [row for row in delivery['sections'] if row['name'] in
+             ('voices', 'audio', 'reference_audio', 'dialogue_audio')]
+    assert [row['name'] for row in audio] == ['dialogue_audio']
+    assert 'A is the on-screen character actor-a. Voice profile: Clear and calm' in audio[0]['text']
+    assert delivery['prompt'].count('A (1~3초): "hello"') == 1
+    assert delivery['vocalCueContract'][0]['speakers'] == ['cast-a']
+    assert delivery['dialogueAudioWindows'] == [[1, 3]]
+    assert 'voices' not in next(row['text'] for row in delivery['sections'] if row['name'] == 'output_policy')
+
+
+def test_wan_folds_only_full_sequence_appearance_into_references():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import _sequence_appearance
+
+    timeline = {'states': [
+        {'id': 1, 'appearance': {'clothing': 'coat', 'identityReference': 'Image 1'}},
+        {'id': 2, 'appearance': {'clothing': 'jacket', 'identityReference': 'Image 1'}},
+        {'id': 3, 'appearance': {'clothing': 'suit', 'identityReference': 'Image 2'}},
+        {'id': 4, 'appearance': {'clothing': 'shirt', 'identityReference': 'Image 3'}},
+    ], 'scenes': [
+        {'time': [0, 5], 'objects': [{'object': 'a', 'state': 1}, {'object': 'b', 'state': 3}]},
+        {'time': [5, 10], 'objects': [{'object': 'a', 'state': 2}, {'object': 'b', 'state': 3},
+                                     {'object': 'c', 'state': 4}]},
+    ]}
+    stable = _sequence_appearance(timeline, 10, stable=True, linked_identity={'b': 'Image 2'})
+    assert stable == 'b: clothing=suit'
+    dynamic = _sequence_appearance(timeline, 10, stable=False, compact=True, start=5, end=10)
+    assert 'a [5-10s]: clothing=jacket, identityReference=Image 1' in dynamic
+    assert 'c [5-10s]: clothing=shirt, identityReference=Image 3' in dynamic
+    assert 'clothing=coat' not in dynamic and 'clothing=suit' not in dynamic
+
+
+def test_wan_reference_section_keeps_wearer_binding_without_repeating_identity_reference():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+
+    actor = {'id': 'requested_female_1', 'kind': 'human', 'label': '여성 1'}
+    contract = {'duration': 5, 'execution': {'subjects': [actor],
+                                           'scenes': [{'sourceCard': 0, 'start': 0, 'end': 5}]}}
+    request = '의상: 산타복'
+    opts = {'prompt': request, 'duration': 5,
+            'scenarioDirection': {'title': '인사', 'summary': '',
+                                  'scenes': [{'title': '인사', 'prompt': '여성이 손을 흔든다.'}]}}
+    cast = [{'character_id': 'actor', 'source_object_ids': [actor['id']], 'label': '여성 1',
+             'asset_refs': [{'asset_id': 'portrait'}], 'appearance': {'description': '긴 검은 머리'}}]
+    assets = [{'id': 'outfit', 'role': 'object', 'name': '산타복.png'},
+              {'id': 'portrait', 'role': 'character'}]
+    result = build_event_delivery(opts, contract, provider='wan', mode='video', assets=assets, cast=cast)
+    ref = next(row['text'] for row in result['sections'] if row['name'] == 'references')
+    assert 'Image 1: clothing worn by requested_female_1 throughout; do not stage it separately.' in ref
+    assert 'Image 2: character reference for requested_female_1.' in ref
+    assert ref.count('Image 2') == 1
+    assert 'requested_female_1: description=긴 검은 머리., clothing=산타복' in ref
+    assert not any(row['name'] == 'sequence_appearance' for row in result['sections'])
+    assert request in result['prompt']
+    assert result['appearanceTimeline']['states'][0]['appearance']['identityReference'] == 'Image 2'

@@ -36,18 +36,17 @@ _SHARED = re.compile(r'(?im)^#{2,3}[ \t]+(?:' + '|'.join(map(re.escape, COMMON_H
 _WAN_EVENT_PACING = ('Allocate timing naturally while honoring requested event order, times, overlaps and silence. '
                      'Follow the specified pace and delivery for each line. '
                      'Unless requested, avoid unnecessary pauses, stretched syllables and drawn-out endings.')
-_WAN_EVENT_OUTPUT = ('Only assigned scripted dialogue may be spoken, exactly once per scripted occurrence, '
-                     'by its assigned speaker. Do not paraphrase or improvise. After the final assigned line, '
-                     'keep the mouth naturally at rest from speech and preserve explicitly requested wordless '
-                     'sounds and their natural movements. All direction is non-spoken. '
-                     'No unrequested voices, captions or music.')
+_WAN_SEQUENCE_PACING = 'Honor event order, timing, overlaps and silence; pace other actions naturally.'
+_WAN_SCRIPTED_AUDIO = (
+    'Assigned speakers deliver each line verbatim once, at its stated pace and timing. '
+    'Rest mouths during silent intervals; preserve requested wordless sounds and movements. '
+    'No spoken directions or unrequested voices.'
+)
 
 _DIALOGUE_ONLY_AUDIO = (
-    'Only the assigned speaker articulates the exact written line once. Keep all other times silent. '
-    "Outside each character's own assigned dialogue windows, keep their lips closed and add no speech-like "
-    'mouth movements, even while another character is speaking. Preserve natural expressions and '
-    'mouth movements required by explicitly requested non-verbal actions. '
-    'Generate no vocal fillers, narration, music, ambience or sound effects.'
+    'Assigned speaker and exact line once, with stated pace, delivery and lip sync. Keep all other times silent. '
+    "Outside each character's own assigned dialogue windows, keep their lips closed except for requested "
+    'nonverbal actions. No speech-like mouth motion, filler, narration, stretched words, spoken directions, music or effects.'
 )
 
 
@@ -75,9 +74,8 @@ def _dialogue_audio_text(windows, *, clip=False):
     if windows == []:
         scope = 'clip' if clip else 'video'
         return (f'This {scope} is entirely silent. Keep every character’s lips closed throughout '
-                'and add no speech-like mouth movements. Preserve natural expressions and mouth '
-                'movements required by explicitly requested non-verbal actions.')
-    if windows is None:
+                'except for requested nonverbal actions. No speech-like mouth movement.')
+    if windows is None or not clip:
         return _DIALOGUE_ONLY_AUDIO
     ranges = ', '.join(f'{left:g}–{right:g}s' for left, right in windows)
     return f'Allowed dialogue windows on the global clock: {ranges}. {_DIALOGUE_ONLY_AUDIO}'
@@ -130,6 +128,7 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
                           'reason': 'wardrobe_without_confirmed_wearer'} for index in sorted(excluded)])
     refs = []
     has_background_reference = False
+    identity_images = {}
     for i, original_index in enumerate(retained if images_sent else (), 1):
         asset = assets[original_index - 1]
         if canonical_asset_role(asset.get('role')) == 'background':
@@ -146,25 +145,41 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
             if asset.get('id') and link.get('assetId') == asset['id'] and link.get('objectId'):
                 targets.append(f"{link['objectId']} ({link.get('purpose', 'reference')})")
         name = ', '.join(dict.fromkeys(targets)) or asset.get('label') or asset.get('name') or ''
-        refs.append(f"Image {i}: {asset.get('role', 'visual')} reference for {name}.")
+        role = asset.get('role', 'visual')
+        refs.append(f"Image {i}: {role} reference for {name}.")
+        if role == 'character':
+            for ident in image_targets.get(original_index, ()):
+                identity_images.setdefault(ident, set()).add(f'Image {i}')
+    unique_identity = {ident: next(iter(indices)) for ident, indices in identity_images.items()
+                       if len(indices) == 1 and identities[ident] in indices}
+    if selection is not None and wan:
+        selection['linkedIdentity'] = unique_identity
     if has_background_reference:
-        refs.append(BACKGROUND_REBUILD_RULES)
+        refs.append(
+            'Use its style, materials, lighting and atmosphere. Fit layout, scale and perspective; keep the setting consistent.'
+            if wan else BACKGROUND_REBUILD_RULES)
     if refs:
-        refs.append('Use character views for identity and unchanged styling. Apply directed styling to the same person. '
-                    'Never reproduce reference panels.')
+        refs.append(
+            'Maintain identity and resolved styling across shots and re-entry. Never reproduce reference panels.'
+            if wan else 'Use character views for identity and unchanged styling. Apply directed styling to the same person. '
+            'Never reproduce reference panels.')
     if execution.get('scenes'):
         _, timeline, _ = project_cast_appearance(design, descriptions, duration,
                                                 identity_references=identities, asset_objects=asset_objects)
+    if wan and images_sent and wearers:
+        refs.append('Character images define face, age, hair and build; outfit images replace clothing only.')
     for i, original_index in enumerate(retained, 1):
         for owner in wearers.get(original_index, ()):
             asset_objects.add(owner)
-            if images_sent and owner in identities:
-                refs.append(f"For {owner}, preserve the face, apparent age, hair and build from "
-                            f"{identities[owner]}; replace its clothing with the outfit from Image {i}. "
-                            "Use the outfit image for clothing only.")
+            if images_sent and owner in identities and (not wan or owner not in unique_identity):
+                refs.append(
+                    f"For {owner}, use {identities[owner]} for face, age, hair and build; Image {i} for clothing only."
+                    if wan else f"For {owner}, preserve the face, apparent age, hair and build from "
+                    f"{identities[owner]}; replace its clothing with the outfit from Image {i}. "
+                    "Use the outfit image for clothing only.")
     if wan:
         refs.extend(wan_unlinked_object_directions(execution.get('subjects', ()), asset_objects,
-                    [assets[index-1] for index in retained], scene_bindings))
+                    [assets[index-1] for index in retained], scene_bindings, compact=True))
     return refs, timeline
 
 
@@ -177,7 +192,8 @@ def _appearance_lines(assignment, states):
             yield f"{entry['object']} appearance: {details}"
 
 
-def _sequence_appearance(timeline, duration, *, start=0, end=None):
+def _sequence_appearance(timeline, duration, *, start=0, end=None, compact=False,
+                         stable=None, linked_identity=None):
     """Use absolute sequence time even when rendering a single clip."""
     states = {state['id']: state['appearance'] for state in timeline['states']}
     intervals = {}
@@ -191,15 +207,24 @@ def _sequence_appearance(timeline, duration, *, start=0, end=None):
             else:
                 runs.append((left, right, attrs))
     lines = []
+    linked_identity = linked_identity or {}
     for ident, runs in intervals.items():
+        full_sequence = len(runs) == 1 and runs[0][:2] == (0, duration)
+        if stable is not None and stable != full_sequence:
+            continue
         for left, right, attrs in runs:
             if right <= start or (end is not None and left >= end):
                 continue
-            details = ', '.join(f'{key}={value}' for key, value in attrs.items() if value)
+            details = ', '.join(f'{key}={value}' for key, value in attrs.items() if value
+                                and (key != 'identityReference' or value != linked_identity.get(ident)))
             if details:
-                lines.append(f'{ident} [{left:g}-{right:g}s]: {details}')
-    if not lines:
-        return ''
+                period = '' if stable else f' [{left:g}-{right:g}s]'
+                lines.append(f'{ident}{period}: {details}')
+    if stable or not lines:
+        return '\n'.join(lines)
+    if compact:
+        return ('Appearance, global time. Keep the resolved look across cuts, close-ups and re-entry '
+                'unless a change is specified.\n' + '\n'.join(lines))
     return (f'Character appearance for the entire {duration:g}s video (global clock). '
             'Use the assigned identity and resolved look whenever the character is visible, '
             'including after cuts, close-ups and re-entry. Only the specified styling changes apply.\n'
@@ -416,9 +441,13 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
         if text.strip():
             sections.append({'name': name, 'text': text.strip(), 'protected': True})
 
+    dialogue_only = (provider == 'wan' and options.get('voiceEnabled', True)
+                     and not (options.get('musicEnabled') or options.get('audioMode') == 'bgm'
+                              or options.get('voiceClips') or options.get('audioAssets')
+                              or is_music_performance(options.get('prompt', ''))))
     if provider == 'wan':
-        add('timing', f'Output {duration:g}s. ' + _WAN_EVENT_PACING)
-        add('output_policy', _WAN_EVENT_OUTPUT)
+        add('timing', f'Output {duration:g}s. ' + _WAN_SEQUENCE_PACING)
+        add('output_policy', 'No unrequested captions.')
     else:
         add('timing', f'Output {duration:g}s. Pace actions, speech and camera transitions naturally. '
             'Honor explicitly requested times, overlaps, silences and event order.')
@@ -481,52 +510,55 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
         wan=provider == 'wan', job_id=job_id, selection=selection)
     entrances = event_opening_entrances(story, latest, contract) if provider == 'wan' else {}
     if mode in ('video', 'spatial_motion'):
-        refs.append('Video 1 guides framing, camera moves, spatial layout, paths and verified support/contact. '
-                    'Follow authored action and expression. Render every requested character at their specified '
-                    'times even when the video has no visible performers. Rebuild the setting from the background '
-                    'image or authored setting. Use temporary floor shadows for placement only; exclude proxy scenery and markings.')
-        if provider == 'wan' and not any(BACKGROUND_USE in line for line in refs):
-            refs.append('Keep the established setting and its recognizable layout across cuts, close-ups and '
-                        'character entrances. Rebuild a new setting only for an explicit location change.')
-    add('sequence_appearance', _sequence_appearance(appearance, duration))
+        if provider == 'wan':
+            refs.append('Video 1: framing, camera moves, layout, paths and verified support/contact. '
+                        'Use scene actions, expressions and cast timing even if absent in MP4. '
+                        'Shadows guide placement only; omit proxy scenery and marks.')
+            if not any(BACKGROUND_USE in line for line in refs):
+                refs.append('Keep the authored setting and layout until a requested change.')
+        else:
+            refs.append('Video 1 guides framing, camera moves, spatial layout, paths and verified support/contact. '
+                        'Follow authored action and expression. Render every requested character at their specified '
+                        'times even when the video has no visible performers. Rebuild the setting from the background '
+                        'image or authored setting. Use temporary floor shadows for placement only; exclude proxy scenery and markings.')
+    wan = provider == 'wan'
+    steady_appearance = _sequence_appearance(
+        appearance, duration, stable=True, linked_identity=selection.get('linkedIdentity')) if wan else ''
+    add('sequence_appearance', _sequence_appearance(appearance, duration, compact=wan, stable=False if wan else None))
     scene_rows = {row['name']: row for row in sections}
     _add_execution_staging(contract, duration,
                            {key: row for key, row in scene_rows.items() if key.startswith('scene_')},
                            mode in ('video', 'spatial_motion'), entrances)
     if guides and spatial_input == 'first_frame':
-        refs.append('Begin with the supplied first frame. Keep each person and their assigned clothing '
+        refs.append('Start from the supplied frame; retain faces and outfits until a requested change.'
+                    if wan else 'Begin with the supplied first frame. Keep each person and their assigned clothing '
                     'from that frame consistent throughout the video, subject to explicit timed changes.')
     elif guides:
         if provider == 'wan' and images_sent:
             opening_index = len(selection['indices']) + 1
-            refs.append(f'Image {opening_index}: opening composition reference. At the start, reproduce its '
-                        'requested cast visibility, relative placement and framing. Use the dedicated character '
-                        'and outfit images for identity and clothing. Keep the opening environment continuous '
-                        'across later shots unless the scene requests a location change.')
+            refs.append(f'Image {opening_index}: opening composition reference for visibility, placement and framing.')
+            if mode not in ('video', 'spatial_motion') and not any(BACKGROUND_USE in line for line in refs):
+                refs.append('Keep the opening setting until a requested change.')
         else:
             refs.append('Use the supplied guide frame(s) for their composition and framing.')
+    if steady_appearance:
+        refs.append('Appearance throughout:\n' + steady_appearance)
     add('references', '\n'.join(refs))
     add('cast_entrance', '\n'.join(_entrance_direction(ident, card) for ident, card in entrances.items()))
-    voices = []
+    voices = {}
     for identity, labels in spoken_labels.items():
         actor = cast_by_id[identity]
         objects = actor.get('source_object_ids', ())
         voice = actor.get('voice_description')
         if len(objects) == 1:
             owners = '; '.join(f'{label} is the on-screen character {objects[0]}' for label in labels)
-            voices.append(owners + (f'. Voice profile: {voice}' if voice else '.'))
+            voices[identity] = owners + (f'. Voice profile: {voice}' if voice else '.')
         elif voice:
-            voices.append(f"{', '.join(labels)}: {voice}")
-    add('voices', '\n'.join(voices))
+            voices[identity] = f"{', '.join(labels)}: {voice}"
+    if provider != 'wan':
+        add('voices', '\n'.join(voices.values()))
     if provider == 'wan' and options.get('voiceClips'):
         _apply_audio_clip_times(cues, options['voiceClips'], duration)
-    elif provider == 'wan' and options.get('audioMode') != 'bgm' and options.get('audioAssets'):
-        if not options.get('musicEnabled'):
-            add('reference_audio', 'Use the supplied audio references for the assigned voices.')
-    dialogue_only = (provider == 'wan' and options.get('voiceEnabled', True)
-                     and not (options.get('musicEnabled') or options.get('audioMode') == 'bgm'
-                              or options.get('voiceClips') or options.get('audioAssets')
-                              or is_music_performance(options.get('prompt', ''))))
     dialogue_windows = None
     if dialogue_only:
         _fill_dialogue_times(cues, contract, cast, duration)
@@ -538,7 +570,15 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
             times = [f"line {index} at {cue['start']:g}–{cue['end']:g}s" for index, cue in numbered if 'start' in cue]
             if times:
                 scene_rows[f'scene_{card}']['text'] += '\nDialogue timing, global clock: ' + '; '.join(times) + '.'
-        add('dialogue_audio', _dialogue_audio_text(dialogue_windows))
+        add('dialogue_audio', '\n'.join([_dialogue_audio_text(dialogue_windows), *voices.values()]))
+    elif provider == 'wan':
+        audio = [video_audio_rule(provider, options), *voices.values()]
+        if options.get('audioMode') != 'bgm' and options.get('audioAssets') and not (
+                options.get('musicEnabled') or options.get('voiceClips')):
+            audio.append('Use supplied reference audio for the assigned voices.')
+        if cues and options.get('voiceEnabled', True) and not options.get('voiceClips'):
+            audio.append(_WAN_SCRIPTED_AUDIO)
+        add('audio', '\n'.join(audio))
     else:
         add('audio', video_audio_rule(provider, options))
     add('presentation', presentation)
@@ -547,8 +587,11 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
               'referenceAssetIndices': selection['indices'],
               'appearanceTimeline': appearance, 'sections': sections, 'prompt': _event_prompt(sections), 'vocalCueContract': cues,
               'diagnostics': {'timingWarnings': warnings, 'timingMode': 'event', 'requiredSceneCount': len(story['scenes']),
+                              **({'wanCompact': True, 'wanReferenceAppearance': True} if wan else {}),
                               'authoredEntranceCards': entrances, 'omittedReferenceAssets': selection['omitted'],
                               'sectionCharacters': {r['name']: len(r['text']) for r in sections}}}
+    if dialogue_only:
+        record['eventVoiceLines'] = voices
     if dialogue_windows is not None:
         record['dialogueAudioWindows'] = dialogue_windows
     record['sha256'] = hashlib.sha256(_contract_json(record).encode()).hexdigest()
@@ -584,7 +627,8 @@ def event_segment_prompt(delivery, contract, windows, start, end, duration):
         ownership.setdefault(card, set()).update(w for w in windows if w[0] < right and left < w[1])
     if set(ownership) != set(range(len(scene_sections))):
         raise VideoError('분할 영상의 씬과 프리비즈 샷 연결을 확인하세요.')
-    sequence_appearance = any(row['name'] == 'sequence_appearance' for row in delivery['sections'])
+    reference_appearance = delivery['diagnostics'].get('wanReferenceAppearance', False)
+    sequence_appearance = reference_appearance or any(row['name'] == 'sequence_appearance' for row in delivery['sections'])
     local = {}
     for card, owners in ownership.items():
         ordered = sorted(owners)
@@ -625,15 +669,18 @@ def event_segment_prompt(delivery, contract, windows, start, end, duration):
                 local[f'scene_{card}'] = group
     local_cards = {card for card, owners in ownership.items() if (start, end) in owners}
     rows = []
+    compact = delivery['diagnostics'].get('wanCompact', False)
     for row in delivery['sections']:
         if row['name'] == 'timing':
-            pacing = (_WAN_EVENT_PACING if row['text'].endswith(_WAN_EVENT_PACING)
+            pacing = (_WAN_SEQUENCE_PACING if compact and row['text'].endswith(_WAN_SEQUENCE_PACING)
+                      else _WAN_EVENT_PACING if row['text'].endswith(_WAN_EVENT_PACING)
                       else 'Pace events naturally. Preserve overlap and silence.')
             rows.append({'text': f'Generate part {windows.index((start,end))+1}/{len(windows)}, '
                 f'{end-start:g}s of the {duration:g}s sequence. Global clock at clip opening: {start:g}s. '
                 'Any authored times use the global clock. ' + pacing})
         elif row['name'] == 'sequence_appearance':
-            text = _sequence_appearance(delivery['appearanceTimeline'], duration, start=start, end=end)
+            text = _sequence_appearance(delivery['appearanceTimeline'], duration, start=start, end=end,
+                                        compact=compact, stable=False if reference_appearance else None)
             if text:
                 rows.append({'text': text})
         elif row['name'] == 'overview':
@@ -654,10 +701,17 @@ def event_segment_prompt(delivery, contract, windows, start, end, duration):
         elif row['name'].startswith('scene_'):
             if row['name'] in local:
                 rows.append({'text': local[row['name']]})
-        elif row['name'] == 'dialogue_audio' and 'dialogueAudioWindows' in delivery:
-            ranges = [[max(left, start), min(right, end)] for left, right in delivery['dialogueAudioWindows']
-                      if left < end and right > start]
-            rows.append({'text': _dialogue_audio_text(ranges, clip=True)})
+        elif row['name'] == 'dialogue_audio' and ('dialogueAudioWindows' in delivery or 'eventVoiceLines' in delivery):
+            windows_for_audio = delivery.get('dialogueAudioWindows')
+            ranges = (None if windows_for_audio is None else
+                      [[max(left, start), min(right, end)] for left, right in windows_for_audio
+                       if left < end and right > start])
+            local_voices = {speaker for cue in delivery['vocalCueContract'] if cue['sourceCard'] in local_cards
+                            and (cue.get('start', start) < end and cue.get('end', end) > start)
+                            for speaker in cue['speakers']}
+            lines = [line for speaker, line in delivery.get('eventVoiceLines', {}).items()
+                     if speaker in local_voices]
+            rows.append({'text': '\n'.join([_dialogue_audio_text(ranges, clip=True), *lines])})
         else:
             rows.append(row)
     return _event_prompt(rows)

@@ -122,8 +122,8 @@ def test_analysis_normalizes_zero_based_frames_before_calling_the_model_again(ra
     assert request.await_count == 2
 
 
-@pytest.mark.parametrize('critical', [True, False])
-def test_exhausted_repairs_only_render_usable_shots(monkeypatch, critical):
+@pytest.mark.parametrize('problem', ['unseen_shot', 'geometry', 'visual', 'missing_camera'])
+def test_quality_warnings_render_without_ai_repair(monkeypatch, problem):
     from . import execution
 
     job = make_job()
@@ -134,28 +134,39 @@ def test_exhausted_repairs_only_render_usable_shots(monkeypatch, critical):
     facts = {
         'resolution': [512, 288], 'resolutionPercent': 100, 'engine': 'BLENDER_WORKBENCH',
         'fps': 24, 'frames': [1, 120, 1], 'meshCount': 2, 'camera': 'Camera',
-        'compositionIssues': [issue],
-        'unusableShots': [{'camera': 'Camera', 'frame': 1, 'targets': ['Head']}] if critical else [],
+        'compositionIssues': [issue] if problem in {'unseen_shot', 'geometry'} else [],
+        'unusableShots': [{'camera': 'Camera', 'frame': 1, 'targets': ['Head']}] if problem == 'unseen_shot' else [],
     }
+    if problem == 'missing_camera':
+        facts['camera'] = None
     finalizer = AsyncMock(return_value={})
+    generate = AsyncMock(return_value=script)
     for name, value in {
-        'generate_script': AsyncMock(return_value=script), 'ensure_project': AsyncMock(return_value='project'),
+        'generate_script': generate, 'ensure_project': AsyncMock(return_value='project'),
         'submit_scene': AsyncMock(return_value=operation), 'inspect_scene': AsyncMock(return_value=(operation, facts)),
         'render_review_frames': AsyncMock(return_value=(operation, [], [])),
+        'review_scene': AsyncMock(return_value={'status': 'issues_found', 'detail': 'Pose differs'}),
         'finalize_current_previs': finalizer, 'claim_code_repair': lambda *_: False,
     }.items():
         monkeypatch.setattr(execution, name, value)
 
     result = execution.execute_direct_previs(None, None, job, None, lambda *_: None)
-    if critical:
-        with pytest.raises(RuntimeError, match='Camera'):
+    if problem == 'missing_camera':
+        with pytest.raises(RuntimeError, match='렌더링 가능한 장면 없음'):
             asyncio.run(result)
         finalizer.assert_not_awaited()
-        assert job['sceneRenderGate']['status'] == 'blocked'
-    else:
-        asyncio.run(result)
-        finalizer.assert_awaited_once()
-        assert job['sceneRenderGate']['status'] == 'ready_with_warnings'
+        return
+    asyncio.run(result)
+    finalizer.assert_awaited_once()
+    generate.assert_awaited_once()
+    gate = job['sceneRenderGate']
+    assert gate['status'] == 'ready_with_warnings'
+    expected = {
+        'unseen_shot': 'shot_focus_never_visible',
+        'geometry': 'focus_out_of_frame',
+        'visual': 'direct_blender_visual_review',
+    }
+    assert any(row['kind'] == expected[problem] for row in gate['issues'])
 
 
 def test_material_factory_reuses_material_and_still_accepts_rgba():
@@ -259,7 +270,7 @@ def test_initial_code_uses_server_resolution(aspect, resolution):
     record = job['blenderScript']
     assert record['generatedCode'] == raw
     render = SimpleNamespace()
-    bpy = SimpleNamespace(context=SimpleNamespace(scene=SimpleNamespace(render=render)))
+    bpy = SimpleNamespace(context=SimpleNamespace(scene=SimpleNamespace(render=render, objects=[])))
     exec(record['code'].removeprefix('import bpy\n'), {'bpy': bpy})
     assert [render.resolution_x, render.resolution_y, render.resolution_percentage] == [*resolution, 100]
 
@@ -315,3 +326,79 @@ bpy.context.scene.timeline_markers.new('CUT_MEDIUM', frame=73).camera = opening
 bpy.context.scene.camera = opening
 """
     assert generation.extract_script({'output_text': script}) == script
+
+
+@pytest.mark.parametrize('duplicate', [False, True])
+def test_generated_targets_resolve_only_unique_rendered_bone_parts(duplicate):
+    from types import SimpleNamespace
+
+    from .composition import BIND_GENERATED_TARGETS
+
+    class SceneObject(dict):
+        def __init__(self, **attributes):
+            super().__init__()
+            self.__dict__.update(attributes)
+
+    class SceneObjects(list):
+        def get(self, name):
+            return next((obj for obj in self if obj.name == name), None)
+
+    rig = SceneObject(type='ARMATURE', name='Rig')
+    head = SceneObject(name='Mesh_Head', type='MESH', parent=rig, parent_type='BONE',
+                       parent_bone='Head', hide_render=False, data=SimpleNamespace(polygons=[1]))
+    shot = SceneObject(name='Camera', type='CAMERA')
+    shot['previs_focus_objects'] = 'Head\nUnknown'
+    marker = SimpleNamespace(name='CHECK:MOTION|Head|look', camera=None)
+    objects = SceneObjects([rig, head, shot])
+    if duplicate:
+        other = SceneObject(**vars(head))
+        other.name = 'OtherHead'
+        objects.append(other)
+    scene = SimpleNamespace(objects=objects, timeline_markers=[marker])
+    exec(BIND_GENERATED_TARGETS, {'bpy': SimpleNamespace(context=SimpleNamespace(scene=scene))})
+    expected = 'Head' if duplicate else 'Mesh_Head'
+    assert shot['previs_focus_objects'] == expected + '\nUnknown'
+    assert marker.name == f'CHECK:MOTION|{expected}|look'
+
+
+def test_direct_script_preserves_primitive_world_midpoint_during_bone_parenting():
+    script = """import bpy
+for head, tail, bone in parts:
+    bpy.ops.mesh.primitive_cube_add()
+    part = bpy.context.object
+    part.location = ((head[0] + tail[0]) / 2, (head[1] + tail[1]) / 2, (head[2] + tail[2]) / 2)
+    part.parent = rig
+    part.parent_type = 'BONE'
+    part.parent_bone = bone
+"""
+    fixed = generation.extract_script({'output_text': script})
+    assert fixed.index('previsBindWorldMatrix = part.matrix_world.copy()') < fixed.index('part.parent = rig')
+    assert fixed.index('part.parent_bone = bone') < fixed.index('part.matrix_world = previsBindWorldMatrix')
+    local_pose = script.replace(
+        "((head[0] + tail[0]) / 2, (head[1] + tail[1]) / 2, (head[2] + tail[2]) / 2)",
+        "(0, 0, 0.15)")
+    assert generation.extract_script({'output_text': local_pose}) == local_pose
+
+
+@pytest.mark.parametrize('target', ['dawn_light_data', 'dawn_light_obj.data'])
+def test_direct_script_allows_literal_type_on_proven_light_data(target):
+    script = f"""import bpy
+dawn_light_data = bpy.data.lights.new('Dawn', type='POINT')
+dawn_light_obj = bpy.data.objects.new('Dawn', dawn_light_data)
+{target}.type = 'SUN'
+"""
+    assert generation.extract_script({'output_text': script}) == script
+
+
+@pytest.mark.parametrize('change', [
+    "cam.type = 'SUN'",
+    "dawn_light_data.type = unknown",
+    "dawn_light_data.type = 'MESH'",
+    "dawn_light_obj.data = other\ndawn_light_obj.data.type = 'SUN'",
+    "dawn_light_data = other\ndawn_light_data.type = 'SUN'",
+])
+def test_direct_script_still_rejects_unproven_type_changes(change):
+    script = ("import bpy\ndawn_light_data = bpy.data.lights.new('Dawn', 'POINT')\n"
+              "dawn_light_obj = bpy.data.objects.new('Dawn', dawn_light_data)\n" + change)
+    with pytest.raises(ValueError, match=r'\.type'):
+        generation.extract_script({'output_text': script})
