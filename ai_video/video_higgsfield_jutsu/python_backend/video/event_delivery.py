@@ -7,7 +7,7 @@ from ..previs_reference import _contract_json
 from ..scenario.sessions import (ADDITIONAL_REQUIREMENTS, SCENARIO_INTRO, scenario_prompt,
                                  _strip_scenario_echo)
 from ..character_voice import bind_voice_cues, validate_vocal_contract
-from ..audio_policy import (is_music_performance, registered_speaker_aliases,
+from ..audio_policy import (SPEECH_PROSODY_RULES, is_music_performance, registered_speaker_aliases,
                             project_text_channels, resolve_speaker_labels, resolve_wan_vocal_language,
                             visual_text_instructions)
 from .camera_mp4 import REFERENCE_CLIP_FPS
@@ -48,8 +48,8 @@ _WAN_SCRIPTED_AUDIO = (
 _DIALOGUE_ONLY_AUDIO = (
     'Assigned speaker and exact line once, with stated pace, delivery and lip sync. No speech outside assigned windows. '
     "Outside each character's own assigned dialogue windows, keep their lips closed except for requested "
-    'nonverbal actions. No extra speech, narration, or spoken directions. '
-    'Preserve requested effects. No unrequested music or foreground effects.'
+    'nonverbal actions. No added speech or narration. Scene prose is silent. '
+    'Use only requested music and foreground effects. ' + SPEECH_PROSODY_RULES
 )
 
 
@@ -92,7 +92,14 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
                                        unassigned_wardrobe_indices, wardrobe_reference_line)
 
     execution = (contract or {}).get('execution') or {}
+    from ..asset_object_bindings import resolve_scene_asset_bindings
+
     scene_bindings = (contract or {}).get('assetBindings') or ()
+    resolved_bindings, _ = resolve_scene_asset_bindings(assets, execution.get('subjects', ()), saved=scene_bindings)
+    assigned_assets = {row['assetId'] for row in scene_bindings}
+    assigned_objects = {row['objectId'] for row in scene_bindings}
+    scene_bindings = [*scene_bindings, *(row for row in resolved_bindings
+                      if row['assetId'] not in assigned_assets and row['objectId'] not in assigned_objects)]
     by_character = {row['characterId']: row['objectIds'] for row in bindings}
     identities, descriptions, image_targets = {}, [], {}
     asset_objects = set()
@@ -126,7 +133,7 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
                 bindings=scene_bindings, appearance_recovery=recovery, previs_samples=(contract or {}).get('samples', ()),
                 job_id=job_id, stage='event_delivery')
             design, wardrobe_defaults = apply_bound_wardrobe_defaults(
-                design, authored, wearers, latest=request, original=original)
+                design, authored, wearers, latest=request, original=original, assets=assets)
     excluded = unassigned_wardrobe_indices(assets, wearers, bindings=scene_bindings) if wan else set()
     retained = [index for index in range(1, len(assets) + 1) if index not in excluded]
     if selection is not None:
@@ -138,11 +145,19 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
     for i, original_index in enumerate(retained if images_sent else (), 1):
         asset = assets[original_index - 1]
         if canonical_asset_role(asset.get('role')) == 'background':
-            refs.append(f"Image {i}: {BACKGROUND_USE}.")
+            window = asset.get('locationWindow')
+            if window:
+                start, end = window
+                refs.append(f'Image {i}: shared wide environment for {start:g}–{end:g}s. '
+                            'Reframe the same space throughout this interval. Keep landmarks, boundaries '
+                            'and large structures fixed through cuts. Video 1 supplies the camera and staging.')
+            else:
+                refs.append(f"Image {i}: {BACKGROUND_USE}.")
             has_background_reference = True
             continue
         if original_index in wearers:
-            refs.append(wardrobe_reference_line(i, wearers[original_index], full_sequence=wardrobe_defaults))
+            refs.append(wardrobe_reference_line(
+                i, wearers[original_index], full_sequence=wardrobe_defaults, asset=asset))
             continue
         targets = list(image_targets.get(original_index, ()))
         for ident in targets:
@@ -161,9 +176,7 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
     if selection is not None and wan:
         selection['linkedIdentity'] = unique_identity
     if has_background_reference:
-        refs.append(
-            'Use its style, materials, lighting and atmosphere. Fit layout, scale and perspective; keep the setting consistent.'
-            if wan else BACKGROUND_REBUILD_RULES)
+        refs.append(BACKGROUND_REBUILD_RULES)
     if refs:
         refs.append(
             'Maintain identity and resolved styling across shots and re-entry. Never reproduce reference panels.'
@@ -183,7 +196,8 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
             refs.append('Generate the requested clothing from the scene directions for '
                         + ', '.join(text_wardrobe) + '; character images provide identity and unchanged features.')
     if wan and images_sent and wearers:
-        refs.append('Character images define face, age, hair and build; outfit images replace clothing only.')
+        refs.append('Character images define face, age, hair and build. For each scene, follow the resolved clothing; '
+                    'use character-image clothing only when the scene has no wardrobe direction.')
     for i, original_index in enumerate(retained, 1):
         for owner in wearers.get(original_index, ()):
             asset_objects.add(owner)
@@ -402,8 +416,9 @@ def _voice_contract(cues, cast, duration):
         if count / 7 > duration:
             warnings.append({'speaker': speaker, 'availableSeconds': duration,
                              'kind': 'speech_text_feasibility', 'estimatedMinimumSeconds': round(count/7, 3)})
-    rows = [{'id': speaker, 'voice': {key: actors.get(speaker, {}).get(key, '')
-                                     for key in ('voice_description', 'voice_language')}}
+    rows = [{'id': speaker, 'voice': {key: actors[speaker][key]
+                                     for key in ('voice_description', 'voice_language', 'voice_profile_id')
+                                     if key in actors.get(speaker, {})}}
             for speaker in totals]
     links = bind_voice_cues(rows, {}, set(totals), vocal_cues={'cues': spoken})
     for row in rows:
@@ -437,9 +452,15 @@ def _distinct_scene_direction(body, direction):
 def build_event_delivery(options, contract=None, *, provider, mode, spatial_input='references',
                          assets=(), guides=(), cast=(), presentation='', asset_bindings=(), job_id=None, text_requirements=()):
     story, latest = _production_source(options['scenarioDirection'], options.get('prompt', ''))
+    from ..object_union import authored_cast_labels
+
+    scenario_labels = authored_cast_labels(scenario_prompt(story, include_direction=True))
+    labels_by_object = {f'requested_{gender}_{ordinal}': label for (gender, ordinal), label in scenario_labels.items()}
     # Bilingual execution labels also identify the authored speaker by their
     # localized full label. Preserve ambiguity checks across cast members.
     cast = [{**actor, 'aliases': [*actor.get('aliases', ()), *(
+        labels_by_object[ident] for ident in actor.get('source_object_ids', ()) if ident in labels_by_object
+    ), *(
         label.partition('(')[0].strip() for label in actor.get('aliases', ())
         if isinstance(label, str) and re.fullmatch(r'[^()]+\s+\([^()]+\)', label)
     )]} for actor in cast]
@@ -569,11 +590,14 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
     entrances = event_opening_entrances(story, latest, contract) if provider == 'wan' else {}
     if mode in ('video', 'spatial_motion'):
         if provider == 'wan':
-            refs.append('Video 1: framing, camera moves, layout, paths and verified support/contact. '
-                        'Use scene actions, expressions and cast timing even if absent in MP4. '
-                        'Shadows guide placement only; omit proxy scenery and marks.')
-            if not any(BACKGROUND_USE in line for line in refs):
+            if any(BACKGROUND_USE in line for line in refs):
+                refs.append('Video 1: framing, camera moves, relative actor placement, paths and verified support/contact. '
+                            'The setting image defines the room and its fixed furniture.')
+            else:
+                refs.append('Video 1: framing, camera moves, layout, paths and verified support/contact.')
                 refs.append('Keep the authored setting and layout until a requested change.')
+            refs.append('Use scene actions, expressions and cast timing even if absent in MP4. '
+                        'Shadows guide placement only; omit proxy scenery and marks.')
         else:
             refs.append('Video 1 guides framing, camera moves, spatial layout, paths and verified support/contact. '
                         'Follow authored action and expression. Render every requested character at their specified '
@@ -588,13 +612,13 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
                            {key: row for key, row in scene_rows.items() if key.startswith('scene_')},
                            mode in ('video', 'spatial_motion'), entrances)
     if guides and spatial_input == 'first_frame':
-        refs.append('Start from the supplied frame; retain faces and outfits until a requested change.'
+        refs.append('Start from the supplied composition and retain the resolved identity and wardrobe for each scene.'
                     if wan else 'Begin with the supplied first frame. Keep each person and their assigned clothing '
                     'from that frame consistent throughout the video, subject to explicit timed changes.')
     elif guides:
         if provider == 'wan' and images_sent:
             opening_index = len(selection['indices']) + 1
-            refs.append(f'Image {opening_index}: opening composition reference for visibility, placement and framing.')
+            refs.append(f'Image {opening_index}: opening composition reference for visibility, placement and framing only. Use the resolved wardrobe for clothing.')
             if mode not in ('video', 'spatial_motion') and not any(BACKGROUND_USE in line for line in refs):
                 refs.append('Keep the opening setting until a requested change.')
         else:
@@ -630,6 +654,8 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
             audio.append('Use supplied reference audio for the assigned voices.')
         if cues and options.get('voiceEnabled', True) and not options.get('voiceClips'):
             audio.append(_WAN_SCRIPTED_AUDIO)
+            if not is_music_performance(options.get('prompt', '')):
+                audio.append(SPEECH_PROSODY_RULES)
         add('audio', '\n'.join(audio))
     else:
         add('audio', video_audio_rule(provider, options))

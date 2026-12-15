@@ -6,7 +6,7 @@ import math
 
 
 def background_reference_mode(text):
-    """Retain photos for explicit exact-photo requests, not general asset use."""
+    """Use the depicted location by default and distinguish explicit photo matching."""
     import re
     for clause in re.split(r'[\n.!?。]', str(text or '')):
         if not re.search(r'배경|환경|background|environment', clause, re.I):
@@ -23,7 +23,7 @@ def background_reference_mode(text):
             if re.search(r'(?:하지|쓰지)\s*(?:않|말|마)|아닌|아니라|금지|not\s+(?:copy|reproduce|match)', after, re.I):
                 continue
             return 'exact'
-    return 'atmosphere'
+    return 'same_location'
 
 
 def attach_environment_references(mapping, assets, *, reference_request=None):
@@ -59,7 +59,8 @@ def attach_environment_references(mapping, assets, *, reference_request=None):
         ref = deepcopy(existing.get(index, {}))
         description = asset.get('appearance') or next((e.get('appearance') for e in evidence[index]
                         if isinstance(e.get('appearance'), str) and e['appearance'].strip()), '')
-        mode = background_reference_mode(reference_request) if reference_request is not None else ref.get('referenceUse','atmosphere')
+        mode = (background_reference_mode(reference_request) if reference_request is not None
+                else 'exact' if ref.get('referenceUse') == 'exact' else 'same_location')
         ref.update(assetIndex=index,
                    assetId=str(asset.get('id') or asset.get('assetId') or f'input-{index}'),
                    sourceIndex=asset.get('sourceIndex', index), role=asset['role'],

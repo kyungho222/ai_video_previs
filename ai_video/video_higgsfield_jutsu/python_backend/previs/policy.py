@@ -112,7 +112,15 @@ shared_heart, link_arms, pat_shoulder, pat_head or assist with the other human a
 before contact; keep separate torso positions. High five and fist bump use a single brief
 contact. For side-by-side shoulder link, shared heart or hand-holding, use the inside hands,
 matched heading and spacing, and aligned movement windows when walking together.
-For selfies, use selfie on the phone holder, keep that phone's ownership, and use independent
+For selfies, use selfie on the phone holder, keep that phone's ownership, and treat its built-in
+shutter as part of the phone. For a held device distinguish raising it for framing (selfie),
+operating its screen (use_phone), turning the held screen toward the viewers (show_phone, target=phone,
+interactionTarget=the other viewer when specified), and enlarging a photo by double tap (zoom_phone).
+Give each requested operation its own time window. A reach toward an already held phone does not raise it,
+and hold or nod alone cannot implement showing or zooming.
+Use separate timed actions and head targets as the source switches attention. Keep the seated
+pelvis and root fixed during hand and head actions. Include visible support and setting geometry
+when the request establishes a seat or location; a background color alone cannot convey furniture. Register a separate shutter control only when explicitly requested. Use independent
 head gaze toward the phone for both people. For a toast use reciprocal toast actions with distinct cups. Each actor's target is their own held
 cup and interactionTarget is the partner's cup. Use the same interval with established ownership;
 the proxy moves both cups together and back while retaining each grip.
@@ -212,6 +220,8 @@ before or during the approach to the bow and keep the named floor as its support
 not a polite bow. Use kneel for knees on a support, lie_down face up and lie_prone face down;
 name a bed or sofa as the action target, or use null for the floor. Use sit with a seat target for
 furniture and null for floor sitting (initialState.posture=floor_sitting if initially on the floor).
+When someone sinks into a seated position (바닥에 주저앉다), use sit with target=null.
+Reserve fall for actual loss of balance or a fall ending down. Preserve the preceding event order.
 Use lean with a registered wall, column or furniture behind the actor and feet within reach. Use
 bend for sustained forward bending (may share a beat with reach), bow for a greeting and return.
 Use stand_up to return upright. For rising and then walking, use separate beats; a seat used only before
@@ -332,3 +342,5 @@ use continuous for explicit continuous movement or when unspecified. locked conc
 movement WITHIN a shot; it does not prohibit a cut at the start of the shot.
 Do not change duration/aspect; those are server-owned inputs.
 """
+
+GEMMA_JSON_MODE = 'gemma_json'

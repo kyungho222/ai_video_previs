@@ -108,6 +108,34 @@ def correct_scene(design, *, request=None):
     # Preview identity colors only: independent of AI colors and input ordering.
     # All body parts consume the subject color when the runtime builds the rig.
     people = sorted((s for s in subjects.values() if s['kind'] == 'human'), key=lambda s: s['id'])
+    from .scene_execution_links import _mentions_entity
+
+    # A standing person beside an architectural feature still uses the floor
+    # unless the source or a resolved support establishes an elevated base.
+    opening_clauses = re.split(r'[.!?\n,]', opening or '')
+    near_fixture = re.compile(r'창가|(?:창문|벽|문)\s*(?:옆|앞|가|근처)|\b(?:beside|by|near) (?:the |a )?(?:window|wall|door)\b', re.I)
+    elevated_support = re.compile(r'창턱|단상|계단|사다리|발판|옥상|난간|경사로|\b(?:sill|platform|stairs?|ladder|roof|balcony|ramp)\b', re.I)
+    if not elevated and not elevated_support.search(request or ''):
+        for subject in people:
+            ident = subject['id']
+            height = subject['position'][2]
+            if (ident in linked or subject.get('geometryLocked') or height <= .06
+                    or (subject.get('initialState') or {}).get('posture') != 'standing'):
+                continue
+            evidence = next((clause.strip() for clause in opening_clauses
+                             if near_fixture.search(clause) and _mentions_entity(clause, subject)), None)
+            if not evidence:
+                continue
+            before = subject['position'][:]
+            subject['position'][2] = 0
+            changes.append({'subject': ident, 'field': 'position', 'before': before,
+                            'after': subject['position'][:], 'reason': 'standing_by_fixture_uses_floor',
+                            'sourceQuote': evidence})
+            for track in result['tracks']:
+                if (track.get('subject') == ident and abs(track['position'][2] - height) < 1e-6
+                        and track.get('action') not in ('jump', 'fly', 'fall') and not track.get('motionPath')):
+                    track['position'][2] = 0
+
     color_changes = []
     for index, subject in enumerate(people):
         color = [round(c, 4) for c in colorsys.hsv_to_rgb(

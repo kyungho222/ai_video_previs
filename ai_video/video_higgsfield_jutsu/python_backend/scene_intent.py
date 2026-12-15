@@ -155,6 +155,23 @@ def resolve_scene_membership(direction, request, *, evidence=None):
         priority=2 if requirement.get('kind') in ('action','dialogue') else 1 if requirement.get('kind')=='camera' else 0
         if not priority:continue
         index=indices[0]
+        beats = _rows(result.get('beats'))
+        if priority == 1 and type(index) is int and 0 <= index < len(beats):
+            framing = requirement.get('value')
+            if framing in ('wide', 'full', 'medium', 'close'):
+                source_card = matches[0]
+                focus = set(requirement.get('subjects') or [])
+                candidates = [i for i, beat in enumerate(beats) if beat.get('card') == source_card
+                              and (beat.get('camera') or {}).get('framing') == framing
+                              and (not focus or focus == set((beat.get('camera') or {}).get('focus') or []))]
+                if len(candidates) == 1 and index != candidates[0]:
+                    changes.append({'reason': 'source_camera_requirement_beat', 'before': index,
+                                    'after': candidates[0], 'sourceQuote': requirement['sourceQuote']})
+                    index = candidates[0]
+                    requirement['beats'] = [index]
+                elif beats[index].get('card') != source_card:
+                    # A card number alone does not select a shot in another card.
+                    continue
         if type(index) is int:votes.setdefault(index,{}).setdefault(priority,set()).add(matches[0])
     for index, beat in enumerate(_rows(result.get('beats'))):
         intent = beat.get('intent') if isinstance(beat, dict) else None
@@ -516,6 +533,39 @@ def normalize_initial_facing_references(subjects):
     return changes
 
 
+def _repair_door_operator(action, source, subjects):
+    from .resources.scene_props import scene_prop_key
+    from .scene_relations import object_reference_candidates
+
+    opening = {'open_door': r'열(?:고|어|며|기|었|자|다)', 'close_door': r'닫(?:고|아|으며|기|았|자|는다)'}
+    verb = opening.get(action.get('action'))
+    door = next((row for row in subjects if row.get('id') == action.get('target')), None)
+    if not verb or not door or action.get('subject') != door['id'] or door.get('kind') != 'prop':
+        return None
+    if scene_prop_key(door.get('label')) not in ('door', 'fridge'):
+        return None
+    noun = re.escape(door['label'])
+    found = {}
+    for clause in re.split(r'[.!?\n,]', source):
+        if re.search(r'열지|닫지|않|말고|금지', clause):
+            continue
+        match = re.search(rf'(?<![\w])(?:{noun}|문)(?:을|를)\s*{verb}', clause)
+        if not match:
+            continue
+        actors = list(re.finditer(
+            r'(?<![\w])([\w-]+(?:[ \t]+[A-Z0-9]+)?)(?:은|는|이|가)\s+', clause[:match.start()]))
+        if actors:
+            ids = object_reference_candidates(subjects, actors[-1][1], kind='human')
+            if len(ids) == 1:
+                found[next(iter(ids))] = clause.strip()
+    if len(found) == 1:
+        ident, quote = next(iter(found.items()))
+        actor = next(row for row in subjects if row['id'] == ident)
+        if isinstance(actor.get('position'), list):
+            return actor, quote
+    return None
+
+
 def prepare_authored_direction(value, request, *, duration=None):
     result, changes = deepcopy(value), []
     if not isinstance(result, dict):
@@ -527,10 +577,20 @@ def prepare_authored_direction(value, request, *, duration=None):
     from .scene_relations import object_reference_candidates
     subjects=_rows(result.get('subjects'))
     changes.extend(normalize_initial_facing_references(subjects))
+    source_sections = source_scene_sections(request)
     # Reuse an unambiguous source-linked camera requirement when the optional focus is omitted.
     # Explicit camera choices are never replaced by action subjects or requirement conflicts.
     beats = _rows(result.get('beats'))
     for i,beat in enumerate(beats):
+        card = beat.get('card')
+        local = source_sections[card]['text'] if type(card) is int and 0 <= card < len(source_sections) else request
+        floor_seats = {}
+        for goal in _rows((beat.get('continuity') or {}).get('endStates')):
+            quote = goal.get('sourceQuote')
+            if (goal.get('target') is None and source_quote_match(quote, local)
+                    and re.search(r'바닥(?:에|으로)\s*(?:힘없이\s*)?주저\s*앉', quote)
+                    and not re.search(r'않|말고|금지|넘어(?:지|져)|쓰러|밀치|부딪|맞고', quote)):
+                floor_seats[goal.get('subject')] = quote
         for n,action in enumerate(_rows(beat.get('actions'))):
             for field in ('subject','target'):
                 original=action.get(field)
@@ -541,6 +601,17 @@ def prepare_authored_direction(value, request, *, duration=None):
                     if resolved!=original:
                         action[field]=resolved;changes.append({'path':f'beats[{i}].actions[{n}].{field}',
                             'before':original,'after':resolved,'reason':'unique_registered_reference'})
+            if action.get('action') == 'fall' and action.get('target') is None and not action.get('motion'):
+                if evidence := floor_seats.get(action.get('subject')):
+                    action['action'] = 'sit'
+                    changes.append({'path': f'beats[{i}].actions[{n}].action', 'before': 'fall', 'after': 'sit',
+                                    'reason': 'source_floor_sitting', 'sourceQuote': evidence})
+            if operator := _repair_door_operator(action, local, subjects):
+                actor, evidence = operator
+                before = action['subject']
+                action.update(subject=actor['id'], position=actor['position'][:], yaw=actor.get('yaw', action.get('yaw', 0)))
+                changes.append({'path': f'beats[{i}].actions[{n}].subject', 'before': before,
+                                'after': actor['id'], 'reason': 'source_door_operator', 'sourceQuote': evidence})
         camera=beat.get('camera') or {}
         for n,original in enumerate(camera.get('focus') or []):
             matches=object_reference_candidates(subjects,original)
@@ -893,13 +964,14 @@ def assess_intent(direction, design, runtime, request, *, corrections=(), measur
     source_audit=audit_source_evidence(request,design)
     if measurement_audit is None:measurement_audit=audit_execution_measurements(design,runtime)
     issues.extend(source_audit['issues'])
-    issues.extend(measurement_audit['issues'])
+    issues.extend({**row, 'stage': 'previs_runtime_validation'} for row in measurement_audit['issues'])
     measured = runtime.get('cameraQuality') or {}
-    issues.extend(measured.get('issues', []))
+    issues.extend({**row, 'stage': 'previs_runtime_validation'} for row in measured.get('issues', []))
     projection = [row for row in runtime.get('projectionWarnings') or []
                   if row.get('phase') != 'transition' or any(issue != 'too_small' for issue in row.get('issues', []))]
     if projection and not measured.get('issues'):
-        issues.append({'kind': 'framing', 'frames': len(projection), 'details': projection})
+        issues.append({'kind': 'framing', 'frames': len(projection), 'details': projection,
+                       'stage': 'previs_runtime_validation'})
     if not requirements:
         requirements.append({'id': 'request', 'status': 'unknown', 'reason': 'No source-linked requirements available'})
     status='mismatch' if any(i.get('status')!='unverified' for i in issues) else 'unverified' if issues else 'unknown'

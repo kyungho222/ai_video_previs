@@ -77,7 +77,7 @@ SCENE_ASSET_USE = {
 
 def resolve_scene_asset_bindings(assets, subjects, *, saved=(), proposals=(), request='', match_labels=True):
     """Validate selected reference usage while keeping each execution instance independent."""
-    by_asset = {asset['id']: asset for asset in assets if asset.get('role') in SCENE_ASSET_USE}
+    by_asset = {asset['id']: asset for asset in assets if asset.get('id') and asset.get('role') in SCENE_ASSET_USE}
     by_object = {row['id']: row for row in subjects}
     confirmed, issues = {}, []
     explicit_assets = {asset['id'] for asset in by_asset.values() if asset.get('sourceObjectId')}
@@ -124,23 +124,39 @@ def resolve_scene_asset_bindings(assets, subjects, *, saved=(), proposals=(), re
             record(row)
 
     if match_labels:
+        from .resources.scene_props import CATALOG
+
+        catalog_roles = {alias.casefold(): role for role, (aliases, _) in CATALOG.items() for alias in aliases}
+
+        def matches_label(subject, labels, *, catalog):
+            names = {name.casefold().strip() for name in (subject['id'], subject.get('label') or '')}
+            if not catalog:
+                return bool(names & labels)
+            roles = {catalog_roles[name] for name in labels if name in catalog_roles}
+            subject_roles = {catalog_roles[name] for name in names if name in catalog_roles}
+            return len(roles) == 1 and roles == subject_roles
+
         claimed_assets = explicit_assets | {row['assetId'] for row in confirmed.values()}
         claimed_objects = {row['objectId'] for row in confirmed.values()}
-        exact = {}
-        for asset_id, asset in by_asset.items():
-            if asset_id in claimed_assets or asset['role'] != 'object':
-                continue
-            labels = {name.casefold().strip() for name in [asset.get('label'), *(asset.get('aliases') or ())]
-                      if isinstance(name, str) and name.strip()}
-            matches = [subject['id'] for subject in subjects if subject.get('kind') == 'prop'
-                       and any(name.casefold().strip() in labels for name in (subject['id'], subject.get('label') or ''))]
-            if len(matches) == 1 and matches[0] not in claimed_objects:
-                exact.setdefault(matches[0], []).append(asset_id)
-        for object_id, asset_ids in exact.items():
-            if len(asset_ids) == 1:
-                record({'assetId': asset_ids[0], 'objectId': object_id, 'purpose': 'prop'})
-            else:
-                issues.append({'objectId': object_id, 'reason': 'ambiguous_exact_asset_labels'})
+        for catalog in (False, True):
+            candidates = {}
+            for asset_id, asset in by_asset.items():
+                if asset_id in claimed_assets or asset['role'] != 'object':
+                    continue
+                labels = {name.casefold().strip() for name in [asset.get('label'), *(asset.get('aliases') or ())]
+                          if isinstance(name, str) and name.strip()}
+                matches = [subject['id'] for subject in subjects if subject.get('kind') == 'prop'
+                           and matches_label(subject, labels, catalog=catalog)]
+                if len(matches) == 1 and matches[0] not in claimed_objects:
+                    candidates.setdefault(matches[0], []).append(asset_id)
+            for object_id, asset_ids in candidates.items():
+                if len(asset_ids) == 1:
+                    record({'assetId': asset_ids[0], 'objectId': object_id, 'purpose': 'prop'})
+                else:
+                    reason = 'ambiguous_catalog_asset_labels' if catalog else 'ambiguous_exact_asset_labels'
+                    issues.append({'objectId': object_id, 'reason': reason})
+                claimed_assets.update(asset_ids)
+                claimed_objects.add(object_id)
 
     occupied = {row['objectId'] for row in confirmed.values()}
     options = {}

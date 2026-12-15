@@ -144,9 +144,14 @@ def validate_scene_flow_measurements(plan, runtime):
             row={'scene':index,'subject':goal['subject'],'target':goal.get('target'),'status':'unverified'}
             unconfirmed=next((i for i in plan.get('flowResolution',{}).get('issues',[])
                               if i.get('scene')==index and i.get('subject')==goal['subject']
-                              and i.get('reason')=='flow_endpoint_coordinates_unconfirmed'),None)
-            if unconfirmed:
-                row['reason']=unconfirmed['reason'];checks.append(row);issues.append(row)
+                              and i.get('reason')!='explicit_destination_conflict'),None)
+            target, position, offset = goal.get('target'), goal.get('position'), goal.get('offset')
+            ambiguous = (target and (position is not None or offset is None)
+                         or not target and offset is not None)
+            if unconfirmed or ambiguous:
+                row['reason'] = unconfirmed['reason'] if unconfirmed else 'ambiguous_flow_endpoint'
+                checks.append(row)
+                issues.append(row)
                 continue
             known={s['id'] for s in plan['subjects']}
             if goal['subject'] not in known or goal.get('target') and goal['target'] not in known:
@@ -163,7 +168,7 @@ def validate_scene_flow_measurements(plan, runtime):
                 desired=goal.get('position')
                 if target and target in {s['id'] for s in plan['subjects']}:
                     anchor=sample_track(plan,target,scene['end'])['position']
-                    desired=[a+b for a,b in zip(anchor,goal.get('offset') or [0,0,0])]
+                    desired=[a+b for a,b in zip(anchor,offset)]
                 valid=lambda point: isinstance(point,list) and len(point)==3 and all(type(v) in (int,float) and math.isfinite(v) for v in point)
                 actual_target=objects.get(target,{}).get('worldPosition') if target else None
                 if valid(actual) and desired is not None and (not target or valid(actual_target)):
@@ -175,7 +180,9 @@ def validate_scene_flow_measurements(plan, runtime):
                     row.update(status='matched' if error<=.08 else 'mismatch',time=frame['time'],maximumError=error)
             checks.append(row)
             if row['status']!='matched':issues.append(row)
-    issues += [dict(row,status='unverified') for row in plan.get('flowResolution',{}).get('issues',[])]
+    for unresolved in plan.get('flowResolution',{}).get('issues',[]):
+        if not any(all(row.get(key) == value for key, value in unresolved.items()) for row in issues):
+            issues.append(dict(unresolved, status='unverified'))
     return {'passed':not issues,'status':'mismatch' if any(i.get('status')=='mismatch' for i in issues) else
             'unverified' if issues else 'sampled' if checks else 'not_applicable',
             'checks':checks,'issues':issues,'evidence':'evaluated_blender_flow_samples'}
@@ -249,6 +256,13 @@ def normalize_support_relations(design, relations, request):
             for alias in aliases))
         if relation.get('kind') == 'supported_by':
             subject = objects.get(relation.get('subject'), {})
+            if (relation.get('scope') == 'initial' and subject.get('kind') == 'prop'
+                    and target.get('kind') == 'human'
+                    and any(o.get('prop') == subject['id'] and o.get('owner') == target['id']
+                            and o.get('hand') in ('left', 'right') for o in design.get('initialOwnership', []))):
+                changes.append({'before': deepcopy(original), 'after': None,
+                                'reason': 'initial_support_provided_by_registered_hand'})
+                continue
             def names_surface(obj):
                 key = scene_prop_key(obj.get('label'))
                 names = (*CATALOG[key][0], obj.get('label')) if key else (obj.get('label'),)

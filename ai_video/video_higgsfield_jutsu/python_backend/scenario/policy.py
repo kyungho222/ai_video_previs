@@ -22,7 +22,8 @@ that matters to the scene. Keep explicit simultaneous speech, silence and wordle
 sounds in the corresponding action beat.
 Preserve exact user dialogue, wording, language, speaker, and requested silence.
 Give dialogue its own speaker-labelled line, e.g. character: "words". Never invent speech for a silent request.
-Use stable role labels throughout. Keep unspecified age, gender and wardrobe open for casting.
+Use each person's exact role label consistently in actions, speaker lines and wardrobe assignments.
+Keep unspecified age, gender and wardrobe open for casting.
 Do not add people, speech, narration, music or cuts solely to fill time.
 Use the user's requested dialogue count and do not turn action or delivery notes into speech.
 Preserve explicit production constraints in their

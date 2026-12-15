@@ -302,6 +302,19 @@ def normalize_scene(value, *, request=''):
             if isinstance(name, str):
                 normalized = _ACTIONS.get(name.casefold(),name.casefold())
                 motion=action.get('motion')
+                if (normalized in ('walk', 'run', 'move', 'approach') and action.get('target') in (None, 'camera')
+                        and isinstance(motion, dict) and motion.get('reference') == 'target'):
+                    from .scene_execution_links import _mentions_entity
+                    quote = motion.get('evidence')
+                    if isinstance(quote, str) and quote.strip() and quote in request:
+                        tail = re.split(r'\s+카메라를?\s|[.!?;]|\band\b', quote, maxsplit=1, flags=re.I)[0]
+                        candidates = [item['id'] for item in subjects if item.get('id') != action.get('subject')
+                                      and _mentions_entity(tail, item)]
+                        if len(candidates) == 1 and not re.search(r'카메라|\bcamera\b', tail, re.I):
+                            before = action.get('target')
+                            action['target'] = candidates[0]
+                            changes.append({'path': path + '.target', 'before': before, 'after': candidates[0],
+                                            'reason': 'motion_target_from_source_evidence', 'sourceQuote': quote})
                 if normalized == 'approach' and (
                     any(row.get('id') == action.get('subject') and row.get('kind') == 'human' for row in subjects)
                     and any(row.get('id') == action.get('target') != action.get('subject') for row in subjects)

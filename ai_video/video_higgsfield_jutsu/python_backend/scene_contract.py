@@ -43,6 +43,7 @@ CAMERA['properties']['directionPolicy']['properties']['offset'] = NUMBER
 CAMERA['properties']['directionPolicy']['properties']['requireFacing'] = {'type': 'boolean'}
 CAMERA['properties']['directionPolicy']['properties']['stageFront'] = {'type': 'boolean'}
 CAMERA['properties']['directionPolicy']['properties']['frontAnchor'] = {'type': 'string', 'enum': ['body']}
+CAMERA['properties']['directionPolicy']['properties']['lockPosition'] = {'type': 'boolean'}
 SCENE_SCHEMA = obj({
     'description': TEXT,
     'subjects': array(obj({'id': TEXT, 'label': TEXT, 'kind': {'type': 'string', 'enum': list(KINDS)},
@@ -80,6 +81,7 @@ SCENE_SCHEMA['properties']['scenes'].update(minItems=1, maxItems=40)
 CAMERA['properties']['focus'].update(minItems=1, maxItems=24)
 # Optional for legacy tracks; new authored directions receive deterministic channels.
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['channel'] = {'type': 'string', 'enum': ['movement', 'posture', 'gesture', 'vocal', 'gaze', 'expression']}
+SCENE_SCHEMA['properties']['tracks']['items']['properties']['bowAngle'] = {'type': 'number', 'minimum': 0, 'maximum': 90}
 SCENE_SCHEMA['properties']['tracks']['items']['properties'].update({
     'bodyPart':{'type':['string','null'],'enum':[None,'body','head']},
     'tracking':{'type':['string','null'],'enum':[None,'once','continuous']},
@@ -327,7 +329,10 @@ def validate_scene(value, duration, scene_count=None):
         if isinstance(target, str) and target not in ids and target != 'camera':
             fail(path + '.target', 'unknown target: ' + target)
         interaction_target=t.get('interactionTarget')
-        if interaction_target is not None and (not isinstance(interaction_target,str)
+        if interaction_target is not None and t.get('action')=='show_phone':
+            if not isinstance(interaction_target,str) or kinds.get(interaction_target)!='human' or interaction_target==actor:
+                fail(path+'.interactionTarget','show_phone requires a distinct registered viewer')
+        elif interaction_target is not None and (not isinstance(interaction_target,str)
                 or kinds.get(interaction_target)!='prop' or interaction_target==target
                 or t.get('action') not in ('write','pour','chop','use_cooking_tool','toast','swing_equipment')):
             fail(path+'.interactionTarget','tool interaction requires a distinct registered destination prop')
@@ -406,7 +411,10 @@ def validate_scene(value, duration, scene_count=None):
             for k in [k for k,p in reservations.items() if k[0]==t['subject'] and p==prop]:reservations.pop(k)
         elif operation in ('hold','receive'):
             if key in reservations and reservations[key]!=prop:
-                fail(f'tracks[{i}].hand','hand is already holding a different prop; release or use a free hand')
+                issues.append({'path': f'tracks[{i}].hand', 'kind': 'occupied_hand',
+                               'message': 'hand is already holding a different prop; release or use a free hand',
+                               'subject': key[0], 'hand': key[1], 'heldProp': reservations[key],
+                               'target': prop, 'start': t['start']})
                 rejected.add(i)
             else:reservations[key]=prop
         elif i not in rejected:
@@ -660,7 +668,13 @@ def execution_scene(value, duration, *, titles=(), request=''):
     for key in design:
         if design[key] != source.get(key):
             repairs.append(key + ': 실행 가능한 필수값·범위로 보정')
-    return validate_scene(design, duration, len(titles) or None), repairs
+    try:
+        return validate_scene(design, duration, len(titles) or None), repairs
+    except SceneValidationError as error:
+        # Issue indices refer to these sorted and normalized tracks.
+        error.execution_candidate = design
+        error.execution_repairs = repairs
+        raise
 
 
 def legacy_plan(scene):

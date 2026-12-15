@@ -1,4 +1,4 @@
-"""Read-only defaults for characters registered in chatty.stylesheet."""
+"""Character defaults and persisted runtime profile references."""
 
 import json
 import logging
@@ -51,6 +51,50 @@ def db_asset_id(asset):
         if type(ident) is int and ident > 0:
             return str(ident)
     return None
+
+
+def runtime_profile_key(asset):
+    return db_asset_id(asset) or f"asset:{asset['id']}"
+
+
+def _runtime_profile_path(assets):
+    return assets.root.parent / PROFILE_PATH.name
+
+
+def _read_runtime_profiles(path):
+    if path.is_symlink():
+        raise ValueError("캐릭터 프로필 저장 경로를 사용할 수 없습니다.")
+    try:
+        profiles = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(profiles, dict):
+        raise ValueError("캐릭터 프로필 저장 형식이 올바르지 않습니다.")
+    return profiles
+
+
+def runtime_worn_style(assets, character, index_key):
+    profiles = _read_runtime_profiles(_runtime_profile_path(assets))
+    return profiles.get(runtime_profile_key(character), {}).get("wornStyles", {}).get(index_key)
+
+
+def save_runtime_worn_style(assets, character, index_key, record):
+    path = _runtime_profile_path(assets)
+    temporary = path.with_suffix(".tmp")
+    with assets.shared_lock():
+        profiles = _read_runtime_profiles(path)
+        profile = profiles.setdefault(runtime_profile_key(character), {})
+        styles = profile.setdefault("wornStyles", {})
+        if styles.get(index_key) == record:
+            return
+        styles[index_key] = record
+        if temporary.is_symlink():
+            raise ValueError("캐릭터 프로필 임시 저장 경로를 사용할 수 없습니다.")
+        try:
+            temporary.write_text(json.dumps(profiles, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def for_asset(asset, profiles):

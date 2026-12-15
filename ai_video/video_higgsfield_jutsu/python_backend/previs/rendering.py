@@ -198,8 +198,9 @@ def completion_outcome(job):
     issues.extend(deepcopy((job.get('executionPreflight') or {}).get('issues', [])))
     gate_issues = (job.get('sceneRenderGate') or {}).get('issues', [])
     for row in gate_issues:
-        issue = {**deepcopy(row), 'stage': 'previs_runtime_validation',
-                 'completionTarget': 'final_video_model'}
+        issue = {**deepcopy(row), 'completionTarget': 'final_video_model'}
+        if row.get('path') in ('requiredMeasurements', 'contacts', 'visibility', 'camera', 'supportValidation'):
+            issue['stage'] = 'previs_runtime_validation'
         match = next((existing for existing in issues if all(
             existing.get(key) == value for key, value in row.items() if key != 'path'
         ) and existing.get('path', row.get('path')) == row.get('path')), None)
@@ -223,7 +224,13 @@ def completion_outcome(job):
         if issue not in issues:issues.append(issue)
     violated=bool(any(issue.get('status')!='unverified' for issue in issues)
                   or (quality or {}).get('status')=='mismatch')
-    incomplete=bool(gate_issues or violated)
+    completion_issues = [issue for issue in issues if issue.get('stage') != 'previs_runtime_validation']
+    incomplete = any(issue.get('status') != 'unverified' for issue in completion_issues) or any(
+        issue.get('completionTarget') == 'final_video_model'
+        for issue in completion_issues
+    )
+    if not issues and (quality or {}).get('status') == 'mismatch':
+        incomplete = True
     verified=bool(quality and quality.get('semanticStatus') in ('matched','verified') and not incomplete and not issues)
     compliance={'status':'violated' if violated else 'matched_samples' if verified else 'unverified',
                 'issues':issues,'scope':'previs_execution_and_available_measurements'}

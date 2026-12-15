@@ -171,7 +171,7 @@ def _interaction_source(path, actions):
     }, {'ENVIRONMENT_PROP_ACTIONS': ENVIRONMENT_PROP_ACTIONS, '_BODY_CONTROLLED': _BODY_CONTROLLED})
 
 
-def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _expression_preview=False):
+def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _expression_preview=False, motion_code=""):
     plan = validate_scene(plan, duration)
     resources = Path(__file__).resolve().parents[1] / 'resources'
     actions = {track['action'] for track in plan['tracks']}
@@ -195,7 +195,11 @@ def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _e
         sources.append(_runtime_source(resources / 'scene_expression.py'))
     if any(subject['kind'] in ('quadruped', 'bird') for subject in plan['subjects']):
         sources.append(_runtime_source(resources / 'scene_animals.py'))
-    sources.append(_runtime_source(resources / 'scene_runtime.py'))
+    runtime = _runtime_source(resources / 'scene_runtime.py')
+    if motion_code:
+        sources.append(motion_code)
+        runtime = re.sub(r'\bsample_track(?=\()', '_hybrid_sample', runtime)
+    sources.append(runtime)
     source = '\n'.join(sources)
     # Scene data is always parsed as JSON; the remote tool receives reviewed Python source.
     payload = json.dumps(plan, ensure_ascii=False, allow_nan=False, separators=(',', ':'))

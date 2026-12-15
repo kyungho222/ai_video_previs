@@ -100,6 +100,8 @@ def _mentions(text, *, include_unmodeled=False, include_context=False):
                 particle=r'(?:들)?(?:으로부터|으로|에서|에게|까지|부터|처럼|보다|하고|랑|와|과|의|이|가|을|를|은|는|도|에|로|만|다)?(?:은|는|도|만)?'
                 pattern = r'(?<![가-힣A-Za-z])' + re.escape(alias) + r'(?='+particle+r'(?:[^가-힣A-Za-z0-9_]|$))'
             for match in re.finditer(pattern, text, re.I):
+                if alias == '노' and text[match.end():].startswith('을'):
+                    continue  # 노을 is sunset. The object-marker form for the oar is 노를.
                 # Korean 책장 is both a bookcase and a page. A page-turning
                 # predicate is not evidence for a separate furniture instance.
                 if alias == '책장' and re.match(
@@ -108,9 +110,15 @@ def _mentions(text, *, include_unmodeled=False, include_context=False):
                     text[match.end():]):
                     continue
                 matches.append((match.start(), match.end(), key, match.group()))
+    has_capture_device = any(key in ('phone', 'camera') for _, _, key, _ in matches)
     resolutions = {row['start']: row for row in _seat_reference_resolutions(text)}
     selected = []
     for start, end, key, word in sorted(matches, key=lambda m: (m[0], -(m[1] - m[0]))):
+        context = text[max(0, start - 32):start]
+        if (key == 'button' and has_capture_device
+                and re.search(r'(?:셔터|shutter)\s*$', context, re.I)
+                and not re.search(r'(?:별도|독립형|리모컨|원격|\bremote\b|\bseparate\b)[^.!?\n]*$', context, re.I)):
+            continue
         if word.lower() in MATERIAL_MODIFIERS and re.match(
                 r'\s+(?:조각|토막|톱밥|가루|파편|판자|칩|(?:pieces?|chips?|fragments?|dust|planks?)(?![a-z]))', text[end:], re.I):
             # A material fragment is its own source-backed prop, not the whole
@@ -144,6 +152,43 @@ PERSON_PATTERN = re.compile(
     r'(?<![가-힣A-Za-z])(남성|남자|여성|여자|women|woman|men|man)'
     r'(?:(?![가-힣A-Za-z])|(?=(?:인|이며|이고|이다|으로|에게|께서|[이가은는을를와과도의에])(?:\s|[,.:!?()\[\]]|$)))'
     r'(?:\s*(\d+)\s*(명|인)?)?', re.I)
+
+
+_LETTERED_PERSON = re.compile(
+    r'(?<![\w-])(?:인물|등장인물|캐릭터|배역|person|character|actor|cast)[ \t]+([A-Z])'
+    r'(?=(?:은|는|이|가|의|을|를|와|과|에게|께서)?(?:[^\w-]|$))'
+)
+_GENDERED_CAST_LABEL = re.compile(
+    r'(?<![\w-])(여자|여성|남자|남성)[ \t]*([A-Z])'
+    r'(?=(?:은|는|이|가|의|을|를|와|과|에게|께서)?(?:[^\w-]|$))'
+)
+_NUMBERED_PLAYER_LABEL = re.compile(
+    r'(?<![\w-])(?:player|선수)[ \t]+([1-9]\d?)'
+    r'(?=(?:은|는|이|가|의|을|를|와|과|에게|께서)?(?:[^\w-]|$))', re.I
+)
+
+
+def gendered_cast_role(label):
+    match = _GENDERED_CAST_LABEL.fullmatch(label.strip()) if isinstance(label, str) else None
+    return (PERSON_TYPES[match[1]], ord(match[2]) - ord('A') + 1) if match else None
+
+
+def authored_cast_labels(source):
+    """Keep the original spelling of each explicitly named cast slot."""
+    labels = {}
+    text = _registry_source(source)
+    for match in _GENDERED_CAST_LABEL.finditer(text):
+        labels.setdefault(gendered_cast_role(match[0]), match[0])
+    for match in _NUMBERED_PLAYER_LABEL.finditer(text):
+        labels.setdefault(('person', int(match[1])), match[0])
+    return labels
+
+
+def lettered_person_alias(label):
+    """A bare letter is an alias only when the label declares that person."""
+    if isinstance(label, str) and (match := _LETTERED_PERSON.match(label.strip())):
+        return match[1]
+    return None
 
 
 def extract_requested_people(text):
@@ -278,6 +323,13 @@ def _registry_role(subject):
     if subject.get('kind') == 'human':
         numbered=_known_person(subject)
         if numbered:return numbered
+        if named := gendered_cast_role(subject.get('label')):
+            return named
+        if player := _NUMBERED_PLAYER_LABEL.fullmatch(subject.get('label') or ''):
+            return ('person', int(player[1]))
+        letter = lettered_person_alias(subject.get('label'))
+        if letter:
+            return ('person', ord(letter) - ord('A') + 1)
         people=extract_requested_people(str(subject.get('label','')))
         return (people[0][0],None) if len(people)==1 else ('person',1) if _neutral_person(subject.get('label')) else None
     if subject.get('kind') == 'prop':
@@ -309,7 +361,11 @@ def build_object_registry(source, *, baseline=None, assets=()):
                 row['required'] = False
     # Reuse the existing person extractor, allowing ordinary Korean case particles.
     people_text = re.sub(r'(남성|남자|여성|여자)(?=[이가은는을를와과도의에](?:\s|$))',r'\1 ',text)
-    people = extract_requested_people(people_text)
+    people = extract_requested_people(_GENDERED_CAST_LABEL.sub(' ', people_text))
+    authored_labels = authored_cast_labels(source)
+    people.extend(role for role in authored_labels if role not in people)
+    letters = {ord(match[1]) - ord('A') + 1: match[1] for match in _LETTERED_PERSON.finditer(text)}
+    people.extend(('person', index) for index in letters if ('person', index) not in people)
     from .office_layout import needs_second_workstation
     if len(people) == 1 and needs_second_workstation(text):
         people.append(('person', 2))
@@ -318,7 +374,9 @@ def build_object_registry(source, *, baseline=None, assets=()):
     people.extend(('person', index) for index in range(len(people)+1, count+1))
     if not people and not any(row['kind']=='human' for row in rows) and _neutral_person(text):
         people=[('person',1)]
-    facts = [('human', (kind, number), ('여성' if kind == 'female' else '남성' if kind == 'male' else '주인공')+' '+str(number))
+    facts = [('human', (kind, number),
+              f'인물 {letters[number]}' if kind == 'person' and number in letters else
+              ('여성' if kind == 'female' else '남성' if kind == 'male' else '주인공') + ' ' + str(number))
              for kind, number in people]
     if needs_second_workstation(text):
         facts = [(kind, role, '직원 2' if kind == 'human' and role == ('person', 2) else label)
@@ -333,6 +391,7 @@ def build_object_registry(source, *, baseline=None, assets=()):
         if len(sides) == 2:
             facts = [(kind, role, sides[('왼쪽', '오른쪽')[role[1]-1]] + ' ' + label
                       if role[0] == gender else label) for kind, role, label in facts]
+    facts = [(kind, role, authored_labels.get(role, label)) for kind, role, label in facts]
     facts += [('prop', role, label) for role, label in _mentions(text, include_unmodeled=True)]
     handheld = _source_handheld_props(text)
     facts += [('prop',role,evidence['label']) for role,evidence in handheld.items()]
@@ -345,6 +404,8 @@ def build_object_registry(source, *, baseline=None, assets=()):
             if len(compatible)==1 and sum(r[0]=='human' and r[1][0]==role[0] for r in facts)==1:
                 matching=compatible
         if matching:
+            if len(matching) == 1 and role in authored_labels:
+                matching[0]['label'] = label
             continue
         token = '_'.join(map(str, role)) if isinstance(role, tuple) else role
         ident = 'requested_'+token
@@ -932,7 +993,11 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
         elif isinstance(node,list):
             for item in node:bind(item)
     for row in rows:
-        if isinstance(row,dict):row['id']=aliases.get(row.get('id'),row.get('id'))
+        row['id'] = aliases.get(row['id'], row['id'])
+        registered_label = known.get(row['id'], {}).get('label')
+        if row.get('kind') == 'human' and (gendered_cast_role(registered_label)
+                or _NUMBERED_PLAYER_LABEL.fullmatch(registered_label or '')):
+            row['label'] = registered_label
     bind(result)
     camera_changes = _restore_camera_commands(result, {row['id'] for row in rows} | known.keys(), source)
     if camera_changes:

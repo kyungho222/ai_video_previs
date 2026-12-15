@@ -9,6 +9,7 @@ from copy import deepcopy
 from uuid import uuid4
 from ..cloud_python import HIGGSFIELD_PYTHON_BYTES, check_cloud_python_size, prepare_cloud_python
 from .rendering import completion_outcome, finalize_current_previs
+from .execution_assets import bind_execution_assets
 from .compiler import compile_scene
 from ..remote_tools import operation_recovery_needed
 from ..scene_contract import legacy_plan
@@ -119,6 +120,35 @@ def critical_execution_issues(job, validation, quality, *, measurement_failed=Fa
     return critical
 
 
+def causal_execution_feedback(issues, design):
+    kinds = {'hold_contact', 'character_contact', 'prop_interaction', 'prop_final_state',
+             'root_execution', 'ownership', 'ownership_transfer', 'transfer_ownership_maintenance'}
+    props = {row['id'] for row in design.get('subjects', []) if row.get('kind') == 'prop'}
+    tracks = design.get('tracks', [])
+    findings = []
+    for issue in issues:
+        kind = issue.get('kind')
+        if (issue.get('status') == 'unverified' or
+                (kind not in kinds and issue.get('path') != 'contacts')):
+            continue
+        if kind == 'root_execution' and issue.get('subject') not in props:
+            continue
+        checks = (issue.get('details') or {}).get('checks', [])
+        objects = {row.get(key) for row in [issue, *checks] for key in ('subject', 'target', 'prop', 'owner')} - {None}
+        related = [track for track in tracks
+                   if objects.intersection(track.get(key) for key in ('subject', 'target', 'interactionTarget', 'releaseTarget'))]
+        if not related:
+            continue
+        findings.append({**issue, 'repairScope': 'action_dependency',
+                         'relatedTracks': [{key: track[key] for key in (
+                             'subject', 'action', 'target', 'interactionTarget', 'releaseTarget',
+                             'hand', 'ownership', 'start', 'end', 'sourceBeat', 'sourceCard', 'motion'
+                         ) if track.get(key) is not None} for track in related],
+                         'initialOwnership': [row for row in design.get('initialOwnership', [])
+                                              if row.get('prop') in objects]})
+    return findings
+
+
 async def run_scene(client, job, design, history, emit,*,correction_request=None, prepared=False, review_request=None):
     job['sceneRenderGate'] = {'status': 'pending'}
     prepared_started=time.monotonic()
@@ -134,6 +164,8 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         job['relationQuality']={'status':'warning','passed':False}
     elif not prepared:
         design = prepare_execution(design, job, emit)
+    if job.get('executionAgentEnabled'):
+        design = bind_execution_assets(job, design)
     if review_request is not None:
         design = await review_prepared_execution(review_request, job, design, emit)
         preflight = job.get('executionPreflight') or {}
@@ -142,43 +174,30 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                 raise SceneDesignError('실행 전 검증에서 새 설계가 필요한 불일치가 확인됐습니다.',
                                        preflight.get('issues'), stage='execution_preflight')
             emit('log', '[previs-validation] 실행 전 검증 불일치 기록 · 실행 계속')
-    if job.get('previsAssetBindingVersion'):
-        from ..asset_object_bindings import resolve_scene_asset_bindings
-        from ..character_direction import previs_asset_appearance
-        from ..scene_contract import validate_scene
-        bindings, issues = resolve_scene_asset_bindings(job.get('previsCharacterAssets', ()), design['subjects'],
-                                                        saved=job.get('previsAssetBindings', ()), match_labels=False)
-        job['previsAssetBindings'] = bindings
-        job.setdefault('previsCastingReport', []).extend(issues)
-        story = job.get('scenePrompt') or job.get('request', '')
-        cast_bindings = [row for row in bindings if row['purpose'] == 'cast']
-        design = validate_scene(previs_asset_appearance(design, story, cast_bindings), job['duration'])
-    elif job.get('previsCharacterAssets'):
-        from ..character_direction import previs_asset_appearance, previs_character_cast
-        from ..scene_contract import validate_scene
-        story = job.get('scenePrompt') or job.get('request', '')
-        planned = {row['assetId']: row['objectId'] for row in job.get('previsAssetBindings', [])}
-        assets = [{**asset, 'sourceObjectId': planned[asset['id']]} if asset['id'] in planned else asset
-                  for asset in job['previsCharacterAssets']]
-        bindings, report = previs_character_cast(assets, design['subjects'], story)
-        design = validate_scene(previs_asset_appearance(design, story, bindings), job['duration'])
-        job['previsAssetBindings'] = bindings
-        job['previsCastingReport'] = report
-        emit('log', '[previs-casting] 에셋 변경 · 연결 ' + str(len(bindings)) + '개')
+    if not job.get('executionAgentEnabled'):
+        design = bind_execution_assets(job, design)
     emit('log', '[previs-adapter] 공통 장면 변환 완료 · 미확정 ' + str(len(job['sceneAdapter']['unresolved'])) + '건')
     emit('checkpoint', None)
-    code = compile_scene(design, job['duration'], job['aspect'], job_id=job['id'])
+    from .hybrid_motion import prepare_motion
+    motion_code = await prepare_motion(review_request, job, design, emit)
+    compile_options = {'motion_code': motion_code} if motion_code else {}
+    code = compile_scene(design, job['duration'], job['aspect'], job_id=job['id'], **compile_options)
     # Parse/compile locally before any project mutation; model strings are literals only.
     compile(code, '<server-owned-scene>', 'exec')
     prepared_code = prepare_cloud_python(code)
     original_bytes = len(prepared_code.encode('utf-8'))
     if original_bytes > HIGGSFIELD_PYTHON_BYTES:
-        compact_code = compile_scene(design, job['duration'], job['aspect'], job_id=job['id'], compact_data=True)
+        compact_code = compile_scene(design, job['duration'], job['aspect'], job_id=job['id'], compact_data=True, **compile_options)
         compact_prepared = prepare_cloud_python(compact_code)
         if len(compact_prepared.encode('utf-8')) < original_bytes:
             prepared_code = compact_prepared
+            code = compact_code
         emit('log', f'[previs-scene] 장면 데이터 압축 · {original_bytes} → '
                     f'{len(prepared_code.encode("utf-8"))}바이트')
+    if motion_code and len(prepared_code.encode('utf-8')) > HIGGSFIELD_PYTHON_BYTES:
+        job['hybridMotion']['status'] = 'skipped_size_limit'
+        code = compile_scene(design, job['duration'], job['aspect'], job_id=job['id'], compact_data=True)
+        prepared_code = prepare_cloud_python(code)
     job['sceneAdapter']['executionBytes'] = len(prepared_code.encode('utf-8'))
     job.setdefault('pipelineTiming',{})['python_execution_preparation']=time.monotonic()-prepared_started
     job['sceneDesign'] = design
@@ -317,7 +336,9 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         'issues':quality['sourceEvidenceAudit']['issues'],'evidence':'literal_source_vs_plan'}
     if not validation['sourceEvidence']['passed']:validation['passed']=False
     if not validation.get('passed'):
-        quality['issues'].extend(i for i in execution_validation_issues(validation)
+        quality['issues'].extend(
+                                 i if i.get('path') == 'executionContract' else {**i, 'stage': 'previs_runtime_validation'}
+                                 for i in execution_validation_issues(validation)
                                  if i.get('path') not in ('requiredMeasurements', 'sourceEvidence')
                                  and (i.get('path') != 'camera' or not runtime.get('cameraQuality')))
         if quality['issues']:
@@ -331,12 +352,35 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     job['cameraQuality'] = {'projectId': project_id, 'issues': quality['issues'],
                             'status': 'mismatch' if quality['issues'] else quality['camera']['status'],
                             'framingChecked': bool(runtime.get('cameraQuality'))}
-    emit('log', '[previs-intent] 실행 불일치 ' + str(len(quality['issues'])) + '건 · 의미 일치 확인 불가 · 추가 AI 호출 없음')
+    emit('log', '[previs-intent] 실행 불일치 ' + str(len(quality['issues'])) + '건 · 의미 일치 확인 불가')
     if quality['issues']:
         emit('log', '[previs-intent-details] ' + json.dumps(quality['issues'], ensure_ascii=False))
     budget = job.setdefault('runtimeCorrectionBudget', {'used': 0, 'limit': RUNTIME_CORRECTION_LIMIT})
     budget['limit'] = RUNTIME_CORRECTION_LIMIT
     critical = critical_execution_issues(job, validation, quality, measurement_failed=measurement_failed)
+    causal_feedback = causal_execution_feedback(critical, design)
+    repair_limit = max(RUNTIME_CORRECTION_LIMIT, 1) if causal_feedback else RUNTIME_CORRECTION_LIMIT
+    budget['limit'] = max(budget['limit'], repair_limit, budget['used'])
+    regeneration_owns_repair = job.get('regenerateIncomplete') and not causal_feedback
+    if job.get('executionAgentEnabled'):
+        from .execution_agent import record_measurements
+        record_measurements(job, validation, critical, measurement_failed)
+    if critical:
+        for row in critical[:6]:
+            emit('log', f"[previs-feedback] 실측 보정 대상 · {row.get('reason') or row.get('kind')}"
+                 f" · {row.get('subject') or '-'} → {row.get('target') or '-'} · {row.get('action') or '-'}"
+                 f" · {row.get('start', '?')}~{row.get('end', '?')}초 · 측정 표본={row.get('measuredSamples', '?')}")
+            for binding in (design.get('initialOwnership') or []):
+                if row.get('target') and binding.get('prop') == row['target']:
+                    emit('log', f"[previs-feedback] 실행 계약 초기 소유 · {binding.get('prop')} · "
+                         f"{binding.get('owner')} · 손={binding.get('hand') or '미지정'}")
+        gates = [reason for blocked, reason in (
+            (regeneration_owns_repair, '재생성 경로'),
+            (measurement_failed, '실측 미완료'),
+            (correction_request is None, '요청 함수 없음'),
+            (budget.get('used', 0) >= repair_limit, '보정 한도 도달')) if blocked]
+        if gates:
+            emit('log', '[previs-feedback] 실측 기반 재설계·재실행 생략 · ' + ', '.join(gates))
     failed = bool(critical)
     attempts=job.setdefault('runtimeCorrectionAttempts',[])
     active=attempts[-1] if attempts and attempts[-1].get('status')=='reexecuting' else None
@@ -346,17 +390,17 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             executionOperationId=operation_id)
         emit('log','[previs-runtime-repair] 재검증 '+('핵심 불일치 남음' if failed else '핵심 검증 통과'))
         emit('checkpoint',None)
-    while (failed and not job.get('regenerateIncomplete') and not measurement_failed and correction_request is not None
-           and budget.get('used', 0) < RUNTIME_CORRECTION_LIMIT):
+    while (failed and not regeneration_owns_repair and not measurement_failed and correction_request is not None
+           and budget.get('used', 0) < repair_limit):
         # Retry only from a settled scene with measured or source-backed failures.
-        feedback = critical
+        feedback = causal_feedback or critical
         budget['used'] += 1
         attempt={'attempt':budget['used'],'status':'requested','projectId':project_id,
             'sourceOperationId':operation_id,'issuesBefore':deepcopy(feedback),
             'validationBefore':deepcopy(validation),'sceneDesignBefore':deepcopy(design),
             'sceneDirectionBefore':deepcopy(job.get('sceneDirection'))}
         attempts.append(attempt)
-        emit('log', f"[previs-runtime-repair] 핵심 오류 보정 {attempt['attempt']}/{RUNTIME_CORRECTION_LIMIT}"
+        emit('log', f"[previs-runtime-repair] 핵심 오류 보정 {attempt['attempt']}/{repair_limit}"
                     f" · {len(feedback)}건")
         emit('checkpoint',None)
         # Preserve the last executed scene if the model cannot provide a valid
@@ -386,6 +430,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             if (fallback := job.pop('previsFallback', None)) is not None:
                 attempt['previousFallback'] = deepcopy(fallback)
             attempt.update(status='reexecuting')
+            emit('log', '[previs-feedback] 보정 설계로 Blender 장면 재실행 시작')
             emit('checkpoint',None)
             return await run_scene(client,job,repaired,history,emit,correction_request=correction_request)
     job['sceneRenderGate'] = {'status': 'ready_with_warnings' if critical else 'ready',

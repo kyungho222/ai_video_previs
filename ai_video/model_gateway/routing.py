@@ -246,6 +246,16 @@ def _error_diagnostics(response, body):
         elif isinstance(detail, dict):
             error = detail
     if not isinstance(error, dict):
+        status = data.get('status')
+        if status in ('incomplete', 'failed', 'cancelled'):
+            incomplete = data.get('incomplete_details')
+            reason = _safe_code(incomplete.get('reason')) if isinstance(incomplete, dict) else 'unknown_error'
+            usage = data.get('usage')
+            output = usage.get('output_tokens') if isinstance(usage, dict) else None
+            limit = body.get('max_output_tokens')
+            count = (f' · 출력 토큰 {output}/{limit}'
+                     if type(output) is int and type(limit) is int else '')
+            return f'응답 상태={status} · 사유={reason}{count}', '-', request_id
         return 'no_structured_error', '-', request_id
     param = _safe_code(error.get('param'))
     message = error.get('message')

@@ -1,4 +1,4 @@
-"""Replicate transport for the official Seedance video models."""
+"""Replicate video transport and model-specific input adapters."""
 
 import asyncio
 from base64 import b64encode
@@ -125,29 +125,8 @@ def _privacy_failure(error):
     return failure
 
 
-class SeedanceAdapter:
-    capabilities = VideoCapabilities(
-        provider="replicate_video",
-        label="Seedance 2.0 Fast",
-        model=MODEL,
-        regions=("global",),
-        resolutions=("480P", "720P"),
-        min_duration=4,
-        max_duration=15,
-        reference_image_limit=9,
-        prompt_limit=4000,
-        prompt_target=2000,
-        prompt_profile="seedance-v2",
-        reference_audio_limit=3,
-        audio_reference_control="general_reference_not_speaker_bound",
-    )
-
-    def __init__(self, token, *, transport=None, model=MODEL):
-        label, duration, resolutions, images, audio = SEEDANCE_VARIANTS[model]
-        self.capabilities = replace(
-            type(self).capabilities, label=label, model=model, max_duration=duration,
-            resolutions=resolutions, reference_image_limit=images, reference_audio_limit=audio,
-        )
+class ReplicateVideoAdapter:
+    def __init__(self, token, *, transport=None):
         self.token = (token or "").strip()
         self.transport = transport
 
@@ -157,7 +136,7 @@ class SeedanceAdapter:
 
     async def _request(self, method, path, action, **kwargs):
         if not self.configured:
-            raise VideoError("Seedance 영상 생성을 위한 Replicate API 인증이 필요합니다.")
+            raise VideoError("Replicate 영상 생성을 위한 Replicate API 인증이 필요합니다.")
         try:
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(90, connect=15),
@@ -221,27 +200,114 @@ class SeedanceAdapter:
         if mode not in ("spatial", "spatial_motion") or spatial_input not in (
             "first_frame", "first_last", "references",
         ):
-            raise VideoError("Seedance 공간 가이드 입력 방식을 확인하세요.")
+            raise VideoError("Replicate 공간 가이드 입력 방식을 확인하세요.")
         if not guides:
-            raise VideoError("Seedance 공간 가이드 이미지가 없습니다.")
+            raise VideoError("Replicate 공간 가이드 이미지가 없습니다.")
         if mode == "spatial_motion" and (spatial_input != "references" or not motion_url):
-            raise VideoError("Seedance 동작 영상은 공간 참조 이미지 방식에서 함께 전달할 수 있습니다.")
+            raise VideoError("Replicate 동작 영상은 공간 참조 이미지 방식에서 함께 전달할 수 있습니다.")
         if spatial_input == "first_frame":
             if len(guides) != 1:
-                raise VideoError("Seedance 시작 이미지 방식에는 가이드 한 장이 필요합니다.")
+                raise VideoError("Replicate 시작 이미지 방식에는 가이드 한 장이 필요합니다.")
             return [{"type": "first_frame", "url": guides[0]["url"]}]
         if spatial_input == "first_last":
             if len(guides) != 2:
-                raise VideoError("Seedance 시작·종료 이미지 방식에는 가이드 두 장이 필요합니다.")
+                raise VideoError("Replicate 시작·종료 이미지 방식에는 가이드 두 장이 필요합니다.")
             return [{"type": kind, "url": guide["url"]}
                     for kind, guide in zip(("first_frame", "last_frame"), guides)]
         limit = self.capabilities.reference_image_limit
         if len(assets) + len(guides) > limit:
-            raise VideoError(f"Seedance 참고 에셋과 가이드는 합계 {limit}장까지 전달할 수 있습니다.")
+            raise VideoError(f"Replicate 참고 에셋과 가이드는 합계 {limit}장까지 전달할 수 있습니다.")
         media = [{"type": "reference_image", "url": item["url"]} for item in [*assets, *guides]]
         if mode == "spatial_motion":
             media.append({"type": "reference_video", "url": motion_url})
         return media
+
+    async def poll(self, task_id, region):
+        if not isinstance(task_id, str) or not PREDICTION_ID.fullmatch(task_id):
+            raise VideoError("Replicate 작업 ID가 올바르지 않습니다.")
+        data = await self._request("GET", "/predictions/" + task_id, "작업 상태 조회")
+        if data.get("id") != task_id:
+            raise VideoError("Replicate 작업 조회 응답의 ID가 일치하지 않습니다.")
+        state = data.get("status")
+        result = {"task_status": STATES.get(state, "UNKNOWN") if isinstance(state, str) else "UNKNOWN"}
+        if result["task_status"] == "SUCCEEDED":
+            url = data.get("output")
+            if not isinstance(url, str):
+                raise VideoError("Replicate 결과 영상 주소를 확인할 수 없습니다.")
+            result["video_url"] = url
+        elif result['task_status'] in ('FAILED', 'CANCELED') and isinstance(data.get('error'), str):
+            if result['task_status'] == 'FAILED' and (failure := _privacy_failure(data['error'])):
+                result['provider_failure'] = {**failure, 'provider': self.capabilities.provider,
+                                              'model': self.capabilities.model}
+                return result
+            detail = redact(data['error'])
+            detail = re.sub(r'(?:https?://|data:)[^\s"<>]+', '[주소 숨김]', detail)
+            detail = re.sub(r'(?<!\w)(?:/tmp/|/var/tmp/)[^\s"<>]+', '[임시 파일]', detail)
+            detail = re.sub(r'\br8_[\w-]+', '[인증정보 숨김]', detail)
+            if self.token:
+                detail = detail.replace(self.token, '[인증정보 숨김]')
+            result['error_detail'] = ' '.join(detail.split())[:500].rstrip()
+        return result
+
+    async def download(self, url, target, *, max_bytes=MAX_REFERENCE_BYTES):
+        try:
+            parsed = httpx.URL(url)
+        except (ValueError, httpx.InvalidURL, TypeError):
+            raise VideoError("Replicate 결과 영상 주소가 올바르지 않습니다.") from None
+        host = parsed.host
+        if parsed.scheme != "https" or not (host == "replicate.delivery" or host.endswith(".replicate.delivery")):
+            raise VideoError("Replicate 결과 영상 저장소 주소가 올바르지 않습니다.")
+        await download_video(url, target, max_bytes=max_bytes, transport=self.transport)
+
+    @staticmethod
+    def failure_message(result):
+        failure = result.get('provider_failure') or {}
+        if failure.get('kind') == 'reference_image_privacy':
+            stylesheet = (failure.get('imageAsset') or {}).get('stylesheetId')
+            asset = f'디자인시트 {stylesheet}번 참조 이미지' if type(stylesheet) is int else '참조 이미지'
+            return (f'Replicate가 {asset}를 실존 인물 가능성으로 차단했습니다. '
+                    '같은 요청을 다시 보내기 전에 에셋 또는 영상 모델을 확인하세요.')
+        detail = result.get('error_detail')
+        if result.get("task_status") == "CANCELED":
+            return "Replicate 영상 작업이 취소되었습니다." + (f' {detail}' if detail else '')
+        if detail:
+            return f'Replicate 영상 작업 실패 · {detail}'
+        return "Replicate 영상 작업을 완료하지 못했습니다. Replicate 작업 내역을 확인하세요."
+
+    async def _submit_prediction(self, inputs):
+        # Prediction creation is asynchronous. Do not retry a paid POST.
+        response = await self._request("POST", f"/models/{self.capabilities.model}/predictions", "영상 생성 제출",
+                                       json={"input": inputs})
+        task_id = response.get("id")
+        if not isinstance(task_id, str) or not PREDICTION_ID.fullmatch(task_id):
+            raise VideoError("Replicate 요청의 접수 ID를 확인할 수 없습니다.")
+        return task_id
+
+
+class SeedanceAdapter(ReplicateVideoAdapter):
+    capabilities = VideoCapabilities(
+        provider="replicate_video",
+        label="Seedance 2.0 Fast",
+        model=MODEL,
+        regions=("global",),
+        resolutions=("480P", "720P"),
+        min_duration=4,
+        max_duration=15,
+        reference_image_limit=9,
+        prompt_limit=4000,
+        prompt_target=2000,
+        prompt_profile="seedance-v2",
+        reference_audio_limit=3,
+        audio_reference_control="general_reference_not_speaker_bound",
+    )
+
+    def __init__(self, token, *, transport=None, model=MODEL):
+        label, duration, resolutions, images, audio = SEEDANCE_VARIANTS[model]
+        self.capabilities = replace(
+            type(self).capabilities, label=label, model=model, max_duration=duration,
+            resolutions=resolutions, reference_image_limit=images, reference_audio_limit=audio,
+        )
+        super().__init__(token, transport=transport)
 
     async def submit(self, reference, prompt, duration, resolution, region, *,
                      reference_images=None, reference_audio=None, scene_prompt="",
@@ -295,62 +361,67 @@ class SeedanceAdapter:
                 inputs["image" if kind == "first_frame" else "last_frame_image"] = url
         if audio:
             inputs["reference_audios"] = audio
-        # Prediction creation is asynchronous. Do not retry a paid POST.
-        response = await self._request("POST", f"/models/{self.capabilities.model}/predictions", "영상 생성 제출",
-                                       json={"input": inputs})
-        task_id = response.get("id")
-        if not isinstance(task_id, str) or not PREDICTION_ID.fullmatch(task_id):
-            raise VideoError("Seedance 요청의 접수 ID를 확인할 수 없습니다.")
-        return task_id
+        return await self._submit_prediction(inputs)
 
-    async def poll(self, task_id, region):
-        if not isinstance(task_id, str) or not PREDICTION_ID.fullmatch(task_id):
-            raise VideoError("Replicate 작업 ID가 올바르지 않습니다.")
-        data = await self._request("GET", "/predictions/" + task_id, "작업 상태 조회")
-        if data.get("id") != task_id:
-            raise VideoError("Replicate 작업 조회 응답의 ID가 일치하지 않습니다.")
-        state = data.get("status")
-        result = {"task_status": STATES.get(state, "UNKNOWN") if isinstance(state, str) else "UNKNOWN"}
-        if result["task_status"] == "SUCCEEDED":
-            url = data.get("output")
-            if not isinstance(url, str):
-                raise VideoError("Seedance 결과 영상 주소를 확인할 수 없습니다.")
-            result["video_url"] = url
-        elif result['task_status'] in ('FAILED', 'CANCELED') and isinstance(data.get('error'), str):
-            if result['task_status'] == 'FAILED' and (failure := _privacy_failure(data['error'])):
-                result['provider_failure'] = {**failure, 'provider': self.capabilities.provider,
-                                              'model': self.capabilities.model}
-                return result
-            detail = redact(data['error'])
-            detail = re.sub(r'(?:https?://|data:)[^\s"<>]+', '[주소 숨김]', detail)
-            detail = re.sub(r'(?<!\w)(?:/tmp/|/var/tmp/)[^\s"<>]+', '[임시 파일]', detail)
-            detail = re.sub(r'\br8_[\w-]+', '[인증정보 숨김]', detail)
-            if self.token:
-                detail = detail.replace(self.token, '[인증정보 숨김]')
-            result['error_detail'] = ' '.join(detail.split())[:500].rstrip()
-        return result
 
-    async def download(self, url, target, *, max_bytes=MAX_REFERENCE_BYTES):
-        try:
-            parsed = httpx.URL(url)
-        except (ValueError, httpx.InvalidURL, TypeError):
-            raise VideoError("Seedance 결과 영상 주소가 올바르지 않습니다.") from None
-        host = parsed.host
-        if parsed.scheme != "https" or not (host == "replicate.delivery" or host.endswith(".replicate.delivery")):
-            raise VideoError("Seedance 결과 영상 저장소 주소가 올바르지 않습니다.")
-        await download_video(url, target, max_bytes=max_bytes, transport=self.transport)
+class HailuoAdapter(ReplicateVideoAdapter):
+    capabilities = VideoCapabilities(
+        provider="replicate_video",
+        label="Hailuo 03 (MiniMax H3)",
+        model="minimax/h3",
+        catalog_aliases=(("replicate_video", "hailuo-03"),),
+        regions=("global",),
+        resolutions=("768P", "2K"),
+        reference_modes=("text", "images", "video", "spatial", "spatial_motion"),
+        reference_image_limit=9,
+        reference_audio_limit=3,
+        audio_reference_control="general_reference_not_speaker_bound",
+        min_duration=4,
+        max_duration=15,
+        use_wan_direction=True,
+        require_concrete_ratio=True,
+    )
 
-    @staticmethod
-    def failure_message(result):
-        failure = result.get('provider_failure') or {}
-        if failure.get('kind') == 'reference_image_privacy':
-            stylesheet = (failure.get('imageAsset') or {}).get('stylesheetId')
-            asset = f'디자인시트 {stylesheet}번 참조 이미지' if type(stylesheet) is int else '참조 이미지'
-            return (f'Seedance가 {asset}를 실존 인물 가능성으로 차단했습니다. '
-                    '같은 요청을 다시 보내기 전에 에셋 또는 영상 모델을 확인하세요.')
-        detail = result.get('error_detail')
-        if result.get("task_status") == "CANCELED":
-            return "Seedance 영상 작업이 취소되었습니다." + (f' {detail}' if detail else '')
-        if detail:
-            return f'Seedance 영상 작업 실패 · {detail}'
-        return "Seedance 영상 작업을 완료하지 못했습니다. Replicate 작업 내역을 확인하세요."
+    async def upload(self, path, region, *, media_type="video/mp4"):
+        if media_type.startswith("image/"):
+            return await self._upload_file(Path(path), media_type)
+        return await super().upload(path, region, media_type=media_type)
+
+    async def submit(self, reference, prompt, duration, resolution, region, *,
+                     reference_images=None, reference_audio=None, scene_prompt="",
+                     reference_mode="video", ratio="adaptive", final_prompt=None,
+                     guide_frames=None, spatial_input="references"):
+        prompt = final_prompt if final_prompt is not None else prompt
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > self.capabilities.prompt_limit:
+            raise PromptLengthError("Hailuo 03 최종 영상 프롬프트 길이를 확인하세요.")
+        assets = reference_images or []
+        audio = reference_audio or []
+        spatial = reference_mode in ("spatial", "spatial_motion")
+        validate_video_input(self, reference_mode, spatial_input, duration, resolution, region,
+                             len(assets) if not spatial or spatial_input == "references" else 0)
+        if ratio not in ASPECTS:
+            raise VideoError("Hailuo 03 영상 화면비를 확인하세요.")
+        if spatial:
+            media = self.build_media(reference_mode, spatial_input, assets, guide_frames or [], reference)
+        else:
+            media = [{"type": "reference_image", "url": item["url"]} for item in assets]
+            if reference_mode == "video":
+                if not reference:
+                    raise VideoError("Hailuo 03 동작 참조 영상이 없습니다.")
+                media.append({"type": "reference_video", "url": reference})
+        if reference_mode == "images" and not media:
+            raise VideoError("Hailuo 03 참고 이미지를 추가하세요.")
+        anchored = bool(media and media[0]["type"] == "first_frame")
+        if audio and (not media or anchored or len(audio) > self.capabilities.reference_audio_limit):
+            raise VideoError("Hailuo 03 참고 음원은 이미지·영상 참조 방식에서 최대 3개까지 사용할 수 있습니다.")
+        inputs = {"prompt": prompt, "duration": duration, "resolution": resolution,
+                  "ratio": "adaptive" if anchored else "16:9" if ratio == "adaptive" else ratio}
+        for item in media:
+            kind, url = item["type"], item["url"]
+            if kind in ("first_frame", "last_frame"):
+                inputs[kind + "_image"] = url
+            else:
+                inputs.setdefault(kind + "_urls", []).append(url)
+        if audio:
+            inputs["reference_audio_urls"] = audio
+        return await self._submit_prediction(inputs)

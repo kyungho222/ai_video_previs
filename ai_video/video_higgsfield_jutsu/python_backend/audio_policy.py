@@ -114,7 +114,7 @@ def resolve_speaker_labels(label, aliases):
         return [alias]
     if label in aliases:
         return []
-    pieces = re.split(r'\s*(?:[·ㆍ・,，]|(?:및|과|와)\s+|\band\b)\s*', label, flags=re.I)
+    pieces = re.split(r'\s*(?:[·ㆍ・,，&＆+＋]|(?:및|과|와)\s+|\band\b)\s*', label, flags=re.I)
     names = [resolve_one(piece) for piece in pieces]
     if len(names) < 2 or any(name is None for name in names):
         return []
@@ -131,6 +131,7 @@ def registered_speaker_aliases(cast):
         if isinstance(name, str) and name.strip():
             tiers[tier].setdefault(name.strip(), set()).add(ident)
     from .asset_object_bindings import character_role_terms
+    from .object_union import lettered_person_alias
     roles=('남성','남자','여성','여자','male','female','man','woman','boy','girl',
            '선생님','교사','학생','남학생','여학생','teacher','student')
     for actor in cast:
@@ -145,6 +146,7 @@ def registered_speaker_aliases(cast):
                     register(3, f'{term} {numbered[2]}', ident)
         for name in [actor.get('label'), *actor.get('aliases', [])]:
             register(1, name, ident)
+            register(1, lettered_person_alias(name), ident)
         for ref in actor.get('asset_refs', []):
             register(0, ref.get('asset_id'), ident)
             if 'bbox' not in ref and ref.get('source_name'):
@@ -153,6 +155,9 @@ def registered_speaker_aliases(cast):
                 register(2, filename.rsplit('.', 1)[0] if '.' in filename else filename, ident)
         actor_roles = character_role_terms(str(actor.get('label',''))+' '+
             ' '.join(actor.get('source_object_ids',[]))+' '+str(actor.get('identity_description','')))
+        for abbreviation, role in (('남', 'male'), ('여', 'female')):
+            if role in actor_roles:
+                register(3, abbreviation, ident)
         for name in roles:
             role = character_role_terms(name)
             if role and role <= actor_roles:
@@ -162,6 +167,11 @@ def registered_speaker_aliases(cast):
         for name, members in tier.items():
             if name not in aliases:
                 aliases[name] = members
+    # Preserve exact registered names and ambiguous role aliases.
+    for role in ('남자', '여자', '남성', '여성'):
+        particle = '가' if role.endswith('자') else '이'
+        if role in aliases:
+            aliases.setdefault(role + particle, aliases[role])
     for name in ('내레이션', '나레이션', '해설', 'narration', 'narrator'):
         aliases[name] = {'__narrator__'}
     # Older scenario instructions leaked this literal speaker slot into cards.
@@ -1097,10 +1107,17 @@ VOICE_PERFORMANCE_RULES = (
     "Preserve solo turns and layer distinct voices for prescribed unison or overlapping lines."
 )
 
+SPEECH_PROSODY_RULES = (
+    "For spoken dialogue, default to a slightly brisker conversational pace unless the line specifies otherwise. "
+    "Breathe briefly at natural phrase breaks when needed, gently stress the meaningful words, "
+    "and let intonation follow the speaker's intent within the assigned cue."
+)
+
+
 CONVERSATIONAL_VOICE_RULES = (
     "ORDINARY DIALOGUE: Perform like actors speaking to each other on a film set. "
     "React to the other person's words and expression; carry the emotion through each turn and shot. "
-    "Use everyday Korean intonation and connected pronunciation for Korean lines, with natural breaths and pauses. "
+    "Use everyday Korean intonation and connected pronunciation for Korean lines. " + SPEECH_PROSODY_RULES + " "
     "Avoid scripted recitation, evenly timed syllables and repetitive endings. Keep each voice, exact words and cue timing."
 )
 

@@ -16,13 +16,13 @@ _OPERATION_KINDS = {
     'curl_weight': ('dumbbell',), 'bench_press': ('barbell','dumbbell'),
     'open_door': ('door','fridge'), 'close_door': ('door','fridge'), 'open_drawer': ('drawer',),
     'close_drawer': ('drawer',), 'press_button': ('button','printer','keyboard','mouse'),
-    'toast': ('cup','drink','bottle'), 'selfie': ('phone',), 'use_phone': ('phone',), 'answer_phone': ('phone',), 'read_book': ('book',),
+    'toast': ('cup','drink','bottle'), 'selfie': ('phone',), 'use_phone': ('phone',), 'zoom_phone': ('phone',), 'show_phone': ('phone',), 'answer_phone': ('phone',), 'read_book': ('book',),
     'turn_page': ('book','document'), 'write': ('pen',), 'type_keyboard': ('keyboard',),
     'use_mouse': ('mouse',), 'drink': ('cup','drink','bottle'), 'eat': ('food','fork','spoon'),
     'pour': ('cup','drink','bottle'), 'wear_bag': ('bag',), 'chop': ('knife',),
 }
 _HELD_TASKS = ('brush_teeth','brush_hair','wipe_face','use_cooking_tool','pole_plant','curl_weight','bench_press')
-_HANDHELD_OPERATIONS = ('swing_equipment','toast','selfie','use_phone','answer_phone','write','drink','eat','pour','wear_bag','chop') + _HELD_TASKS
+_HANDHELD_OPERATIONS = ('swing_equipment','toast','selfie','use_phone','zoom_phone','show_phone','answer_phone','write','drink','eat','pour','wear_bag','chop') + _HELD_TASKS
 _BODY_CONTROLLED = ('swing_equipment','toast','selfie','answer_phone','write','drink','eat','pour','wear_bag','chop')
 
 
@@ -230,7 +230,7 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
         if action in _HANDHELD_OPERATIONS and not owner:
             row['failure']='held_prop_required'
             continue
-        if owner and action in ('use_phone','turn_page') and not sample.get('gesture_hand_specified'):
+        if owner and action in ('use_phone','zoom_phone','turn_page') and not sample.get('gesture_hand_specified'):
             side='right' if owner=='left' else 'left'
         if action in ENVIRONMENT_PROP_ACTIONS:
             if action in _HELD_TASKS and sample.get('gesture_hand_specified') and owner!=side:
@@ -309,21 +309,36 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
             palm=center-axis*(reach+.05)+shift
             palm.z=max(extent[2][0],min(extent[2][1],actor['root'].location.z+1.14))
             row['hands'][side]=palm
-        elif action in ('type_keyboard','use_mouse','use_phone'):
+        elif action in ('type_keyboard','use_mouse','use_phone','zoom_phone','show_phone'):
             seconds=sample['gesture_seconds']
             sides=('left','right') if action=='type_keyboard' else (side,)
             row['tips']={}
-            if action=='use_phone':
+            if action in ('use_phone','zoom_phone','show_phone'):
                 body=actor['root'].matrix_world
                 hand_sign=1 if owner=='right' else -1
                 crouch=human_pose(sample)['crouch']
                 home=body @ Vector((hand_sign*.05,.32,1.29-crouch))
                 row['phoneGrip']=(owner,home)
                 row['screenYaw']=body.to_euler().z
+                if action=='show_phone':
+                    if other and other['root'].get('previs_kind')=='human':
+                        viewer=(actor['parts']['Head'].matrix_world.translation+
+                                other['parts']['Head'].matrix_world.translation)*.5
+                        direction=viewer-home
+                        row['screenYaw']=_scene_math.atan2(direction.x,-direction.y)
+                    row['screenPitch']=-.32*_prop_ease(phase/.35)
+                    row['hands'][owner]=home
+                    row['ownedHand']=owner
+                    continue
+                if side==owner:
+                    row['ownedHand']=owner
             for index,hand in enumerate(sides):
                 pulse=max(0.,_scene_math.sin(seconds*18+index*1.6))
+                if action=='zoom_phone':
+                    # Double tap within the requested action window.
+                    pulse=max(0.,1.-min(abs(phase-.42),abs(phase-.64))/.09)
                 lift=(1.-pulse)*.033
-                if action=='use_phone':
+                if action in ('use_phone','zoom_phone','show_phone'):
                     point=body @ Vector((hand_sign*.05+.035*_scene_math.sin(seconds*4),
                                          .31-lift,1.31-crouch+.025*_scene_math.sin(seconds*5)))
                     retreat=body.to_quaternion() @ Vector((0,-.122,0))
@@ -332,7 +347,7 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
                     point.z+=lift
                     retreat=Vector((0,0,.119))
                 row['tips'][hand]=point
-                row['hands'][hand]=point+retreat
+                row['hands'][hand]=home if hand==row.get('ownedHand') else point+retreat
         elif action=='wear_bag':
             # At the endpoint the hand gives way to a shoulder/body anchor.
             body=actor['root'].matrix_world
@@ -444,6 +459,8 @@ def _scene_apply_interaction_request(row,sample,actor,scene):
             sample['heldHands'][hand]=list(position)
         else:
             sample.setdefault('interactionHands',{})[hand]=list(position)
+    if row.get('ownedHand') in row.get('tips',{}):
+        sample['operatingGripHand']=row['ownedHand']
     if weight>.9 and row.get('tips'):
         sample['interactionTips']=row['tips']
 
@@ -538,9 +555,11 @@ def _scene_commit_interactions(requests,rigs,grips,worn,released,report,scene,fr
                     record['fingertipSamples']=record.get('fingertipSamples',0)+1
         if 'screenYaw' in row:
             root.rotation_euler.z=row['screenYaw']
+            if 'screenPitch' in row:
+                root.rotation_euler.x=row['screenPitch']
             grip=grips.get(target,{}).get('holders',{}).get(ident)
             if grip:
-                grip['yawOffset']=0.
+                grip['yawOffset']=_scene_math.degrees(row['screenYaw']-actor['root'].rotation_euler.z)
             _pv_key(root,frame)
         if 'component' in row:
             used.add(target)

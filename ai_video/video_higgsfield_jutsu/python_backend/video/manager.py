@@ -389,6 +389,7 @@ class VideoManager:
             message = "캐릭터 비교 영상이 생성되었습니다. 영구 보관됩니다."
         return {
             "id": job["id"],
+            "createdAt": job["created"],
             "state": job["state"],
             "message": message,
             "source": job["source"],

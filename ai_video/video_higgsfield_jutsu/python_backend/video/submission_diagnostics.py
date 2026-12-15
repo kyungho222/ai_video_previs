@@ -58,7 +58,9 @@ def _log_wan_visual_references(job_id, metadata, images, attachments, segment):
                 fields.append("내부·제출 대상 불일치")
             crop = row["identityProjection"]
             note = projection_notes.get(asset_id, {})
-            if crop:
+            if row["wornStyleReferenceId"]:
+                fields.append(f"저장된 착용 참조 {row['wornStyleReferenceId']}")
+            elif crop:
                 fields.append("얼굴 중심 파생 이미지")
                 fields.append(f"원본 sha256={(crop.get('sourceSha256') or '')[:12] or '-'}")
             elif note:
@@ -273,6 +275,7 @@ def _object_delivery_record(prompt, metadata, images, segment):
         projection = projections.get((asset_id, asset.get("sha256")))
         attachments.append({"imageIndex": index, "label": label, "promptLinks": prompt_links,
                             "sceneBackground": background, "identityProjection": projection,
+                            "wornStyleReferenceId": asset.get("wornStyleReferenceId"),
                             "contractBindings": bindings})
 
     objects = []
@@ -296,7 +299,9 @@ def _object_delivery_record(prompt, metadata, images, segment):
                     image_label = f"{use} 이미지 {image['imageIndex']}{label}"
                     if row["use"] == "identity":
                         projection = image["identityProjection"]
-                        if projection:
+                        if image["wornStyleReferenceId"]:
+                            image_label += " (저장된 착용 참조)"
+                        elif projection:
                             left, top, right, bottom = projection["sourceCrop"]
                             image_label += f" (얼굴 중심 크롭 {right - left}×{bottom - top})"
                         else:

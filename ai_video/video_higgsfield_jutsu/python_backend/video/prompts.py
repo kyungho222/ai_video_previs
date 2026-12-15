@@ -932,11 +932,12 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             appearance_recovery=appearance_recovery, previs_samples=contract.get('samples', ()),
             job_id=job_id, stage='fixed_delivery')
         appearance_design, wardrobe_defaults = apply_bound_wardrobe_defaults(
-            appearance_design, authored_appearance, wardrobe, latest=user_prompt, original=scene_prompt)
+            appearance_design, authored_appearance, wardrobe, latest=user_prompt, original=scene_prompt, assets=asset_files)
         if wardrobe and asset_images:
             reference_section = next(section for section in sections if section['name'] == 'references')
             reference_section['text'] += '\n' + '\n'.join(
-                wardrobe_reference_line(index, owners, full_sequence=wardrobe_defaults) for index, owners in wardrobe.items())
+                wardrobe_reference_line(index, owners, full_sequence=wardrobe_defaults, asset=asset_files[index - 1])
+                for index, owners in wardrobe.items())
             cast_rows = [row for row in cast_rows if row.get('id') or row.get('image') not in wardrobe]
     if wan_dialogue or scoped_wan_mp4:
         linked = asset_objects | set(identity_references)

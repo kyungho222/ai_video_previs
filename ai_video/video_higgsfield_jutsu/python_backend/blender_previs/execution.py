@@ -6,7 +6,7 @@ from ..previs.projects import ensure_project, invoke
 from ..previs.rendering import finalize_current_previs
 from ..remote_tools import operation_recovery_needed
 from .composition import INSPECT, INSPECT_RENDER_STATE, action_inspection_code
-from .generation import (FPS, MAX_REPAIRS, RENDER_MAX_PIXELS, RENDER_MAX_SIDE, CodeRepairExhausted,
+from .generation import (FPS, MAX_REPAIRS, TARGET_REPAIRS, RENDER_MAX_PIXELS, RENDER_MAX_SIDE, CodeRepairExhausted,
                          claim_code_repair, generate_script)
 from .visual_review import PREVIEW_ENGINE, WORKBENCH_MATERIALS, render_review_frames, review_scene
 
@@ -46,7 +46,7 @@ async def submit_scene(client, job, project_id, script, emit, *, inspected_versi
     job.setdefault('codeOperations', []).append(record)
     job['composition'] = {'state': 'building', 'projectId': project_id}
     emit('checkpoint', None)
-    emit('log', f"[previs-blender-script] Gemma 코드 MCP 제출 · {script['bytes']}바이트 · {operation_id}")
+    emit('log', f"[previs-blender-script] Blender 코드 MCP 제출 · {script['bytes']}바이트 · {operation_id}")
     try:
         content = await invoke(client, 'run_python', {
             **arguments, 'revision': revision, 'expectedSceneSequence': sequence,
@@ -72,7 +72,7 @@ async def inspect_scene(client, job, project_id, operation, emit):
     query_id = 'direct-inspect-' + uuid4().hex[:12]
     analysis = job.get('directBlenderAnalysis') or {}
     phases = (analysis.get('plan') or {}).get('phases', []) if analysis.get('status') == 'completed' else []
-    base = INSPECT if RENDER_QUALITY_CHECK_ENABLED else INSPECT_RENDER_STATE
+    base = INSPECT if RENDER_QUALITY_CHECK_ENABLED or job.get('executionAgentEnabled') else INSPECT_RENDER_STATE
     inspection_code = action_inspection_code(base, phases)
     inspected = await invoke(client, 'query_python', {
         'projectId': project_id, 'operationId': query_id, 'waitSeconds': 8,
@@ -88,6 +88,7 @@ async def inspect_scene(client, job, project_id, operation, emit):
             or observed.get('revisionBefore') != operation['revisionAfter']
             or type(observed.get('sceneSequenceAfter')) is not int
             or not isinstance(facts, dict)
+            or (job.get('executionAgentEnabled') and not isinstance(facts.get('compositionIssues'), list))
             or (inspection_code != base and not isinstance(facts.get('actionIssues'), list))
             or not isinstance(resolution, list) or len(resolution) != 2
             or any(type(side) is not int or side <= 0 for side in resolution)
@@ -110,27 +111,63 @@ async def execute_direct_previs(request, client, job, history, emit):
             renderable = None
             observed, facts = await inspect_scene(client, job, project_id, operation, emit)
             operation = {**operation, 'sceneSequenceAfter': observed['sceneSequenceAfter']}
+            phases = ((job.get('directBlenderAnalysis') or {}).get('plan') or {}).get('phases', [])
+            for issue in (facts.get('actionIssues') or []) + (facts.get('compositionIssues') or []):
+                frame = issue.get('frame', issue.get('first'))
+                phase = next((i for i, p in enumerate(phases, 1)
+                              if type(frame) is int and p['firstFrame'] <= frame <= p['lastFrame']), None)
+                targets = ', '.join(str(v) for v in (issue.get('a'), issue.get('b'), issue.get('object')) if v)
+                emit('log', f"[previs-blender-script] 실측 문제 · 연출 구간 {phase or '미확정'} · "
+                     f"프레임 {frame if frame is not None else '미확정'} · {issue.get('kind')} · "
+                     f"대상 {targets or '미확정'} · {issue.get('reason') or '구도 검사'}")
+            agent_issues = []
+            if job.get('executionAgentEnabled'):
+                agent_issues.extend(facts.get('actionIssues') or [])
+                agent_issues.extend(facts['compositionIssues'])
+                checks = facts.get('actionIssues') is not None
+                report = {'revision': operation['revisionAfter'], 'actionChecksMeasured': checks,
+                          'issues': agent_issues, 'shotFrames': facts.get('shotFrames', [])}
+                job.setdefault('directBlenderAgentReviews', []).append(report)
+                emit('log', f"[previs-execution-agent] Blender 실측 · 문제 {len(agent_issues)}건 · 동작 측정 {'있음' if checks else '없음'}")
+                emit('checkpoint', None)
             resolution = facts['resolution']
             scale = facts.get('resolutionPercent')
             safe_render_settings = (facts.get('engine') in {'BLENDER_WORKBENCH', 'BLENDER_EEVEE'}
                                     and max(resolution) <= RENDER_MAX_SIDE and resolution[0] * resolution[1] <= RENDER_MAX_PIXELS
                                     and type(scale) is int and 0 < scale <= 100)
+            defects = []
             if not facts['meshCount']:
                 reason = 'Blender 형상 누락'
                 detail = 'No mesh geometry was created. Construct the full scene using Blender APIs.'
-            elif (not facts.get('camera') or facts.get('frames') != [1, job['duration'] * FPS, 1]
+                defects.append((reason, detail))
+            if (not facts.get('camera') or facts.get('frames') != [1, job['duration'] * FPS, 1]
                   or facts.get('fps') != FPS):
                 reason = 'Blender 카메라 또는 프레임 설정 불일치'
                 detail = (f"Measured camera={facts.get('camera')}, frames={facts.get('frames')}, fps={facts.get('fps')}. "
                           f"Set an active camera and use frames 1–{job['duration'] * FPS} at {FPS} fps with step 1.")
-            elif not safe_render_settings or scale != 100:
+                defects.append((reason, detail))
+            if not safe_render_settings or scale != 100:
                 reason = 'Blender 프리비즈 렌더 설정 불일치'
                 detail = (f"Measured engine={facts.get('engine')}, resolution={facts.get('resolution')}, "
                           f"scale={facts.get('resolutionPercent')}. Use BLENDER_WORKBENCH or BLENDER_EEVEE, keep the required "
                           "aspect and resolution limits, and set resolution_percentage=100.")
+                defects.append((reason, detail))
+            required_count = len(defects)
+            if agent_issues:
+                reason = '실행 보정 에이전트 · Blender 실측 불일치'
+                detail = (f"Correct the following measured issues at their specified frames: {agent_issues}. "
+                          "Use the analyzed phase timing and named mesh targets. Preserve unrelated shots and actions.")
+                defects.append((reason, detail))
             elif facts.get('actionIssues'):
                 reason = 'Blender 행동·지지 실측 불일치'
-                detail = f"Correct the measured phase actions and target geometry: {facts['actionIssues'][:12]}"
+                detail = f"Correct the measured phase actions and target geometry: {facts['actionIssues']}"
+                defects.append((reason, detail))
+            if defects:
+                reason = ' / '.join(label for label, _ in defects)
+                detail = '\n'.join(
+                    ('Required for rendering: ' if index < required_count else 'Action and composition: ') + message
+                    for index, (_, message) in enumerate(defects)
+                )
             elif not RENDER_QUALITY_CHECK_ENABLED:
                 job['directBlenderVisualReview'] = {'status': 'disabled', 'sampleCount': 0, 'sampleFrames': []}
                 emit('log', '[previs-blender-script] 렌더링 품질 검사 생략 · 현재 장면 렌더링 계속')
@@ -169,6 +206,11 @@ async def execute_direct_previs(request, client, job, history, emit):
         elif operation.get('status') == 'failed' and error.get('code') == 'PYTHON_EXCEPTION':
             reason = 'Blender 실행 오류'
             detail = str(error.get('message') or 'PYTHON_EXCEPTION')[:1000]
+            line = error.get('lineNumber')
+            source_lines = (job.get('blenderScript') or {}).get('code', '').splitlines() if type(line) is int else []
+            if type(line) is int and 1 <= line <= len(source_lines):
+                detail += f" · submitted line {line}: {source_lines[line - 1].strip()[:240]}"
+            emit('log', f"[previs-blender-script] Blender 실행 예외 · {detail}")
             arity = re.search(r'should contain (\d+) items?, not (\d+)', detail)
             if arity:
                 line = error.get('lineNumber')
@@ -176,14 +218,15 @@ async def execute_direct_previs(request, client, job, history, emit):
                 reason += (f" · 벡터 길이 불일치 · 필요 {arity[1]}개, 입력 {arity[2]}개"
                            f" · {location} · 원격 작업 {operation.get('id') or '미제공'}")
         else:
-            raise RuntimeError(f"Gemma Blender 장면 실행 실패 · {error.get('code', operation.get('status'))} · {error.get('message', '')}")
+            raise RuntimeError(f"Blender 장면 실행 실패 · {error.get('code', operation.get('status'))} · {error.get('message', '')}")
+        repair_limit = TARGET_REPAIRS if renderable is not None else MAX_REPAIRS
         try:
-            if not claim_code_repair(job, emit, reason):
+            if not claim_code_repair(job, emit, reason, repair_limit):
                 raise CodeRepairExhausted(detail)
-            script = await generate_script(request, job, emit, repair=detail)
+            script = await generate_script(request, job, emit, repair=detail, repair_limit=repair_limit)
         except CodeRepairExhausted as exhausted:
             if renderable is None:
-                raise RuntimeError(f'Gemma Blender 보정 {MAX_REPAIRS}회 소진 · 렌더링 가능한 장면 없음 · {exhausted}') from exhausted
+                raise RuntimeError(f'Blender 보정 {MAX_REPAIRS}회 소진 · 렌더링 가능한 장면 없음 · {exhausted}') from exhausted
             settled, script, source, remaining = renderable
             if settled is not operation:
                 # A failed mutation can leave the previously inspected revision intact.
@@ -197,7 +240,7 @@ async def execute_direct_previs(request, client, job, history, emit):
             warnings.append({'kind': 'direct_blender_repair_exhausted', 'message': remaining})
             if str(exhausted) != remaining:
                 warnings.append({'kind': 'direct_blender_last_repair_failed', 'message': str(exhausted)})
-            emit('log', f'[previs-blender-script] 보정 {MAX_REPAIRS}회 소진 · 마지막 확인 장면을 경고와 함께 렌더링')
+            emit('log', f'[previs-blender-script] 보정 {job.get("directBlenderRepairCount", 0)}회 종료 · 마지막 확인 장면을 경고와 함께 렌더링')
             break
 
     job['composition']['state'] = 'executed'

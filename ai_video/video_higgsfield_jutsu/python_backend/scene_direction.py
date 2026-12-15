@@ -139,7 +139,7 @@ def direction_wire_schema(*,source=None,object_registry=None,sections=None,asset
                 types=child.get('type',[])
                 types=[types] if isinstance(types,str) else types
                 if key in ('subject','target','owner','prop','parent','releaseTarget','interactionTarget','facingTarget') and 'string' in types:
-                    allowed = props if key in ('prop','releaseTarget','interactionTarget') else people if key=='owner' else ids
+                    allowed = props if key in ('prop','releaseTarget') else people if key=='owner' else ids
                     if not allowed and 'null' not in types:allowed=ids
                     child['enum'] = list(allowed) + (['camera'] if key in ('target','facingTarget') else []) + ([None] if 'null' in types else [])
                 if key in ('focus','subjects') and 'array' in types and child.get('items',{}).get('type')=='string':
@@ -269,7 +269,7 @@ def sequential_root_actors(beat):
          and r['motion'].get('mode') in OBJECT_FLIGHT_MODES else None) for r in rows})>1}
 
 
-def ordered_mixed_phases(beat):
+def ordered_mixed_phases(beat, *, source=None):
     """Preserve hand actions authored between distinct movement/posture phases."""
     actions = beat.get('actions', [])
     result = {}
@@ -288,6 +288,25 @@ def ordered_mixed_phases(beat):
             roots[0] < i < roots[-1] or actions[i].get('ownership') == 'release'
             or i in trailing_reaches or i > roots[-1] and actions[i].get('target') == 'camera'
         )]
+    # A source-linked entrance opens the door before travelling through it.
+    for index, action in enumerate(actions[:-1]):
+        if not isinstance(action, dict) or action.get('action') != 'open_door' or not action.get('target'):
+            continue
+        actor = action.get('subject')
+        if not isinstance(actor, str) or actor in result:
+            continue
+        roots = [slot for slot, row in enumerate(actions) if isinstance(row, dict)
+                 and row.get('subject') == actor
+                 and action_channel(row.get('action'), row.get('bodyPart')) in ('movement', 'posture')]
+        if len(roots) != 1 or roots[0] <= index:
+            continue
+        travel = actions[roots[0]]
+        motion = travel.get('motion') or {}
+        quote = motion.get('evidence') if isinstance(motion, dict) else None
+        if (travel.get('action') in ('walk', 'move') and isinstance(quote, str)
+                and quote in str(source or '') and re.search(
+                    r'(?:문을?\s*열(?:고|어)[^.!?\n]{0,28}들어(?:가|오|와|온)|open\w* the door[^.!?\n]{0,30}enter)', quote, re.I)):
+            result[actor] = [index, roots[0]]
     return result
 
 
@@ -336,7 +355,7 @@ def compile_direction(value, duration, titles=(), *, adjustments=None, source=No
         actor_roots = {}
         sequential = sequential_root_actors(beat)
         actions = beat.get('actions') if isinstance(beat.get('actions'), list) else []
-        mixed = ordered_mixed_phases({**beat, 'actions': actions})
+        mixed = ordered_mixed_phases({**beat, 'actions': actions}, source=source)
         gesture_slots=sequential_grasp_actions(beat,source=source,subjects=value.get('subjects',[]))
         for row, action in enumerate(actions):
             if not isinstance(action, dict):
@@ -610,9 +629,9 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
         ordered_indices={actor:[i for i,a in enumerate(actions) if a.get('subject')==actor and (
             action_channel(a.get('action'),a.get('bodyPart')) in ('movement','posture') or i in gesture_slots)]
             for actor in sequential}
-        mixed = ordered_mixed_phases({**beat, 'actions': actions})
+        mixed = ordered_mixed_phases({**beat, 'actions': actions}, source=source_text)
         for actor, indices in mixed.items():
-            ordered_indices[actor] = sorted({*ordered_indices[actor], *indices})
+            ordered_indices[actor] = sorted({*ordered_indices.get(actor, ()), *indices})
         expression_slots={}
         for action_index,action in enumerate(actions):
             if action_channel(action.get('action'))=='expression':

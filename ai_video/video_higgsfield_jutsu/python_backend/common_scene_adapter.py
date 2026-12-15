@@ -650,6 +650,11 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
         seat_spacing=provenance['seatSpacing'],supports=usable_supports)
     if provenance['distances']:
         execution['executionConstraints']={'distances':[{k:r[k] for k in ('subject','target','distance')} for r in provenance['distances']]}
+    from .scene_relations import separate_static_lean_pairs
+    execution, lean_spacing = separate_static_lean_pairs(
+        execution, effective_request, limits=placement_limits, distances=provenance['distances'],
+        supports=usable_supports)
+    distance_changes.extend(lean_spacing)
     execution,dependencies=recalculate_relative_execution(execution,effective_request)
     from .scene_state import resolve_scene_flow
     execution,flow_resolution=resolve_scene_flow(execution,source=effective_request)

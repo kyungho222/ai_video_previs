@@ -7,6 +7,8 @@ from ..model_client import request_openai
 from ..pipeline_log import log_message
 from ..prompt_filter import apply_presentation_rules, filter_user_prompts, guard_model_request
 from .policy import DEFAULT_REPAIR_MODEL, DESIGN_ATTEMPT_LIMIT, DESIGN_REPAIR_STAGE, PARTIAL_REPAIR_STAGE, PLAN_INSTRUCTIONS, DEFAULT_INITIAL_DESIGN_MODEL, INITIAL_DESIGN_STAGE, PREFLIGHT_REPAIR_STAGE, RUNTIME_CORRECTION_LIMIT
+from .code_proposal import STAGE as SHARED_FIX_STAGE, propose_shared_fix
+from .hybrid_motion import STAGE as HYBRID_MOTION_STAGE
 from .planning import plan_scene, _record_validation_warning
 from .rendering import RENDERABLE_SCENE_GATE_STATES, finalize_current_previs
 from ..scene_recovery import fallback_previs_scene
@@ -19,7 +21,7 @@ from ..blender_previs.generation import (
     MODEL as DIRECT_BLENDER_MODEL, STAGE as BLENDER_SCRIPT_STAGE,
 )
 from ..blender_previs.execution import execute_direct_previs
-from .policy import DESIGN_REGENERATION_LIMIT
+from .policy import DESIGN_REGENERATION_LIMIT, GEMMA_JSON_MODE
 from ..scene_contract import SceneValidationError
 
 
@@ -53,13 +55,13 @@ async def _build_with_regeneration(request, client, job, history, emit):
             design = await plan_scene(request, job, history, emit)
             operations_before = len(job.get('codeOperations', []))
             try:
-                output = await run_scene(client, job, design, history, emit, review_request=request)
+                output = await run_scene(client, job, design, history, emit, correction_request=request, review_request=request)
             except (RuntimeError, TimeoutError, ConnectionError, httpx.HTTPError) as error:
                 if len(job.get('codeOperations', [])) != operations_before or not operation_recovery_needed(error):
                     raise
                 emit('log', '[previs-recovery] 원격 실행 접수 전 연결 재개')
                 output = await run_scene(client, job, job.get('sceneDesign') or design, history, emit,
-                                         review_request=request, prepared='executionBytes' in job.get('sceneAdapter', {}))
+                                         correction_request=request, review_request=request, prepared='executionBytes' in job.get('sceneAdapter', {}))
             has_rendered_video = any(item.get('mediaType') == 'video/mp4' for item in (output.get('media') or ()))
             if output.get('completionStatus') == 'incomplete' and not (
                 job.get('validationWarningsOnly') and has_rendered_video
@@ -161,11 +163,14 @@ async def build_scene(request, client, job, history, emit):
 async def run(agent, job, history, emit):
     started = time.monotonic()
     direct_script = job.get('previsMode') == DIRECT_BLENDER
+    gemma_json = job.get('previsMode') == GEMMA_JSON_MODE
     await agent._connect(job, emit)
-    model = canonical_model(DIRECT_BLENDER_MODEL) if direct_script else job.get('chatModel', agent.model)
+    default_model = canonical_model(DIRECT_BLENDER_MODEL) if direct_script or gemma_json else agent.model
+    model = job.get('chatModel') or default_model
     job['chatModel'] = model
-    job['initialDesignRequestedModel'] = getattr(agent, 'initial_design_model', DEFAULT_INITIAL_DESIGN_MODEL)
-    job['repairModel'] = getattr(agent, 'repair_model', DEFAULT_REPAIR_MODEL)
+    job['initialDesignRequestedModel'] = (model if direct_script or gemma_json
+                                          else getattr(agent, 'initial_design_model', DEFAULT_INITIAL_DESIGN_MODEL))
+    job['repairModel'] = model if direct_script else getattr(agent, 'repair_model', DEFAULT_REPAIR_MODEL)
     job['designBudget'] = {'used': 0, 'limit': DESIGN_ATTEMPT_LIMIT}
     # Keep the current scene pipeline and record quality findings without blocking the render.
     if not direct_script:
@@ -175,10 +180,11 @@ async def run(agent, job, history, emit):
                                  follow_redirects=False) as http:
         async def request(path, body, *, stage_label=None):
             execution_review = stage_label == '프리비즈 실행 전 AI 검증'
-            direct_stage = stage_label in (BLENDER_ANALYSIS_STAGE, BLENDER_SCRIPT_STAGE)
+            direct_stage = stage_label in (BLENDER_ANALYSIS_STAGE, BLENDER_SCRIPT_STAGE, HYBRID_MOTION_STAGE, SHARED_FIX_STAGE)
             repair_record = {
                 PARTIAL_REPAIR_STAGE: 'sceneAdapterCompletion',
                 DESIGN_REPAIR_STAGE: 'runtimeRepairDesignBudget',
+                '프리비즈 손 점유 설계 보정': 'ownershipDesignRepair',
                 PREFLIGHT_REPAIR_STAGE: 'executionPreflight',
             }.get(stage_label)
             if path == 'responses':
@@ -200,17 +206,35 @@ async def run(agent, job, history, emit):
                     record.setdefault('usageAttempts', []).append(row)
                 emit('ai_usage', row)
 
-            return await request_openai(http, agent.api_key, path, body, emit,
+            traced = stage_label in (PREFLIGHT_REPAIR_STAGE, DESIGN_REPAIR_STAGE, HYBRID_MOTION_STAGE, SHARED_FIX_STAGE)
+            if traced:
+                emit('log', f"[previs-feedback] 게이트웨이 호출 · {stage_label} · 요청 모델={body.get('model')}"
+                     f" · 최초 설계 모델={job.get('initialDesignRequestedModel')}")
+            try:
+                response = await request_openai(http, agent.api_key, path, body, emit,
                                         stage_label=stage_label, allow_fallback=not (repair_record or execution_review or direct_stage),
                                         usage_sink=record_usage,
                                         job_id=job['id'], session_id=job.get('sessionId'))
+            except Exception as error:
+                if traced:
+                    emit('log', f'[previs-feedback] 게이트웨이 호출 실패 · {stage_label} · {type(error).__name__}')
+                raise
+            if traced:
+                emit('log', f"[previs-feedback] 게이트웨이 응답 수신 · {stage_label} · 모델={response.get('model') or '미표기'}"
+                     f" · 상태={response.get('status') or '미표기'}")
+            return response
         job['promptFilter'] = await filter_user_prompts(
             *(i['content'] for i in history if i.get('role') == 'user'), request=request,
             model=model, cached=job.get('promptFilter'), allow_fallback=True, combined=True,
             content_filter_enabled=job.get('promptFilter', {}).get('contentFilterEnabled', True))
+        mode_label = 'AI 모델 직접 Blender 설계' if direct_script else 'JSON 설계'
+        emit('log', f'[previs-mode] 설계 시작 · 방식={mode_label}')
         try:
             if direct_script:
                 return await execute_direct_previs(request, agent.client, job, history, emit)
-            return await build_scene(request, agent.client, job, history, emit)
+            result = await build_scene(request, agent.client, job, history, emit)
+            if gemma_json:
+                await propose_shared_fix(job, request, emit)
+            return result
         finally:
             emit('log', f'[previs-timing] 설계·Python 실행 전체: {time.monotonic() - started:.2f}초')

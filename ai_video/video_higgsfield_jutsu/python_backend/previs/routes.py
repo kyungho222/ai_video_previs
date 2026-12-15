@@ -24,14 +24,15 @@ from ..work_settings import request_work_metadata, effective_chat_model
 from ..media_archive import MediaExpired, ArchiveError
 from ..retention_policy import is_expired
 from ..blender_previs.generation import MODE as DIRECT_BLENDER, MODEL as DIRECT_BLENDER_MODEL
+from .policy import GEMMA_JSON_MODE
 UUID = r"[a-f0-9-]{36}"
 
 
 def _submission_response(job, session, *, reused=False):
     response={"jobId":job["id"],"sessionId":session,"duration":job["duration"],
               "sceneId":job["sceneId"],"version":job["version"],"baseVersion":job["baseVersion"]}
-    if job.get("previsMode") == DIRECT_BLENDER:
-        response["previsMode"] = DIRECT_BLENDER
+    if job.get("previsMode"):
+        response["previsMode"] = job["previsMode"]
     if reused:
         response["reused"]=True
     return response
@@ -113,9 +114,12 @@ def create_previs_router(service):
         if not isinstance(body, dict):
             raise HTTPException(400, detail="장면 내용을 입력하세요.")
         mode = body.get("previsMode", "declarative")
-        if mode not in ("declarative", DIRECT_BLENDER):
+        if mode not in ("declarative", DIRECT_BLENDER, GEMMA_JSON_MODE):
             raise HTTPException(400, detail="지원하지 않는 프리비즈 방식입니다.")
         direct_script = mode == DIRECT_BLENDER
+        agent_enabled = body.get('executionAgentEnabled', False)
+        if type(agent_enabled) is not bool or (agent_enabled and mode not in (DIRECT_BLENDER, GEMMA_JSON_MODE)):
+            raise HTTPException(400, detail="실행 보정 에이전트는 Gemma 직접 생성 또는 Gemma JSON 방식에서만 선택할 수 있습니다.")
         header_session_id = request.headers.get("sessionId")
         body_session_id = body.get("sessionId")
         lowercase_session_id = body.get("sessionid")
@@ -198,8 +202,13 @@ def create_previs_router(service):
                     f"장면 내용이 {len(message):,}자로 8,000자를 초과했습니다. 내용을 줄여 주세요."
                 )
             raise HTTPException(400, detail=detail)
-        model = (canonical_model(DIRECT_BLENDER_MODEL) if direct_script
-                 else effective_chat_model(service, body.get("model", service.default_model)))
+        if mode in (DIRECT_BLENDER, GEMMA_JSON_MODE):
+            requested_model = body.get("model", DIRECT_BLENDER_MODEL)
+            if not isinstance(requested_model, str) or requested_model not in service.chat_models:
+                raise HTTPException(400, detail="허용된 채팅 모델을 선택하세요.")
+            model = canonical_model(requested_model)
+        else:
+            model = effective_chat_model(service, body.get("model", service.default_model))
         if not isinstance(model, str) or model not in service.chat_models:
             raise HTTPException(400, detail="허용된 채팅 모델을 선택하세요.")
         try:
@@ -271,6 +280,10 @@ def create_previs_router(service):
                 'assets':[(asset.get('sha256') or asset.get('id'),asset.get('role')) for asset in assets],
                 'selectedAssets':('assets' in body or 'category' in body),
             }
+            if agent_enabled:
+                reuse_settings['executionAgentEnabled'] = True
+            if mode == GEMMA_JSON_MODE:
+                reuse_settings['previsMode'] = mode
             if timing_mode:
                 reuse_settings['timingMode'] = timing_mode
             if scenario is not None and has_direction:
@@ -355,8 +368,9 @@ def create_previs_router(service):
             from ..scenario.sessions import scenario_source_cards
             job["scenarioSourceCards"] = scenario_source_cards(scenario)
         job["chatModel"] = model
-        if direct_script:
-            job["previsMode"] = DIRECT_BLENDER
+        if mode != "declarative":
+            job["executionAgentEnabled"] = agent_enabled
+            job["previsMode"] = mode
         if account_db is not None:
             job[ACCOUNT_DB_FIELD] = account_db
         job["sessionId"] = session

@@ -26,6 +26,35 @@ def options():
             'prompt': scenario_prompt(story, include_direction=True) + '\n\n추가 요청사항:\nUse rain.'}
 
 
+def test_event_delivery_links_catalog_prop_and_short_speaker_roles():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+
+    opts = options()
+    opts.update(prompt='', duration=10)
+    opts['scenarioDirection']['scenes'] = [
+        {'title': '준비', 'prompt': '남: "준비됐어?"'},
+        {'title': '확인', 'prompt': '여: "잘 나왔다!"'},
+    ]
+    cast = [{'character_id': role, 'source_object_ids': [f'requested_{role}_1'],
+             'voice_profile_id': f'voice_{role}', 'voice_description': role, 'voice_language': 'ko'}
+            for role in ('male', 'female')]
+    subjects = [{'id': 'requested_phone', 'label': '휴대폰', 'kind': 'prop'},
+                *({'id': row['source_object_ids'][0], 'kind': 'human'} for row in cast)]
+    tracks = [{'subject': row['source_object_ids'][0], 'action': 'speak', 'sourceCard': i,
+               'start': 5*i, 'end': 5*(i+1)} for i, row in enumerate(cast)]
+    contract = {'duration': 10, 'execution': {'subjects': subjects, 'tracks': tracks}}
+    assets = [{'id': 'phone_image', 'label': '스마트폰', 'role': 'object'}]
+    result = build_event_delivery(opts, contract, provider='wan', mode='video', cast=cast, assets=assets)
+
+    assert 'Image 1: object reference for requested_phone (prop).' in result['prompt']
+    assert 'Unreferenced object requested_phone' not in result['prompt']
+    assert [cue['speakers'] for cue in result['vocalCueContract']] == [['male'], ['female']]
+    assert 'requested_male_1 (0–5s): "준비됐어?"' in result['prompt']
+    assert 'requested_female_1 (5–10s): "잘 나왔다!"' in result['prompt']
+    assert result['vocalVoiceBindings']['male']['voice_profile_id'] == 'voice_male'
+    assert result['vocalVoiceBindings']['female']['voice_profile_id'] == 'voice_female'
+
+
 def test_numbered_speaker_synonyms_use_bound_objects_and_voice_profiles(caplog):
     import logging
     from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
@@ -170,15 +199,17 @@ def test_long_card_assigns_complete_authored_actions_and_joint_exchange_once():
 
 def test_seedance_submission_verifies_combined_event_prompt_before_upload():
     import asyncio
+    from dataclasses import replace
     from pathlib import Path
     from types import SimpleNamespace
     from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
     from ai_video.video_higgsfield_jutsu.python_backend.video.errors import PromptLengthError, VideoError
+    from ai_video.video_higgsfield_jutsu.python_backend.video.replicate import SeedanceAdapter
     from ai_video.video_higgsfield_jutsu.python_backend.video.submission import SubmissionInputs, submit_prepared
 
     opts = {**options(), 'prompt': 'Use rain.'}
     delivery = build_event_delivery(opts, provider='replicate_video', mode='video')
-    caps = SimpleNamespace(provider='replicate_video', prompt_limit=len(delivery['prompt'])-1)
+    caps = replace(SeedanceAdapter.capabilities, prompt_limit=len(delivery['prompt'])-1)
     path = Path('never-uploaded.mp4')
     inputs = SubmissionInputs(prepared={'prompt': delivery['prompt']}, model_reference=path,
         sends_video=True, comparison=None, mode='video', spatial=False, spatial_input='references',

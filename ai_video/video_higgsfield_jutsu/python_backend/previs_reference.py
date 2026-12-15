@@ -421,7 +421,8 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
                 'completionTarget':('Use the user request to place and handle repeated props; inferred initial ownership is unconfirmed.'
                     if ambiguous else 'Preserve the requested prop ownership; realize the grip naturally in the final video.')})
         for issue in warning.get('issues',[]):
-            if issue.get('reason') in ('unverified_movement_destination', 'unverified_track_reference'):
+            if issue.get('reason') in ('unverified_movement_destination', 'unverified_track_reference',
+                                       'unverified_throw_trajectory', 'unverified_track_physics'):
                 original = issue['originalAction']
                 kind = 'movement' if issue['reason'] == 'unverified_movement_destination' else 'action'
                 deferred.append({'kind': kind, 'stage': 'previs', 'purpose': 'structure',

@@ -126,6 +126,8 @@ def test_event_background_is_scene_wide_even_with_an_object_binding(caplog):
             'scenes': [{'title': '야외', 'prompt': '거리에서 손을 흔든다.'}]}}
     delivery = build_event_delivery(opts, contract, provider='wan', mode='video', assets=images)
     assert f'Image 1: {BACKGROUND_USE}.' in delivery['prompt']
+    assert 'as the same physical space across shots' in delivery['prompt']
+    assert 'Extend unseen areas from that layout' in delivery['prompt']
     assert 'reference for tree' not in delivery['prompt']
     with caplog.at_level(logging.INFO, logger='uvicorn.error'):
         log_object_delivery('job', 'wan', 'wan3.0-video', delivery['prompt'], {}, images,

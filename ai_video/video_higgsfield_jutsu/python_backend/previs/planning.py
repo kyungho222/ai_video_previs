@@ -33,7 +33,7 @@ def _emit_validation_summary(emit, report, stage):
         details.append(f'보정 {repairs}건')
     if deferred:
         details.append(f'영상 위임 {deferred}건')
-    if rejected:
+    if rejected and not repairing:
         details.append(f'미등록 후보 {rejected}개')
     suffix = ''.join(f' · {detail}' for detail in details)
     emit('log', f"[previs-validation] {stage} · {report.get('status', '확인 필요')} · 문제 {len(issues)}건{suffix}")
@@ -94,6 +94,9 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
     repairing=bool(feedback)
     model = (job.get('repairModel') or DEFAULT_REPAIR_MODEL) if repairing else (
         job.get('initialDesignRequestedModel') or job['chatModel'])
+    causal_repair = repairing and any(row.get('repairScope') == 'action_dependency' for row in feedback)
+    if causal_repair:
+        model = (job.get('initialDesignModel') or job.get('initialDesignRequestedModel') or job['chatModel'])
     current_request = job.get('request', '')
     context = [item for item in history[-6:] if not (
         item.get('role') == 'user' and item.get('content', '').strip() == current_request.strip())]
@@ -102,7 +105,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                'baseline': job.get('sceneDirection') or (job.get('baseSnapshot') or {}).get('sceneDirection')
                    or job.get('sceneDesign') or (job.get('baseSnapshot') or {}).get('sceneDesign')}
     rejected = (job.get('previsRegeneration') or {}).get('rejectedAttempts') or []
-    if rejected:
+    if rejected and not repairing:
         issues = rejected[-1]['issues']
         instruction = 'Generate a complete new design from the request. Avoid these failures in the discarded candidate.'
         card_issue = next((row for row in issues if row.get('kind') == 'scenario_card_coverage'), None)
@@ -234,14 +237,19 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         payload.pop('history')
         if not revising:
             payload['request'] = registry_source
-        payload['baseline'] = job.get('rawSceneDirection') or payload['baseline']
+        payload['baseline'] = (job.get('rawSceneDirection') if causal_repair else None) or payload['baseline'] or job.get('rawSceneDirection')
         payload['executionFeedback'] = feedback
+        baseline = payload.get('baseline') or {}
+        emit('log', f"[previs-feedback] 재설계 입력 · 원문 {len(payload.get('request') or '')}자"
+             f" · 설계 비트 {len(baseline.get('beats') or []) if isinstance(baseline, dict) else 0}개"
+             f" · 초기 소유 관계 {len(baseline.get('initialOwnership') or []) if isinstance(baseline, dict) else 0}개"
+             f" · 실측 피드백 {len(feedback)}건 · 관련 실행 트랙 {sum(len(row.get('relatedTracks', ())) for row in feedback)}개")
     for key in ('history', 'baseline', 'scenarioTitles', 'pythonExtractedHints'):
         if key in payload and not payload[key]:
             del payload[key]
     messages = [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}]
     budget_key='runtimeRepairDesignBudget' if feedback else 'designBudget'
-    limit = RUNTIME_CORRECTION_LIMIT if repairing else DESIGN_ATTEMPT_LIMIT
+    limit = max(RUNTIME_CORRECTION_LIMIT, int(causal_repair)) if repairing else DESIGN_ATTEMPT_LIMIT
     budget = job.setdefault(budget_key, {'used': 0, 'limit': limit})
     budget['limit'] = limit
     # One correction proposal per measured execution round.
@@ -258,6 +266,14 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             'text': {'format': {'type': 'json_schema', 'name': 'previs_scene_design',
                                 'strict': True, 'schema': direction_wire_schema(source=registry_source, object_registry=job['objectRegistry'], sections=cards, assets=candidates if not repairing else (), group_cards=group_cards)}},
         }
+        if causal_repair:
+            body['instructions'] += (
+                ' Repair the causal sequence in the affected source cards. Trace prerequisite actions, '
+                'contact, release or transfer, object motion and resulting state in time order. '
+                'Use distinct sequential beats when actions compete for one channel. Restore source-required '
+                'actions omitted by normalization. Do not remove a contact, ownership or motion requirement '
+                'or merely change the hand to hide a missing prerequisite. Preserve unrelated cards.'
+            )
         if repairing:
             budget.update(model=model,status='requested',request=body,
                 initialDesignModel=job.get('initialDesignModel') or job['chatModel'])
@@ -380,7 +396,31 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                     'issueDetails':deepcopy(getattr(recovery_error,'object_registry_report',{}).get('issueDetails'))
                         or validation_issue_details(recovery_input,getattr(recovery_error,'issues',[]),job['objectRegistry'])})
                 emit('log', '[previs-design] 실행 가능한 장면 복구 실패: ' + str(recovery_error))
-                continue
+                conflicts = getattr(recovery_error, 'issues', [])
+                if (repairing or len(conflicts) != 1 or conflicts[0].get('kind') != 'occupied_hand'
+                        or job.get('ownershipDesignRepair')):
+                    continue
+                from .ownership_repair import repair_missing_release
+                repair = job['ownershipDesignRepair'] = {'status': 'requested', 'model': model,
+                                                         'conflict': deepcopy(conflicts[0])}
+                recovery_audit['ownershipDesignRepair'] = repair
+                emit('log', f"[previs-feedback] 손 점유 보정 요청 · {model} · "
+                     f"{conflicts[0]['subject']} {conflicts[0]['hand']} · "
+                     f"{conflicts[0]['heldProp']} → {conflicts[0]['target']}")
+                emit('checkpoint', None)
+                try:
+                    recovered = await repair_missing_release(request, model, recovery_input, registry_source,
+                        job['duration'], job.get('scenarioTitles') or (), conflicts[0], repair)
+                    _registered_direction(recovered['direction'], job, registry_source,
+                                          stage='ownership_repair_registry', emit=emit, warning_only=True)
+                    _verify_execution(recovered['execution'], job, emit)
+                except (ValueError, TypeError, KeyError, RuntimeError, OSError) as repair_error:
+                    repair.update(status='failed', error=str(repair_error))
+                    emit('log', '[previs-feedback] 손 점유 보정 미채택 · ' + str(repair_error))
+                    continue
+                repair['status'] = 'accepted'
+                recovery_audit['status'] = 'revalidated'
+                emit('log', '[previs-feedback] 손 점유 보정 채택 · 소유 해제 및 후속 잡기 재검증 완료')
             finally:
                 recovery_audit['finishedAt']=time.time()
                 emit('log', f"[previs-registry] 복구 판단 · {recovery_audit['status']} · "
@@ -409,6 +449,8 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             if (message := {
                 'expression_unresolved': '표정을 확정하지 못해 사용자 장면 지시를 최종 영상에 유지합니다.',
                 'unverified_track_reference': '대상 참조가 확정되지 않은 동작만 최종 영상에 위임합니다.',
+                'unverified_throw_trajectory': '던지는 팔 동작은 유지하고 미확정 소품 궤적은 최종 영상에 위임합니다.',
+                'unverified_track_physics': '실행 조건을 충족하지 못한 소품 물리 동작만 최종 영상에 위임합니다.',
                 'overlapping_action_skipped': '같은 인물의 같은 동작 채널에서 겹친 후속 동작을 건너뛰었습니다.',
                 'unverified_locomotion_prop': '이동은 유지했지만 함께 사용하는 소품과 손 연결은 미확정입니다.',
                 'unverified_continuity_deferred': '충돌하는 연속성 값은 미확정으로 남겼습니다.',
@@ -416,6 +458,8 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             }.get(change.get('reason')))
         ]
         _record_validation_warning(job, {'issues': recovery_issues}, 'partial_direction_recovery')
+        if recovery_issues:
+            emit('log', f'[previs-validation] 부분 보정 · 미확정 동작·조건 {len(recovery_issues)}건 위임 · 실행 계속')
         if scene_assets:
             selected = {asset['id'] for asset in candidates}
             proposals = [row for row in asset_proposals if isinstance(row, dict) and isinstance(row.get('assetId'), str)

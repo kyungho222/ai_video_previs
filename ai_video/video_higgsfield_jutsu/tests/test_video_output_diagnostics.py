@@ -53,7 +53,8 @@ def test_repeated_seam_requires_layout_review_and_retains_requested_split(monkey
     candidates = validation.frame_layout_candidates([
         {'path': 'open', 'time': 0}, {'path': 'middle', 'time': 5}, {'path': 'later', 'time': 10},
     ])
-    assert candidates == [{'axis': 'horizontal', 'position': .516, 'times': [0, 5]}]
+    assert [(row['axis'], row['position'], row['strongTimes']) for row in candidates] == [
+        ('horizontal', .516, [0, 5])]
     assert validation.explicit_split_layout_request('상하 화면 분할로 두 화면을 보여 준다')
     assert not validation.explicit_split_layout_request('화면 분할 없이 단일 구도로 촬영한다')
 
@@ -70,3 +71,25 @@ def test_layout_issue_requires_a_real_result_timestamp():
     assert check['status'] == 'issue'
     assert validation.ground_frame_layout_check([check], [0], [], split_requested=False)
     assert check['status'] == 'unknown'
+
+
+def test_missing_evidence_cannot_pass_cast_or_layout():
+    checks = [{'category': key, 'status': 'pass', 'detail': 'review passed', 'times': []}
+              for key in ('cast', 'frame_layout')]
+    assert validation.ground_cast_checks(checks, [0, 3])
+    assert validation.ground_frame_layout_check(checks, [0, 3], [], split_requested=False)
+    assert all(row['status'] == 'unknown' for row in checks)
+
+
+def test_framing_jump_inside_persistent_split_is_not_confirmed():
+    checks = [{'category': 'camera', 'status': 'pass', 'detail': '', 'times': []}]
+    findings = [{'pairIndex': 0, 'kind': 'framing_jump', 'detail': 'Abrupt new framing.'}]
+    pairs = [{'before': 2.8, 'after': 3.0}]
+    result = validation.ground_event_continuity(
+        checks, pairs, findings, layout_candidates=[{'times': [0, 2.8, 3.0, 3.2]}])
+    assert not result['findings']
+    assert result['rejected'][0]['reason'] == 'persistent_split_on_both_frames'
+    probes = validation.layout_boundary_probe_indices(
+        [{'time': 3.2}, {'time': 3.7333}], [{'times': [2.8, 3.0, 3.2]}],
+        {'status': 'measured', 'fps': 30, 'frames': 450})
+    assert probes[0] == 99

@@ -33,8 +33,14 @@ def make_analysis():
 def test_code_and_repair_consume_one_validated_analysis():
     job = make_job()
     calls = []
+    models = []
 
     async def request(path, body, *, stage_label):
+        models.append(body['model'])
+        if len(models) == 3:
+            correction = json.loads(body['input'][1]['content'])
+            assert correction['remoteError'] == 'Correct the pose.'
+            assert correction['previousSource'].strip().endswith('result = 2')
         calls.append((stage_label, json.loads(body['input'][0]['content'])))
         if len(calls) == 1:
             return {'status': 'completed', 'output_text': json.dumps(make_analysis())}
@@ -42,7 +48,9 @@ def test_code_and_repair_consume_one_validated_analysis():
 
     async def run():
         await generation.generate_script(request, job, lambda *_: None)
+        job['chatModel'] = 'another-model'
         await generation.generate_script(request, job, lambda *_: None, repair='Correct the pose.')
+        assert models == ['gemma'] * 3
 
     asyncio.run(run())
     assert [stage for stage, _ in calls] == [generation.ANALYSIS_STAGE, generation.STAGE, generation.STAGE]
@@ -606,22 +614,26 @@ def test_phase_action_checks_are_scoped_and_old_plans_are_readable():
         generation.validate_analysis(plan, payload)
 
 
-def test_measured_action_failure_reaches_existing_repair(monkeypatch):
+@pytest.mark.parametrize('agent_enabled', [False, True])
+def test_measured_action_failure_reaches_existing_repair(monkeypatch, agent_enabled):
     from . import execution
 
     op = {'status':'succeeded', 'revisionAfter': 1, 'sceneSequenceAfter': 1}
     facts = {'resolution':[512,288], 'resolutionPercent':100, 'engine':'BLENDER_WORKBENCH',
              'meshCount':3, 'camera':'shot', 'frames':[1,120,1], 'fps':24}
-    defect = {'kind':'stride','reason':'feet_move_as_one'}
+    facts['compositionIssues'] = []
+    defect = {'kind':'contact','reason':'parts_separated','frame':60,'a':'hand_a','b':'hand_b','gap':0.15}
     inspect = AsyncMock(side_effect=[(op, dict(facts, actionIssues=[defect])), (op, dict(facts, actionIssues=[]))])
     generate = AsyncMock(return_value={'sha256':'test'})
     for name, value in {'ensure_project': AsyncMock(return_value='project'), 'generate_script':generate,
                         'submit_scene':AsyncMock(return_value=op), 'inspect_scene':inspect,
                         'finalize_current_previs':AsyncMock(return_value={})}.items():
         monkeypatch.setattr(execution,name,value)
-    job = dict(make_job(), composition={}, blenderScript={})
+    job = dict(make_job(), composition={}, blenderScript={}, executionAgentEnabled=agent_enabled)
     asyncio.run(execution.execute_direct_previs(None,None,job,None,lambda *_:None))
-    assert 'feet_move_as_one' in generate.await_args.kwargs['repair']
+    assert str(defect) in generate.await_args.kwargs['repair']
+    if agent_enabled:
+        assert [r['issues'] for r in job['directBlenderAgentReviews']] == [[defect], []]
     assert job['directBlenderRepairCount'] == 1
 
 
@@ -664,3 +676,20 @@ def test_duplicate_context_marker_call_normalized_before_remote_validation():
     assert "bpy.context.scene.timeline_markers.new('CUT', frame=32)" in result
     with pytest.raises(ValueError, match='허용되지 않는'):
         generation.extract_script({'output_text': 'import bpy\nbpy.context.context.unknown()'})
+
+
+def test_attachment_keeps_material_and_uses_supplied_duplicate_helper():
+    source = 'def previs_limb(): pass\nprevis_attach_mesh(mesh, rig, bone_name)\n'
+    normalized, _ = generation.checked_scene_helpers(source)
+    assert 'def previs_limb' not in normalized
+    assert 'previs_attach_mesh(mesh, rig, bone_name)' in normalized
+
+
+def test_dynamic_vector_error_reports_generated_source_location():
+    class FakeMesh:
+        def __setattr__(self, name, value):
+            raise ValueError("sequences of dimension 0 should contain 3 items, not 1")
+
+    source = 'size = (2,)\nmesh.scale = size\n'
+    with pytest.raises(ValueError, match=r'generatedCode line 2: mesh.scale = size'):
+        exec(generation.locate_blender_writes(source, 'generatedCode'), {'mesh': FakeMesh()})

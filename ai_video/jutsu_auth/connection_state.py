@@ -13,7 +13,7 @@ def classify_failure(error):
     pending = [error]
     seen = set()
     category, retryable, status = 'unknown', False, None
-    error_type, errno = None, None
+    error_type, errno, rpc_code = None, None, None
     while pending:
         item = pending.pop(0)
         if id(item) in seen:
@@ -38,6 +38,8 @@ def classify_failure(error):
             from mcp.types import CONNECTION_CLOSED
             data = item.error
             code = getattr(data, 'code', None)
+            if type(code) is int:
+                rpc_code = code
             if code == CONNECTION_CLOSED or (code == 32600 and getattr(data, 'message', None) == 'Session terminated'):
                 category, retryable = 'session_lost', True
                 error_type = type(item).__name__
@@ -48,7 +50,8 @@ def classify_failure(error):
     return {'category':category, 'retryable':retryable, 'httpStatus':status,
             'authenticationRequired':category == 'authentication_required',
             'action':'reconnect' if retryable else 'inspect',
-            'errorType':error_type or type(error).__name__, 'errno':errno}
+            'errorType':error_type or type(error).__name__, 'errno':errno,
+            **({'rpcCode': rpc_code} if rpc_code is not None else {})}
 
 
 class _SDKLogFilter(logging.Filter):

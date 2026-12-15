@@ -114,6 +114,7 @@ ANALYSIS_SCHEMA = {
 }
 MODEL = 'gemma4-26b-a4b-it'
 FPS = 24
+TARGET_REPAIRS = 3
 MAX_REPAIRS = 5
 MAX_REVIEW_IMAGES = 4
 
@@ -160,9 +161,16 @@ def previs_shape_section(mesh, sections, squareness):
                 break
     mesh.data.update()
 
+def previs_pose_bone(rig, bone_name):
+    bone = rig.pose.bones.get(bone_name)
+    if bone is None:
+        available = ', '.join(rig.pose.bones.keys())[:500]
+        raise ValueError(f"Rig {rig.name}: pose bone {bone_name!r} missing. Available bones: {available}")
+    return bone
+
 def previs_limb(rig, bone_name, radius, material):
     bpy.context.view_layer.update()
-    bone = rig.pose.bones[bone_name]
+    bone = previs_pose_bone(rig, bone_name)
     start = rig.matrix_world @ bone.head
     end = rig.matrix_world @ bone.tail
     axis = end - start
@@ -180,7 +188,7 @@ def previs_limb(rig, bone_name, radius, material):
 def previs_point_bone(rig, bone_name, direction_world, frame):
     bpy.context.scene.frame_set(frame)
     bpy.context.view_layer.update()
-    bone = rig.pose.bones[bone_name]
+    bone = previs_pose_bone(rig, bone_name)
     direction = Vector(direction_world)
     if direction.length < 1e-6:
         raise ValueError("previs_point_bone requires a nonzero world direction")
@@ -197,7 +205,7 @@ def previs_point_bone(rig, bone_name, direction_world, frame):
 
 def previs_part(rig, bone_name, label, fraction, offset, radii, material):
     bpy.context.view_layer.update()
-    bone = rig.pose.bones[bone_name]
+    bone = previs_pose_bone(rig, bone_name)
     center = rig.matrix_world @ (bone.head.lerp(bone.tail, fraction) + Vector(offset))
     bpy.ops.mesh.primitive_uv_sphere_add(segments=20, ring_count=12, radius=1, location=center)
     mesh = bpy.context.object
@@ -229,8 +237,12 @@ def previs_part(rig, bone_name, label, fraction, offset, radii, material):
         face.use_smooth = True
     return previs_attach_mesh(mesh, rig, bone_name, material)
 
-def previs_attach_mesh(mesh, rig, bone_name, material):
-    mesh.data.materials.append(material)
+def previs_attach_mesh(mesh, rig, bone_name, material=None):
+    if mesh.type != 'MESH':
+        raise ValueError(f"previs_attach_mesh expected a mesh, got {mesh.name} ({mesh.type})")
+    previs_pose_bone(rig, bone_name)
+    if material is not None:
+        mesh.data.materials.append(material)
     bpy.context.view_layer.update()
     world = mesh.matrix_world.copy()
     mesh.parent = rig
@@ -278,7 +290,7 @@ for an opening show the frame and opening in the wall plane. Keep these details 
 object or parent them to the same moving assembly. For a two-shot, pass both visible upper-body meshes. Do not target rig origins. Attach head and torso to their respective bones. Animate pose bones
 for head turns and reaches. For a contact, key the reaching hand at its partner's evaluated world
 position and hold it there for the requested interval. A CHECK marker only labels the event.
-Do not redefine these helpers. Define any other geometry and posing functions you need. Where sceneAnalysis is provided, use its validated staging, camera,
+Reuse the actual names returned when creating bones on each rig for all later posing and attachments. Keep material slots on meshes. Omit the optional attachment material to keep the mesh material. Do not redefine these helpers. Define any other geometry and posing functions you need. Where sceneAnalysis is provided, use its validated staging, camera,
 phase frames and verification conditions. When analysisIssue or analysisDraft is supplied,
 repair the indicated gaps while writing the script. Preserve usable draft details that agree
 with the scenario and choose concrete staging for every missing phase. With no usable draft,
@@ -396,10 +408,10 @@ class ScriptSyntaxError(ValueError):
 
 def extract_script(response):
     if response.get('status') not in (None, 'completed'):
-        raise ValueError('Gemma의 Blender 설계 코드 응답이 완료되지 않았습니다.')
+        raise ValueError('Blender 설계 코드 응답이 완료되지 않았습니다.')
     parts = [part for item in response.get('output', ()) for part in item.get('content', ())]
     if any(part.get('type') == 'refusal' for part in parts):
-        raise ValueError('Gemma가 Blender 설계 코드 생성을 거절했습니다.')
+        raise ValueError('채팅 모델이 Blender 설계 코드 생성을 거절했습니다.')
     source = (response.get('output_text') or ''.join(
         part.get('text', '') for part in parts if part.get('type') == 'output_text'
     )).strip()
@@ -407,7 +419,7 @@ def extract_script(response):
     if fenced:
         source = fenced.group(1).strip()
     if not source:
-        raise ValueError('Gemma가 Blender 설계 코드를 반환하지 않았습니다.')
+        raise ValueError('채팅 모델이 Blender 설계 코드를 반환하지 않았습니다.')
     source += '\n'
     check_cloud_python_size(source)
     try:
@@ -426,16 +438,26 @@ def extract_script(response):
         for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
     )
     invalid = [(module, line) for module, line in import_locations if module not in allowed]
+    issues = []
     if invalid:
         details = ', '.join(f'{(module or "상대 import")[:80]} ({line}행)' for module, line in invalid[:3])
-        raise ValueError(f'{UNSUPPORTED_IMPORT} · {details}')
+        issues.append(f'{UNSUPPORTED_IMPORT} · {details}')
     calls_changed = normalize_scene_calls(tree)
     if calls_changed:
         ast.fix_missing_locations(tree)
-    validate_remote_surface(tree)
     if not any(module == 'bpy' for module, _ in import_locations):
-        raise ValueError(MISSING_BPY)
-    validate_function_calls(tree)
+        issues.append(MISSING_BPY)
+    for validate in (validate_remote_surface, validate_function_calls):
+        try:
+            validate(tree)
+        except ValueError as error:
+            issues.append(str(error))
+    if issues:
+        try:
+            checked_scene_helpers(ast.unparse(tree) if calls_changed else source)
+        except ValueError as error:
+            issues.append(str(error))
+        raise ValueError('\n'.join(issues))
     materials_changed = normalize_material_factories(tree)
     meshes_changed = preserve_primitive_meshes(tree)
     bone_placement_changed = preserve_bone_midpoint_placement(tree)
@@ -457,8 +479,9 @@ def use_supplied_scene_helpers(source):
     tree = ast.parse(source)
     signatures = {
         node.name: inspect.Signature([
-            inspect.Parameter(arg.arg, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-            for arg in node.args.args
+            inspect.Parameter(arg.arg, inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                              default=None if index >= len(node.args.args) - len(node.args.defaults) else inspect.Parameter.empty)
+            for index, arg in enumerate(node.args.args)
         ])
         for node in ast.parse(DIRECT_SCENE_HELPERS).body if isinstance(node, ast.FunctionDef)
     }
@@ -472,6 +495,7 @@ def use_supplied_scene_helpers(source):
                 return ast.copy_location(ast.Pass(), node)
             return self.generic_visit(node)
 
+    issues = []
     normalizer = RemoveDuplicateHelpers()
     normalizer.visit(tree)
     for node in ast.walk(tree):
@@ -487,8 +511,9 @@ def use_supplied_scene_helpers(source):
                 raise TypeError('use explicit arguments')
             signature.bind(*node.args, **{kw.arg: kw.value for kw in node.keywords})
         except TypeError as error:
-            raise ValueError(f'{HELPER_CONTRACT_ERROR} · {node.lineno}행 · '
-                             f'{node.func.id}{signature} · {error}') from None
+            issues.append(f'{HELPER_CONTRACT_ERROR} · {node.lineno}행 · {node.func.id}{signature} · {error}')
+    if issues:
+        raise ValueError('\n'.join(issues))
     return ast.unparse(tree) + '\n' if normalizer.changed else source
 
 
@@ -509,6 +534,7 @@ def validate_vector_assignment(node):
 
 def validate_scene_helpers(tree):
     """Check the direct generator's camera and rigid skeleton implementation before submission."""
+    issues = []
     required = set()
     called = set()
     reserved = {'previs_aim', 'previs_limb', 'previs_part', 'previs_attach_mesh', 'previs_point_bone'}
@@ -518,7 +544,10 @@ def validate_scene_helpers(tree):
         if isinstance(node, ast.Attribute) and node.attr == 'bones':
             articulated |= isinstance(node.value, ast.Attribute) and node.value.attr == 'pose'
         if isinstance(node, ast.Assign):
-            validate_vector_assignment(node)
+            try:
+                validate_vector_assignment(node)
+            except ValueError as error:
+                issues.append(str(error))
             if isinstance(node.value, ast.Constant) and node.value.value is True:
                 human |= any(isinstance(t, ast.Subscript) and isinstance(t.slice, ast.Constant)
                              and t.slice.value == 'previs_character' for t in node.targets)
@@ -535,7 +564,7 @@ def validate_scene_helpers(tree):
     if human and articulated:
         missing = {'previs_part', 'previs_limb'} - called
         if missing:
-            raise ValueError(f'{HELPER_CONTRACT_ERROR} · articulated human missing {", ".join(sorted(missing))}. '
+            issues.append(f'{HELPER_CONTRACT_ERROR} · articulated human missing {", ".join(sorted(missing))}. '
                              'Build the head, torso and hands with previs_part and both arms and legs with '
                              'previs_limb on their own pose bones. Replace root-parented body spheres. '
                              'Preserve entity IDs, shot targets and motion marker names.')
@@ -544,21 +573,40 @@ def validate_scene_helpers(tree):
         if any(isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store)
                and isinstance(n.slice, ast.Constant) and n.slice.value == 'previs_focus_objects'
                for n in ast.walk(tree)):
+            if issues:
+                raise ValueError('\n'.join(issues))
             return True
-        raise ValueError(f'{HELPER_CONTRACT_ERROR} · call previs_aim(camera, visible_meshes, frame) '
+        issues.append(f'{HELPER_CONTRACT_ERROR} · call previs_aim(camera, visible_meshes, frame) '
                          'at each shot and movement key using evaluated subject meshes, or declare each shot camera target via '
                          'camera["previs_focus_objects"] = subject_mesh.name. Use the mesh created for that shot.')
+    if issues:
+        raise ValueError('\n'.join(issues))
     return False
 
 
-def claim_code_repair(job, emit, reason):
+def checked_scene_helpers(source):
+    issues = []
+    try:
+        source = use_supplied_scene_helpers(source)
+    except ValueError as error:
+        issues.append(str(error))
+    try:
+        recover_aim = validate_scene_helpers(ast.parse(source))
+    except ValueError as error:
+        issues.append(str(error))
+    if issues:
+        raise ValueError('\n'.join(issues))
+    return source, recover_aim
+
+
+def claim_code_repair(job, emit, reason, limit=MAX_REPAIRS):
     used = job.get('directBlenderRepairCount', int(bool(job.get('directBlenderRepairUsed'))))
-    if used >= MAX_REPAIRS:
-        emit('log', f'[previs-blender-script] 코드 보정 한도 소진 · {used}/{MAX_REPAIRS}회 · {reason}')
+    if used >= limit:
+        emit('log', f'[previs-blender-script] 코드 보정 한도 소진 · {used}/{limit}회 · {reason}')
         return False
     job['directBlenderRepairCount'] = used + 1
     emit('checkpoint', None)
-    emit('log', f'[previs-blender-script] 코드 보정 {used + 1}/{MAX_REPAIRS}회 · {reason}')
+    emit('log', f'[previs-blender-script] 코드 보정 {used + 1}/{limit}회 · {reason}')
     return True
 
 
@@ -737,7 +785,7 @@ async def analyze_scene(request, job, emit, payload):
     for attempt in range(1, ANALYSIS_ATTEMPTS + 1):
         state.update(attempts=attempt)
         emit('checkpoint', None)
-        emit('log', f'[previs-blender-script] Gemma 상황 분석 {attempt}/{ANALYSIS_ATTEMPTS}회')
+        emit('log', f'[previs-blender-script] Blender 상황 분석 {attempt}/{ANALYSIS_ATTEMPTS}회')
         try:
             response = await request('responses', body, stage_label=ANALYSIS_STAGE)
         except (RuntimeError, ValueError):
@@ -747,7 +795,7 @@ async def analyze_scene(request, job, emit, payload):
             return
         parts = [part for item in response.get('output', ()) for part in item.get('content', ())]
         if any(part.get('type') == 'refusal' for part in parts):
-            state.update(status='failed', issue='Gemma가 상황 분석을 거절했습니다.')
+            state.update(status='failed', issue='채팅 모델이 상황 분석을 거절했습니다.')
             emit('checkpoint', None)
             raise ValueError(state['issue'])
         raw = response.get('output_text') or ''.join(
@@ -767,7 +815,7 @@ async def analyze_scene(request, job, emit, payload):
             if draft and (isinstance(draft, dict) or not isinstance(state.get('draft'), dict)):
                 state.update(draft=draft, draftIssue=issue)
             emit('checkpoint', None)
-            emit('log', f'[previs-blender-script] Gemma 상황 분석 미완료 · {issue}')
+            emit('log', f'[previs-blender-script] Blender 상황 분석 미완료 · {issue}')
             body['input'][1:] = [{'role': 'user', 'content': json.dumps({
                 'validationIssue': issue,
                 'previousAnalysis': state.get('draft'),
@@ -786,7 +834,33 @@ async def analyze_scene(request, job, emit, payload):
     return None
 
 
-async def generate_script(request, job, emit, *, repair=None, images=()):
+def locate_blender_writes(source, label):
+    """Keep the innermost failing setter or Blender operator visible in remote errors."""
+    class LocateWrites(ast.NodeTransformer):
+        def generic_visit(self, node):
+            node = super().generic_visit(node)
+            if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Expr, ast.Return)):
+                return node
+            writes = any(isinstance(item, (ast.Attribute, ast.Subscript)) and isinstance(item.ctx, ast.Store)
+                         for item in ast.walk(node))
+            operator = any(isinstance(item, ast.Call) and dotted_name(item.func).startswith('bpy.ops.')
+                           for item in ast.walk(node))
+            if not (writes or operator):
+                return node
+            location = f"{label} line {node.lineno}: {ast.unparse(node)[:180]}"
+            guard = ast.parse(
+                "try:\n pass\nexcept (TypeError, ValueError) as _previs_error:\n"
+                " if 'should contain' in str(_previs_error) and ' | ' not in str(_previs_error):\n"
+                "  _previs_error.args = (str(_previs_error) + ' | ' + " + repr(location) + ",)\n"
+                " raise"
+            ).body[0]
+            guard.body = [node]
+            return guard
+
+    return ast.unparse(LocateWrites().visit(ast.parse(source))) + '\n'
+
+
+async def generate_script(request, job, emit, *, repair=None, images=(), repair_limit=MAX_REPAIRS):
     images = limit_review_images(images)
     payload = scene_input(job)
     analysis = job.get('directBlenderAnalysis') or {}
@@ -798,18 +872,36 @@ async def generate_script(request, job, emit, *, repair=None, images=()):
     else:
         payload['analysisDraft'] = analysis.get('draft')
         payload['analysisIssue'] = analysis.get('draftIssue') or analysis.get('issue')
+    if repair is None:
+        phases = payload.get('sceneAnalysis', {}).get('phases', [])
+        unmeasured = [f"{i}구간({p['firstFrame']}~{p['lastFrame']}프레임)"
+                      for i, p in enumerate(phases, 1) if not p.get('actionChecks')]
+        if unmeasured:
+            emit('log', '[previs-blender-script] 설계에 동작 측정 항목 없음 · ' + ', '.join(unmeasured))
     baseline = job.get('baseSnapshot') or {}
     if repair is None:
         if baseline.get('blenderScript'):
             payload['previousScript'] = baseline['blenderScript']['code']
-        emit('log', '[previs-blender-script] Gemma Blender 코드 작성 요청')
+        emit('log', '[previs-blender-script] Blender 코드 작성 요청')
+    author_model = job['chatModel']
+    if repair is not None:
+        author_model = job['blenderScript'].get('requestedModel') or author_model
+        job['repairModel'] = author_model
+        emit('log', f'[previs-blender-script] 실측 오류 수정 요청 · 코드 작성 모델 {author_model}')
     body = {
-        'model': job['chatModel'],
+        'model': author_model,
         'instructions': INSTRUCTIONS,
         'input': [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
         'max_output_tokens': 10000,
     }
     def add_correction(correction):
+        correction['priority'] = (
+            'First satisfy mandatory checks: valid Python, permitted APIs and helper signatures, '
+            'an executable scene with visible geometry, active camera, frame timing and render settings. '
+            'Then address the requested physical actions and finally composition or visual refinements.'
+        )
+        if repair is not None:
+            correction.setdefault('remoteError', repair)
         message = json.dumps(correction, ensure_ascii=False)
         content = [{'type': 'input_text', 'text': message}, *images] if images else message
         body['input'][1:] = [{'role': 'user', 'content': content}]
@@ -824,11 +916,17 @@ async def generate_script(request, job, emit, *, repair=None, images=()):
         })
     syntax_failures = 0
     while True:
-        response = await request('responses', body, stage_label=STAGE)
+        attempt = job.get('directBlenderRepairCount', 0)
+        try:
+            response = await request('responses', body, stage_label=STAGE)
+        except Exception as error:
+            emit('log', f'[previs-blender-script] 코드 응답 수신 실패 · 보정 횟수 {attempt} · {type(error).__name__}')
+            raise
+        check_stage = '코드 응답'
         try:
             source = extract_script(response)
-            source = use_supplied_scene_helpers(source)
-            recover_aim = validate_scene_helpers(ast.parse(source))
+            check_stage = '공통 함수 검사'
+            source, recover_aim = checked_scene_helpers(source)
             if submitted_tree is not None and ast.dump(ast.parse(source)) == submitted_tree:
                 raise ValueError(f'{UNCHANGED_REPAIR} · 기존 실행 오류: {repair}')
             break
@@ -838,8 +936,9 @@ async def generate_script(request, job, emit, *, repair=None, images=()):
                 '허용되지 않는 구문', 'Python 문법 오류', MISSING_BPY, UNSUPPORTED_IMPORT,
                 INVALID_FUNCTION_CALL, UNCHANGED_REPAIR, HELPER_CONTRACT_ERROR, VECTOR_ARITY_ERROR,
             )):
+                emit('log', f'[previs-blender-script] {check_stage} 실패 · 보정 횟수 {attempt} · {diagnostic}')
                 raise
-            if not claim_code_repair(job, emit, '코드 검사 · ' + diagnostic):
+            if not claim_code_repair(job, emit, '코드 검사 · ' + diagnostic, repair_limit):
                 raise CodeRepairExhausted(diagnostic) from error
             candidate = response.get('output_text') or ''.join(
                 part.get('text', '') for item in response.get('output', ())
@@ -869,7 +968,8 @@ async def generate_script(request, job, emit, *, repair=None, images=()):
     uses_helpers = any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                        and node.func.id in ('previs_aim', 'previs_limb', 'previs_part', 'previs_attach_mesh', 'previs_point_bone')
                        for node in ast.walk(ast.parse(source)))
-    code = (DIRECT_SCENE_HELPERS if uses_helpers or recover_aim else '') + source + (
+    helpers = locate_blender_writes(DIRECT_SCENE_HELPERS, 'helper') if uses_helpers or recover_aim else ''
+    code = helpers + locate_blender_writes(source, 'generatedCode') + (
         f"\nbpy.context.scene.render.resolution_x = {width}\n"
         f"bpy.context.scene.render.resolution_y = {height}\n"
         "bpy.context.scene.render.resolution_percentage = 100\n"
@@ -882,7 +982,7 @@ async def generate_script(request, job, emit, *, repair=None, images=()):
     encoded = code.encode('utf-8')
     script = {'name': 'previs-' + job['id'] + '.py', 'bytes': len(encoded),
               'sha256': sha256(encoded).hexdigest(), 'status': 'syntax_checked',
-              'model': response.get('model') or job['chatModel']}
+              'model': response.get('model') or author_model, 'requestedModel': author_model}
     job['blenderScript'] = {**script, 'code': code, 'generatedCode': source}
     emit('checkpoint', None)
     emit('log', f"[previs-blender-script] 코드 생성·검사 완료 · {len(encoded)}바이트")

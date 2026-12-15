@@ -14,7 +14,7 @@ ENVIRONMENT_PROP_ACTIONS = ('wash_hands','brush_teeth','brush_hair','wipe_face',
     'remove_bag','grab_overhead','fasten_belt','unfasten_belt','steer','shift_gear','pole_plant','curl_weight',
     'bench_press','open_slide','close_slide')
 PROP_ACTIONS = ('open_door','close_door','open_drawer','close_drawer','press_button','selfie','toast','swing_equipment',
-                'use_phone','answer_phone','read_book','turn_page','write','type_keyboard',
+                'use_phone','zoom_phone','show_phone','answer_phone','read_book','turn_page','write','type_keyboard',
                 'use_mouse','drink','eat','pour','wear_bag','chop') + ENVIRONMENT_PROP_ACTIONS
 PROP_INTERACTION_ACTIONS = PROP_ACTIONS + ('push', 'pull')
 MUTUAL_PAIR_ACTIONS = ('handshake','hold_hands','hug','high_five','fist_bump','shared_heart','link_arms')
@@ -223,7 +223,7 @@ def _sample_single_track(plan, subject_id, time, release=None):
     position, yaw = subject['position'][:], subject['yaw']
     last_action, last_target = 'idle', None
     posture = initial_posture_action(subject)
-    posture_target = None
+    posture_target = (subject.get('initialState') or {}).get('supportTarget') if posture == 'sit' else None
     terrain_target = None
     floor_seat = (subject.get('initialState') or {}).get('posture') == 'floor_sitting'
     for track in plan['tracks']:
@@ -272,6 +272,8 @@ def _sample_single_track(plan, subject_id, time, release=None):
             terrain_target=None
         if last_action == 'sit_up':
             posture, posture_target, floor_seat = 'sit', last_target, False
+        elif last_action in ('lean', 'bend') and posture == 'sit':
+            pass  # An upper-body pose does not release the seat.
         elif last_action in _HELD_POSTURES:
             posture, posture_target = last_action, last_target
             floor_seat = last_action == 'sit' and last_target is None
@@ -385,6 +387,8 @@ def sample_track(plan, subject_id, time, *, gaze_observer=None):
             if channel == 'gesture':
                 primary['gesture_target'] = sample['target']
                 current=last
+                if current.get('bowAngle') is not None:
+                    primary['bowAngle'] = current['bowAngle']
                 primary['gesture_hand']=current.get('hand') or 'right'
                 primary['gesture_hand_specified']=current.get('hand')
                 primary['handPosition']=current.get('handPosition')
@@ -455,7 +459,7 @@ def scene_is_head_only(track):
 
 
 def scene_is_gaze(track):
-    return (scene_is_head_only(track) or track['action'] in ('read_book','use_phone') and track.get('target') or track.get('tracking') in ('once','continuous') and track.get('target') is not None
+    return (scene_is_head_only(track) or track['action'] in ('read_book','use_phone','zoom_phone','show_phone','selfie') and track.get('target') or track.get('tracking') in ('once','continuous') and track.get('target') is not None
         and track['action']!='turn')
 
 
@@ -503,7 +507,7 @@ def scene_sample_gaze(plan, actor, tracks, time, current, observe=None):
         start=track['start']; end=track['end']
         elapsed=max(0.,min(time,end)-start)
         duration=end-start
-        moving=track.get('tracking')=='continuous' or track['action'] in ('read_book','use_phone','listen') and track.get('tracking') is None
+        moving=track.get('tracking')=='continuous' or track['action'] in ('read_book','use_phone','zoom_phone','show_phone','selfie','listen') and track.get('tracking') is None
         observed=min(time,end) if moving else start
         active_body=track.get('bodyPart')=='body' and track['action'] not in HEAD_ACTIONS
         command=track['action'];target=track.get('target')
@@ -1172,6 +1176,9 @@ def scene_arm_pose(action, side, rest, sample, crouch, seconds, phase):
     elif action in _HEAD_HAND_OFFSETS:
         x,y,z=_HEAD_HAND_OFFSETS[action]
         goal=[sign*x,y,1.76+z]
+    elif action=='gesture' and side in (sample.get('hybridHands') or {}):
+        offset = sample['hybridHands'][side]
+        return [coord + delta for coord, delta in zip(rest, offset)], wrist
     elif action=='gesture':
         beat=seconds*7+(0 if side=='R' else 1.2)
         motion=.5+.5*_scene_math.sin(beat)
@@ -1192,6 +1199,8 @@ def human_pose(sample):
     previous = sample.get('posture')
     if action == 'sit_up':
         current = 'sit'
+    elif action in ('lean', 'bend') and previous == 'sit':
+        current = previous
     elif action in _HELD_POSTURES:
         current = action
     elif action in (
@@ -1240,11 +1249,13 @@ def human_pose(sample):
     bow_arc = max(0., _scene_math.sin(_scene_math.pi * arm_u)) if arm_action == 'bow' else 0.
     # A standing greeting uses a shallow bend; a bow from a kneeling pose
     # lowers the torso far enough to read as a distinct action from the front.
-    bow = (.55 + .65 * kneeling) * bow_arc
+    bow = (_scene_math.radians(sample['bowAngle']) if 'bowAngle' in sample else .55 + .65 * kneeling) * bow_arc
     if arm_action == 'bow' and kneeling:
         crouch += .16 * kneeling * bow_arc
     angles = {'bend': .78, 'crouch': .26, 'lean': sample.get('leanAngle', 0.)}
     bow += before * angles.get(previous, 0.) + after * angles.get(current, 0.) + sample.get('locomotionLean',0.)
+    if current == previous == 'sit' and action in ('lean', 'bend'):
+        bow += angles[action] * u * u * (3 - 2 * u)
     if rising:
         bow += .32 * _scene_math.sin(_scene_math.pi * u ** .72)
     horizontal = {'lie_down': 1., 'lie_prone': -1., 'fall': 1.}
@@ -1292,6 +1303,10 @@ def human_pose(sample):
             joints[side + '_Foot'] = [sign * (.13 + .1 * max(0, sway)), .12 * sway, .08 + .08 * max(0, sway)]
         joints[side + '_Shoulder'] = [sign * .29, 0, 1.48 - crouch]
         hand = [sign * .32, -step * .6, .94 - crouch]
+        if seated and arm_action in ('idle', 'sit', 'stand_up', 'look', 'turn'):
+            # Follow the seated blend. Explicit gestures and occupied hands keep their own targets.
+            lap = [sign * .19, .28, 1.02 - crouch]
+            hand = _scene_mix(hand, lap, min(1., seated))
         lift = min(1, arm_u * 3)
         if arm_action == 'speak':
             hand = [sign * (.32 + .025 * _scene_math.sin(arm_seconds * 3 + sign)),
@@ -1378,7 +1393,7 @@ def camera_quality(samples, projection_warnings):
     issues.extend(grouped.values())
     anchors, drift, pans = {}, {}, {}
     for sample in samples:
-        if sample.get('transitioning'):
+        if sample.get('transitioning') and 'lockGroup' not in sample:
             continue
         shot = sample.get('shot', 0)
         if sample.get('movement') == 'pan':
@@ -1389,7 +1404,7 @@ def camera_quality(samples, projection_warnings):
             continue
         if sample.get('movement') != 'locked':
             continue
-        anchor = anchors.setdefault(shot, sample)
+        anchor = anchors.setdefault(('lock', sample['lockGroup']) if 'lockGroup' in sample else shot, sample)
         keys=('relativePosition','relativeTarget') if sample.get('reference') and sample.get('reference')==anchor.get('reference') and all(k in sample and k in anchor for k in ('relativePosition','relativeTarget')) else ('position','target')
         displacement = max(sum((a-b)**2 for a,b in zip(sample[k], anchor[k])) ** .5 for k in keys)
         if displacement > .02:

@@ -43,7 +43,7 @@ from .spatial_guide_generation import (OpenAIGuideImageEditor, ACTIVITY_SPACE_RU
 from .spatial_guide_storage import (replace_guide_manifest, reuse_guide_bundle,
     invalidate_visibility_guides, prepare_guide_bundle, save_guide_bundle, guide_implementation_digest)
 
-GUIDE_VERSION = "spatial-guides-v11-authored-entrance-wardrobe"
+GUIDE_VERSION = "spatial-guides-v13-background-location"
 
 
 GUIDE_GENERATION_ATTEMPTS = 1
@@ -70,6 +70,30 @@ VIDEO_ONLY_MAPPING_RULES = (
 def normalize_model_mapping(value):
     from .mapping_coordinates import normalize_model_mapping as convert
     return convert(value,error_type=GuideError)
+
+
+def normalize_mapping_for_repair(candidate, coordinate_issues):
+    try:
+        return normalize_model_mapping(candidate)
+    except GuideError:
+        entities = candidate.get('entities')
+        if not isinstance(entities, list):
+            raise
+        indices = [i for entity in entities for i in entity.get('assetIndices', ())]
+        ids = [entity.get('id') for entity in entities]
+        if (any(type(i) is not int for i in indices) or len(set(indices)) != len(indices)
+                or any(not isinstance(ident, str) or not ident for ident in ids) or len(set(ids)) != len(ids)):
+            raise
+        normalized = []
+        for entity in entities:
+            try:
+                normalized.extend(normalize_model_mapping({'entities': [entity]})['entities'])
+            except GuideError as error:
+                if not entity.get('assetIndices'):
+                    raise
+                coordinate_issues.append({'assetIndices': entity['assetIndices'], 'label': entity.get('label'),
+                                          'frames': entity.get('frames'), 'reason': str(error)})
+        return {**candidate, 'entities': normalized}
 
 
 def entity_original_refs(bundle, entity):
@@ -868,6 +892,8 @@ class SpatialGuideBuilder:
                             'do not repeat or change already mapped analyses. '
                             'Provide a separate observation for every requested layout frame. '
                             'Do not guess visibility or positions.')
+                if attempts and attempts[-1].get('coordinateIssues'):
+                    feedback += ' A visible observation requires y_min < y_max and x_min < x_max; never use a zero box.'
                 if target_frames and target_entity:
                     request_contract['layoutIndices'] = target_frames
                     request_contract['layoutImages'] = [row for row in contract['layoutImages'] if row['index'] in target_frames]
@@ -911,7 +937,9 @@ class SpatialGuideBuilder:
                 record["rawCandidate"] = deepcopy(record["candidate"])
                 record['candidate'] = normalize_asset_mapping(record['candidate'], requested_indices)
                 record["coordinateConvention"] = "yxyx_1000"
-                record["candidate"] = normalize_model_mapping(record["candidate"])
+                coordinate_issues = []
+                record['coordinateIssues'] = coordinate_issues
+                record["candidate"] = normalize_mapping_for_repair(record["candidate"], coordinate_issues)
                 record['candidate'], changes = apply_source_id_policy(record['candidate'])
                 if target_indices:
                     partial_issues = mapping_field_issues(record['candidate'])
@@ -995,6 +1023,12 @@ class SpatialGuideBuilder:
                  'linkStatus': item['linkStatus'], 'analysisStatus': item['analysisStatus']}
                 for item in bundle['assetMappingInventory']]
             attempts.append(record)
+            for issue in record.get('coordinateIssues', []):
+                logging.getLogger('uvicorn.error').warning(
+                    '[asset-mapping] 좌표 오류 · 작업 %s · 에셋 %s %s\n  %s · 프레임 좌표=%s',
+                    bundle.get('jobId'), issue['assetIndices'], issue['label'],
+                    issue['reason'], json.dumps(issue['frames'], ensure_ascii=False),
+                )
             log_mapping_attempt(bundle,record,assets)
             consider(record["candidate"])
             bundle["mappingStatus"] = "repairing" if record["issue"] else "ready"
@@ -1005,9 +1039,8 @@ class SpatialGuideBuilder:
                 save()
                 return
             logging.getLogger("uvicorn.error").info(
-                "[asset-mapping] 검증 실패 %d/%d · %s · AI %s 대상",
+                "[asset-mapping] 검증 실패 %d/%d · %s",
                 record["attempt"], total_limit, record["issue"],
-                "재생성" if regenerating else "보정",
             )
         if candidates:
             mapping, warnings = min(candidates, key=lambda item: (
@@ -1448,7 +1481,7 @@ class SpatialGuideBuilder:
         from .character_direction import apply_bound_wardrobe_defaults
         appearance_design, wardrobe_defaults = apply_bound_wardrobe_defaults(
             appearance_design, requested_timeline, wardrobe_links, latest=user_request or brief,
-            original=mapping_request)
+            original=mapping_request, assets=assets)
         if wardrobe_defaults:
             requested_timeline = resolve_scene_appearance(appearance_design, [], appearance_scenes[-1]['end'])
         bundle['wardrobeBindings'] = [{'assetIndex': index, 'assetId': assets[index-1]['id'],

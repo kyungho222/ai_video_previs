@@ -6,7 +6,7 @@ SEEDANCE_PROFILES = ("seedance", "seedance-v2")
 
 
 def uses_seedance_user_template(capabilities, mode, *, comparison=None):
-    return capabilities.provider == "replicate_video" and mode == "video" and not comparison
+    return capabilities.prompt_profile == "seedance-v2" and mode == "video" and not comparison
 
 
 def assemble_seedance_spec_prompt(required, delegable, *, limit):

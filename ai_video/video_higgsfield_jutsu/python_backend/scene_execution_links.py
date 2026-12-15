@@ -13,6 +13,10 @@ def _mentions_entity(text,subject):
     if subject['kind']=='quadruped':terms+=['반려견','강아지','동물','dog','pet']
     if subject['kind']=='human':
         from .asset_object_bindings import bilingual_person_names
+        from .object_union import lettered_person_alias
+        if letter := lettered_person_alias(subject['label']):
+            if re.search(r'(?<![\w-])' + letter + r'(?:의|은|는|이|가|을|를|과|와|에게)?(?![\w-])', text):
+                return True
         numbered = re.fullmatch(r'([가-힣]{2,})\s*(\d+)', subject['label'])
         if numbered and re.search(r'(?<![\w])' + re.escape(numbered[1]) + r'\s*'
                 + re.escape(numbered[2]) + r'(?:의|은|는|이|가|을|를|과|와|에게)?(?![\w])', text):
@@ -261,6 +265,92 @@ def _prepare_camera_bows(plan, request, changes):
                         'sourceCard': card, 'ready': bow['start']})
 
 
+def _prepare_object_bows(plan, sections, changes):
+    from .scenario.sections import mask_dialogue
+
+    objects = {row['id']: row for row in plan['subjects']}
+    tracks = plan['tracks']
+    turns = []
+    for bow in tuple(tracks):
+        card, target = bow.get('sourceCard'), objects.get(bow.get('target'))
+        if (bow['action'] not in ('bend', 'bow') or not target or target['kind'] != 'prop'
+                or objects[bow['subject']]['kind'] != 'human' or type(card) is not int or not 0 <= card < len(sections)):
+            continue
+        text = mask_dialogue(sections[card]['text'])
+        clauses = re.split(r'(?<!\d)\.|\.(?!\d)|[!?。\n]', text)
+        evidence = [line for line in clauses if _mentions_entity(line, target) and re.search(
+            r'(?:허리|상체).{0,12}(?:굽|숙)|\bbow(?:s|ed|ing)?\b', line, re.I)
+            and not re.search(r'숙이지|굽히지|인사하지|\b(?:never|do not)\b', line, re.I)]
+        if len(evidence) != 1 or (bow['action'] == 'bend' and not re.search(r'인사|절을|\bbow', evidence[0], re.I)):
+            continue
+        angles = re.findall(r'(\d+(?:\.\d+)?)\s*(?:도|°|degrees?\b)', evidence[0], re.I)
+        start, end = bow['start'], bow['end']
+        related = [row for row in tracks if row is not bow and row['subject'] == bow['subject']
+                   and row['start'] < end and row['end'] > start]
+        if any(action_channel(row['action'], row.get('bodyPart')) in ('movement', 'posture', 'gesture') for row in related):
+            continue
+        turn_requested = any(_mentions_entity(line, target) and re.search(
+            r'(?:몸(?:통)?|상체)\s*(?:을|를)?\s*돌|\bturn(?:s|ed|ing)?\s+(?:(?:her|his|their)\s+body\s+)?(?:to|toward|around)',
+            line, re.I) for line in clauses)
+        if turn_requested and end - start >= 6 / 24:
+            turn_end = start + min(.75, (end - start) / 3)
+            turn = {key: bow[key] for key in ('subject', 'target', 'position', 'sourceBeat', 'sourceCard') if key in bow}
+            turns.append({**turn, 'action': 'turn', 'channel': 'movement', 'bodyPart': 'body',
+                          'yaw': 0, 'tracking': 'once', 'start': start, 'end': turn_end})
+            for gaze in related:
+                if gaze['action'] == 'look_around' and gaze.get('target') == bow['target']:
+                    bow['start'] = turn_end + min(.5, (end - turn_end) / 3)
+                    gaze.update(action='turn', bodyPart='head', channel='gaze', tracking='once',
+                                start=turn_end, end=bow['start'])
+            bow['start'] = max(bow['start'], turn_end)
+            changes.append({'reason': 'object_bow_body_alignment', 'subject': bow['subject'],
+                            'target': bow['target'], 'sourceCard': card, 'ready': turn_end})
+        bow.update(action='bow', channel='gesture')
+        if len(angles) == 1 and 0 < float(angles[0]) <= 90:
+            bow['bowAngle'] = float(angles[0])
+    if turns:
+        tracks.extend(turns)
+        tracks.sort(key=lambda row: row['start'])
+
+
+def _prepare_fixed_camera(plan, sections, changes):
+    from .scene_intent import _source_camera_movement
+
+    scenes = plan['scenes']
+    for index, scene in enumerate(scenes):
+        card = scene.get('sourceCard')
+        if type(card) is not int or not 0 <= card < len(sections):
+            continue
+        text = sections[card]['text']
+        if not any(re.search(r'카메라|\bcamera\b', line, re.I)
+                   and not re.search(r'고정하지|고정\s*금지|\bnot\s+(?:static|locked)', line, re.I)
+                   and (_source_camera_movement(line) == 'locked' or re.search(r'(?:카메라(?:는|가)?\s+제자리|\bcamera\s+stays?\s+in\s+place)', line, re.I))
+                   for line in text.splitlines()):
+            continue
+        camera = scene['camera']
+        if camera.get('movement') != 'locked':
+            continue
+        policy = camera.get('directionPolicy', {})
+        first = index
+        while first > 0 and scenes[first]['camera'].get('transition') != 'cut':
+            prior = scenes[first - 1]['camera']
+            prior_policy = prior.get('directionPolicy', {})
+            if (prior.get('movement') != 'locked' or prior['framing'] != camera['framing']
+                    or prior.get('elevation') != camera.get('elevation')
+                    or any(prior_policy.get(key) != policy.get(key) for key in ('view', 'offset', 'stageFront'))
+                    or (prior_policy.get('reference') == 'world') != (policy.get('reference') == 'world')):
+                break
+            first -= 1
+        group = scenes[first:index + 1]
+        focus = list(dict.fromkeys(ident for shot in group for ident in shot['camera']['focus']))
+        shared = {**camera, 'movement': 'locked', 'focus': focus,
+                  'directionPolicy': {'reference': 'group' if len(focus) > 1 else 'subject', 'view': 'front',
+                                      'allowOcclusion': False, **policy, 'lockPosition': True}}
+        for shot in group:
+            shot['camera'] = {**shared, 'transition': shot['camera'].get('transition', 'continuous')}
+        changes.append({'reason': 'source_fixed_camera_position', 'sourceCard': card, 'shots': [first, index]})
+
+
 def prepare_execution_links(design,*,relations,request,duration,authored_direction=False):
     result=deepcopy(design);report={'changes':[],'issues':[],'aiCalls':0}
     from .scene_relations import prepare_initial_ownership
@@ -268,6 +358,10 @@ def prepare_execution_links(design,*,relations,request,duration,authored_directi
     report['changes'].extend(ownership['changes'])
     report['issues'].extend(ownership['warnings'])
     _prepare_camera_bows(result, request, report['changes'])
+    from .scene_intent import source_scene_sections
+    source_cards = source_scene_sections(request)
+    _prepare_object_bows(result, source_cards, report['changes'])
+    _prepare_fixed_camera(result, source_cards, report['changes'])
     if 'executionLinks' in result:
         links=result['executionLinks'];old=links.get('duration')
         if old and old!=duration:
@@ -637,6 +731,24 @@ def enforce_motion_clearance(design,request=''):
                 and original_motion.get('mode') in (None,'approach','slow')
                 and original_motion.get('evidence') and original_motion['evidence'] in request):
             goal = sample_track(result,target,track['end'])['position']
+            # Prefer stopping on the approach ray. Crossing to the far side
+            # changes the staging and can put the destination in front of the actor.
+            def clear_endpoint(position):
+                return not any(penetration(position, foreign[key][-1], margins[key]) > 0
+                               for key in candidates)
+
+            if clear_endpoint(start_position):
+                lo, hi = 0., 1.
+                for _ in range(20):
+                    mid = (lo + hi) / 2
+                    candidate = [a + (b - a) * mid for a, b in zip(start_position, end_position)]
+                    if clear_endpoint(candidate):
+                        lo = mid
+                    else:
+                        hi = mid
+                near = [a + (b - a) * lo for a, b in zip(start_position, end_position)]
+                if math.dist(near[:2], start_position[:2]) >= .05:
+                    routes.append((near, []))
             alternatives = [end_position[:axis]+[side]+end_position[axis+1:]
                             for axis in (0,1) for side in (low[axis],high[axis])]
             for endpoint in sorted(alternatives,key=lambda p:math.dist(p[:2],goal[:2])):
@@ -685,6 +797,14 @@ def enforce_motion_clearance(design,request=''):
                     track['motion'] = original_motion
                 track['yaw']=start_pose['yaw']
             track['position']=start_position[:]
+            # The compiler emits a trailing idle at the same planned destination.
+            # Keep it at the reachable position when clearance cancels the move.
+            for hold in result['tracks']:
+                if (hold['subject']==actor and hold['action']=='idle'
+                        and hold.get('sourceBeat')==track.get('sourceBeat')
+                        and abs(hold['start']-track['end'])<=1e-6
+                        and hold['position']==end_position):
+                    hold.update(position=start_position[:], yaw=track['yaw'])
     for track in result['tracks']:
         if track['action'] not in ('move','walk','run','fly'):continue
         relevant=[v for v in pairs if track['subject'] in (v['subject'],v['target'])]

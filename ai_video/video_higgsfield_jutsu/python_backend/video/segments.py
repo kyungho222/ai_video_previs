@@ -93,15 +93,7 @@ def sequence_context(contract, delivery, duration):
     return " → ".join(rows)
 
 
-def segment_prompt(delivery, full_prompt, start, end, duration, *, execution=None, has_video=True, windows=None):
-    """Use clip-local direction and spoken cues."""
-    clip_length = round(end - start, 6)
-    source_range = f'{round(start, 6)}–{round(end, 6)}'
-    if windows is None:
-        windows = reference_windows(duration)
-    if delivery.get('timingMode') == 'event':
-        from .event_delivery import event_segment_prompt
-        return event_segment_prompt(delivery, execution, windows, start, end, duration)
+def clip_cues(delivery, start, end, windows):
     cues = []
     for original in delivery.get("vocalCueContract", []):
         exact = "start" in original and "end" in original
@@ -115,6 +107,19 @@ def segment_prompt(delivery, full_prompt, start, end, duration, *, execution=Non
         if exact:
             cue.update(start=cue["sceneInterval"][0], end=cue["sceneInterval"][1])
         cues.append(cue)
+    return cues
+
+
+def segment_prompt(delivery, full_prompt, start, end, duration, *, execution=None, has_video=True, windows=None):
+    """Use clip-local direction and spoken cues."""
+    clip_length = round(end - start, 6)
+    source_range = f'{round(start, 6)}–{round(end, 6)}'
+    if windows is None:
+        windows = reference_windows(duration)
+    if delivery.get('timingMode') == 'event':
+        from .event_delivery import event_segment_prompt
+        return event_segment_prompt(delivery, execution, windows, start, end, duration)
+    cues = clip_cues(delivery, start, end, windows)
     silence = [[max(left, start)-start, min(right, end)-start]
                for left, right in delivery.get("noSpeechIntervals", [])
                if left < end and right > start]
@@ -250,7 +255,9 @@ async def prepare_segments(self, job, update, inputs, ratio):
     assets = [{"path": str(Path(a["path"]).resolve().relative_to(self.root.resolve())),
                "role": a["role"], "mediaType": a.get("mediaType", "image/jpeg"),
                "id": a.get("id"), "label": a.get("label") or a.get("name"),
-               "sha256": a.get("sha256")} for a in inputs.asset_files]
+               "sha256": a.get("sha256"),
+               **({"wornStyleReferenceId": a["wornStyleReferenceId"]} if a.get("wornStyleReferenceId") else {})}
+              for a in inputs.asset_files]
     delivery = metadata["referenceDelivery"]
     reference_kind = "segmented" if inputs.sends_video else None
     delivery.update(payloadStatus="prepared", referenceVideoKind=reference_kind,
@@ -334,7 +341,7 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
 
     def checkpoint(**state):
         current = self.store.get(job_id)["metadata"]
-        update(metadata={**current, "segmentedDelivery": delivery}, **state)
+        update(metadata={**current, **({"wanBoundaryAgent": metadata["wanBoundaryAgent"]} if "wanBoundaryAgent" in metadata else {}), "segmentedDelivery": delivery}, **state)
 
     # A process may stop after sending a billable request but before recording its ID.
     if any(part.get("state") == "submitting" and not part.get("taskId") for part in parts):
@@ -442,6 +449,13 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                     segmented=True,
                     preserve_context=bool((metadata.get('vocalOverlap') or {}).get('unresolved')),
                 )
+            if client.capabilities.provider == "wan":
+                from .wan_boundary import review_boundary
+                media_types = (["reference_image"] * len(segment_images) + ["reference_video"] * int(bool(url))
+                               + ["reference_audio"] * len(segment_audio or ()))
+                part["prompt"], part["wanBoundaryReview"] = await review_boundary(
+                    self, job, metadata, part["prompt"], delivery["assets"], media_types,
+                    client.capabilities.prompt_limit, window=(part["start"], part["end"]), checkpoint=checkpoint)
             part["state"] = "submitting"
             checkpoint(provider_id=None, state="submitting", message=f"영상 구간 {index}/{len(parts)} 제출 중")
             if client.capabilities.provider == "wan":

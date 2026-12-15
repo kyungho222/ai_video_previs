@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 import time
 
+import httpx
+
 from fastapi import (
     APIRouter,
     HTTPException,
@@ -79,6 +81,42 @@ def create_video_router(service):
         finally:
             await file.close()
 
+    worn_style_slots = asyncio.Semaphore(2)
+
+    @router.post("/api/video/worn-styles")
+    async def register_style(request: Request, body: dict):
+        from ..spatial_guides import GuideError, OpenAIGuideImageEditor
+        from .worn_styles import register_worn_style
+
+        account = request_account_db(request, body, service.config)
+        try:
+            async with openai_accounts.scope(account):
+                async def generate_image(payload):
+                    key = await openai_accounts.resolve_openai_key(service.config.get("OPENAI_API_KEY"))
+                    editor = OpenAIGuideImageEditor(
+                        key, model=service.config.get("SPATIAL_GUIDE_IMAGE_MODEL", "gpt-image-2"),
+                        transport=service.transport,
+                    )
+                    async with worn_style_slots:
+                        return await editor(payload)
+
+                result = await register_worn_style(
+                    manager.assets, body.get("characterAssetId"), body.get("wardrobeAssetId"),
+                    body.get("name"), generate_image, account=account,
+                )
+        except FileNotFoundError:
+            raise HTTPException(404, detail="선택한 원본 에셋을 찾을 수 없습니다.") from None
+        except AssetError as error:
+            raise HTTPException(400, detail=str(error)) from None
+        except TimeoutError:
+            raise HTTPException(409, detail="같은 스타일을 등록 중입니다. 잠시 후 다시 확인하세요.") from None
+        except (GuideError, AccountRoutingError, httpx.HTTPError):
+            raise HTTPException(502, detail="착용 참조 이미지를 생성하지 못했습니다.") from None
+        logger.info("[worn-style] 캐릭터 %s · 복장 %s · 참조 %s · %s",
+                    result["characterAssetId"], result["wardrobeAssetId"], result["id"],
+                    "기존 참조 재사용" if result["reused"] else "최초 등록")
+        return {**result, "url": "/api/video/assets/" + result["id"]}
+
     @router.get("/api/video/assets/{asset_id}")
     async def asset_file(asset_id: str):
         try:
@@ -133,6 +171,7 @@ def create_video_router(service):
             "registryModels": registry_models,
             "registryStatus": registry_status,
             "provider": capabilities.provider,
+            "directionProvider": capabilities.direction_provider,
             "videoModelSelection": selection,
             "model": capabilities.model,
             "models": [
@@ -153,7 +192,7 @@ def create_video_router(service):
             "resolutions": list(capabilities.resolutions),
             "minDuration": capabilities.min_duration,
             "maxDuration": capabilities.max_duration,
-            "referenceClipSeconds": REFERENCE_CLIP_SECONDS if capabilities.provider == "wan" else None,
+            "referenceClipSeconds": REFERENCE_CLIP_SECONDS if capabilities.direction_provider == "wan" else None,
             "referenceModes": list(capabilities.reference_modes),
             "spatialGuidesConfigured": bool(service.config.get("OPENAI_API_KEY")),
             "identityComparisonModes": (
@@ -349,7 +388,13 @@ def create_video_router(service):
             adapter, selection = resolve_video_model(
                 model_adapters, default_adapter, body.get("provider"), body.get("model"),
             )
-            if adapter is not default_adapter and default_adapter.configured:
+            requested_adapter = model_adapters.get(("replicate_video", "minimax/h3"))
+            if (requested_adapter is not None and body.get("model") == requested_adapter.capabilities.model
+                    and body.get("provider") in (None, requested_adapter.capabilities.provider)
+                    and not requested_adapter.configured):
+                raise HTTPException(503, detail="Hailuo 03의 Replicate API 인증이 필요합니다.")
+            if (adapter is not default_adapter and default_adapter.configured
+                    and not adapter.capabilities.use_wan_direction):
                 def supports_output(limits):
                     return (resolution in limits.resolutions and duration >= limits.min_duration
                             and (limits.max_duration is None or duration <= limits.max_duration))
@@ -424,7 +469,7 @@ def create_video_router(service):
             audio_mode = None
         audio_options = {}
         saved_options = (previous_job or {}).get("options", {})
-        if provider == "wan" and (not previous_job or "voiceEnabled" in saved_options
+        if capabilities.direction_provider == "wan" and (not previous_job or "voiceEnabled" in saved_options
                                   or "voiceEnabled" in body or "musicEnabled" in body):
             from .audio_controls import wan_audio_options
             try:
@@ -490,7 +535,7 @@ def create_video_router(service):
             else:
                 requested_mode = "video" if "video" in capabilities.reference_modes else "images"
                 source_duration = reference_scene.get("duration") or duration
-                if (provider == "wan" and source.get("jobId")
+                if (capabilities.direction_provider == "wan" and source.get("jobId")
                         and "spatial_motion" in capabilities.reference_modes
                         and "references" in capabilities.spatial_inputs
                         and 0 < len(assets) < capabilities.reference_image_limit
@@ -619,7 +664,7 @@ def create_video_router(service):
                 else body.get("spatialInput", "references")
             )
             music_reference = audio_options.get("musicEnabled") and not audio_options.get("voiceEnabled")
-            if audio_assets and (music_reference or provider != "wan" and audio_mode != "bgm") and spatial_input != "references":
+            if audio_assets and (music_reference or capabilities.direction_provider != "wan" and audio_mode != "bgm") and spatial_input != "references":
                 raise HTTPException(400, detail="참고 음원을 쓰려면 시작·종료 이미지 대신 참조 방식으로 바꾸세요.")
             count = body.get("spatialGuideCount", "auto")
             if spatial_input not in capabilities.spatial_inputs or not (
@@ -691,8 +736,8 @@ def create_video_router(service):
         if "voiceClips" in body or "voiceClips" in saved_options:
             from .audio_first import normalize_voice_clips
 
-            if provider != "wan" or mode != "video":
-                raise HTTPException(400, detail="화자별 음원 합성은 WAN의 MP4 참조 방식에서 사용할 수 있습니다.")
+            if capabilities.direction_provider != "wan" or mode != "video":
+                raise HTTPException(400, detail="화자별 음원 합성은 지원 모델의 MP4 참조 방식에서 사용할 수 있습니다.")
             if body.get("voiceEnabled", True) is not True:
                 raise HTTPException(400, detail="화자별 음원을 사용하려면 음성을 켜세요.")
             if options.get("musicEnabled") and len(audio_assets) != 1:

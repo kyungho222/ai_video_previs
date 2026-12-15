@@ -472,7 +472,7 @@ def _scene_apply_human(rig, sample, frame, target=None):
         elbow,hand=_scene_key_arm(parts,side,shoulder,hand,wrist,frame,arm_action)
         index=parts.get(side+'_Index')
         fingertip=sample.get('interactionTips',{}).get(hand_name)
-        contact_goal=root.matrix_world.inverted() @ Vector(fingertip) if fingertip is not None and held is None else None
+        contact_goal=root.matrix_world.inverted() @ Vector(fingertip) if fingertip is not None and (held is None or sample.get('operatingGripHand')==hand_name) else None
         aim=local_target if pointing and side==pointing['side'] else contact_goal
         finger_error=_scene_key_index(index,frame,hand,elbow,aim,touch=contact_goal is not None) if index else None
         if pointing and side==pointing['side']:
@@ -973,6 +973,9 @@ def _scene_build_camera(scene, rigs, plan):
     motion_warnings = []
     floor_adjusted_shots = set()
     locked = {}
+    locked_envelopes = {}
+    settled_locked_poses = {}
+    locked_support_heights = {}
     resolved_setups = {}
     transition_origins = {}
     direction_diagnostics = []
@@ -1031,6 +1034,9 @@ def _scene_build_camera(scene, rigs, plan):
         # because the mandatory framing refit immediately moves the camera back.
         elapsed = time - beat['start']
         is_cut, blend = camera_transition(index, elapsed, beat['end'] - beat['start'], setup.get('transition', 'continuous'))
+        strict_lock = setup['movement'] == 'locked' and setup.get('directionPolicy', {}).get('lockPosition')
+        if strict_lock:
+            blend = 1.
         is_cut = index > 0 and setup.get('transition') == 'cut' and camera_samples[-1]['shot'] != index
         if is_cut:
             previous_position = previous_target = previous_rotation = None
@@ -1060,18 +1066,28 @@ def _scene_build_camera(scene, rigs, plan):
                 # Fit the entire interval's moving envelope once; a fixed shot stays fixed.
                 # Identical locked setups across scenario cards are one continuous shot.
                 envelope = []
+                support_heights = []
                 frames = list(camera_lock_frames(plan, interval_indices, scene.frame_start, scene.frame_end))
                 for f in frames:
                     scene.frame_set(f)
                     envelope.extend(_scene_bounds(roots, scene, setup['framing'],precise=focus_core))
                     envelope.extend(hand_bounds(setup['focus'], (f-1)/24))
+                    if setup['movement']=='locked' and not setup.get('interior'):
+                        support_heights.append(_scene_focus_support_height(scene, rigs, plan, setup['focus']))
                 scene.frame_set(frame)
                 bpy.context.view_layer.update()
                 setup,diagnostic=_scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames)
                 resolved_setups[setup_key]=setup
                 direction_diagnostics.append({'shot':index,**diagnostic})
                 locked[lock_key] = _scene_camera_pose(camera, scene, envelope, setup, 0)
-            position, target = locked[lock_key]
+                if support_heights:
+                    locked_envelopes[lock_key] = envelope
+                    locked_support_heights[lock_key] = max(support_heights)
+            position, target = (value.copy() for value in locked[lock_key])
+            if (strict_lock and interval_indices[0] in transition_origins
+                    and setups[interval_indices[0]]['camera'].get('transition') != 'cut'):
+                position, target = (value.copy() for value in transition_origins[interval_indices[0]])
+                settled_locked_poses[lock_key] = (position.copy(), target.copy())
             if setup['movement'] == 'pan':
                 from mathutils import Vector
                 # A pan rotates about a fixed camera origin to follow the focus geometry.
@@ -1117,7 +1133,7 @@ def _scene_build_camera(scene, rigs, plan):
             origin,look=transition_origins[index]
             position=origin.lerp(position,blend);target=look.lerp(target,blend)
             position_velocity = target_velocity = [0.,0.,0.]
-        elif previous_position is not None:
+        elif previous_position is not None and setup['movement'] != 'locked':
             speed_limit = max(2., (position - target).length * 2.)
             position, position_velocity = camera_step(previous_position, position, position_velocity,
                                                        1 / 24, speed_limit, speed_limit * 4)
@@ -1131,7 +1147,18 @@ def _scene_build_camera(scene, rigs, plan):
         # Fit the actual new subject as well as the interpolated region. Fitting
         # only the latter can hide clipping during an otherwise smooth transition.
         fit_points = transition_points if entering_focus else _scene_fit_points(actual_points, points)
-        support_floor = _scene_focus_support_height(scene, rigs, plan, setup['focus'])
+        settled_lock = setup['movement']=='locked' and blend>=1 and lock_key in locked_envelopes
+        if settled_lock:
+            support_floor = locked_support_heights[lock_key]
+            if lock_key in settled_locked_poses:
+                position, target = (value.copy() for value in settled_locked_poses[lock_key])
+                fit_points = ()
+            else:
+                # Use the whole shot's envelope once; a seated subject can change
+                # the per-frame support height and otherwise move a locked camera.
+                fit_points = locked_envelopes[lock_key]
+        else:
+            support_floor = _scene_focus_support_height(scene, rigs, plan, setup['focus'])
         # Ensure all intended focus geometry is inside frame even through transitions.
         for _ in range(16):
             # ENV_floor has its top at z=-.02. Keep the camera above it even
@@ -1170,6 +1197,8 @@ def _scene_build_camera(scene, rigs, plan):
             bpy.context.view_layer.update()
         # Framing takes precedence over motion limits. Report exceptional refits
         # rather than claiming continuity when geometry forced a camera jump.
+        if settled_lock and lock_key not in settled_locked_poses:
+            settled_locked_poses[lock_key] = (position.copy(), target.copy())
         interior=setup.get('interior')
         if interior:
             camera.data.lens=12
@@ -1203,6 +1232,8 @@ def _scene_build_camera(scene, rigs, plan):
         camera_samples.append({'frame': frame, 'shot': index, 'movement': setup['movement'],
                                'transitioning': blend < 1, 'focus': setup['focus'], 'framing': setup['framing'],
                                'position': list(position), 'target': list(target), 'supportTop': support_floor})
+        if strict_lock:
+            camera_samples[-1]['lockGroup'] = int(lock_key)
         if setup.get('interior'):
             parent=rigs[setup['interior']['parent']]['root'];inverse=parent.matrix_world.inverted()
             camera_samples[-1].update(reference=setup['interior']['parent'],relativePosition=list(inverse @ position),relativeTarget=list(inverse @ target))
@@ -1591,7 +1622,7 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                 _scene_face_key(rig['face'],{},_EXPRESSION_POSES['neutral'],1)
             point_sides={'L' if t.get('hand')=='left' else 'R' for t in plan['tracks']
                          if t['subject']==s['id'] and t['action']=='point'}
-            if any(t['subject']==s['id'] and t['action'] in ('press_button','use_phone','type_keyboard','use_mouse')
+            if any(t['subject']==s['id'] and t['action'] in ('press_button','use_phone','zoom_phone','type_keyboard','use_mouse')
                    for t in plan['tracks']):
                 point_sides.update(('L','R'))
             for side in sorted(point_sides):

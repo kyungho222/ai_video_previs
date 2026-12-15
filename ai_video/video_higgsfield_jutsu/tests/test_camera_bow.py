@@ -56,3 +56,37 @@ def test_stage_front_preserves_authored_turn_towards_another_subject():
         'focus': ['a', 'b'], 'directionPolicy': {'stageFront': True}}}], 'tracks': []}
     assert sample_track(plan, 'a', 1)['yaw'] == -90
     assert sample_track(plan, 'b', 1)['yaw'] == 0
+def test_object_bow_keeps_authored_angle_and_one_fixed_camera_envelope():
+    from math import isclose, pi
+    from ai_video.video_higgsfield_jutsu.python_backend.resources.scene_motion import (
+        camera_lock_intervals, camera_quality, human_pose, sample_track,
+    )
+    from ai_video.video_higgsfield_jutsu.python_backend.scene_execution_links import prepare_execution_links
+
+    actor = {'id': 'woman', 'label': '여성 1', 'kind': 'human', 'position': [0, 1, 0], 'yaw': 360, 'size': [1, 1, 1]}
+    prop = {'id': 'tree', 'label': '나무', 'kind': 'prop', 'position': [0, 0, 0], 'yaw': 0, 'size': [1, 1, 2]}
+    camera = {'framing': 'full', 'movement': 'locked', 'azimuth': 0, 'end_azimuth': 0, 'elevation': 0,
+              'transition': 'continuous', 'focus': ['woman']}
+    plan = {'subjects': [actor, prop], 'tracks': [
+        {'subject': 'woman', 'target': 'tree', 'action': 'bend', 'channel': 'posture',
+         'start': 5, 'end': 10, 'position': [0, 1, 0], 'yaw': 360, 'sourceCard': 1},
+    ], 'scenes': [{'start': 0, 'end': 5, 'sourceCard': 0, 'camera': camera},
+                 {'start': 5, 'end': 10, 'sourceCard': 1, 'camera': {**camera, 'focus': ['woman', 'tree']}}]}
+    source = ('## 씬 1. 준비\n여성이 서 있다.\n## 씬 2. 인사\n'
+              '여성이 몸을 돌려 나무를 바라본다. 나무를 향해 90도로 허리를 굽혀 인사한다.\n'
+              '카메라 고정, 여성과 나무를 함께 담는다.')
+    result, _ = prepare_execution_links(plan, relations=[], request=source, duration=10, authored_direction=True)
+    turn, bow = result['tracks']
+    assert turn['action'] == 'turn' and bow['action'] == 'bow'
+    assert turn['end'] <= bow['start']
+    assert turn['target'] == bow['target'] == 'tree'
+    sample = sample_track(result, 'woman', (bow['start'] + bow['end']) / 2)
+    assert isclose(sample['yaw'] % 360, 180)
+    assert isclose(human_pose(sample)['bow'], pi / 2)
+    assert camera_lock_intervals(result, 1) == [0, 1]
+    assert result['scenes'][0]['camera']['focus'] == ['woman', 'tree']
+    frames = [{'frame': 1, 'shot': 0, 'lockGroup': 0, 'movement': 'locked',
+               'position': [0, 3, 1], 'target': [0, 0, 1]},
+              {'frame': 121, 'shot': 1, 'lockGroup': 0, 'movement': 'locked', 'transitioning': True,
+               'position': [1, 3, 1], 'target': [0, 0, 1]}]
+    assert camera_quality(frames, [])['status'] == 'mismatch'

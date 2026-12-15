@@ -204,7 +204,7 @@ async def _prepare_spatial_guides(
                 for row in candidates
                 if facts(row.get('assets',[]))==facts(asset_files)]
     authored_entrances = None
-    if capabilities.provider == 'wan' and options.get('scenarioDirection'):
+    if capabilities.direction_provider == 'wan' and options.get('scenarioDirection'):
         from .event_delivery import _production_source, event_opening_entrances
         story, latest = _production_source(options['scenarioDirection'], options.get('prompt', ''))
         authored_entrances = event_opening_entrances(story, latest, confirmed)

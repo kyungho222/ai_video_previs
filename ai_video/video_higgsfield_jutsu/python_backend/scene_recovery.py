@@ -3,7 +3,7 @@ from copy import deepcopy
 import re
 from .contract_validation import contract_issues
 from .scene_direction import DIRECTION_SCHEMA, direction_candidate, compile_direction
-from .scene_contract import execution_scene, SceneValidationError
+from .scene_contract import execution_scene, validate_scene, SceneValidationError
 from .scene_intent import prepare_authored_direction
 from .common_scene_adapter import CONVENTIONS, _named_axes, complete_authored_execution_values
 from .canonical_scene import normalize_scene
@@ -118,24 +118,41 @@ def recover_scene(raw, *, source, duration, titles=(), skip_overlapping_actions=
         try:
             design, repairs = execution_scene(execution, duration, request=source)
         except SceneValidationError as track_error:
+            execution = getattr(track_error, 'execution_candidate', None)
+            if execution is None:
+                raise
             reference_fields = {'target', 'interactionTarget', 'releaseTarget'}
             affected = {}
             for issue in track_error.issues:
                 match = re.fullmatch(r'tracks\[(\d+)\]\.([A-Za-z]+)', issue.get('path', ''))
-                if not match or match[2] not in reference_fields:
+                if not match or (match[2] not in reference_fields
+                                 and not (skip_overlapping_actions and match[2] == 'motion'
+                                          and issue['message'].startswith('object physics requires a prop'))):
                     raise
                 affected.setdefault(int(match[1]), []).append(issue)
-            if not affected or len(affected) >= len(execution['tracks']):
-                raise
-            # Validate the remaining scene under the same strict execution contract.
-            preserved = {**execution, 'tracks': [row for slot, row in enumerate(execution['tracks'])
-                                                if slot not in affected]}
-            design, repairs = execution_scene(preserved, duration, request=source)
+            kinds = {row['id']: row['kind'] for row in execution['subjects']}
+            patched = deepcopy(execution)
+            skipped = set()
             for slot, issues in affected.items():
                 original = execution['tracks'][slot]
-                changes.append({'path': f'tracks[{slot}]', 'reason': 'unverified_track_reference',
-                                'sourceCards': [original['sourceCard']], 'originalAction': deepcopy(original),
+                motion_only = all(row['path'].endswith('.motion') for row in issues)
+                if (motion_only and original['action'] == 'throw_arm' and kinds.get(original['subject']) == 'human'
+                        and kinds.get(original.get('target')) == 'prop'):
+                    # A valid throwing gesture can run without an unverified object trajectory.
+                    patched['tracks'][slot].pop('motion', None)
+                    reason = 'unverified_throw_trajectory'
+                else:
+                    skipped.add(slot)
+                    reason = 'unverified_track_physics' if motion_only else 'unverified_track_reference'
+                changes.append({'path': f'tracks[{slot}]', 'reason': reason,
+                                'sourceCards': [original['sourceCard']] if original.get('sourceCard') is not None else [],
+                                'originalAction': deepcopy(original),
                                 'issues': deepcopy(issues), 'status': 'deferred'})
+            if not affected or len(skipped) >= len(execution['tracks']):
+                raise
+            patched['tracks'] = [row for slot, row in enumerate(patched['tracks']) if slot not in skipped]
+            design = validate_scene(patched, duration)
+            repairs = track_error.execution_repairs
         changes.extend({'path':'execution','reason':r} for r in repairs)
     return {'version':1, 'raw':deepcopy(raw), 'normalized':candidate, 'direction':candidate,
             'execution':design, 'changes':changes, 'adjustments':adjustments,

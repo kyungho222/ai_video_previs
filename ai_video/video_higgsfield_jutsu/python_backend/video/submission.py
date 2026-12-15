@@ -61,7 +61,7 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     capabilities = inputs.capabilities
     generation_prompt = inputs.generation_prompt
     scene_prompt = inputs.scene_prompt
-    if (capabilities.provider == 'wan' and options.get('referenceMode') == 'spatial'
+    if (capabilities.direction_provider == 'wan' and options.get('referenceMode') == 'spatial'
             and options.get('spatialInput') == 'first_frame'
             and (mode != 'spatial' or not spatial or spatial_input != 'first_frame' or sends_video)):
         raise VideoError('시작 이미지와 텍스트를 선택한 작업은 다른 참조 방식으로 제출할 수 없습니다.')
@@ -89,16 +89,16 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         WAN_LEGACY_MP4_STAGING_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CAMERA_ACTION_MP4_USE,
         WAN_CONTEXTUAL_MP4_USE, WAN_MP4_STAGING_USE,
     )
-    if sends_video and capabilities.provider == 'wan' and (not separated or model_reference == reference):
-        raise VideoError('Wan에 전달할 카메라·배치 전용 MP4가 준비되지 않았습니다.')
+    if sends_video and capabilities.direction_provider == 'wan' and (not separated or model_reference == reference):
+        raise VideoError('모델에 전달할 카메라·배치 전용 MP4가 준비되지 않았습니다.')
     if scoped_wan:
         allowed_mode = mode == 'video' or (
             requested_reference_use == WAN_MP4_STAGING_USE
             and mode == 'spatial_motion' and spatial_input == 'references'
         )
-        if (not contract or capabilities.provider != 'wan' or not allowed_mode or not sends_video
+        if (not contract or capabilities.direction_provider != 'wan' or not allowed_mode or not sends_video
                 or (requested_reference_use != WAN_MP4_STAGING_USE and not asset_files)):
-            raise VideoError('카메라·공간 참조 정책에 필요한 WAN 참조 영상 또는 에셋을 확인하세요.')
+            raise VideoError('카메라·공간 참조 정책에 필요한 참조 영상 또는 에셋을 확인하세요.')
     if contract:
         try:
             verify_execution_contract(contract)
@@ -180,7 +180,8 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     ratio = options.get('aspect') or "adaptive"
     if (
         not options.get('aspect')
-        and (segmented or comparison or mode in ("images", "text") or spatial and spatial_input == "references")
+        and (capabilities.require_concrete_ratio or segmented or comparison
+             or mode in ("images", "text") or spatial and spatial_input == "references")
         and metadata.get("width")
         and metadata.get("height")
     ):
@@ -228,7 +229,7 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     reference_audio = []
     if voice_master is not None:
         reference_audio = [await client.upload(voice_master, options["region"], media_type="audio/wav")]
-    elif capabilities.provider == "wan" and music_drives_lip_sync(options):
+    elif capabilities.direction_provider == "wan" and music_drives_lip_sync(options):
         reference_audio = await upload_music_reference(
             client, self.assets, options, end=options["duration"])
     elif not user_template and options.get("audioMode") != "bgm":
@@ -282,9 +283,17 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     metadata['referenceDelivery'] = delivery
     submitted_prompt, metadata['promptCleanup'] = finalize_submission_prompt(
         prepared['prompt'], direction.get('vocalCueContract', ()), user_template=user_template or event_mode,
-        wan_single=capabilities.provider == 'wan' and bool(direction),
+        wan_single=capabilities.direction_provider == 'wan' and bool(direction),
         preserve_context=bool((metadata.get('vocalOverlap') or {}).get('unresolved')),
     )
+    if capabilities.provider == 'wan':
+        from .wan_boundary import review_boundary
+        submitted_prompt, metadata['wanBoundaryReview'] = await review_boundary(
+            self, job, metadata, submitted_prompt, image_assets, media_types, capabilities.prompt_limit,
+            guide_bundle=bundle,
+            guides=[guide_directory / guide['name'] for guide in (bundle or {}).get('guides', [])]
+                   if guide_frames and spatial_input == 'references' else [],
+            checkpoint=lambda: update(metadata=metadata))
     if not user_template:
         from ..voice_diagnostics import record_voice_trace
         record_voice_trace(job_id,options,metadata,submitted_prompt,stage='submission_boundary',media_types=media_types)

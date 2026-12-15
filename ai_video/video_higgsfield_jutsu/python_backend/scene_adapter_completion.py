@@ -25,7 +25,7 @@ async def request_missing_fields(request, job, items, audit, *, preflight=False)
     if not items or records.get(record_key, {}).get('used', 0):
         return {}
     enabled = PREFLIGHT_AI_CORRECTION_ENABLED if preflight else PARTIAL_AI_CORRECTION_ENABLED
-    if not enabled:
+    if not enabled and not (preflight and job.get('executionAgentEnabled')):
         record = records.setdefault(record_key, {'used': 0, 'status': 'disabled', 'paths': [], 'applied': []})
         record['paths'] = list(dict.fromkeys([*record['paths'], *(item['path'] for item in items)]))
         return {}

@@ -21,11 +21,9 @@ ACTIVITY_SPACE_RULES = (
     'current posture, action and intended route, not merely whether feet touch a surface. '
     'Use activityContext and this instant\'s scene brief; do not execute later events or expose offscreen actors. '
     'Projection is not visibility proof. Do not invent a safe region or claim physical suitability from an '
-    'unmeasured background photo. For atmosphere references, reconstruct compatible activity space around '
-    'the established actors while retaining setting character, camera, screen placement, scale, pose, '
-    'ownership and named supports; do not transplant actors into the reference photo composition. '
-    'Honor explicit unusual staging. For exact-place references or explicit user spatial constraints, '
-    'preserve them and report an unresolved conflict instead of silently moving actors or changing the place. '
+    'unmeasured background photo. Extend unspecified areas to fit the activity while retaining '
+    'the depicted setting, actor staging and named supports. Honor explicit unusual staging. '
+    'Report unresolved conflicts with fixed environmental features or explicit spatial constraints. '
     'During verification, a visible activity-space contradiction fails sceneStatePreserved and must appear '
     'in issues with subject, observed surface, conflicting action and a concrete correction. '
     'If the region cannot be judged, record that uncertainty in issues; do not certify it as suitable. '
@@ -244,15 +242,24 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
         target = directory / entry["name"]
         expected_appearance = requested_appearance(frame)
         wardrobe_links = {}
+        from .character_direction import _wardrobe_asset_names, _wardrobe_name_matches
+        clothing = {row['objectId']: row['attributes'].get('clothing')
+                    for row in expected_appearance.values()}
+        inactive_wardrobe = set()
         for row in bundle.get('wardrobeBindings', []):
-            wardrobe_links.setdefault(row['assetIndex'], []).append(row['objectId'])
+            asset_index, wearer = row['assetIndex'], row['objectId']
+            inactive_wardrobe.add(asset_index)
+            if any(_wardrobe_name_matches(title, clothing.get(wearer))
+                   for title, _ in _wardrobe_asset_names(assets[asset_index - 1])):
+                wardrobe_links.setdefault(asset_index, []).append(wearer)
         scenes = ((execution_contract or {}).get('execution') or {}).get('scenes', ())
         scene = next((shot for shot in scenes if shot['start'] <= frame['time'] < shot['end']), {})
         card = scene.get('sourceCard', frame.get('scenarioSceneIndex', 0 if frame['time'] == 0 else None))
         hidden_objects = {ident for ident, entrance in (entrance_cards or {}).items()
                           if isinstance(card, int) and card < entrance}
         frame_mapping = guide_mapping_for_frame(bundle["mapping"], expected_appearance, wardrobe_links,
-            hidden_objects=hidden_objects, omitted_assets=omitted_wardrobe, frame_index=index)
+            hidden_objects=hidden_objects, omitted_assets=set(omitted_wardrobe) | (inactive_wardrobe - wardrobe_links.keys()),
+            frame_index=index)
         visible_appearance = {key: row for key, row in expected_appearance.items()
                               if row['objectId'] not in hidden_objects}
         snapshot = guide_snapshot_context(execution_contract, frame['time'])
@@ -359,10 +366,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                         }
                     )
                 environment_refs=bundle['mapping'].get('environmentReferences',[])
-                # Description-only atmosphere avoids the editor's high-fidelity photo copying.
-                # Exact-photo requests and missing analyses keep their original image.
-                visible_indices.update(ref['assetIndex'] for ref in environment_refs
-                                       if ref.get('referenceUse')=='exact' or not str(ref.get('appearance') or '').strip())
+                visible_indices.update(ref['assetIndex'] for ref in environment_refs)
                 visible_assets = [
                     (i, asset) for i, asset in enumerate(assets, 1) if i in visible_indices
                 ]
@@ -424,8 +428,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     "1. APPEARANCE: Preserve each linked character's face from its assigned asset image. Apply the resolved styling attributes in requestedAppearance from this frame; use the asset for other features. Unbound subjects follow the prompt. "
                     "Rebuild each visible story entity from its assetReferences/editImageNumbers. "
                     "A wardrobe reference shows the named person's clothing. Dress that person in it; never stage it as a separate object or copy clothing from the identity reference. "
-                    "environmentAppearanceReferences are atmosphere references, never foreground bbox objects or full-frame image replacements. "
-                    "A general request to use an asset does not require copying its photo composition; preserve explicit exact-place reproduction requests. "
+                    "environmentAppearanceReferences anchor the location and its fixed features. Keep the layout image's camera unless exact background framing is requested. "
                     "Image 1 supplies NO final character appearance. "
                     "Replace its neutral proxy bodies completely; do not retain proxy geometry with a texture applied. "
                     "2. LAYOUT GEOMETRY: Image 1 alone is authoritative for camera viewpoint, framing, facing direction, subject centers, "
@@ -459,7 +462,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                             "visibleEntities": entities,
                             'environmentAppearanceReferences':[
                                 {**({'image':edit_indices[ref['assetIndex']]} if ref['assetIndex'] in edit_indices else {}),
-                                 'role':ref['role'], 'referenceUse':ref.get('referenceUse','atmosphere'),
+                                 'role':ref['role'], 'referenceUse':ref.get('referenceUse','same_location'),
                                  'suppliedAs':'image' if ref['assetIndex'] in edit_indices else 'analysis_description_only; no background photo supplied',
                                  'label':ref.get('label',''), 'appearance':ref.get('appearance',''),
                                  'spatialStatus':'not_applicable; environment reference, reconstruct for current layout and scene brief, not a foreground bbox object'}
@@ -556,7 +559,8 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                         "Check only entities expected visible in this frame; preserve hidden/offscreen state. Judge asset identity/proportions/materials, camera composition/positions, removal of proxy geometry, and intended cast count. "
                         "An authoredOffscreenObjects actor visible before their entrance is a sceneStatePreserved failure. "
                         "Use registered character references and requestedAppearance for assigned role appearance; use source layout for geometry/camera, not character identity. "
-                        "For assigned backgrounds check setting and atmosphere; source photo framing only matters for explicit exact reproduction. "
+                        "For assigned backgrounds verify visible architecture, landmarks and fixed furniture against the supplied location. "
+                        "Judge from the current viewpoint, and require source photo framing only when explicitly requested. "
                         "Check environmental perspective, human scale, support/contact and lighting together with actor staging; report observed contradictions in sceneStatePreserved and issues. "
                         + "Use mapping appearance as a default where requestedAppearance has no resolved state. Check facial identity against the asset and explicit styling against requestedAppearance when provided. "
                         + "For an assigned wardrobe, report a clearly observed garment mismatch as APPEARANCE_CONFLICT with the expected and observed clothing. Do not use this code for uncertainty. "

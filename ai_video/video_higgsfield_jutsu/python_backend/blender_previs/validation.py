@@ -37,6 +37,7 @@ def normalize_scene_calls(tree):
     """Resolve unambiguous shorthand paths for scene creation calls."""
     paths = {
         'bpy.ops.light_add': 'bpy.ops.object.light_add',
+        'bpy.ops.light.light_add': 'bpy.ops.object.light_add',
         'bpy.ops.light.add': 'bpy.ops.object.light_add',
         'bpy.ops.camera.add': 'bpy.ops.object.camera_add',
         'bpy.ops.camera_add': 'bpy.ops.object.camera_add',
@@ -116,6 +117,7 @@ def _light_type_writes(tree):
 
 
 def validate_remote_surface(tree):
+    issues = []
     parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
     light_type_writes = _light_type_writes(tree)
     for node in ast.walk(tree):
@@ -164,7 +166,9 @@ def validate_remote_surface(tree):
         if isinstance(node, ast.Name) and node.id == 'bpy':
             forbidden |= not isinstance(parents.get(node), ast.Attribute)
         if forbidden:
-            raise ValueError(f'원격 Blender 코드에서 허용되지 않는 구문 또는 접근 · {node.lineno}행 · {dotted_name(node) or type(node).__name__}')
+            issues.append(f'원격 Blender 코드에서 허용되지 않는 구문 또는 접근 · {node.lineno}행 · {dotted_name(node) or type(node).__name__}')
+    if issues:
+        raise ValueError('\n'.join(dict.fromkeys(issues)))
 
 
 INVALID_FUNCTION_CALL = 'Blender 설계 코드의 함수 호출 인자 불일치'

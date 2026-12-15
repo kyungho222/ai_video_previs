@@ -523,16 +523,24 @@ def repair_authored_destinations(direction, source):
 
 def object_reference_candidates(subjects, value, *, kind=None):
     if not isinstance(value,str):return set()
+    from .object_union import gendered_cast_role, lettered_person_alias
     objects={s['id']:s for s in subjects}
     if value in objects:return {value} if kind is None or objects[value].get('kind')==kind else set()
     key=lambda text:' '.join(text.split()).casefold()
     aliases={}
+    named_candidates = set()
+    named_role = gendered_cast_role(value)
     for ident,subject in objects.items():
         if kind is not None and subject.get('kind')!=kind:continue
         label=subject.get('label','')
+        if subject.get('kind') == 'human':
+            if named_role and gendered_cast_role(label) == named_role:
+                named_candidates.add(ident)
+            if letter := lettered_person_alias(label):
+                aliases.setdefault(key(letter), set()).add(ident)
         for name in (ident,label,*re.split(r'[_\s/·,():：]+',ident+' '+label)):
             if len(name.strip())>=2:aliases.setdefault(key(name),set()).add(ident)
-    return aliases.get(key(value),set())
+    return aliases.get(key(value), named_candidates)
 
 
 def normalize_relation_references(design, relations):
@@ -641,7 +649,10 @@ def prioritize_relations(design, relations, request):
                         or motion.get('reference')!='target' or not route_quote or route_quote not in request
                         or route_quote in opening):
                     continue
-                if any(row.get('subject')==track.get('target') and row.get('target')==relation['target']
+                approach_to_anchor = (track.get('target') == relation['target']
+                    and motion.get('mode') in ('approach', 'slow', None)
+                    and re.search(r'가까이|다가|접근|\bapproach\w*\b|\bcloser\b', route_quote, re.I))
+                if approach_to_anchor or any(row.get('subject')==track.get('target') and row.get('target')==relation['target']
                        and row.get('kind')==opposite and row.get('referenceFrame','world')=='world'
                        and row.get('evidence') and row['evidence'] in request
                        and re.search(directions[opposite],row['evidence'],re.I) for row in relations):
@@ -937,6 +948,60 @@ def apply_initial_distances(design,distances,limits=None,*,seat_spacing=(),suppo
     return result,changes
 
 
+def separate_static_lean_pairs(design, request, *, limits=None, distances=(), supports=()):
+    """Fit shoulder contact without overlapping the standing rigs at their roots."""
+    result = deepcopy(design)
+    people = {row['id']: row for row in result['subjects'] if row['kind'] == 'human'}
+    tracks = result['tracks']
+    protected = {row['subject'] for row in supports}
+    protected.update(row['subject'] for row in result.get('executionLinks', {}).get('attachments', []))
+    distance_pairs = {frozenset((row['subject'], row['target'])) for row in distances}
+    changes = []
+    for lean in tracks:
+        if lean['action'] != 'lean' or lean['start'] > 1e-6:
+            continue
+        actor, target = people.get(lean['subject']), people.get(lean.get('target'))
+        if not actor or not target or actor is target:
+            continue
+        ids = {actor['id'], target['id']}
+        if (ids & protected or frozenset(ids) in distance_pairs
+                or source_has_coordinates(request, actor['position'], request)
+                or source_has_coordinates(request, target['position'], request)):
+            continue
+        roots = [row for row in tracks if row['subject'] in ids and row.get('channel') in ('movement', 'posture')]
+        if any(row['action'] not in ('idle', 'lean') or row.get('motion') for row in roots):
+            continue
+        before = actor['position'][:]
+        if any(row['subject'] == actor['id'] and math.dist(row['position'], before)>1e-6 for row in roots):
+            continue
+        delta = [a - b for a, b in zip(before, target['position'])]
+        dx, dy, dz = _scene_rotate_xy(delta, -target['yaw'])
+        yaw_gap = abs((actor['yaw'] - target['yaw'] + 180) % 360 - 180)
+        if abs(dx) <= 1e-6 or abs(dy) > abs(dx) * .5 or abs(dz) > .05 or yaw_gap > 25:
+            continue
+        # The standard rig's shoulder sphere extends 0.29 + 0.075m from its center.
+        spacing = .365 * (actor['size'][0] + target['size'][0])
+        if abs(dx) >= spacing - 1e-6:
+            continue
+        offset = _scene_rotate_xy([math.copysign(spacing - abs(dx), dx), 0, 0], target['yaw'])
+        policy = (limits or {}).get(actor['id'], {})
+        maximum = policy.get('maxTranslation')
+        if policy.get('locked') or (maximum is not None and math.hypot(*offset[:2]) > maximum):
+            continue
+        after = [a + b for a, b in zip(before, offset)]
+        if any(other['id'] not in ids and abs(after[2] - other['position'][2]) <= .05
+               and math.dist(after[:2], other['position'][:2]) < .365 * (actor['size'][0] + other['size'][0])
+               for other in people.values()):
+            continue
+        actor['position'] = after
+        for row in tracks:
+            if row['subject'] == actor['id'] and row.get('position') == before:
+                row['position'] = after[:]
+        changes.append({'subject': actor['id'], 'target': target['id'], 'field': 'position',
+                        'before': before, 'after': after, 'reason': 'initial_shoulder_clearance'})
+    return result, changes
+
+
 def recalculate_relative_execution(design,request):
     """Recompute target-relative paths after placement; absolute paths are untouched."""
     from .resources.scene_motion import sample_track, face_camera_yaw
@@ -1159,6 +1224,9 @@ def prepare_initial_contacts(design, relations, request):
             and any(scene_prop_parts(objects[r['target']].get('label'))==CATALOG[k][1]
                     for k in ('chair','bench','sofa','bed'))))
         if len(seats)!=1:continue
+        if any(t['action'] in ('lean', 'bend') for t in initial):
+            actor['initialState']['supportTarget'] = seats[0]
+            continue
         end=min((t['end'] for t in initial),default=result['scenes'][0]['end'])
         rise=min((t['start'] for t in result.get('tracks',[]) if t['subject']==actor['id']
                   and t['action']=='stand_up'),default=end)

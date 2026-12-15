@@ -12,9 +12,11 @@ INDEPENDENT_REACTION_RULES = 'Characters react independently and causally. Prese
 
 BACKGROUND_USE = 'primary scene-wide setting; takes precedence over conflicting setting descriptions and previs scenery'
 BACKGROUND_REBUILD_RULES = (
-    'Rebuild a similar 3D environment from the background reference. Preserve its recognizable visual style, '
-    'materials, lighting and atmosphere. Adapt the layout, scale and perspective around the requested '
-    'character and prop positions, movement and camera. Keep the rebuilt space consistent across shots.'
+    'Use the depicted location as the same physical space across shots. Keep its visible architecture, '
+    'landmarks and fixed furniture placement. Extend unseen areas from that layout. '
+    'During camera movement, move the viewpoint through the same fixed room geometry and use natural parallax. '
+    'Keep walls, windows, doors and furniture fixed in world space. Preserve requested cuts and location changes. '
+    'Within an uninterrupted shot, avoid dissolving, morphing or sliding between different room layouts.'
 )
 
 
@@ -55,8 +57,7 @@ ASSET_AUTHORITY_RULES = 'CHARACTER REFERENCES: Linked assets define face, appare
 
 NON_CHARACTER_ASSET_PRIORITY_RULES = (
     'Non-character assets take priority where an assigned asset and the brief specify the same attribute. '
-    'Use the background asset for setting identity and look, and matching prop or other non-character assets '
-    'for their type, appearance and materials. Carry the resolved setting and props across shots. '
+    'Use matching prop or other non-character assets for their type, appearance and materials. '
     + BACKGROUND_REBUILD_RULES + ' '
     'Use the brief for unassigned objects, actions, camera and timing. Preserve the image composition only '
     'when explicitly requested.'

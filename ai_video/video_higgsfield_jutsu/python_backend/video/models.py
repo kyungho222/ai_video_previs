@@ -35,6 +35,12 @@ class VideoCapabilities:
     max_duration: int | None = None
     prompt_target: int | None = None
     prompt_profile: str = ""
+    use_wan_direction: bool = False
+    require_concrete_ratio: bool = False
+
+    @property
+    def direction_provider(self):
+        return "wan" if self.use_wan_direction else self.provider
 
     @property
     def image_constraints(self):
@@ -102,11 +108,13 @@ def video_adapters(config, transport=None):
 
 
 def video_model_adapters(adapters):
-    from .replicate import SEEDANCE_VARIANTS, SeedanceAdapter
+    from .replicate import SEEDANCE_VARIANTS, HailuoAdapter, SeedanceAdapter
 
     models = {(provider, adapter.capabilities.model): adapter for provider, adapter in adapters.items()}
     seedance = adapters.get("replicate_video")
     if isinstance(seedance, SeedanceAdapter):
+        hailuo = HailuoAdapter(seedance.token, transport=seedance.transport)
+        models["replicate_video", hailuo.capabilities.model] = hailuo
         for model in SEEDANCE_VARIANTS:
             if model != seedance.capabilities.model:
                 models["replicate_video", model] = SeedanceAdapter(

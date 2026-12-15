@@ -49,7 +49,7 @@ def test_unnumbered_wearing_phrase_after_setting_keeps_the_costume_throughout():
     assert '교복' not in result['prompt']
 
 
-def test_event_wardrobe_reports_the_compared_clothing_and_link_outcome(caplog):
+def test_event_wardrobe_reports_each_asset_link_outcome(caplog):
     import logging
     from .video.event_delivery import build_event_delivery
 
@@ -68,11 +68,10 @@ def test_event_wardrobe_reports_the_compared_clothing_and_link_outcome(caplog):
         result = build_event_delivery(options, {'execution': execution}, provider='wan',
                                       mode='video', assets=assets, job_id='job')
     assert 'clothing worn by woman' in result['prompt']
-    assert 'job=job stage=event_delivery' in caplog.text
-    assert 'reason=matched' in caplog.text
-    assert 'reason=role_mismatch' in caplog.text
-    assert 'reason=no_clothing_match' in caplog.text
-    assert '"woman": ["한복"]' in caplog.text
+    assert '[wardrobe-link] 작업 job · 영상 전달' in caplog.text
+    assert '에셋 1번 여성한복 (outfit)\n  착용 대상 확정 · woman' in caplog.text
+    assert '에셋 2번 남성한복 (other)\n  의상 이름은 일치하나 에셋의 인물 조건이 다름' in caplog.text
+    assert '에셋 3번 코트 (different)\n  에셋 이름·라벨이 확정 의상 설명과 일치하지 않음' in caplog.text
 
 
 @pytest.mark.parametrize('second_has_asset', [False, True])
@@ -138,7 +137,7 @@ def test_geometry_warning_distinguishes_invalid_coordinate_format():
     assert 'observations[1].bbox: 좌표 단위를 확인할 수 없거나 변환 후 범위를 벗어남' in geometry_warning_summary([issue])
 
 
-def test_wardrobe_log_distinguishes_missing_media_metadata_and_scene_clothing(caplog):
+def test_wardrobe_log_reports_only_asset_and_matching_result(caplog):
     import logging
     from .character_direction import match_wardrobe_references
 
@@ -153,11 +152,20 @@ def test_wardrobe_log_distinguishes_missing_media_metadata_and_scene_clothing(ca
             for item in ('루돌프', '정장')
         ]}, [{**asset, 'purpose': 'wardrobe'}], subjects=subjects, job_id='job') == {}
 
-    assert caplog.text.count('등록 역할=object · 의상 용도 태그=없음 · 지정 착용자=없음') == 2
-    assert caplog.text.count('의상 상태 근거=장면 의상 정보 없음') == 2
-    assert caplog.text.count('장면 인물=["requested_female_1"]') == 3
-    assert '의상 용도 태그={"purpose":"wardrobe"}' in caplog.text
-    assert '의상 상태 근거=구간별 의상이 다르거나 일부 미확정' in caplog.text
+        assert match_wardrobe_references({'states': [
+            {'object': 'requested_female_1', 'appearance': {'clothing': '루돌프'}}
+        ]}, [asset], subjects=subjects, job_id='job') == {1: ('requested_female_1',)}
+
+    messages = [record.getMessage().splitlines() for record in caplog.records]
+    assert all(len(lines) == 3 for lines in messages)
+    assert messages[0] == [
+        '[wardrobe-link] 작업 job · 공간 가이드',
+        '  에셋 1번 루돌프 (costume)',
+        '  장면 의상 정보 없음',
+    ]
+    assert messages[1][0] == '[wardrobe-link] 작업 job · 영상 전달'
+    assert messages[2][2] == '  구간별 의상이 다르거나 일부 미확정'
+    assert messages[3][2] == '  착용 대상 확정 · requested_female_1'
 
 
 def test_added_costume_is_a_wardrobe_reference_for_the_existing_actor():
@@ -275,6 +283,78 @@ def test_modified_garment_name_preserves_role_qualification():
 
 
 OBJECTS = [{'id': 'cup_left', 'kind': 'prop'}, {'id': 'cup_right', 'kind': 'prop'}]
+
+
+def test_integrated_shutter_control_does_not_register_a_separate_prop():
+    from .object_union import _mentions
+
+    assert dict(_mentions('남자가 휴대폰을 들고 셔터 버튼을 누른다.')) == {'phone': '휴대폰'}
+    assert 'button' in dict(_mentions('남자가 휴대폰을 들고 별도의 셔터 버튼을 누른다.'))
+    assert 'button' in dict(_mentions('남자가 휴대폰을 내려놓고 벽의 버튼을 누른다.'))
+    assert 'button' in dict(_mentions('남자가 셔터 버튼을 누른다.'))
+
+
+def test_catalog_asset_synonyms_respect_exact_bindings_and_ambiguity():
+    from .asset_object_bindings import resolve_scene_asset_bindings
+
+    subjects = [{'id': 'phone', 'label': '휴대폰', 'kind': 'prop'}]
+    synonym = {'id': 'smartphone', 'label': '스마트폰', 'role': 'object'}
+    exact = {'id': 'phone_image', 'label': '휴대폰', 'role': 'object'}
+    links, _ = resolve_scene_asset_bindings([synonym, exact], subjects)
+    assert [link['assetId'] for link in links] == ['phone_image']
+    links, issues = resolve_scene_asset_bindings([synonym, {**synonym, 'id': 'second'}], subjects)
+    assert links == []
+    assert issues == [{'objectId': 'phone', 'reason': 'ambiguous_catalog_asset_labels'}]
+
+
+def test_mapping_retries_only_assets_with_invalid_visible_boxes(monkeypatch):
+    import asyncio
+    from pathlib import Path
+    from .spatial_guides import SpatialGuideBuilder
+
+    builder = SpatialGuideBuilder(None, None)
+    calls = []
+
+    def sample(index, box):
+        return {'id': f'entity_{index}', 'label': f'asset {index}', 'appearance': 'reference appearance',
+                'sourceObjectIds': [], 'confidence': 0.95,
+                'frames': [{'index': 0, 'visible': True, 'bbox': box}]}
+
+    async def analyze(stage, schema, rules, paths):
+        keys = schema['properties']['assetMappings']['required']
+        calls.append(keys)
+        if len(calls) == 1:
+            return {'cameraSummary': 'medium shot', 'assetMappings': {
+                'asset_1': sample(1, [0, 0, 0, 0]), 'asset_2': sample(2, [0, 0, 0, 0]),
+                'asset_3': sample(3, [0, 0, 1000, 1000]),
+            }}
+        return {'cameraSummary': 'medium shot', 'assetMappings': {
+            'asset_1': sample(1, [155, 111, 1000, 469]),
+            'asset_2': sample(2, [155, 506, 1000, 872]),
+        }}
+
+    monkeypatch.setattr(builder, 'analyze', analyze)
+    assets = [{'id': f'asset_{i}', 'role': role, 'path': Path(f'asset_{i}.png')}
+              for i, role in enumerate(('character', 'character', 'background'), 1)]
+    frames = [{'index': 0, 'time': 0, 'path': Path('layout.png')}]
+    bundle = {}
+    asyncio.run(builder.repair_mapping(bundle, '', [], assets, frames, None, lambda: None, None))
+    assert calls == [['asset_1', 'asset_2', 'asset_3'], ['asset_1', 'asset_2']]
+    first = bundle['mappingAttempts'][0]
+    assert first['rawCandidate']['assetMappings']['asset_1']['frames'][0]['bbox'] == [0, 0, 0, 0]
+    assert first['coordinateIssues'][0]['assetIndices'] == [1]
+    assert bundle['mapping']['environmentReferences'][0]['sourceEntities'][0]['id'] == 'entity_3'
+    assert bundle['mapping']['entities'][0]['frames'][0]['bbox'] == [.111, .155, .469, 1.0]
+
+
+def test_registered_background_uses_the_same_location_by_default():
+    from .asset_mapping_inventory import attach_environment_references
+
+    assets = [{'id': 'room', 'role': 'background'}]
+    mapping = {'entities': [], 'environmentReferences': [{'assetIndex': 1, 'referenceUse': 'atmosphere'}]}
+    assert attach_environment_references(mapping, assets)['environmentReferences'][0]['referenceUse'] == 'same_location'
+    assert attach_environment_references(mapping, assets, reference_request='배경 사진을 그대로 재현해')\
+        ['environmentReferences'][0]['referenceUse'] == 'exact'
 CUP = {'id': 'cup_image', 'role': 'object'}
 PROPOSALS = [
     {'assetId': 'cup_image', 'objectId': target, 'purpose': 'prop', 'evidence': 'two cups'}
@@ -455,3 +535,116 @@ def test_bound_wardrobe_preserves_explicit_change_time():
         '청바지', '한복',
     ]
     assert 'according to their resolved wardrobe timeline' in wardrobe_reference_line(1, ('woman',), full_sequence=defaults)
+
+
+def test_wan_late_multiline_wardrobe_does_not_inherit_opening_image_clothing():
+    from .video.event_delivery import build_event_delivery
+
+    actor = {'id': 'woman', 'kind': 'human', 'label': '여성'}
+    scenes = [{'title': '시작', 'prompt': '여성이 서 있다.'},
+              {'title': '인사', 'prompt': '여성이 손을 흔든다.'},
+              {'title': '마무리', 'prompt': '여성이 미소 짓는다.'}]
+    story = {'title': '인사', 'summary': '', 'scenes': scenes}
+    source = '\n\n'.join(f"## 씬 {i}. {scene['title']}\n{scene['prompt']}"
+                         for i, scene in enumerate(scenes, 1))
+    contract = {'execution': {'subjects': [actor], 'scenes': [
+        {'start': i * 5, 'end': (i + 1) * 5, 'sourceCard': i} for i in range(3)]}}
+    assets = [{'id': 'outfit', 'role': 'object', 'name': '산타복_여성.png'},
+              {'id': 'portrait', 'role': 'character', 'name': 'portrait.png'}]
+    cast = [{'character_id': 'person', 'source_object_ids': ['woman'],
+             'asset_refs': [{'asset_id': 'portrait'}], 'appearance': {'clothing': '파란 스웨터'}}]
+    options = {'duration': 15, 'scenarioDirection': story, 'prompt': source + '\n이 씬부터 의상:\n산타복'}
+    result = build_event_delivery(options, contract, provider='wan', mode='video',
+                                  assets=assets, cast=cast, guides=[{'index': 0, 'time': 0}])
+    assert 'woman [0-10s]: clothing=파란 스웨터' in result['prompt']
+    assert 'woman [10-15s]: clothing=산타복' in result['prompt']
+    assert 'Image 1: clothing worn by woman according to their resolved wardrobe timeline' in result['prompt']
+    assert 'opening composition reference for visibility, placement and framing only' in result['prompt']
+
+    asset_only = build_event_delivery(
+        {**options, 'prompt': source}, contract, provider='wan', mode='video', assets=assets, cast=cast)
+    assert 'Appearance throughout:\nwoman: clothing=산타복' in asset_only['prompt']
+    assert '파란 스웨터' not in asset_only['prompt']
+
+
+@pytest.mark.parametrize('wardrobe, expected_start', [
+    ('의상:\n 남자: 루돌프옷\n 여자: 산타복', 0),
+    ('## 공통 설정\n의상:\n 남자: 루돌프옷\n 여자: 산타복', 0),
+    ('의상(남자: 루돌프옷, 여자: 산타복)', 0),
+    ('의상: 남자(루돌프옷), 여자(산타복)', 0),
+    ('의상(남자): 루돌프옷\n의상(여자): 산타복', 0),
+    ('의상: 남자: 루돌프옷 (갈색), 여자: 산타복 (산타복_여성.png)', 0),
+    ('이 씬부터 의상(남자: 루돌프옷, 여자: 산타복)', 10),
+])
+def test_named_wardrobe_maps_both_people_in_guide_and_wan(wardrobe, expected_start):
+    from .character_direction import (guide_appearance_at, match_wardrobe_references,
+                                      recover_authored_appearance, resolve_scene_appearance)
+    from .video.event_delivery import build_event_delivery
+
+    people = [{'id': ident, 'label': label, 'kind': 'human'}
+              for ident, label in [('man', '남성 1'), ('woman', '여성 1')]]
+    execution = {'subjects': people, 'scenes': [
+        {'start': i * 5, 'end': (i + 1) * 5, 'sourceCard': i} for i in range(3)]}
+    story = {'title': '인사', 'summary': '', 'scenes': [
+        {'title': title, 'prompt': '두 사람이 서 있다.'} for title in ('시작', '인사', '마무리')]}
+    source = '\n\n'.join(f"## 씬 {i}. {scene['title']}\n{scene['prompt']}"
+                         for i, scene in enumerate(story['scenes'], 1))
+    source += '\n' + wardrobe
+    assets = [{'id': 'reindeer', 'role': 'object', 'name': '루돌프.png'},
+              {'id': 'santa', 'role': 'object', 'name': '산타복_여성.png'}]
+    initial = {'clothing': '평상복'}
+    mapping = {'entities': [{'id': subject['id'], 'appearance': initial,
+                             'appearanceAuthority': 'registered_asset'} for subject in people]}
+    design, notes = recover_authored_appearance(execution, source, change_sources=(), asset_objects={'man', 'woman'})
+    timeline = resolve_scene_appearance(design, [], 15)
+    assert match_wardrobe_references(timeline, assets, subjects=people, appearance_recovery=notes) == {
+        1: ('man',), 2: ('woman',)}
+    assert guide_appearance_at({'time': expected_start}, timeline=timeline, mapping=mapping, object_links={},
+                               design=design)['man']['attributes']['clothing'].startswith('루돌프옷')
+    assert guide_appearance_at({'time': 0}, timeline=timeline, mapping=mapping, object_links={},
+                               design=design)['woman']['attributes']['clothing'].split(' (',1)[0] == (
+                                   '산타복' if expected_start == 0 else '평상복')
+    delivery = build_event_delivery({'duration': 15, 'prompt': source, 'scenarioDirection': story},
+                                    {'execution': execution}, provider='wan', mode='spatial', assets=assets)
+    assert 'Image 1: clothing worn by man' in delivery['prompt']
+    assert 'Image 2: clothing worn by woman' in delivery['prompt']
+
+
+def test_lettered_wardrobe_footer_applies_to_both_registered_roles_from_opening():
+    from .character_direction import match_wardrobe_references, recover_authored_appearance, resolve_scene_appearance
+    from .object_union import bind_object_registry, build_object_registry
+    from .spatial_guide_generation import guide_mapping_for_frame
+    from .video.event_delivery import build_event_delivery
+
+    people = [{'id': f'requested_female_{i}', 'label': f'여성 {i}', 'kind': 'human'} for i in (2, 1)]
+    scene = '두 여자가 서 있다.\n여자 A: "안녕."\n여자 B: "반가워."'
+    story = {'title': '인사', 'summary': '', 'scenes': [{'title': '인사', 'prompt': scene}]}
+    source = f'## 씬 1. 인사\n{scene}\n의상(여자A:산타복, 여자 B:산타복)'
+    execution = {'subjects': people, 'scenes': [{'start': 0, 'end': 5, 'sourceCard': 0}]}
+    assets = [{'id': 'costume', 'role': 'object', 'name': '산타복.png'}]
+    registry = build_object_registry(source)
+    expected_names = {'requested_female_1': '여자 A', 'requested_female_2': '여자 B'}
+    assert {row['id']: row['label'] for row in registry['objects']} == expected_names
+    bound, _ = bind_object_registry(execution, registry, source, warning_only=True)
+    assert {row['id']: row['label'] for row in bound['subjects']} == expected_names
+    design, notes = recover_authored_appearance(execution, source)
+    timeline = resolve_scene_appearance(design, [], 5)
+    links = match_wardrobe_references(timeline, assets, subjects=people, appearance_recovery=notes)
+    assert set(links[1]) == {'requested_female_1', 'requested_female_2'}
+    assert {row['object']: row['appearance']['clothing'] for row in timeline['states']} == {
+        'requested_female_1': '산타복', 'requested_female_2': '산타복',
+    }
+    projected = guide_mapping_for_frame({'entities': [
+        {'id': 'costume', 'assetIndices': [1]}, {'id': 'visible_actor', 'assetIndices': [2]},
+    ]}, {'visible_actor': {'objectId': 'requested_female_1', 'attributes': {'clothing': '산타복'}}}, links)
+    assert [row['id'] for row in projected['entities']] == ['visible_actor']
+    assert projected['entities'][0]['wardrobeAssetIndices'] == [1]
+    cast = [{'character_id': f'woman{i}', 'source_object_ids': [f'requested_female_{i}'],
+             'label': f'여성 {i}', 'voice_description': '보이스'} for i in (1, 2)]
+    delivery = build_event_delivery({'duration': 5, 'prompt': source, 'scenarioDirection': story},
+                                    {'execution': execution}, provider='wan', mode='video', assets=assets, cast=cast)
+    assert 'Image 1: clothing worn by' in delivery['prompt']
+    assert delivery['referenceAssetIndices'] == [1]
+    assert [cue['speakers'] for cue in delivery['vocalCueContract']] == [['woman1'], ['woman2']]
+    single = build_object_registry('여자 B: "안녕."')
+    assert [(row['id'], row['label']) for row in single['objects']] == [('requested_female_2', '여자 B')]
