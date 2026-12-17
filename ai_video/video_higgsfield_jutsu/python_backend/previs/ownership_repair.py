@@ -2,9 +2,9 @@
 from copy import deepcopy
 import json
 
-from ..scene_recovery import recover_scene
-from ..scene_response_adapter import extract_scene_object
-from ..scene_intent import source_scene_sections
+from ..scene.scene_recovery import recover_scene
+from ..scene.scene_response_adapter import extract_scene_object
+from ..scene.scene_intent import source_scene_sections
 
 
 async def repair_missing_release(request, model, direction, source, duration, titles, conflict, audit):

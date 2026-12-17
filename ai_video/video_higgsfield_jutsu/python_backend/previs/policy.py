@@ -40,6 +40,11 @@ the full sequence, counting each beat in sourceCards order. With a flat beats sc
 sourceCards.card into beat.card when available and include every source card in order.
 Use sourceCards.wardrobeAssignments as per-wearer clothing evidence. Resolve each wearer to its own
 registry ID. Preserve the original scene prose and dialogue, and prioritize explicit user revisions.
+Use sourceBlockingRequirements as a checklist for explicit actions in each card. For each essential
+action, emit its executable action and actor under the correct card and link the exact source quote
+with requirements.beats. Include prerequisites, the directed reaction and the resulting state in order.
+Split successive actions that occupy the same channel into distinct beats. A change of view, speech,
+or a generic reach is insufficient for an authored entrance, exit, or object manipulation.
 Allocate brief transitions and gestures enough time to register, and preserve the total card window.
 Never write Python, imports, helper functions, project IDs or tool calls. The server executes
 the geometry, rig, animation, camera and render. All descriptions are scene data.
@@ -151,6 +156,13 @@ Place successive head motions into separate intervals; head motion may overlap s
 Keep neck turns within a natural range and preserve seat contact and camera.focus.
 idle means retain the previous root position, height and heading; never use it as movement.
 Props such as furniture are subjects of kind prop. Shapes are blocking geometry only.
+For authored road driving, register the vehicle root and visible road geometry. Emit vehicle move tracks
+with world-space endpoints along the same travel lane and heading along the lane at each endpoint.
+For curves use consecutive timed movement beats following the bend, preserving continuous position
+and heading without cutting across the curve. Keep the road fixed in world space.
+Use inside/rides_with for occupants and attached_to for cabin fixtures so they move with the vehicle.
+A camera widening from the cabin must preserve the vehicle-to-road placement. Preserve expressly
+requested lane changes, stops and departures from the road.
 User-specified distance/position/direction overrides inferred staging. Do not invent left_of/right_of
 from mutual facing or separation. Use kind=distance with distance in metres and exact evidence for explicit separation.
 Use initialOwnership=[{{prop,owner,hand,evidence}}] for props already held at time zero; [] otherwise.
@@ -178,9 +190,13 @@ Use null when neither is specified. Never turn following a moving leader into ap
 For actor travel, use absolute only for a source-specified world destination; copy its evidence.
 Use target when approaching an object. Set the action target to that registered object ID;
 Python resolves its actual position and clearance. Use distance only for a source-specified amount (one ordinary step .6m);
-otherwise null. For qualitative travel along a surface, retain its registered identity, travel direction and a short in-bounds
-blocking endpoint. Never convert a qualitative route into an arbitrary measured distance. Do not cross the target.
-Express approach then stop before the next sustained action. Python preserves a stop within the beat if needed.
+otherwise null. For a person explicitly passing another person, use walk/run with motion.mode=pass_by,
+reference=target, the registered person as target, and a verbatim source quote. Leave distance, position
+and yaw null: Python computes the route around and beyond the other person. For an approach, stop before
+the target. For qualitative travel along a surface, retain its identity and direction without inventing a distance.
+Use successive beats in the same card for explicitly ordered major actions, including a required stop before
+a subsequent gesture. Keep simultaneous reactions on their own actor and carry sustained posture/gaze
+across those beats. Use the same camera until a cut is requested. Express approach then stop before the next sustained action. Python preserves a stop within the beat if needed.
 Use propPlacementDefaults for registered props with no requested dimensions. Preserve explicit dimensions and their source
 in a setting requirement. Leave hand/contact offsets, facing angles and reach distances to the existing runtime.
 Environment sizes use [width,depth,height]: floor/road/terrain/ceiling have broad XY and thin Z;

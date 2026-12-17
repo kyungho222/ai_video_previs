@@ -7,7 +7,7 @@ import httpx
 
 from ..previs.diagnostics import download_diagnostics
 from ..previs.projects import invoke
-from ..remote_tools import operation_recovery_needed
+from ..integrations.remote_tools import operation_recovery_needed
 from .generation import FPS, MAX_REVIEW_IMAGES, STAGE, limit_review_images
 
 MAX_IMAGE_BYTES = 512 * 1024

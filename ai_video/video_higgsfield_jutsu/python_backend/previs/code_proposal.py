@@ -7,11 +7,11 @@ import os
 import re
 from pathlib import Path
 
-from ..scene_response_adapter import extract_scene_object
+from ..scene.scene_response_adapter import extract_scene_object
 
 STAGE = "프리비즈 공용 Python 수정안"
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = ("scene_state.py", "resources/scene_motion.py", "audio_policy.py")
+MODULES = ("scene/scene_state.py", "resources/scene_motion.py", "audio/audio_policy.py")
 PREFIX = "ai_video/video_higgsfield_jutsu/python_backend/"
 
 

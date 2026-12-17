@@ -146,7 +146,7 @@ def deduplicate_scenario_echo(text):
 
 def scenario_source_cards(record):
     """Keep the stored scene boundaries and extract directives within each card."""
-    from ..scene_intent import source_scene_sections
+    from ..scene.scene_intent import source_scene_sections
 
     cards = []
     for index, scene in enumerate(_ordered_cards(_previs_record(record))):

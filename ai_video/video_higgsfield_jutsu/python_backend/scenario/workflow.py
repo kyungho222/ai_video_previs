@@ -1,10 +1,10 @@
 """Scenario generation, usage completion and persisted session workflow."""
 import time
 from uuid import uuid4
-from ..pipeline_log import logger
-from ..prompt_filter import PromptFilterError
+from ..service.pipeline_log import logger
+from ..policy.prompt_filter import PromptFilterError
 from .generation import generate_scenario
-from ..usage_registration import begin_scenario_usage
+from ..usage.usage_registration import begin_scenario_usage
 
 
 class ScenarioGenerationError(RuntimeError):
@@ -18,7 +18,7 @@ class ScenarioGenerationError(RuntimeError):
 async def create_scenario(service, body, *, model, request_id, admission_cache):
     title, summary = body["title"], body["summary"]
     session_id = str(uuid4())
-    scenario_job_id = str(uuid4())
+    scenario_job_id = session_id
     usage = await begin_scenario_usage(service, body, job_id=scenario_job_id,
                                        session_id=session_id, request_id=request_id)
     stage_state = 'failed'
@@ -57,3 +57,4 @@ async def create_scenario(service, body, *, model, request_id, admission_cache):
         return result
     finally:
         usage.finish(stage_state)
+        usage.save_local_history(service)

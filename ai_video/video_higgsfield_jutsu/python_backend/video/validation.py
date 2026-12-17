@@ -10,18 +10,18 @@ import sqlite3
 from copy import deepcopy
 from pathlib import Path
 
-from ..spatial_guides import image_data_url, read_json_response, sample_frames
+from ..spatial.spatial_guides import image_data_url, read_json_response, sample_frames
 from .prompts import PREVIS_RULES, CONTINUITY_RULES, SPEECH_LANGUAGE_RULES
 from .errors import PromptLengthError
 from .submission_diagnostics import _object_delivery_record
 from .policy import ASSET_DELIVERY_AUTHORITY_RULES, NON_CHARACTER_ASSET_PRIORITY_RULES, submitted_unreferenced_objects
-from ..scene_flow import FIRST_SCENE_CONTINUITY, SCENE_FLOW_RULES
-from ..review_images import pack_review_images
-from ..previs_reference import (verify_execution_contract, execution_contract_prompt, compare_execution_observations,
+from ..scene.scene_flow import FIRST_SCENE_CONTINUITY, SCENE_FLOW_RULES
+from ..spatial.review_images import pack_review_images
+from ..previs.previs_reference import (verify_execution_contract, execution_contract_prompt, compare_execution_observations,
                                 valid_result_bbox)
 
 VALIDATION_VERSION = "video-validation-v12-screen-text" + "-appearance-repair-v2-semantic-attributes"
-OUTPUT_VALIDATION_VERSION = VALIDATION_VERSION + '-partial-checks-v1-boundary-cuts-v3-frame-evidence-prop-ownership-v1-display-evidence-v1-camera-evidence-v2-cast-evidence-v2-frame-layout-v1-ko-findings-v1-background-location-v3-split-evidence-v2'
+OUTPUT_VALIDATION_VERSION = VALIDATION_VERSION + '-partial-checks-v1-boundary-cuts-v3-frame-evidence-prop-ownership-v1-display-evidence-v1-camera-evidence-v2-cast-evidence-v2-frame-layout-v1-ko-findings-v1-background-location-v3-split-evidence-v2-event-boundaries-v1'
 INPUT_REVIEW_LIMIT = 1
 CHECK_NAMES = ("cast", "identity", "anatomy", "motion", "staging", "camera", "frame_layout", "screen_text")
 
@@ -186,11 +186,13 @@ def ground_screen_text_check(checks, finding, display_requested):
     return {'reason': 'screen_text_display_not_requested', 'originalCheck': original}
 
 
-def continuity_boundaries(contract, output_duration=None):
+def continuity_boundaries(contract, output_duration=None, *, segment_starts=()):
     """Identity/prop continuity includes cuts; explicit time/location jumps are excluded."""
     if not contract or not contract.get('duration'):return []
     scenes=contract['execution'].get('scenes',[])
     scale=(output_duration or contract['duration'])/contract['duration']
+    duration = output_duration or contract['duration']
+    joins = sorted({float(t) for t in segment_starts if type(t) in (int, float) and 0 < t < duration})
     pairs=[]
     for previous,current in zip(scenes,scenes[1:]):
         if (abs(previous['end']-current['start'])>1e-6
@@ -203,7 +205,24 @@ def continuity_boundaries(contract, output_duration=None):
             'before':round((current['start']-margin)*scale,6),
             'after':round((current['start']+margin)*scale,6),
             'cameraTransition':current.get('camera',{}).get('transition','continuous')})
-    return pairs
+    for index, time in enumerate(joins):
+        # Technical joins use the rendered clock. The source scene time can
+        # differ by one reference frame after rounding to the MP4 frame grid.
+        aligned = next((pair for pair in pairs if abs(pair['time'] - time) <= 1/24), None)
+        if aligned is None:
+            if any(abs(shot['start'] * scale - time) <= 1/24
+                   and shot.get('continuity', {}).get('mode', 'continue') != 'continue' for shot in scenes):
+                continue
+            aligned = {'cameraTransition': 'continuous'}
+            pairs.append(aligned)
+        left = joins[index-1] if index else 0
+        right = joins[index+1] if index+1 < len(joins) else duration
+        aligned.update(kind='segment_join', time=round(time, 6),
+                       before=round(time - min(.15, (time-left)/3), 6),
+                       after=round(time + min(.15, (right-time)/3), 6),
+                       following=sorted({round(time + min(offset, (right-time) * .75), 6)
+                                         for offset in (.8, 2.5)}))
+    return sorted(pairs, key=lambda pair: pair['time'])
 
 
 def assess_continuity_checks(expected, rows, sampled_times, *, invalid_camera_times=()):
@@ -212,7 +231,9 @@ def assess_continuity_checks(expected, rows, sampled_times, *, invalid_camera_ti
     for pair in expected:
         matches=[r for r in rows if isinstance(r,dict) and type(r.get('time')) in (int,float)
                  and math.isfinite(r['time']) and abs(r['time']-pair['time'])<=1e-5] if isinstance(rows,list) else []
-        sampled=all(any(abs(t-pair[side])<=.05 for t in sampled_times) for side in ('before','after'))
+        evidence_times = [pair['before'], pair['after'], *pair.get('following', ())]
+        sampled = all(any(abs(t - expected_time) <= .05 for t in sampled_times)
+                      for expected_time in evidence_times)
         usable=[r for r in matches if r.get('status') in ('pass','issue','unknown')
             and isinstance(r.get('detail'),str) and bool(r['detail'].strip())
             and isinstance(r.get('changedFeatures'),list) and all(isinstance(v,str) for v in r['changedFeatures'])
@@ -232,7 +253,7 @@ def assess_continuity_checks(expected, rows, sampled_times, *, invalid_camera_ti
                        detail='경계 프레임의 인물 좌표가 유효 범위를 벗어나 구도 불일치를 확정하지 않았습니다.')
         checks.append(row)
         if row['status']=='issue':issues.append({'kind':'boundary_continuity','time':pair['time'],
-            'times':[pair['before'],pair['after']],'detail':row['detail'],'changedFeatures':row['changedFeatures']})
+            'times':evidence_times,'detail':row['detail'],'changedFeatures':row['changedFeatures']})
     return {'status':'violated' if issues else 'unverified' if any(c['status']=='unknown' for c in checks)
             else 'matched_samples' if checks else 'not_applicable',
             'checks':checks,'issues':issues,'scope':'supplied_boundary_pairs_only'}
@@ -240,7 +261,7 @@ def assess_continuity_checks(expected, rows, sampled_times, *, invalid_camera_ti
 
 def assess_prop_observations(contract, observations, output_duration):
     """Check actual ownership evidence, never infer a release from occlusion."""
-    from ..previs_reference import measured_prop_holds
+    from ..previs.previs_reference import measured_prop_holds
     holds=measured_prop_holds(contract,output_duration);issues=[];unknown=[];checked=0
     if not holds and (contract['execution'].get('initialOwnership') or
             any(t.get('ownership')=='transfer' for t in contract['execution'].get('tracks',[]))):
@@ -273,7 +294,7 @@ def assess_prop_observations(contract, observations, output_duration):
 def execution_review_schema(contract, sampled_times=(), *, boundary_pairs=None):
     schema = deepcopy(OUTPUT_SCHEMA)
     if not contract:
-        return schema
+        return _continuity_review_schema(schema, boundary_pairs)
     ids = [s['id'] for s in contract['execution']['subjects']]
     observation = {'type': 'object', 'additionalProperties': False, 'properties': {
         'time': {'type': 'number'},
@@ -304,14 +325,18 @@ def execution_review_schema(contract, sampled_times=(), *, boundary_pairs=None):
     if sampled_times:
         observation['properties']['time']['enum'] = list(sampled_times)
     schema['required'].append('observations')
-    pairs=continuity_boundaries(contract) if boundary_pairs is None else boundary_pairs
+    pairs = continuity_boundaries(contract) if boundary_pairs is None else boundary_pairs
+    return _continuity_review_schema(schema, pairs)
+
+
+def _continuity_review_schema(schema, pairs):
     if pairs:
         schema['properties']['continuityChecks']={'type':'array','maxItems':len(pairs),'items':{
             'type':'object','additionalProperties':False,'properties':{
                 'time':{'type':'number','enum':[p['time'] for p in pairs]},
                 'status':{'type':'string','enum':['pass','issue','unknown']},
                 'detail':{'type':'string'},'changedFeatures':{'type':'array','items':{'type':'string',
-                    'enum':['identity','hair','face','clothing','headwear','object_count','pose','position','scale','camera','background','ownership','other']}}},
+                    'enum':['identity','hair','face','clothing','headwear','object_count','pose','position','scale','camera','background','ownership','transition_artifact','other']}}},
             'required':['time','status','detail','changedFeatures']}}
         schema['required'].append('continuityChecks')
     return schema
@@ -1142,6 +1167,7 @@ async def validate_video_result(
     output_duration=None,
     appearance_timeline=None,
     audio_timing=None,
+    event_boundary_pairs=None,
 ):
     contract_error = None
     if execution_contract:
@@ -1159,6 +1185,8 @@ async def validate_video_result(
         return value.hexdigest()
 
     critical_moments = critical_moments or []
+    boundary_pairs = (continuity_boundaries(execution_contract, output_duration)
+                      if event_boundary_pairs is None else event_boundary_pairs)
     digest_value = await asyncio.to_thread(digest)
     audio_verification = {
         "status": "not_assessed",
@@ -1174,6 +1202,7 @@ async def validate_video_result(
         and cached.get("sceneFlowPolicy") == scene_flow_policy
         and cached.get('executionContractSha256') == (execution_contract or {}).get('sha256')
         and cached.get('outputDuration') == output_duration
+        and cached.get('eventBoundaryPairs') == event_boundary_pairs
         and cached.get('appearanceTimeline') == appearance_timeline
         and isinstance(cached.get("checks"), list)
         and cached.get("status") in ("passed", "issues_found", "incomplete", "unavailable")
@@ -1195,7 +1224,8 @@ async def validate_video_result(
         'executionContractSha256': (execution_contract or {}).get('sha256'),
         'outputDuration': output_duration,
         'directionCompliance': {'status': 'unverified', 'reason': 'not_reviewed' if execution_contract else 'native_execution_unavailable'},
-        'boundaryContinuity':assess_continuity_checks(continuity_boundaries(execution_contract,output_duration),[],[]),
+        'boundaryContinuity': assess_continuity_checks(boundary_pairs, [], []),
+        'eventBoundaryPairs': event_boundary_pairs,
     }
     if contract_error:
         report['contractError'] = contract_error
@@ -1240,6 +1270,15 @@ async def validate_video_result(
                 sample_options.update(event_scene_windows=windows, result_metrics=report['pythonMetrics'])
                 report['method'] = 'authored_event_interior_and_discontinuity_samples'
         original, final, dense = await asyncio.to_thread(result_samples, reference, result, directory, **sample_options)
+        metrics = report['pythonMetrics']
+        if event_boundary_pairs and metrics['status'] == 'measured':
+            indices = sorted({max(0, min(metrics['frames']-1, round(time * metrics['fps'])))
+                              for pair in event_boundary_pairs
+                              for time in (pair['before'], pair['after'], *pair.get('following', ()))})
+            boundary_frames = await asyncio.to_thread(review_frames, result, Path(directory)/'boundary',
+                                                      len(indices), frame_indices=indices)
+            dense = sorted({frame['time']: frame for frame in [*dense, *boundary_frames]}.values(),
+                           key=lambda frame: frame['time'])
         display_requested = explicit_screen_text_request(user_prompt)
         split_requested = explicit_split_layout_request(user_prompt)
         layout_candidates = await asyncio.to_thread(frame_layout_candidates, [*final, *dense])
@@ -1271,7 +1310,7 @@ async def validate_video_result(
             "previsTimes": [frame["time"] for frame in original],
             "resultTimes": [frame["time"] for frame in final],
             "denseTimes": [frame["time"] for frame in dense],
-            "continuityPairs":continuity_boundaries(execution_contract,output_duration),
+            "continuityPairs": boundary_pairs,
         }
         if scene_flow_policy == 'authored_events':
             context['sceneFlowRules'] = ('Review sampled event order, continuity and explicit user times. '
@@ -1295,7 +1334,7 @@ async def validate_video_result(
             for index, item in enumerate(images, 1)
         ]
         if execution_contract:
-            from ..previs_reference import measured_prop_holds
+            from ..previs.previs_reference import measured_prop_holds
             context['heldPropIntervals']=measured_prop_holds(execution_contract,output_duration or execution_contract['duration'])
             context['confirmedExecution'] = execution_contract_prompt(execution_contract, output_duration or execution_contract['duration'])
             context['priority'] = 'Confirmed measured execution is the structural authority; only explicit user edits override it. Deferred details are not implemented evidence.'
@@ -1326,6 +1365,14 @@ async def validate_video_result(
                 },
             }
             schema['required'].append('eventContinuityFindings')
+        from ..layout.vehicle_motion import driving_direction
+        vehicle_review = (
+            "For ordinary road driving, inspect adjacent RESULT frames where tires and lane boundaries are visible. "
+            "Report a tire crossing the lane boundary, visible loss of tire-to-road contact or lateral vehicle sliding "
+            "in the motion check with timestamps. Distinguish a camera reframe from motion relative to the road. "
+            "If lane boundaries or tires are hidden, mark that observation unconfirmed. "
+            if driving_direction(user_prompt or '') else ""
+        )
         result = await analyze(
             request,
             model,
@@ -1368,6 +1415,7 @@ async def validate_video_result(
             "letterboxing, or an ordinary brief dissolve is not a split-screen. Seam candidates only suggest "
             "where to look. If reporting a split, cite result timestamps, boundary direction, and what is "
             "visible in each region. Respect an explicit user-requested split. "
+            + vehicle_review +
             "For motion, use adjacent RESULT samples and dialogueAudioWindows to flag clearly repeated "
             "speech-like mouth changes outside scheduled dialogue, distinguishing smiles and breathing. "
             "If the samples are insufficient, do not infer speech or lip-sync. "
@@ -1428,7 +1476,11 @@ async def validate_video_result(
             "Compare the end of each interval with the next interval's start, including relative travel, arrival, "
             "ongoing actions, posture, ownership and environment. Camera cuts alone do not authorize a reset. "
             "For EACH continuityPairs entry, compare its before/after RESULT frames directly and return continuityChecks "
-            "at the boundary time. Check unintended hair/face/outfit changes, scale or position jumps, pose resets and "
+            "at the boundary time. For a segment_join, compare the following RESULT frames too. Flag empty-room "
+            "reintroductions, people outside the cast, overlapping or ghosted images, and restarted actions. "
+            "Use object_count for extra or missing people, pose for repeated posture changes, and transition_artifact for "
+            "unrequested transitional imagery. Separate ordinary occlusion and requested scene changes from defects. "
+            "Check unintended hair/face/outfit changes, scale or position jumps, pose resets and "
             "background changes even when each isolated shot looks plausible. Only explicit appearance changes and "
             "the measured camera/action trajectory justify differences. changedFeatures lists unsupported changes only. "
             "A cameraTransition=cut allows the requested framing/viewpoint/scale change, but never loss of headwear, "
@@ -1477,6 +1529,20 @@ async def validate_video_result(
             report['eventContinuityReview'] = ground_event_continuity(
                 checks, event_pairs, result.get('eventContinuityFindings'),
                 layout_candidates=layout_candidates, split_requested=split_requested)
+        if event_boundary_pairs:
+            boundary_review = assess_continuity_checks(boundary_pairs, result.get('continuityChecks'),
+                context['resultTimes'] + context['denseTimes'], invalid_camera_times=invalid_camera_times)
+            report['boundaryContinuity'] = boundary_review
+            for issue in boundary_review['issues']:
+                features = set(issue['changedFeatures'])
+                category = ('cast' if 'object_count' in features else 'motion' if 'pose' in features else
+                            'identity' if features & {'identity', 'hair', 'face', 'clothing', 'headwear'} else
+                            'camera' if features == {'camera'} else 'staging')
+                check = next(row for row in checks if row['category'] == category)
+                detail = f"{issue['time']:g}초 경계 · {issue['detail']}"
+                check.update(status='issue', detail=' · '.join(filter(None, (
+                    check['detail'] if check['status']=='issue' else '', detail))),
+                    times=sorted(set(check['times'] + issue['times'])))
         if (
             not isinstance(result.get("summary"), str)
             or not isinstance(result.get("repairPrompt"), str)
@@ -1500,7 +1566,8 @@ async def validate_video_result(
             "issues_found"
             if any(item["status"] == "issue" for item in checks)
             else "incomplete" if any(item["status"] == "unknown" for item in checks)
-            or report.get('eventContinuityReview', {}).get('status') == 'unverified' else "passed"
+            or report.get('eventContinuityReview', {}).get('status') == 'unverified'
+            or event_boundary_pairs and report['boundaryContinuity']['status'] == 'unverified' else "passed"
         )
         report.update(
             status=status,
@@ -1620,6 +1687,6 @@ async def validate_video_result(
         if isinstance(diagnostic,dict):
             report['errorDiagnostic']=deepcopy(diagnostic)
     finally:
-        remove_samples(directory, ("previs", "result", "motion"))
+        remove_samples(directory, ("previs", "result", "motion", "boundary"))
     apply_frame_continuity_evidence(report,execution_contract,output_duration)
     return report

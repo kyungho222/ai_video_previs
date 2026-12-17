@@ -6,10 +6,10 @@ import re
 from hashlib import sha256
 from math import gcd, isqrt
 
-from ..cloud_python import check_cloud_python_size
-from ..object_union import build_object_registry
+from ..integrations.cloud_python import check_cloud_python_size
+from ..scene.object_union import build_object_registry
 from ..scenario.sessions import ADDITIONAL_REQUIREMENTS, SCENARIO_INTRO
-from ..scene_intent import source_scene_sections, source_timing_windows
+from ..scene.scene_intent import source_scene_sections, source_timing_windows
 from .composition import BIND_GENERATED_TARGETS, RECOVER_CAMERA_AIM
 from .validation import (
     INVALID_FUNCTION_CALL,

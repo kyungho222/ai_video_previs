@@ -213,6 +213,15 @@ def chat_payload(body, route):
     return payload
 
 
+def chat_usage(value):
+    raw = value.get('usage') if isinstance(value, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    return {'input_tokens': raw.get('prompt_tokens'), 'output_tokens': raw.get('completion_tokens'),
+            'total_tokens': raw.get('total_tokens'), 'input_tokens_details': raw.get('prompt_tokens_details', {}),
+            'output_tokens_details': raw.get('completion_tokens_details', {}), 'provider_usage': raw}
+
+
 def response_payload(value):
     choice = value['choices'][0]
     message = choice['message']
@@ -227,10 +236,7 @@ def response_payload(value):
     for item in message.get('tool_calls') or []:
         output.append({'type':'function_call','call_id':item['id'],
                        'name':item['function']['name'],'arguments':item['function']['arguments']})
-    raw = value.get('usage') or {}
-    usage = {'input_tokens':raw.get('prompt_tokens'), 'output_tokens':raw.get('completion_tokens'),
-             'total_tokens':raw.get('total_tokens'), 'input_tokens_details':raw.get('prompt_tokens_details',{}),
-             'output_tokens_details':raw.get('completion_tokens_details',{}), 'provider_usage':raw}
+    usage = chat_usage(value)
     completed = choice.get('finish_reason') in ('stop','tool_calls') and bool(output)
     result = {'id':value.get('id'),'status':'completed' if completed else 'incomplete',
               'output_text':text,'output':output,'usage':usage}

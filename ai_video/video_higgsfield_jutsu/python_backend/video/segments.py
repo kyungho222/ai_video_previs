@@ -10,13 +10,13 @@ import re
 import subprocess
 import time
 
-from ..ai_usage import report_usage, usage_row
-from ..audio_policy import is_music_performance
-from ..bgm import extract_music_reference, upload_music_reference
+from ..usage.ai_usage import report_usage, usage_row
+from ..audio.audio_policy import is_music_performance
+from ..audio.bgm import extract_music_reference, upload_music_reference
 from .audio_controls import music_drives_lip_sync
-from ..character_voice import (authored_performance_notes, render_wan_timed_dialogue,
+from ..audio.character_voice import (authored_performance_notes, render_wan_timed_dialogue,
                                spoken_cue_rows, timed_voice_overlaps)
-from ..reference_audio import upload_reference_audio
+from ..audio.reference_audio import upload_reference_audio
 from .camera_mp4 import (REFERENCE_CLIP_FPS, REFERENCE_CLIP_SECONDS, reference_windows,
                          scene_reference_windows, split_reference_mp4, wan_reference_trace)
 from .errors import PromptLengthError, VideoError
@@ -357,7 +357,10 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
     reference_index = 0
     paths = []
     dialogue_windows = (metadata.get("deliveryDirection") or {}).get("dialogueAudioWindows")
-    for index, part in enumerate(parts, 1):
+    index = 1
+    while index <= len(parts):
+        part = parts[index - 1]
+        retry = part.get("generationRetry")
         result_path = directory / f"result-{index:03d}.mp4"
         if not part.get("taskId"):
             if images is None:
@@ -371,9 +374,10 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
             segment_images = images
             has_video = bool(part.get("file"))
             transition = boundary_transition(metadata.get("executionContract"), part["start"], options["duration"])
-            if paths and transition:
+            retry_continuity = (part.get("continuityReference") or {}).get("status") == "included"
+            if paths and transition and not retry:
                 part["continuityReference"] = {"status": "omitted", "reason": transition}
-            elif paths:
+            elif paths and (not retry or retry_continuity):
                 image_number = len(images) + 1
                 next_direction = (
                     "Direct subsequent action and cuts from the user brief. Carry over the seat, contact and props only where consistent with it. "
@@ -389,7 +393,7 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                 )
                 if image_number > client.capabilities.reference_image_limit:
                     part["continuityReference"] = {"status": "omitted", "reason": "image_limit"}
-                elif len(part["prompt"]) + len(hint) > client.capabilities.prompt_limit:
+                elif not retry and len(part["prompt"]) + len(hint) > client.capabilities.prompt_limit:
                     part["continuityReference"] = {"status": "omitted", "reason": "prompt_limit"}
                 else:
                     previous = parts[index - 2]
@@ -399,11 +403,14 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                             extract_boundary_frame, paths[-1], previous["end"] - previous["start"], frame,
                         )
                     except VideoError:
+                        if retry:
+                            raise
                         part["continuityReference"] = {"status": "omitted", "reason": "frame_extraction_failed"}
                     else:
                         frame_url = await client.upload(frame, options["region"], media_type="image/jpeg")
                         segment_images = [*images, {"url": frame_url, "role": "continuity"}]
-                        part["prompt"] += hint
+                        if not retry:
+                            part["prompt"] += hint
                         part["continuityReference"] = {
                             "status": "included", "imageIndex": image_number, "file": frame.name,
                             "previousSegment": index - 1,
@@ -422,7 +429,7 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
             if music_drives_lip_sync(options):
                 segment_audio = await upload_music_reference(
                     client, self.assets, options, start=part["start"], end=part["end"])
-            elif share_music and paths:
+            elif share_music and paths and (not retry or (part.get("musicReference") or {}).get("sourceSegment")):
                 # Reuse the first available performance throughout the song, including after a resume.
                 while music_url is None and reference_index < len(paths):
                     earlier = parts[reference_index]
@@ -436,11 +443,14 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                     hint = ("\nAudio 1 is the musical reference for the whole performance. Continue its melodic "
                             "motif, tempo, meter and groove at this excerpt's global position. Follow authored "
                             "musical changes and sing only the lyrics assigned to this excerpt.")
-                    if len(part["prompt"]) + len(hint) > client.capabilities.prompt_limit:
+                    if not retry and len(part["prompt"]) + len(hint) > client.capabilities.prompt_limit:
                         raise PromptLengthError("구간 음악 참조 지시를 포함한 WAN 프롬프트가 한도를 초과합니다.")
                     segment_audio = [music_url]
-                    part["prompt"] += hint
+                    if not retry:
+                        part["prompt"] += hint
                     part["musicReference"] = {"sourceSegment": reference_index, "role": "melody_and_beat"}
+                elif retry:
+                    raise VideoError("재시도할 영상 구간의 음악 참조를 복원하지 못했습니다.")
                 else:
                     part["musicReference"] = {"status": "omitted", "reason": "no_prior_audio_track"}
             if 'promptCleanup' not in part:
@@ -449,7 +459,7 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                     segmented=True,
                     preserve_context=bool((metadata.get('vocalOverlap') or {}).get('unresolved')),
                 )
-            if client.capabilities.provider == "wan":
+            if client.capabilities.provider == "wan" and not retry:
                 from .wan_boundary import review_boundary
                 media_types = (["reference_image"] * len(segment_images) + ["reference_video"] * int(bool(url))
                                + ["reference_audio"] * len(segment_audio or ()))
@@ -488,8 +498,9 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                 "[wan-reference] 작업 %s · 구간 %d 접수 완료\n  WAN 작업 %s", job_id, index, task,
             )
 
-        paths.append(result_path)
         if part.get("state") == "downloaded" and result_path.is_file():
+            paths.append(result_path)
+            index += 1
             continue
         deadline = time.monotonic() + 1200
         while True:
@@ -504,9 +515,21 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                                          "ai_usage": [*current.get("ai_usage", []), row]})
                 report_usage(save_usage, usage_row(
                     "dashscope", client.capabilities.model, {"usage": result.get("_usage")},
-                    job_id=job_id, provider_request_id=result.get("_request_id"),
+                    job_id=job_id, video_task_id=part["taskId"], provider_request_id=part["taskId"],
                     status=state.lower(), error_code=result.get("code"),
                 ))
+                if (state == "FAILED" and not retry and not metadata.get("videoModelFallback")
+                        and (result.get("provider_failure") or {}).get("retryable") is not False):
+                    failed_task = part.pop("taskId")
+                    message = client.failure_message(result)
+                    part.update(state="queued", generationRetry={"failedTaskId": failed_task, "error": message})
+                    part.pop("usageRecorded", None)
+                    checkpoint(provider_id=None, state="queued", message=f"영상 구간 {index}/{len(parts)} 재시도 1/1")
+                    logging.getLogger("uvicorn.error").info(
+                        "[video-model] job=%s · 구간 %d 동일 모델 재시도 1/1 · 이전 작업=%s",
+                        job_id, index, failed_task,
+                    )
+                    break
                 if state != "SUCCEEDED":
                     part["state"] = state.lower()
                     checkpoint(state="failed", message=client.failure_message(result), lease=0)
@@ -527,6 +550,9 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
             if state not in ("PENDING", "RUNNING") or time.monotonic() > deadline:
                 raise VideoError("영상 구간의 기존 작업 ID로 상태 조회를 이어갑니다.")
             await asyncio.sleep(15)
+        if part.get("state") == "downloaded":
+            paths.append(result_path)
+            index += 1
 
     checkpoint(state="downloading", message="영상 구간을 순서대로 연결합니다.")
     await asyncio.to_thread(join_segments, paths, parts, candidate)

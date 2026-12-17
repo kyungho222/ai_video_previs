@@ -5,11 +5,11 @@ import sqlite3
 import time
 from pathlib import Path
 from traceback import extract_tb
-from ..previs_diagnostics import build_previs_diagnostics, previs_validation_signatures
-from ..usage_registration import record_previs_usage
-from ..pipeline_log import log_message
-from ..media_archive import ArchiveError
-from ..openai_accounts import ACCOUNT_DB_FIELD, openai_accounts
+from .previs_diagnostics import build_previs_diagnostics, previs_validation_signatures
+from ..usage.usage_registration import record_previs_usage
+from ..service.pipeline_log import log_message
+from ..storage.media_archive import ArchiveError
+from ..integrations.openai_accounts import ACCOUNT_DB_FIELD, openai_accounts
 
 
 def _log_repeated_validation(history, job, emit):

@@ -2,18 +2,18 @@
 import json
 import time
 import hashlib
-from ..creative_policy import FRONT_CAMERA_RULE, KOREAN_ATMOSPHERE_RULE
-from ..object_union import (extract_prompt_hints, build_object_registry,
+from ..policy.creative_policy import FRONT_CAMERA_RULE, KOREAN_ATMOSPHERE_RULE
+from ..scene.object_union import (extract_prompt_hints, build_object_registry,
                            bind_object_registry, verify_execution_registry, recover_registered_objects)
-from ..scene_contract import legacy_plan
-from ..scene_response_adapter import extract_scene_object
-from ..scene_direction import direction_wire_schema, flatten_card_beats
-from ..scene_intent import request_sources
+from ..scene.scene_contract import legacy_plan
+from ..scene.scene_response_adapter import extract_scene_object
+from ..scene.scene_direction import direction_wire_schema, flatten_card_beats
+from ..scene.scene_intent import request_sources
 from .policy import DEFAULT_REPAIR_MODEL, DESIGN_ATTEMPT_LIMIT, DESIGN_REPAIR_STAGE, PLAN_INSTRUCTIONS, REPAIR_INSTRUCTIONS, INITIAL_DESIGN_STAGE, RUNTIME_CORRECTION_LIMIT
 from .adaptation import adapt_with_completion
 from copy import deepcopy
-from ..previs_diagnostics import validation_issue_details
-from ..pipeline_log import log_message
+from .previs_diagnostics import validation_issue_details
+from ..service.pipeline_log import log_message, logger
 
 
 def _emit_validation_summary(emit, report, stage):
@@ -33,7 +33,7 @@ def _emit_validation_summary(emit, report, stage):
         details.append(f'보정 {repairs}건')
     if deferred:
         details.append(f'영상 위임 {deferred}건')
-    if rejected and not repairing:
+    if rejected:
         details.append(f'미등록 후보 {rejected}개')
     suffix = ''.join(f' · {detail}' for detail in details)
     emit('log', f"[previs-validation] {stage} · {report.get('status', '확인 필요')} · 문제 {len(issues)}건{suffix}")
@@ -51,8 +51,13 @@ def _record_validation_warning(job, report, stage):
 
 def _verify_execution(execution, job, emit):
     report=verify_execution_registry(execution,job['objectRegistry'],warning_only=True)
+    previous = job.get('executionRegistryLogSummary')
     _record_validation_warning(job,report,'execution_registry')
-    _emit_validation_summary(emit,report,'execution_registry')
+    signature = deepcopy({key: report.get(key, []) for key in
+                          ('issues', 'normalizationChanges', 'deferredActions', 'deferredOwnership', 'candidates')})
+    if signature != previous:
+        job['executionRegistryLogSummary'] = signature
+        _emit_validation_summary(emit,report,'실행 객체 검증')
 
 
 def _registered_direction(value, job, source, *, stage='registry',emit=None, warning_only=False):
@@ -71,7 +76,9 @@ def _registered_direction(value, job, source, *, stage='registry',emit=None, war
                      for k in ('designBudget','runtimeRepairDesignBudget','sceneAdapterCompletion')})
         job['objectRegistryValidation']={**report,'checks':[*previous.get('checks',[]),deepcopy(report)],
             'recoveryAttempts':previous.get('recoveryAttempts',[])}
-        _emit_validation_summary(emit,report,stage)
+        _emit_validation_summary(
+            (lambda _, message: logger.debug("job=%s %s", job.get('id'), message))
+            if stage in ('raw_registry', 'adapted_registry') else emit, report, stage)
     try:
         result, report = bind_object_registry(value, registry, source, warning_only=warning_only)
     except (ValueError, TypeError) as error:
@@ -94,7 +101,8 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
     repairing=bool(feedback)
     model = (job.get('repairModel') or DEFAULT_REPAIR_MODEL) if repairing else (
         job.get('initialDesignRequestedModel') or job['chatModel'])
-    causal_repair = repairing and any(row.get('repairScope') == 'action_dependency' for row in feedback)
+    causal_repair = repairing and any(row.get('repairScope') in ('action_dependency', 'source_design_coverage')
+                                     for row in feedback)
     if causal_repair:
         model = (job.get('initialDesignModel') or job.get('initialDesignRequestedModel') or job['chatModel'])
     current_request = job.get('request', '')
@@ -165,7 +173,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         for row in registry['objects']
     ]}
     if not repairing:
-        from ..prop_layout import PROFILES, default_prop_spec
+        from ..layout.prop_layout import PROFILES, default_prop_spec
         from ..resources.scene_props import scene_prop_key
         prop_defaults = {}
         for row in job['objectRegistry']['objects']:
@@ -175,11 +183,11 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                     prop_defaults[row['id']] = default_prop_spec(key)[0]
         if prop_defaults:
             payload['propPlacementDefaults'] = prop_defaults
-    from ..asset_object_bindings import SCENE_ASSET_USE, resolve_scene_asset_bindings
+    from ..assets.asset_object_bindings import SCENE_ASSET_USE, resolve_scene_asset_bindings
     scene_assets = [asset for asset in job.get('previsCharacterAssets', ()) if asset.get('role') in SCENE_ASSET_USE]
     candidates = []
     if scene_assets:
-        from ..character_direction import previs_character_cast
+        from ..assets.character_direction import previs_character_cast
         objects = [row for row in job['objectRegistry']['objects'] if row['required']]
         saved = job.get('previsAssetBindings', (job.get('baseSnapshot') or {}).get('previsAssetBindings', ()))
         assignments, issues = resolve_scene_asset_bindings(scene_assets, objects, saved=saved)
@@ -212,7 +220,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                         f" · 유형={log_message(row['kind'])} · 역할={log_message(row.get('role') or '미지정')}"
                         f" · 필수={'예' if row['required'] else '아니오'}")
     emit('checkpoint', None)
-    from ..scene_intent import source_scene_sections
+    from ..scene.scene_intent import source_scene_sections
     stored_cards = job.get('scenarioSourceCards')
     cards = stored_cards or source_scene_sections(registry_source)
     if revising and not stored_cards and len(cards) != len(job.get('scenarioTitles') or ()):
@@ -232,12 +240,22 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                  stored_cards and section['text'] not in current_request) else {})}
             for i, section in enumerate(cards)
         ]
+    if not repairing and cards:
+        from ..scene.scene_execution_audit import source_blocking_requirements
+
+        requirements = list(source_blocking_requirements(registry_source, registry['objects']))
+        if requirements:
+            payload['sourceBlockingRequirements'] = requirements
     if repairing:
         payload.pop('pythonExtractedHints')
         payload.pop('history')
         if not revising:
             payload['request'] = registry_source
-        payload['baseline'] = (job.get('rawSceneDirection') if causal_repair else None) or payload['baseline'] or job.get('rawSceneDirection')
+        source_repair = any(row.get('kind') in ('source_blocking_action_missing', 'source_pass_by_missing',
+                                               'source_camera_sequence_missing') for row in feedback)
+        if causal_repair and not source_repair:
+            payload['baseline'] = job.get('rawSceneDirection') or payload['baseline']
+        payload['baseline'] = payload['baseline'] or job.get('rawSceneDirection')
         payload['executionFeedback'] = feedback
         baseline = payload.get('baseline') or {}
         emit('log', f"[previs-feedback] 재설계 입력 · 원문 {len(payload.get('request') or '')}자"
@@ -275,6 +293,13 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                 'or merely change the hand to hide a missing prerequisite. Preserve unrelated cards.'
             )
         if repairing:
+            if source_repair:
+                body['instructions'] += (
+                    ' Insert the missing authored actions only in the listed source cards, using their '
+                    'sourceQuote, subject and acceptableActions. Use short separate beats when necessary. '
+                    'Keep existing actions, cast, props, relationships, camera intent and user-specified times. '
+                    'Update beat indices in existing requirements as needed. Never rewrite unrelated cards.'
+                )
             budget.update(model=model,status='requested',request=body,
                 initialDesignModel=job.get('initialDesignModel') or job['chatModel'])
         try:
@@ -312,7 +337,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             adapter_args = {'duration': job['duration'], 'titles': job.get('scenarioTitles') or ()}
             adapter_input = {**response, 'structuredContent': registered}
             if job.get('regenerateIncomplete'):
-                from ..common_scene_adapter import adapt_scene_response
+                from ..scene.common_scene_adapter import adapt_scene_response
                 adapted = adapt_scene_response(adapter_input, request=adapter_source, **adapter_args)
             else:
                 adapted = await adapt_with_completion(request, adapter_input, job, source=adapter_source, **adapter_args)
@@ -358,7 +383,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             if job.get('regenerateIncomplete') and not warnings_only:
                 from .execution import SceneDesignError
                 raise SceneDesignError(str(error), issues) from error
-            from ..scene_recovery import recover_scene
+            from ..scene.scene_recovery import recover_scene
             recovery_audit={'stage':'registry_recovery','status':'started','timestamp':time.time(),'limit':128,'decisions':[],'omitted':0}
             job.setdefault('objectRegistryValidation',{}).setdefault('recoveryAttempts',[]).append(recovery_audit)
             recovery_input=None

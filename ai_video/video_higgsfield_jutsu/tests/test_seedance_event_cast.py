@@ -5,8 +5,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from ai_video.video_higgsfield_jutsu.python_backend import character_direction
-from ai_video.video_higgsfield_jutsu.python_backend.scene_contract import execution_scene
+from ai_video.video_higgsfield_jutsu.python_backend.assets import character_direction
+from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_contract import execution_scene
 from ai_video.video_higgsfield_jutsu.python_backend.video import preparation, submission
 from ai_video.video_higgsfield_jutsu.python_backend.video.replicate import SeedanceAdapter
 

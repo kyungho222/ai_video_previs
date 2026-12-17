@@ -3,16 +3,16 @@ import time
 import httpx
 from copy import deepcopy
 from ai_video.model_gateway import available_models, canonical_model
-from ..model_client import request_openai
-from ..pipeline_log import log_message
-from ..prompt_filter import apply_presentation_rules, filter_user_prompts, guard_model_request
+from ..integrations.model_client import request_openai
+from ..service.pipeline_log import log_message
+from ..policy.prompt_filter import PROMPT_FILTER_FORMATS, apply_presentation_rules, filter_user_prompts, guard_model_request
 from .policy import DEFAULT_REPAIR_MODEL, DESIGN_ATTEMPT_LIMIT, DESIGN_REPAIR_STAGE, PARTIAL_REPAIR_STAGE, PLAN_INSTRUCTIONS, DEFAULT_INITIAL_DESIGN_MODEL, INITIAL_DESIGN_STAGE, PREFLIGHT_REPAIR_STAGE, RUNTIME_CORRECTION_LIMIT
 from .code_proposal import STAGE as SHARED_FIX_STAGE, propose_shared_fix
 from .hybrid_motion import STAGE as HYBRID_MOTION_STAGE
 from .planning import plan_scene, _record_validation_warning
 from .rendering import RENDERABLE_SCENE_GATE_STATES, finalize_current_previs
-from ..scene_recovery import fallback_previs_scene
-from ..remote_tools import operation_recovery_needed
+from ..scene.scene_recovery import fallback_previs_scene
+from ..integrations.remote_tools import operation_recovery_needed
 from .execution import run_scene, SceneDesignError, SceneQualityGateError, execution_validation_issues
 from .projects import invoke, ensure_project
 from .jobs import execute_job
@@ -22,7 +22,7 @@ from ..blender_previs.generation import (
 )
 from ..blender_previs.execution import execute_direct_previs
 from .policy import DESIGN_REGENERATION_LIMIT, GEMMA_JSON_MODE
-from ..scene_contract import SceneValidationError
+from ..scene.scene_contract import SceneValidationError
 
 
 def _rejected_candidate_summary(error):
@@ -98,7 +98,9 @@ async def _build_with_regeneration(request, client, job, history, emit):
 
 async def build_scene(request, client, job, history, emit):
     if job.get('regenerateIncomplete'):
-        return await _build_with_regeneration(request, client, job, history, emit)
+        if not job.get('validationWarningsOnly'):
+            return await _build_with_regeneration(request, client, job, history, emit)
+        job['previsRegeneration'] = {'attempt': 1, 'maxRegenerations': 0, 'rejectedAttempts': []}
     budget = job.setdefault('runtimeCorrectionBudget', {'used': 0, 'limit': RUNTIME_CORRECTION_LIMIT})
     budget['limit'] = RUNTIME_CORRECTION_LIMIT
     recoverable=(ValueError,TypeError,KeyError,AttributeError,RuntimeError,TimeoutError,ConnectionError,httpx.HTTPError)
@@ -179,6 +181,8 @@ async def run(agent, job, history, emit):
     async with httpx.AsyncClient(timeout=httpx.Timeout(180, connect=15), transport=agent.transport,
                                  follow_redirects=False) as http:
         async def request(path, body, *, stage_label=None):
+            response_format = body.get('text', {}).get('format', {}).get('name')
+            admission = path == 'responses' and response_format in PROMPT_FILTER_FORMATS
             execution_review = stage_label == '프리비즈 실행 전 AI 검증'
             direct_stage = stage_label in (BLENDER_ANALYSIS_STAGE, BLENDER_SCRIPT_STAGE, HYBRID_MOTION_STAGE, SHARED_FIX_STAGE)
             repair_record = {
@@ -187,14 +191,15 @@ async def run(agent, job, history, emit):
                 '프리비즈 손 점유 설계 보정': 'ownershipDesignRepair',
                 PREFLIGHT_REPAIR_STAGE: 'executionPreflight',
             }.get(stage_label)
-            if path == 'responses':
+            if path == 'responses' and not admission:
                 if not repair_record and not execution_review and not direct_stage and stage_label != INITIAL_DESIGN_STAGE:
                     body = {**body, 'model': model}
                 elif body.get('model') not in available_models():
                     raise ValueError('프리비즈 설계·보정 모델이 지원 모델 목록에 없습니다.')
-                if body.get('text', {}).get('format', {}).get('name') == 'previs_output_review':
+                if response_format == 'previs_output_review':
                     stage_label = '프리비즈 요청·영상 일치 검증'
-            body = apply_presentation_rules(path, body, job.get('promptFilter', {}).get('generationRules', ''))
+            if not admission:
+                body = apply_presentation_rules(path, body, job.get('promptFilter', {}).get('generationRules', ''))
             record = job.get(repair_record) if repair_record else None
             if stage_label == PREFLIGHT_REPAIR_STAGE:
                 record = (record or {}).get('repair')
@@ -212,7 +217,7 @@ async def run(agent, job, history, emit):
                      f" · 최초 설계 모델={job.get('initialDesignRequestedModel')}")
             try:
                 response = await request_openai(http, agent.api_key, path, body, emit,
-                                        stage_label=stage_label, allow_fallback=not (repair_record or execution_review or direct_stage),
+                                        stage_label=stage_label, allow_fallback=not (admission or repair_record or execution_review or direct_stage),
                                         usage_sink=record_usage,
                                         job_id=job['id'], session_id=job.get('sessionId'))
             except Exception as error:
@@ -225,7 +230,7 @@ async def run(agent, job, history, emit):
             return response
         job['promptFilter'] = await filter_user_prompts(
             *(i['content'] for i in history if i.get('role') == 'user'), request=request,
-            model=model, cached=job.get('promptFilter'), allow_fallback=True, combined=True,
+            cached=job.get('promptFilter'),
             content_filter_enabled=job.get('promptFilter', {}).get('contentFilterEnabled', True))
         mode_label = 'AI 모델 직접 Blender 설계' if direct_script else 'JSON 설계'
         emit('log', f'[previs-mode] 설계 시작 · 방식={mode_label}')

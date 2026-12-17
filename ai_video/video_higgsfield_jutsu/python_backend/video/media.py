@@ -282,7 +282,7 @@ class VideoAssets:
             return {'filesDeleted': removed, 'bytesDeleted': size}
 
     def save(self, content, role, name, *, source_object_id=None, label=None, appearance=None):
-        from ..asset_roles import canonical_asset_role
+        from ..assets.asset_roles import canonical_asset_role
         role=canonical_asset_role(role)
         extras = {}
         for key, value, limit in (('sourceObjectId', source_object_id, 256),
@@ -372,7 +372,7 @@ class VideoAssets:
             data = json.loads(metadata.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             raise AssetError("에셋 정보를 읽을 수 없습니다.") from None
-        from ..asset_roles import canonical_asset_role
+        from ..assets.asset_roles import canonical_asset_role
         role = canonical_asset_role(data.get("role"))
         data['role']=role
         if role=='character':
@@ -540,7 +540,7 @@ class UploadedPrevis:
                 folder.rmdir()
 
     def recent(self):
-        from ..media_archive import MediaExpired
+        from ..storage.media_archive import MediaExpired
 
         records = sorted(
             self.directory.glob("*/source.json"),
@@ -562,7 +562,7 @@ class UploadedPrevis:
 
 
 def create_previs_upload_router(previs, *, api_prefix=None):
-    from ..media_archive import MediaExpired
+    from ..storage.media_archive import MediaExpired
 
     api_prefix = previs.api_prefix if api_prefix is None else api_prefix
     router = APIRouter(route_class=LimitedUploadRoute)

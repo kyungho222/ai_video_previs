@@ -1,3 +1,11 @@
 services:
   video:
     image: ${IMAGE_REPOSITORY:-registry.chatbaram.com/ai-pro-videocreate}:${VERSION:-unversioned}
+    environment:
+      VIDEO_LOG_IMAGE_WEB_ROOT: /FileUpload
+    volumes:
+      - type: bind
+        source: ${VIDEO_LOG_IMAGE_HOST_ROOT:-/FileUpload}
+        target: /FileUpload
+        bind:
+          create_host_path: false

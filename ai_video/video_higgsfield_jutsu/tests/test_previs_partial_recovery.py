@@ -1,5 +1,5 @@
-from ai_video.video_higgsfield_jutsu.python_backend.object_union import bind_object_registry, build_object_registry
-from ai_video.video_higgsfield_jutsu.python_backend.scene_recovery import recover_scene
+from ai_video.video_higgsfield_jutsu.python_backend.scene.object_union import bind_object_registry, build_object_registry
+from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_recovery import recover_scene
 
 
 def test_throw_and_invalid_release_do_not_discard_the_scene():

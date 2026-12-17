@@ -21,6 +21,10 @@ class VideoError(RuntimeError):
 
 
 
+class VideoGenerationRejected(VideoError):
+    """The provider explicitly rejected submission or confirmed generation failure."""
+
+
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
 MAX_AUDIO_SECONDS = 15
@@ -33,7 +37,7 @@ MAX_IMAGES = 10
 
 
 
-from ..asset_roles import IMAGE_ROLES
+from ..assets.asset_roles import IMAGE_ROLES
 ROLES = IMAGE_ROLES
 
 

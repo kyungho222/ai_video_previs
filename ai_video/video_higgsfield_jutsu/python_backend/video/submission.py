@@ -3,23 +3,24 @@ import asyncio
 import json
 import logging
 from .errors import PromptLengthError
-from ..reference_audio import upload_reference_audio
-from ..bgm import upload_music_reference
+from ..audio.reference_audio import upload_reference_audio
+from ..audio.bgm import upload_music_reference
 from .audio_controls import music_drives_lip_sync
 from .prompts import PROMPT_POLICY_VERSION, verify_delivery_prompt
-from ..previs_timeline import bind_source_identity
+from ..previs.previs_timeline import bind_source_identity
 from .results import LostLease
+from .replicate import HAILUO_MODEL
 from dataclasses import dataclass
 from pathlib import Path
 from .models import VideoCapabilities
-from ..previs_reference import verify_execution_contract, verify_execution_source, execution_contract_prompt
-from ..camera_reference import source_scene_reference
-from .errors import VideoError
+from ..previs.previs_reference import verify_execution_contract, verify_execution_source, execution_contract_prompt
+from ..spatial.camera_reference import source_scene_reference
+from .errors import VideoError, VideoGenerationRejected
 from .policy import (PREVIS_VIDEO_EDIT_RULES, WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE,
                      WAN_CONTEXTUAL_MP4_USE, WAN_LEGACY_MP4_STAGING_USE, WAN_MP4_STAGING_USE)
 from .camera_mp4 import REFERENCE_CLIP_SECONDS, wan_reference_trace
 from .segments import prepare_segments
-from .prompt_sections import finalize_submission_prompt
+from .prompt_sections import compress_hailuo_submission, finalize_submission_prompt
 from .seedance_assembly import uses_seedance_user_template
 from .submission_diagnostics import log_object_delivery
 from .event_delivery import build_event_delivery, is_event_job, verify_event_delivery
@@ -141,7 +142,7 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     elif user_template:
         metadata['voiceContractValidation'] = {'status': 'not_assessed', 'reason': 'seedance_user_template'}
     else:
-        from ..character_voice import verify_vocal_submission, VoiceContractError
+        from ..audio.character_voice import verify_vocal_submission, VoiceContractError
         try:
             metadata['voiceContractValidation']=verify_vocal_submission(
                 metadata,prepared['prompt'],duration=options['duration'])
@@ -160,9 +161,14 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
          and max(options["duration"], metadata.get("duration") or 0) > REFERENCE_CLIP_SECONDS)
         or (camera_fallback and options["duration"] > REFERENCE_CLIP_SECONDS)
     ))
-    if not prepared["prompt"].strip() or (not (segmented and event_mode) and len(prepared["prompt"]) > capabilities.prompt_limit):
-        raise PromptLengthError(
-            f"통합 프롬프트는 선택 모델 기준 {capabilities.prompt_limit}자 이하여야 합니다."
+    assembly_limit = capabilities.assembly_prompt_limit
+    if not prepared["prompt"].strip() or (not (segmented and event_mode) and len(prepared["prompt"]) > assembly_limit):
+        raise PromptLengthError(f"통합 프롬프트는 선택 모델 기준 {assembly_limit}자 이하여야 합니다.")
+    if metadata.get('spatialGuides') and options.get('usageLogEnabled') is True:
+        from ..usage.video_create_log_images import publish_video_log_guide
+
+        await asyncio.to_thread(
+            publish_video_log_guide, job, metadata, config=self.service.config, archive=self.service.archive,
         )
     voice_master = None
     if options.get("voiceClips"):
@@ -277,6 +283,11 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
             openingGuideImageIndex=character_selection['openingGuideImageIndex'],
             characterReferenceReason=character_selection['reason'])
 
+    if capabilities.model == HAILUO_MODEL and delivery['referenceVideoSent']:
+        from .media import inspect_video
+
+        measured_reference = await asyncio.to_thread(inspect_video, model_reference)
+        delivery['referenceVideoDurationSeconds'] = measured_reference['duration']
     if delivery['referenceVideoSent']:
         delivery['modelReferenceSha256'] = (metadata['sourceIdentity'].get('sha256') if model_reference == reference else
             (await asyncio.to_thread(bind_source_identity, job['source'], model_reference))['sha256'])
@@ -286,6 +297,26 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         wan_single=capabilities.direction_provider == 'wan' and bool(direction),
         preserve_context=bool((metadata.get('vocalOverlap') or {}).get('unresolved')),
     )
+    if capabilities.prompt_profile == 'hailuo-03':
+        before = len(submitted_prompt)
+        submitted_prompt, lengths = compress_hailuo_submission(
+            submitted_prompt, limit=capabilities.prompt_limit, verified_sections=direction.get('sections'),
+        )
+        attempts, after = len(lengths), len(submitted_prompt)
+        metadata['hailuoPromptCompression'] = {
+            'attempts': attempts, 'beforeCharacters': before, 'afterCharacters': after,
+            'charactersByAttempt': lengths, 'limit': capabilities.prompt_limit,
+        }
+        if attempts:
+            logging.getLogger('uvicorn.error').info(
+                '[hailuo-prompt] 작업 %s · 압축 %d회 · %s자 · 한도 %d자',
+                job_id, attempts, ' → '.join(map(str, (before, *lengths))), capabilities.prompt_limit,
+            )
+        if after > capabilities.prompt_limit:
+            update(metadata=metadata)
+            raise VideoGenerationRejected(
+                f'Hailuo 03 프롬프트 {attempts}회 압축 후 {after}자 · 한도 {capabilities.prompt_limit}자'
+            )
     if capabilities.provider == 'wan':
         from .wan_boundary import review_boundary
         submitted_prompt, metadata['wanBoundaryReview'] = await review_boundary(
@@ -295,7 +326,7 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
                    if guide_frames and spatial_input == 'references' else [],
             checkpoint=lambda: update(metadata=metadata))
     if not user_template:
-        from ..voice_diagnostics import record_voice_trace
+        from ..audio.voice_diagnostics import record_voice_trace
         record_voice_trace(job_id,options,metadata,submitted_prompt,stage='submission_boundary',media_types=media_types)
     if direction:
         metadata['deliveryDiagnostics']={**metadata.get('deliveryDiagnostics',{}),
@@ -303,20 +334,18 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
                            'imageCount':delivery['imageCount'],'startingImageCount':delivery['startingImageCount']}}
         logging.getLogger('uvicorn.error').debug('[video-delivery-media] job=%s media=%s',job_id,
             json.dumps(metadata['deliveryDiagnostics']['actualMedia'],ensure_ascii=False))
-    update(
-        metadata={
-            **metadata,
-            "submittedPrompt": submitted_prompt,
-            "referenceMode": mode,
-            "referenceVideoSent": delivery['referenceVideoSent'],
-            "referenceVideoKind": "camera_staging" if separated else "original" if sends_video else None,
-            "outputRatio": ratio,
-            "spatialInput": spatial_input if spatial else None,
-            "inputMediaTypes": media_types,
-            "promptPolicyVersion": PROMPT_POLICY_VERSION,
-            "promptExtend": capabilities.prompt_extend,
-        }
-    )
+    metadata.update({
+        "submittedPrompt": submitted_prompt,
+        "referenceMode": mode,
+        "referenceVideoSent": delivery['referenceVideoSent'],
+        "referenceVideoKind": "camera_staging" if separated else "original" if sends_video else None,
+        "outputRatio": ratio,
+        "spatialInput": spatial_input if spatial else None,
+        "inputMediaTypes": media_types,
+        "promptPolicyVersion": PROMPT_POLICY_VERSION,
+        "promptExtend": capabilities.prompt_extend,
+    })
+    update(metadata=metadata)
     await asyncio.to_thread(bind_source_identity, job["source"], reference, metadata["sourceIdentity"])
     if contract:
         try:

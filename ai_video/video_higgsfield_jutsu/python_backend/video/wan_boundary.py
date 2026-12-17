@@ -8,8 +8,8 @@ import re
 
 import httpx
 
-from ..character_voice import render_wan_timed_dialogue, spoken_cue_rows
-from ..work_settings import video_analysis_model
+from ..audio.character_voice import render_wan_timed_dialogue, spoken_cue_rows
+from ..policy.work_settings import video_analysis_model
 from .errors import VideoError
 from .validation import analyze
 
@@ -91,17 +91,6 @@ async def review_boundary(manager, job, metadata, prompt, assets, media_types, l
     if direction.get("confirmedNoVocal") and not silence:
         silence = [[0, right-left]]
     voice_check = {"status": "checked", "removedCues": removed}
-    if direction.get("timingMode") == "event" and not window and options.get("voiceEnabled", True):
-        cards = {cue["sourceCard"] for cue in direction.get("vocalCueContract", [])}
-        cursor = 0
-        for card in sorted(cards):
-            section = next((row["text"] for row in direction.get("sections", [])
-                            if row["name"] == f"scene_{card}"), "")
-            position = prompt.find(section, cursor)
-            if not section or position < 0:
-                raise VideoError("WAN 제출문에서 확정된 발화 씬의 화자·대사·연출 순서를 확인할 수 없습니다.")
-            cursor = position + len(section)
-        voice_check["verifiedSpeechScenes"] = len(cards)
     # Explicit dialogue-only windows include overlaps. Their complement is silent
     # even when a scene contains a conversational gesture.
     if direction.get("dialogueAudioWindows") is not None:
@@ -204,6 +193,27 @@ async def review_boundary(manager, job, metadata, prompt, assets, media_types, l
             budget["status"] = "reviewed"
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, httpx.HTTPError) as exc:
             budget.update(status="unverified", errorType=type(exc).__name__)
+    if direction.get('timingMode') == 'event':
+        from .event_delivery import (check_event_speech, check_event_visual_direction,
+                                     event_segment_prompt, verify_event_delivery)
+        contract = metadata.get('executionContract') or None
+        try:
+            verify_event_delivery(contract, direction, direction['prompt'])
+            expected = direction['prompt']
+            if window:
+                expected = event_segment_prompt(direction, contract, [(p['start'], p['end']) for p in parts],
+                                                left, right, options['duration'])
+            check_event_visual_direction(expected, prompt)
+            report['eventVisualDirection'] = 'verified'
+            if options.get('voiceEnabled', True):
+                prompt, repaired = check_event_speech(expected, prompt, repair=True)
+                voice_check.update(status='repaired' if repaired else 'verified')
+                if not window:
+                    voice_check['verifiedSpeechScenes'] = len({cue['sourceCard'] for cue in direction['vocalCueContract']})
+        except (ValueError, KeyError, TypeError) as error:
+            raise VideoError(f'WAN 최종 연출 검증 실패 · {error}') from error
+        if len(prompt) > limit:
+            raise VideoError('WAN 제출 한도 내에 검증된 연출을 전달할 수 없습니다.')
     report["promptSha256"] = hashlib.sha256(prompt.encode()).hexdigest()
     if direction.get("vocalCueContract") or silence:
         logger.info("[wan-speech] 작업 %s · 구간 %s~%s초 · 발화 씬 검사 %s · 무발화 구간 %s · 중복·구간 외 큐 제거 %d건",

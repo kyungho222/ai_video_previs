@@ -3,9 +3,9 @@
 
 def bind_execution_assets(job, design):
     if job.get('previsAssetBindingVersion'):
-        from ..asset_object_bindings import resolve_scene_asset_bindings
-        from ..character_direction import previs_asset_appearance
-        from ..scene_contract import validate_scene
+        from ..assets.asset_object_bindings import resolve_scene_asset_bindings
+        from ..assets.character_direction import previs_asset_appearance
+        from ..scene.scene_contract import validate_scene
         bindings, issues = resolve_scene_asset_bindings(job.get('previsCharacterAssets', ()), design['subjects'],
                                                         saved=job.get('previsAssetBindings', ()), match_labels=False)
         job['previsAssetBindings'] = bindings
@@ -14,8 +14,8 @@ def bind_execution_assets(job, design):
         cast_bindings = [row for row in bindings if row['purpose'] == 'cast']
         design = validate_scene(previs_asset_appearance(design, story, cast_bindings), job['duration'])
     elif job.get('previsCharacterAssets'):
-        from ..character_direction import previs_asset_appearance, previs_character_cast
-        from ..scene_contract import validate_scene
+        from ..assets.character_direction import previs_asset_appearance, previs_character_cast
+        from ..scene.scene_contract import validate_scene
         story = job.get('scenePrompt') or job.get('request', '')
         planned = {row['assetId']: row['objectId'] for row in job.get('previsAssetBindings', [])}
         assets = [{**asset, 'sourceObjectId': planned[asset['id']]} if asset['id'] in planned else asset

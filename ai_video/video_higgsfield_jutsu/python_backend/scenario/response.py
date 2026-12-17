@@ -1,8 +1,8 @@
 """Decode and validate scenario cards before storing or returning them."""
 import re
 
-from ..pipeline_log import logger
-from ..prompt_filter import check_local_terms, model_object
+from ..service.pipeline_log import logger
+from ..policy.prompt_filter import check_local_terms, model_object
 from .contract import (
     MAX_SCENES,
     MIN_SCENES,
@@ -16,6 +16,32 @@ from .contract import (
     use_demographic_cast_labels,
 )
 from .sections import GUIDE_HEADING, SCENE_HEADING, order_scenario_sections, scenario_sections
+
+
+_SPOKEN_LINE = re.compile(
+    r'(?m)^[ \t]*(?:[-*+][ \t]+)?(?:대사[ \t]*[:：][ \t]*)?'
+    r'(?:(?:화자|speaker)[ \t]*[:：][ \t]*)?([^:：\r\n"“]{1,80})[:：][ \t]*'
+    r'(?:"([^"\r\n]+)"|“([^”\r\n]+)”)', re.I,
+)
+
+
+def scenario_dialogue_issues(scenes, scope):
+    spoken = []
+    for index, scene in enumerate(scenes, 1):
+        if any((text or curly).strip() and speaker.strip().casefold() not in {
+                   '대사', '발성', '자막', '화면 텍스트', '인용문', '나레이션', '내레이션',
+                   '제목', '화면 문구', '간판', '화면 자막', 'title', 'dialogue', 'caption',
+                   'subtitle', 'on-screen text', 'narration',
+               } for speaker, text, curly in _SPOKEN_LINE.findall(scene['prompt'])):
+            spoken.append(index)
+    if scope == 'none' and spoken:
+        return f'Remove unauthorized spoken lines from scene cards {spoken}.'
+    if scope == 'all' and len(spoken) < len(scenes):
+        missing = [index for index in range(1, len(scenes) + 1) if index not in spoken]
+        return f'Add speaker-labelled spoken lines to scene cards {missing}.'
+    if scope == 'some' and not spoken:
+        return 'Add the requested speaker-labelled spoken lines to the appropriate scene cards.'
+    return ''
 
 
 def _scene_output_error(request_id, index, field, reason, message, *, length=None):
@@ -97,6 +123,6 @@ def normalize_scenario_response(response, *, title, summary, duration, request_i
             normalized[0]['prompt'] = banner + '\n\n' + normalized[0]['prompt']
     for scene in normalized:
         check_local_terms('\n'.join((scene['title'], scene['prompt'], scene.get('direction', ''))))
-    from ..voice_diagnostics import log_scenario_voice_trace
+    from ..audio.voice_diagnostics import log_scenario_voice_trace
     log_scenario_voice_trace(request_id, scenes, normalized)
     return normalized

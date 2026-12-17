@@ -4,7 +4,7 @@ from array import array
 import cv2
 import numpy as np
 
-from ai_video.video_higgsfield_jutsu.python_backend.bgm import audio_activity_windows
+from ai_video.video_higgsfield_jutsu.python_backend.audio.bgm import audio_activity_windows
 from ai_video.video_higgsfield_jutsu.python_backend.video import results, validation
 
 
@@ -22,7 +22,8 @@ def test_audio_energy_distinguishes_early_signal_from_allowed_window():
     assert evidence['scope'] == 'audio_energy_only'
 
 
-def test_native_audio_outside_dialogue_windows_is_retained(monkeypatch):
+def test_native_audio_outside_dialogue_windows_is_retained(monkeypatch, caplog):
+    caplog.set_level("INFO", logger="uvicorn.error")
     async def inspect_track(_candidate):
         return True
 
@@ -42,6 +43,23 @@ def test_native_audio_outside_dialogue_windows_is_retained(monkeypatch):
         assert evidence['audioTimingEvidence']['after']['firstActivity'] == 3
         assert not evidence['nativeAudioRemoved']
         assert evidence['lipSync'] == 'not_assessed'
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 2
+    assert all('구간 밖 소리 1건' in message and 'outsideDialogueCount' not in message
+               for message in messages)
+
+
+def test_missing_requested_voice_track_keeps_warning_detail(monkeypatch, caplog):
+    async def inspect_track(_candidate):
+        return False
+
+    monkeypatch.setattr(results, 'inspect_native_audio', inspect_track)
+    evidence = asyncio.run(results.finish_video_audio('video.mp4', None, {'voiceEnabled': True},
+                            voice_expected=True, dialogue_windows=[[0, 5]], job_id='job'))
+    assert evidence['issues'] == ['voice_track_missing']
+    assert '원본 오디오 트랙 누락' in caplog.text
+    assert '"allowedWindows": [[0, 5]]' in caplog.text
 
 
 def test_repeated_seam_requires_layout_review_and_retains_requested_split(monkeypatch):
@@ -93,3 +111,27 @@ def test_framing_jump_inside_persistent_split_is_not_confirmed():
         [{'time': 3.2}, {'time': 3.7333}], [{'times': [2.8, 3.0, 3.2]}],
         {'status': 'measured', 'fps': 30, 'frames': 450})
     assert probes[0] == 99
+
+
+
+def test_event_boundary_review_compares_exact_join_and_reports_missing_evidence():
+    contract = {'duration': 30, 'execution': {'scenes': [
+        {'start': 0, 'end': 8.1818},
+        {'start': 8.1818, 'end': 19.0909, 'camera': {'transition': 'continuous'}},
+        {'start': 19.0909, 'end': 30, 'camera': {'transition': 'continuous'}},
+    ]}}
+    assert [pair['time'] for pair in validation.continuity_boundaries(contract)] == [8.1818, 19.0909]
+    pairs = validation.continuity_boundaries(contract, segment_starts=[8.166667, 19.1])
+    assert [pair['time'] for pair in pairs] == [8.166667, 19.1]
+    assert all(pair['before'] < pair['time'] < pair['after'] < min(pair['following']) for pair in pairs)
+    schema = validation.execution_review_schema(None, boundary_pairs=pairs)
+    assert 'continuityChecks' in schema['required']
+    assert 'observations' not in schema['required']
+    finding = {'time': 19.1, 'status': 'issue', 'changedFeatures': ['object_count'],
+               'detail': '추가 인물이 나타났습니다.'}
+    samples = [time for pair in pairs for time in (pair['before'], pair['after'], *pair['following'])]
+    assert validation.assess_continuity_checks(pairs, [], samples)['status'] == 'unverified'
+    assert validation.assess_continuity_checks(pairs, [finding], samples[:-1])['status'] == 'unverified'
+    reviewed = validation.assess_continuity_checks(pairs, [finding], samples)
+    assert reviewed['status'] == 'violated'
+    assert reviewed['issues'][0]['time'] == 19.1

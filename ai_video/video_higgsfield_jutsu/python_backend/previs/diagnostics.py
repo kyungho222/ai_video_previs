@@ -12,7 +12,7 @@ from uuid import uuid4
 import httpx
 
 from ..video.media import PublicHTTPTransport, public_https
-from ..repositories import FEATURE_ROOT
+from ..storage.repositories import FEATURE_ROOT
 
 
 MAX_DIAGNOSTICS_BYTES = 64 * 1024 * 1024

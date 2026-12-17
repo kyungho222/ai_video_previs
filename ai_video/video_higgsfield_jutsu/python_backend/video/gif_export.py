@@ -14,6 +14,10 @@ GIF_POLICY = b'gif-full-length-v1-fps10-width480-colors128'
 logger = logging.getLogger('uvicorn.error')
 
 
+def preview_gif_name(job_id):
+    return f'preview-{job_id}.gif'
+
+
 def _ffmpeg(arguments):
     try:
         completed = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', *arguments],
@@ -27,14 +31,15 @@ def _ffmpeg(arguments):
         raise VideoError('저장된 영상의 GIF 변환에 실패했습니다.', status_code=422)
 
 
-def _convert(source, directory):
+def _convert(source, directory, filename):
     source, directory = Path(source), Path(directory)
     fingerprint = hashlib.sha256(GIF_POLICY)
     with source.open('rb') as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             fingerprint.update(block)
+    directory = directory / fingerprint.hexdigest()
     directory.mkdir(parents=True, exist_ok=True)
-    target = directory / ('video-' + fingerprint.hexdigest() + '.gif')
+    target = directory / filename
     if target.is_file() and not target.is_symlink() and target.stat().st_size > 6:
         with target.open('rb') as stream:
             if stream.read(6) in (b'GIF87a', b'GIF89a'):
@@ -67,7 +72,7 @@ class GifExports:
         self.slots = asyncio.Semaphore(2)
         self.locks = WeakValueDictionary()
 
-    async def get(self, source, directory):
+    async def get(self, source, directory, filename):
         key = str(Path(directory).resolve())
         lock = self.locks.get(key)
         if lock is None:
@@ -75,7 +80,7 @@ class GifExports:
             self.locks[key] = lock
         async with lock:
             async with self.slots:
-                task = asyncio.create_task(asyncio.to_thread(_convert, source, directory))
+                task = asyncio.create_task(asyncio.to_thread(_convert, source, directory, filename))
                 try:
                     return await asyncio.shield(task)
                 except asyncio.CancelledError:

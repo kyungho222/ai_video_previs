@@ -1006,7 +1006,15 @@ def _scene_build_camera(scene, rigs, plan):
         # A continuous group view belongs to the stage, not to a performer's
         # changing body heading. Preserve its established side across reframing.
         policy=setup.get('directionPolicy') or {}
-        previous_policy=setups[index-1]['camera'].get('directionPolicy',{}) if index else {}
+        preceding = setups[index-1]['camera'] if index else {}
+        previous_policy = preceding.get('directionPolicy', {})
+        if (index and setup.get('transition','continuous')!='cut' and setup['movement']=='locked'
+                and setup['focus']==[previous_policy.get('panTarget')]
+                and setup['framing']==preceding.get('framing') and policy.get('requireFacing') is False
+                and policy.get('reference')=='subject' and 'offset' not in policy and not setup.get('interior')):
+            # A hold on the destination begins from the achieved pan pose.
+            # Recomputing a default frontal angle here would undo the pan.
+            setup = {**setup, 'directionPolicy': {**policy, 'lockPosition': True}}
         if (index and direction_diagnostics and setup.get('transition','continuous')!='cut'
                 and setup['movement'] not in ('orbit','pan') and policy.get('reference')=='group'
                 and previous_policy.get('reference')=='group'
@@ -1028,6 +1036,15 @@ def _scene_build_camera(scene, rigs, plan):
             setup={**setup,'_interactionFraming':any(t.get('target') in setup['focus']
                 and t['action'] in ('reach','hold','point') and t['start']<beat['end'] and t['end']>beat['start'] for t in plan['tracks'])}
             points.extend(hand_bounds(setup['focus'], time))
+        pan_target = policy.get('panTarget') if setup['movement'] == 'pan' else None
+        pan_destination = None
+        if pan_target in rigs:
+            destination = _scene_bounds([rigs[pan_target]['root']], scene, setup['framing'])
+            pan_destination = Vector(tuple((min(p[i] for p in destination) +
+                                            max(p[i] for p in destination))/2 for i in range(3)))
+            duration = beat['end'] - beat['start']
+            phase = min(1., max(0., (time-beat['start']) / (duration * (.72 if policy.get('panSettleEarly') else .9))))
+            points = [Vector(p) for p in blend_camera_bounds(points, destination, phase*phase*(3-2*phase))]
         actual_points = points
         # The region of interest itself must change continuously. Switching from
         # head-only to full-body bounds in one frame defeats every pose smoother
@@ -1232,6 +1249,11 @@ def _scene_build_camera(scene, rigs, plan):
         camera_samples.append({'frame': frame, 'shot': index, 'movement': setup['movement'],
                                'transitioning': blend < 1, 'focus': setup['focus'], 'framing': setup['framing'],
                                'position': list(position), 'target': list(target), 'supportTop': support_floor})
+        if pan_destination is not None:
+            end_ray = pan_destination - position
+            actual_ray = target - position
+            if end_ray.length > 1e-6 and actual_ray.length > 1e-6:
+                camera_samples[-1]['panTargetError'] = _scene_math.degrees(actual_ray.angle(end_ray))
         if strict_lock:
             camera_samples[-1]['lockGroup'] = int(lock_key)
         if setup.get('interior'):
@@ -1242,7 +1264,14 @@ def _scene_build_camera(scene, rigs, plan):
     for s in plan['scenes']:
         focus_ids = set(s['camera']['focus'])
         subjects = [rigs[key]['root'].name for key in sorted((primary_ids & focus_ids) or focus_ids)]
-        intervals.append({'start': round(s['start'] * 24) + 1, 'end': round(s['end'] * 24), 'subjects': subjects})
+        start, end = round(s['start'] * 24) + 1, round(s['end'] * 24)
+        pan_target = s['camera'].get('directionPolicy', {}).get('panTarget')
+        if pan_target in rigs and end - start >= 4:
+            midpoint = (start+end)//2
+            intervals.extend(({'start': start, 'end': midpoint-1, 'subjects': subjects},
+                              {'start': midpoint+1, 'end': end, 'subjects': [rigs[pan_target]['root'].name]}))
+        else:
+            intervals.append({'start': start, 'end': end, 'subjects': subjects})
     # Furniture/wall props must remain occluders, not be exempted as actor geometry.
     camera['previs_framing_subjects'] = json.dumps(sorted({key for s in intervals for key in s['subjects']}))
     camera['previs_focus_intervals'] = json.dumps(intervals)

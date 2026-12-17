@@ -4,7 +4,7 @@ from uuid import uuid4
 
 from ..previs.projects import ensure_project, invoke
 from ..previs.rendering import finalize_current_previs
-from ..remote_tools import operation_recovery_needed
+from ..integrations.remote_tools import operation_recovery_needed
 from .composition import INSPECT, INSPECT_RENDER_STATE, action_inspection_code
 from .generation import (FPS, MAX_REPAIRS, TARGET_REPAIRS, RENDER_MAX_PIXELS, RENDER_MAX_SIDE, CodeRepairExhausted,
                          claim_code_repair, generate_script)

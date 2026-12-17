@@ -24,12 +24,12 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import FileResponse
-from ..remote_tools import result_data, tool_kind
-from ..model_client import request_openai
-from ..media_archive import MediaExpired, ArchiveError
-from ..retention_policy import is_expired
-from ..pipeline_log import log_message, logger
-from ..spatial_guides import (
+from ..integrations.remote_tools import result_data, tool_kind
+from ..integrations.model_client import request_openai
+from ..storage.media_archive import MediaExpired, ArchiveError
+from ..storage.retention_policy import is_expired
+from ..service.pipeline_log import log_message, logger
+from ..spatial.spatial_guides import (
     GuideError,
     SpatialGuideBuilder,
     OpenAIGuideImageEditor,
@@ -40,6 +40,7 @@ from ..spatial_guides import (
     prepare_asset_parts,
 )
 from .errors import MAX_REFERENCE_BYTES, MAX_IMAGE_BYTES, AssetError, VideoError, PromptLengthError
+from .gif_export import preview_gif_name
 from .media import (
     LimitedUploadRoute,
     UploadedPrevis,
@@ -50,7 +51,7 @@ from .media import (
     download_video,
     create_previs_upload_router,
 )
-from ..job_repository import VideoJobs
+from ..storage.job_repository import VideoJobs
 from .prompts import (
     build_reference_prompt,
     timeline_duration,
@@ -63,10 +64,10 @@ from .prompts import (
     fit_video_prompt,
 )
 
-from ..camera_reference import source_scene_reference, scene_project_id, prepare_camera_reference
-from .models import video_adapters, video_model_adapters, validate_video_input
+from ..spatial.camera_reference import source_scene_reference, scene_project_id, prepare_camera_reference
+from .models import default_video_adapter, effective_video_options, video_adapters, video_model_adapters, validate_video_input
 from .validation import validate_video_request, validate_video_result
-from ..previs_timeline import (
+from ..previs.previs_timeline import (
     describe_previs,
     endpoint_guides,
     timeline_prompt,
@@ -74,21 +75,21 @@ from ..previs_timeline import (
     bind_source_identity,
     compact_timeline,
 )
-from ..character_direction import character_records
-from ..character_voice import (
+from ..assets.character_direction import character_records
+from ..audio.character_voice import (
     prepare_character_direction,
     direction_prompt,
     preserve_character_direction,
 )
-from ..ai_usage import TERMINAL_VIDEO_STATES, report_usage, usage_row
-from ..prompt_filter import (
+from ..usage.ai_usage import TERMINAL_VIDEO_STATES, report_usage, usage_row
+from ..policy.prompt_filter import (
     check_local_terms,
     filter_user_prompts,
     PromptFilterError,
     apply_presentation_rules,
     attach_presentation_rules,
 )
-from ..repositories import local_repositories, runtime_base
+from ..storage.repositories import local_repositories, runtime_base
 
 
 
@@ -104,7 +105,7 @@ from . import results as video_results
 from . import workflow
 from .preparation import verified_guide_inputs
 from .results import LostLease
-from ..stage_usage import STAGE_USAGE_SINK as VIDEO_USAGE_SINK
+from ..usage.stage_usage import STAGE_USAGE_SINK as VIDEO_USAGE_SINK
 from .routes import create_video_router
 
 
@@ -121,14 +122,18 @@ class VideoManager:
         self.previs = repositories.uploaded_previs
         self.adapters = video_adapters(service.config, service.transport)
         self.model_adapters = video_model_adapters(self.adapters)
-        self.default_provider = service.config.get("VIDEO_DEFAULT_PROVIDER", "wan")
-        if self.default_provider not in self.adapters:
+        self.default_provider = service.config.get("VIDEO_DEFAULT_PROVIDER") or None
+        if self.default_provider is not None and self.default_provider not in self.adapters:
             raise ValueError("VIDEO_DEFAULT_PROVIDER must name a registered video adapter")
         self.active = set()
 
     @property
     def client(self):
-        return self.adapters[self.default_provider]
+        return self.default_for()
+
+    def default_for(self, *, duration=None, resolution=None):
+        return default_video_adapter(self.adapters, self.model_adapters, provider=self.default_provider,
+                                     duration=duration, resolution=resolution)
 
     def adapter_for(self, options):
         provider = options.get("provider", "wan")
@@ -389,11 +394,13 @@ class VideoManager:
             message = "캐릭터 비교 영상이 생성되었습니다. 영구 보관됩니다."
         return {
             "id": job["id"],
+            "job_id": job["options"].get("productionJobId") or job["options"].get("usageJobId")
+                      or job["source"].get("jobId") or job["id"],
             "createdAt": job["created"],
             "state": job["state"],
             "message": message,
             "source": job["source"],
-            "options": job["options"],
+            "options": effective_video_options(job),
             "metadata": {**job["metadata"], **({"expiresAt":asset['expiresAt']} if asset else {})},
             "ai_usage": job["metadata"].get("ai_usage", []),
             "expired": expired,
@@ -408,7 +415,7 @@ class VideoManager:
             'gifUrl': f'/api/video/jobs/{job["id"]}/gif'
                 if job['state'] == 'completed' and asset and not expired else None,
             'fileName': f'video-{job["id"]}.mp4',
-            'gifFileName': f'video-{job["id"]}.gif',
+            'gifFileName': preview_gif_name(job['id']),
         }
 
     def ensure(self, job):

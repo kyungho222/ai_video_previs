@@ -253,7 +253,7 @@ def _sample_single_track(plan, subject_id, time, release=None):
         if abs(track['yaw']) <= 180:
             delta = (delta + 180) % 360 - 180
         current_yaw = yaw + delta * smooth
-        if 0<u<1 and (mode in ('follow','alongside') or mode=='detour' and track.get('motionPath')):
+        if 0<u<1 and (mode in ('follow','alongside') or mode in ('detour','pass_by') and track.get('motionPath')):
             ahead=_scene_segment_position(plan,subject,track,position,destination,min(1.,u+.09))
             behind=_scene_segment_position(plan,subject,track,position,destination,max(0.,u-.09))
             current_yaw=face_camera_yaw(behind,ahead,current_yaw,min(1.,u*8,(1-u)*8))
@@ -1391,12 +1391,14 @@ def camera_quality(samples, projection_warnings):
                                         'reasons': list(key[1]), 'frames': []})
         group['frames'].append(warning['frame'])
     issues.extend(grouped.values())
-    anchors, drift, pans = {}, {}, {}
+    anchors, drift, pans, pan_errors = {}, {}, {}, {}
     for sample in samples:
         if sample.get('transitioning') and 'lockGroup' not in sample:
             continue
         shot = sample.get('shot', 0)
         if sample.get('movement') == 'pan':
+            if 'panTargetError' in sample:
+                pan_errors[shot] = sample['panTargetError']
             position, target = sample['position'], sample['target']
             dx, dy = target[0] - position[0], target[1] - position[1]
             if _scene_math.hypot(dx, dy) > 1e-6:
@@ -1417,6 +1419,8 @@ def camera_quality(samples, projection_warnings):
                      for previous, current in zip(headings, headings[1:]))
         if travel < .25:
             issues.append({'kind': 'pan_motion_unobserved', 'shot': shot, 'degrees': round(travel, 3)})
+    issues.extend({'kind': 'pan_target_unreached', 'shot': shot, 'degrees': round(error, 3)}
+                  for shot, error in pan_errors.items() if error > 8)
     return {'status': 'mismatch' if issues else ('matched' if samples else 'unknown'), 'issues': issues,
             'frames': len(samples)}
 

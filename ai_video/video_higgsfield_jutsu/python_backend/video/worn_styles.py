@@ -8,8 +8,8 @@ import unicodedata
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from ..character_direction import _wardrobe_comparison_name
-from ..character_profiles import runtime_worn_style, save_runtime_worn_style
+from ..assets.character_direction import _wardrobe_comparison_name
+from ..assets.character_profiles import runtime_worn_style, save_runtime_worn_style
 from .errors import AssetError
 
 
@@ -81,7 +81,7 @@ async def _registration_lock(path):
 
 
 async def register_worn_style(assets, character_id, wardrobe_id, name, edit, *, account=None):
-    from ..spatial_guides import image_data_url
+    from ..spatial.spatial_guides import image_data_url
 
     if not isinstance(name, str) or not style_key(name) or len(name) > 120 or any(ord(c) < 32 for c in name):
         raise AssetError("스타일 이름은 1~120자로 입력하세요.")

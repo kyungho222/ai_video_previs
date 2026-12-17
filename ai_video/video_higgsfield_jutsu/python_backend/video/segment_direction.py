@@ -115,6 +115,13 @@ def scoped_context(text, cards, windows=None, *, keep_unassigned=False):
     return "\n\n".join(sources)
 
 
+SCREEN_FOCUS_REFERENCE = "Use these shot targets as a framing reference wherever they agree with the latest request."
+SCREEN_FOCUS_CONTINUITY = (
+    "Changes in camera focus do not imply entrances, exits, cuts or fades. "
+    "Use the latest request for those events and keep subjects in the same space across reframing."
+)
+
+
 def screen_presence_section(contract, duration, *, start=0, end=None):
     """Describe framing from the shot plan; projection samples describe the opening only."""
     end = duration if end is None else end
@@ -158,7 +165,7 @@ def screen_presence_section(contract, duration, *, start=0, end=None):
 
     lines = []
     if windows:
-        lines.append("Use these shot targets as a framing reference wherever they agree with the latest request.")
+        lines.append(SCREEN_FOCUS_REFERENCE)
         lines.extend(f"{left-start:.6g}–{right-start:.6g}s camera focus: "
                      + ", ".join(map(ref, focus)) + "." for left, right, focus in windows)
     if opening:
@@ -174,8 +181,7 @@ def screen_presence_section(contract, duration, *, start=0, end=None):
             lines.append("First-frame framing reference also includes: " + ", ".join(unplaced) + ".")
     if not lines:
         return ""
-    lines.append("Changes in camera focus do not imply entrances, exits, cuts or fades. "
-                 "Use the latest request for those events and keep subjects in the same space across reframing.")
+    lines.append(SCREEN_FOCUS_CONTINUITY)
     return "SCREEN PRESENCE\n" + "\n".join(lines)
 
 
@@ -243,10 +249,13 @@ def segment_visual_sections(delivery, execution, start, end, duration):
                                      for (who, garment), action in prior.items()],
                     }
             clipped[name] = text.split("\n", 1)[0] + "\n" + json.dumps(local, ensure_ascii=False, separators=(",", ":"))
+        elif name == "shared_scene_direction" and execution:
+            from ..previs.previs_reference import shared_scene_direction
+            clipped[name] = 'SHARED SCENE DIRECTION\n' + shared_scene_direction(execution, duration, start, end, local=True)
         elif name == "screen_presence" and execution:
             clipped[name] = screen_presence_section(execution, duration, start=start, end=end)
         elif name == "in_scene_text":
-            from ..audio_policy import visual_text_instructions
+            from ..audio.audio_policy import visual_text_instructions
             local_text = visual_text_instructions(
                 row for row in delivery.get('inSceneText', ())
                 if cards.intersection(row.get('sourceCards', ()))

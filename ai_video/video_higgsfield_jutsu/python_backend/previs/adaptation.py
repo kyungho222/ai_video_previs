@@ -5,15 +5,15 @@ import time
 from copy import deepcopy
 from itertools import groupby
 import httpx
-from ..scene_correction import correct_scene
-from ..scene_relations import RelationError, prioritize_relations, normalize_relation_references
-from ..scene_contract import SCENE_SCHEMA, validate_scene
-from ..scene_state import resolve_initial_states, resolve_scene_state
-from ..scene_direction import camera_target_diagnostics
-from ..scene_intent import restore_source_camera_phases
+from ..scene.scene_correction import correct_scene
+from ..scene.scene_relations import RelationError, prioritize_relations, normalize_relation_references
+from ..scene.scene_contract import SCENE_SCHEMA, validate_scene
+from ..scene.scene_state import resolve_initial_states, resolve_scene_state
+from ..scene.scene_direction import camera_target_diagnostics
+from ..scene.scene_intent import restore_source_camera_phases
 from ..scenario.sessions import deduplicate_scenario_echo
-from ..common_scene_adapter import prepare_scene_execution, retain_spatial_context
-from ..scene_adapter_completion import adapt_with_completion, reserve_source_scene_windows
+from ..scene.common_scene_adapter import prepare_scene_execution, retain_spatial_context
+from ..scene.scene_adapter_completion import adapt_with_completion, reserve_source_scene_windows
 
 
 def _schedule_previs_cues(groups, start, end):
@@ -69,8 +69,8 @@ def _schedule_previs_cues(groups, start, end):
 
 def prepare_source_dialogue(design, source, duration, registry=(), *, text_requirements=()):
     """Bind literal, named dialogue to the existing silent vocal channel."""
-    from ..audio_policy import vocal_overlap_contract
-    from ..scene_intent import source_scene_sections
+    from ..audio.audio_policy import vocal_overlap_contract
+    from ..scene.scene_intent import source_scene_sections
 
     sections = source_scene_sections(source)
     if not str(source or '').strip():
@@ -228,7 +228,7 @@ def prepare_execution(design, job, emit):
         if camera_changes:
             job.setdefault('directionAdjustments', []).extend(camera_changes)
     if direction:
-        from ..compound_layout import exclude_prohibited_tracks
+        from ..layout.compound_layout import exclude_prohibited_tracks
         design, removed = exclude_prohibited_tracks(design, direction.get('requirements') or [], source)
         if removed:
             job.setdefault('directionAdjustments', []).extend(removed)
@@ -247,7 +247,7 @@ def prepare_execution(design, job, emit):
         job['relationQuality'] = {'status': 'warning', 'error': str(error)}
         emit('log', '[previs-relations] 관계 보정 오류 · 기존 유효 장면으로 계속: ' + str(error))
         emit('checkpoint', None)
-        from ..scene_state import normalize_support_relations, validated_support_relations, validate_support_state
+        from ..scene.scene_state import normalize_support_relations, validated_support_relations, validate_support_state
         relations,reference_report=normalize_relation_references(design,
             (job.get('sceneDirection') or {}).get('relations') or [])
         context_reports.append(reference_report)
@@ -292,7 +292,7 @@ def prepare_execution(design, job, emit):
     generated_seats = {row['id'] for row in prepared['correction'].get('meetingLayout', {}).get('changes', [])
                        if row.get('reason') == 'meeting_geometry_recovery'}
     if registry and generated_seats:
-        from ..object_union import verify_execution_registry
+        from ..scene.object_union import verify_execution_registry
         revalidated = verify_execution_registry(prepared['execution'], registry, warning_only=True)
         missing = {issue['objectId'] for issue in revalidated['issues']}
         restored_registry_ids = {row['id'] for row in registry['objects'] if row.get('role') == 'chair'
@@ -321,7 +321,7 @@ def prepare_execution(design, job, emit):
         emit('log','[previs-reference] '+json.dumps({'references':reference_report,'context':context_reports},ensure_ascii=False))
     design = prepared['execution']
     if job.get('baseSnapshot'):
-        from ..scene_revision import revision_diagnostics
+        from ..scene.scene_revision import revision_diagnostics
         job['revisionApplication']=revision_diagnostics(job['baseSnapshot'],design,job.get('request',''),
                                                        duration=job['duration'])
         emit('log','[previs-revision] 기존 장면 수정 · 기준 '+str(job['baseSnapshot'].get('id'))
@@ -355,8 +355,8 @@ def prepare_execution(design, job, emit):
     if camera_targets:
         emit('log', '[previs-camera-targets] ' + json.dumps(camera_targets,ensure_ascii=False))
     design = validate_scene(design, job['duration'], scene_count)
-    from ..scene_direction import direction_candidate
-    from ..scene_execution_audit import audit_execution_fields
+    from ..scene.scene_direction import direction_candidate
+    from ..scene.scene_execution_audit import audit_execution_fields
     expected=direction_candidate(job['sceneDirection'],job['duration'],
         source_text=source) if job.get('sceneDirection') else design
     if job.get('sceneDirection'):
@@ -364,7 +364,7 @@ def prepare_execution(design, job, emit):
             source, job['duration'], sections=source_cards)['execution']
         if scene_count is None:
             expected, _ = restore_source_camera_phases(expected, source, sections=source_cards)
-    from ..scene_state import resolve_scene_flow
+    from ..scene.scene_state import resolve_scene_flow
     expected,_=resolve_scene_flow(expected)
     if job.get('sceneDirection'):
         resolved_relations,_=normalize_relation_references(design,job['sceneDirection'].get('relations') or [])
@@ -385,7 +385,7 @@ def prepare_execution(design, job, emit):
                     f" · 미확정 {len(dialogue['issues'])}건")
         job['sceneAdapter']['unresolved'].extend(dialogue['issues'])
     design=validate_scene(design,job['duration'],scene_count)
-    from ..scene_execution_audit import apply_dialogue_plan_changes
+    from ..scene.scene_execution_audit import apply_dialogue_plan_changes
     expected=apply_dialogue_plan_changes(expected,dialogue.get('changes',[]))
     job['sceneAdapter']['executionIntegrity']=audit_execution_fields(expected,design,
         [prepared['correction'],prepared['sceneState'],prepared['relationQuality']],source)

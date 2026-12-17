@@ -1,15 +1,20 @@
-"""One scenario model call after the existing cached admission check."""
+"""Analyze dialogue intent and generate verified scenario cards after admission."""
 import json
 import logging
+import random
+
 import httpx
-from ..model_client import request_openai
-from ..openai_accounts import openai_accounts
-from ..ai_usage import report_usage
-from ..pipeline_log import logger
-from ..prompt_filter import apply_presentation_rules, filter_user_prompts, model_object, check_local_terms
-from .contract import MIN_SCENES, SCENARIO_FORMAT, resolve_scenario_duration, validate_authored_timing
-from .policy import SCENARIO_INSTRUCTIONS, DIRECTION_INSTRUCTIONS
-from .response import normalize_scenario_response
+from ..integrations.model_client import request_openai
+from ..integrations.openai_accounts import openai_accounts
+from ..usage.ai_usage import report_usage
+from ..service.pipeline_log import logger
+from ..policy.prompt_filter import (
+    PROMPT_FILTER_MODEL, apply_presentation_rules, filter_user_prompts, model_object, check_local_terms,
+)
+from .contract import MIN_SCENES, SCENARIO_DIALOGUE_FORMAT, SCENARIO_FORMAT, resolve_scenario_duration, validate_authored_timing
+from .policy import (DIRECTION_INSTRUCTIONS, SCENARIO_ATMOSPHERES, SCENARIO_DIALOGUE_INSTRUCTIONS,
+                     SCENARIO_INSTRUCTIONS)
+from .response import normalize_scenario_response, scenario_dialogue_issues
 
 
 async def generate_scenario(*, title, summary, model, api_key, transport, request_id=None, usage_sink=None,
@@ -22,11 +27,10 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         report_usage(usage_sink, row)
     logger.info("[요청 %s] 시나리오 프롬프트 검사 시작", request_id)
     account_db = openai_accounts.account_db_name
-    cache_model = (model, account_db) if account_db is not None else model
+    cache_model = (PROMPT_FILTER_MODEL, account_db) if account_db is not None else PROMPT_FILTER_MODEL
     cached_review = admission_cache.get(title, summary, cache_model) if admission_cache is not None else None
     review = await filter_user_prompts(
-        title, summary, model=model, api_key=api_key, transport=transport, usage_sink=capture,
-        allow_fallback=True, combined=True,
+        title, summary, api_key=api_key, transport=transport, usage_sink=capture,
         cached=cached_review, content_filter_enabled=content_filter_enabled,
     )
     if admission_cache is not None and review is not cached_review:
@@ -34,9 +38,33 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
     if cached_review is not None and review is cached_review:
         logger.info("[요청 %s] 동일 입력의 사전검사 재사용 · 유효기간 연장 없음", request_id)
     source = {'title': title, 'summary': summary, 'duration': duration, 'minimumScenes': MIN_SCENES}
+    intent_response = await _request_cards({
+        'model': model, 'instructions': SCENARIO_DIALOGUE_INSTRUCTIONS,
+        'max_output_tokens': 256,
+        'input': [{'role': 'user', 'content': json.dumps(source, ensure_ascii=False)}],
+        'text': {'format': SCENARIO_DIALOGUE_FORMAT},
+    }, api_key, transport, capture, "시나리오 발화 의도 분석")
+    try:
+        scope = model_object(intent_response)['scope']
+        if scope not in ('none', 'some', 'all'):
+            raise ValueError('invalid dialogue scope')
+    except (KeyError, TypeError, ValueError):
+        raise RuntimeError('시나리오의 발화 요청 여부를 확인하지 못했습니다.') from None
+    logger.info('[요청 %s] 시나리오 발화 범위 · %s', request_id, scope)
+    dialogue_rule = {
+        'none': 'Use no spoken dialogue in any scene.',
+        'some': 'Include the authorized spoken dialogue in the scenes determined by the user request.',
+        'all': 'Every scene card must contain at least one authorized speaker-labelled spoken line.',
+    }[scope]
+    atmosphere = random.choice(SCENARIO_ATMOSPHERES)
     body = {
         "model": model,
-        "instructions": SCENARIO_INSTRUCTIONS,
+        "instructions": (
+            f"{SCENARIO_INSTRUCTIONS}\n{dialogue_rule}\n"
+            f"Optional atmosphere: {atmosphere}. Use it only where the user input leaves atmosphere open. "
+            "Honor the tone implied by the user's genre and situation. Carry one coherent atmosphere "
+            "across the sequence and express it through the existing action, lighting, and pacing."
+        ),
         "max_output_tokens": 8192,
         "input": [
             {"role": "user", "content": json.dumps(source, ensure_ascii=False)},
@@ -46,10 +74,25 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
     body = apply_presentation_rules("responses", body, review["generationRules"])
     logger.info("[요청 %s] 시나리오 AI 생성 시작 · 모델 %s · 전체 %s초 · 최소 씬 %d개",
                 request_id, model, duration, MIN_SCENES)
-    response = await _request_cards(body, api_key, transport, capture, "숏폼 시나리오 생성")
-    scenes = normalize_scenario_response(response, title=title, summary=summary, duration=duration,
-                                         request_id=request_id)
-    return {"scenes": scenes, "ai_usage": usage}
+    for attempt in range(2):
+        response = await _request_cards(body, api_key, transport, capture, "숏폼 시나리오 생성")
+        scenes = normalize_scenario_response(response, title=title, summary=summary, duration=duration,
+                                             request_id=request_id)
+        issue = scenario_dialogue_issues(scenes, scope)
+        if not issue:
+            return {"scenes": scenes, "ai_usage": usage}
+        logger.warning('[요청 %s] 시나리오 발화 검증 불일치 · 범위=%s · 시도=%d', request_id, scope, attempt + 1)
+        if attempt == 0:
+            body = {
+                **body,
+                'instructions': body['instructions'] + (
+                    f'\nFix the dialogue mismatch: {issue} Preserve the previous card titles, actions, '
+                    'camera directions, and all already valid dialogue.'
+                ),
+                'input': [*body['input'], {'role': 'user', 'content': json.dumps(
+                    {'previousCards': scenes}, ensure_ascii=False)}],
+            }
+    raise RuntimeError('시나리오 대사가 사용자 요청과 일치하지 않습니다. 시나리오를 다시 생성해 주세요.')
 
 
 async def _request_cards(body, api_key, transport, usage_sink, label):
@@ -81,7 +124,7 @@ async def generate_directions(*, scenes, indexes, title, summary, duration, mode
     if duration is not None:
         source["duration"] = duration
     content = json.dumps(source, ensure_ascii=False)
-    review = await filter_user_prompts(content, model=model, api_key=api_key, transport=transport,
+    review = await filter_user_prompts(content, api_key=api_key, transport=transport,
                                       usage_sink=usage_sink, content_filter_enabled=content_filter_enabled)
     body = {"model": model, "max_output_tokens": min(8192, 1024 + 512 * len(indexes)),
             "instructions": DIRECTION_INSTRUCTIONS + (

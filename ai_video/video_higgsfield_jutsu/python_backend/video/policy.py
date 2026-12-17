@@ -1,8 +1,8 @@
 """Single provider-neutral policy; video_prompt re-exports legacy names."""
 import re
 
-from ..character_asset_policy import SINGLE_CHARACTER_RULE
-from ..audio_policy import CONVERSATIONAL_VOICE_RULES, VOICE_CONTENT_RULES, VOICE_PERFORMANCE_RULES
+from ..assets.character_asset_policy import SINGLE_CHARACTER_RULE
+from ..audio.audio_policy import CONVERSATIONAL_VOICE_RULES, VOICE_CONTENT_RULES, VOICE_PERFORMANCE_RULES
 
 PREVIS_RULES = 'PREVIS: Preserve camera path, viewpoint, shot size, speed, timing, character root positions, routes, formation and major event order. Reconstruct detailed articulation naturally; proxy poses are not performance. Latest user edits win.'
 
@@ -10,10 +10,14 @@ CAMERA_GUIDE_RULES = 'Camera/staging markers define camera and body paths only. 
 
 INDEPENDENT_REACTION_RULES = 'Characters react independently and causally. Preserve explicit synchronization, stillness and event counts; never repeat an action without a request.'
 
-BACKGROUND_USE = 'primary scene-wide setting; takes precedence over conflicting setting descriptions and previs scenery'
+BACKGROUND_USE = 'partial location reference for the depicted area, architecture and fixed objects'
+BACKGROUND_WIDE_USE = 'expanded location reference'
+BACKGROUND_EXPANSION_RULE = (
+    'Use the depicted area as one part of the location. Extend beyond the image edges into the same physical space '
+    'and compose each shot from its requested camera viewpoint.'
+)
 BACKGROUND_REBUILD_RULES = (
-    'Use the depicted location as the same physical space across shots. Keep its visible architecture, '
-    'landmarks and fixed furniture placement. Extend unseen areas from that layout. '
+    BACKGROUND_EXPANSION_RULE + ' Keep visible architecture, landmarks and fixed furniture placement across shots. '
     'During camera movement, move the viewpoint through the same fixed room geometry and use natural parallax. '
     'Keep walls, windows, doors and furniture fixed in world space. Preserve requested cuts and location changes. '
     'Within an uninterrupted shot, avoid dissolving, morphing or sliding between different room layouts.'
@@ -24,9 +28,17 @@ def submitted_unreferenced_objects(prompt):
     return dict(re.findall(r'^Unreferenced object ([\w-]+): (.+)\.$', prompt, re.MULTILINE))
 
 
+WAN_UNLINKED_OBJECT_RULE = (
+    'The following objects have no dedicated asset. Reuse a matching object already in the background '
+    'when it can serve the authored role and placement; otherwise create it from the story. '
+    'Count reused objects toward the authored total. Never add a duplicate. '
+    'Keep authored count, placement, visibility and timing; preserve all other assigned references.'
+)
+
+
 def wan_unlinked_object_directions(subjects, linked, assets, bindings, *, compact=False):
     """Give only existing scene subjects without an assigned visual asset an authored appearance."""
-    from ..asset_roles import canonical_asset_role
+    from ..assets.asset_roles import canonical_asset_role
 
     linked = set(linked)
     visuals = [a for a in assets if canonical_asset_role(a.get('role')) in ('character', 'object')]
@@ -43,15 +55,12 @@ def wan_unlinked_object_directions(subjects, linked, assets, bindings, *, compac
         'Count reused objects toward the authored total. Never add a duplicate. '
         'Preserve placement, visibility, timing and assigned references.'
         if compact else
-        'The following objects have no dedicated asset. Reuse a matching object already in the background '
-        'when it can serve the authored role and placement; otherwise create it from the story. '
-        'Count reused objects toward the authored total. Never add a duplicate. '
-        'Keep authored count, placement, visibility and timing; preserve all other assigned references.'
+        WAN_UNLINKED_OBJECT_RULE
     )
     return [policy, *(f"Unreferenced object {s['id']}: {s.get('label') or s['id']}." for s in missing)]
 
 
-BACKGROUND_REFERENCE_RULES = 'BACKGROUND REFERENCE: Use supplied background assets as the ' + BACKGROUND_USE + '. ' + BACKGROUND_REBUILD_RULES
+BACKGROUND_REFERENCE_RULES = 'BACKGROUND REFERENCE: Treat each supplied background image as a ' + BACKGROUND_USE + '. ' + BACKGROUND_REBUILD_RULES
 
 ASSET_AUTHORITY_RULES = 'CHARACTER REFERENCES: Linked assets define face, apparent age, gender and other physical traits over story labels and previs proxies. Apply resolved styling at their stated times. Default personas yield to the requested role and acting. Unbound roles follow prompt appearance. Follow user direction for actions, speech, timing, props and camera. Preserve current appearance across cuts.' + ' ' + BACKGROUND_REFERENCE_RULES
 
@@ -97,7 +106,7 @@ _WAN_MP4_STAGING_RULE_V1 = (
     'action timing. Explicit user directions override conflicting reference details and supply camera direction '
     'missing from the video. Never copy proxy joint motion or mannequin appearance.'
 )
-WAN_MP4_REFERENCE_POLICY_VERSION = 3
+WAN_MP4_REFERENCE_POLICY_VERSION = 5
 _WAN_MP4_STAGING_RULE_V2 = (
     'Use Video 1 as the primary reference for camera angles, framing, camera distance, moves, zooms, cuts and '
     'cut timing; relative positions, directions and distances; and actor and object routes, including start and '
@@ -110,12 +119,39 @@ _WAN_MP4_STAGING_RULE_V2 = (
 )
 
 
-WAN_MP4_STAGING_RULE = (
+_WAN_MP4_STAGING_RULE_V3 = (
     'Follow the latest user request as the primary direction for the entire video, including camera, staging, '
     'actions and timing. Use Video 1 only as an optional visual reference for rough framing, spatial layout '
     'and travel direction where consistent with the request. Reconstruct missing or conflicting shots, '
     'movement, poses, contacts and props from the text with natural continuity. Use linked assets for '
     'appearance and style. Respect assigned dialogue and audio rules. Do not copy proxy motion, voices or appearance.'
+)
+
+
+_WAN_MP4_STAGING_RULE_V4 = (
+    'Video 1: framing, camera moves, layout, paths and verified support/contact. '
+    'Follow verified major actions, their order and simultaneous reactions. '
+    'Use the authored scene for missing or conflicting details and natural performance. '
+    'Use linked assets for appearance. Omit proxy appearance, scenery and marks.'
+)
+
+
+WAN_MP4_STAGING_RULE = (
+    'Video 1: framing, camera moves, layout, paths and verified support/contact. '
+    'Use it to stage camera and movement within the scene plan. Follow authored intent, event order, '
+    'simultaneous reactions and state continuity across shots. Use linked assets for appearance. '
+    'Omit proxy appearance, scenery and marks.'
+)
+
+
+WAN_CAMERA_STAGING_CAST_RULE = (
+    'Video 1 may show scenery without performers. Use the written staging, timing and '
+    'cast references to place and move each performer. Keep the scene populated as requested.'
+)
+WAN_SHOT_BOUNDARY_RULE = (
+    'Only requested performers may appear on stage; do not add a band, backing singers or extras. '
+    'Honor each requested framing change at its scene boundary. When the shot continues, ease from '
+    'the preceding framing without a sudden zoom jump; preserve explicit cuts.'
 )
 
 
@@ -125,6 +161,10 @@ def wan_mp4_reference_rule(delivery):
         return _WAN_MP4_STAGING_RULE_V1
     if version == 2:
         return _WAN_MP4_STAGING_RULE_V2
+    if version == 3:
+        return _WAN_MP4_STAGING_RULE_V3
+    if version == 4:
+        return _WAN_MP4_STAGING_RULE_V4
     if version == WAN_MP4_REFERENCE_POLICY_VERSION:
         return WAN_MP4_STAGING_RULE
     raise ValueError('지원하지 않는 WAN 참조 정책 버전입니다.')
@@ -142,6 +182,12 @@ WAN_AUDIO_SCOPE = ('Preserve requested or supplied music, ambience and effects. 
                    + ' Add no unrequested voices, music or foreground effects.')
 
 
+WAN_ASSIGNED_VOICE_AUDIO = (
+    'Audio: generate only assigned character voices and preserve requested environmental effects. '
+    + WAN_QUIET_AMBIENCE + ' Do not add music or unrequested foreground effects.'
+)
+
+
 def wan_silent_audio(duration):
     return (f'0–{duration:g}s: No character voices, speech, narration or singing. '
             'Never read prompt text aloud. ' + WAN_AUDIO_SCOPE)
@@ -156,12 +202,14 @@ def wan_spoken_language(languages):
             'CAST voice descriptions define voice identity only.')
 
 
+WAN_ASSIGNED_WORD_RULE = (
+    'Only assigned words and vocal performances. Keep exact dialogue and lyrics, speaker, language, '
+    'time, order and repetitions. Only quoted cue words are spoken; acting notes and speaker labels stay silent.'
+)
+
+
 def wan_voice_rules(modes, *, multiple=False, overlap=False, languages=None):
-    rules = [
-        'Only assigned words and vocal performances. Keep exact dialogue and lyrics, speaker, language, '
-        'time, order and repetitions. Only quoted cue words are spoken; acting notes and speaker labels stay silent.',
-        WAN_AUDIO_SCOPE,
-    ]
+    rules = [WAN_ASSIGNED_WORD_RULE, WAN_AUDIO_SCOPE]
     if not modes:
         return '\n'.join(rules)
     rules.append(DELIVERY_LANGUAGE_DEFAULTS if languages is None else wan_spoken_language(languages))
@@ -182,20 +230,28 @@ def wan_voice_rules(modes, *, multiple=False, overlap=False, languages=None):
     return '\n'.join(rules)
 
 
-def wan_common_policies(*, human_count, asset_roles, presentation, audio_rule, owns_audio):
-    from ..creative_policy import KOREAN_ATMOSPHERE_RULE
+_WAN_SCENE_SCOPE = (
+    'Honor the latest explicit directions, event order and timing. Add no unrequested people, objects or events. '
+    + SCREEN_TEXT_RULE + ' Keep dialogue audio-only; omit imitation subtitle glyphs unless captions are requested.'
+)
+_WAN_ACTION_CONTINUITY = (
+    'Preserve positions, supports, contact, ownership and appearance across cuts until explicitly changed. '
+    'Keep natural motion, weight transfer and continuity; honor deliberate cuts, stillness and time jumps.'
+)
+_WAN_BACKGROUND_CAST = (
+    'For requested background people without assigned assets, vary top colors and styles, bottoms, outerwear, '
+    'and hairstyles (length, parting, and tied or loose). Avoid repeated outfit combinations and keep each '
+    'person visually distinct in wide shots. Honor any explicitly requested uniform or matching look.'
+)
+_WAN_ANATOMY = 'Keep consistent anatomy, proportions and connected limbs through turns and occlusion.'
 
-    rules = [
-        'Honor the latest explicit directions, event order and timing. Add no unrequested people, objects or events. '
-        + SCREEN_TEXT_RULE + ' Keep dialogue audio-only; omit imitation subtitle glyphs unless captions are requested.',
-        'Preserve positions, supports, contact, ownership and appearance across cuts until explicitly changed. '
-        'Keep natural motion, weight transfer and continuity; honor deliberate cuts, stillness and time jumps.',
-        'For requested background people without assigned assets, vary top colors and styles, bottoms, outerwear, '
-        'and hairstyles (length, parting, and tied or loose). Avoid repeated outfit combinations and keep each '
-        'person visually distinct in wide shots. Honor any explicitly requested uniform or matching look.',
-    ]
+
+def wan_common_policies(*, human_count, asset_roles, presentation, audio_rule, owns_audio):
+    from ..policy.creative_policy import KOREAN_ATMOSPHERE_RULE
+
+    rules = [_WAN_SCENE_SCOPE, _WAN_ACTION_CONTINUITY, _WAN_BACKGROUND_CAST]
     if human_count:
-        rules.append('Keep consistent anatomy, proportions and connected limbs through turns and occlusion.')
+        rules.append(_WAN_ANATOMY)
     if human_count > 1:
         rules.append(INDEPENDENT_REACTION_RULES)
     if asset_roles - {'character', 'audio', 'composition', 'continuity', 'other'}:
@@ -259,7 +315,7 @@ def delivery_voice_rules(*, has_speech=False, speech_only=False, assigned_only=F
 
 def delivery_common_policies(*, asset_rules, presentation='', audio_rule='', reference_edit=False):
     """Assemble visual policy once; audio_mode remains the request-specific scope."""
-    from ..creative_policy import KOREAN_ATMOSPHERE_RULE
+    from ..policy.creative_policy import KOREAN_ATMOSPHERE_RULE
     rules = [MOTION_RULES, INDEPENDENT_REACTION_RULES, CONTINUITY_RULES,
              asset_rules, KOREAN_ATMOSPHERE_RULE, presentation, audio_rule]
     if reference_edit:
@@ -295,12 +351,12 @@ def compact_delivery_policy(section, body, *, concise=False):
         CONTINUITY_RULES: "Keep spatial, object, contact and camera continuity. Reach final framing through motion; honor explicit cuts/time jumps.",
         INDEPENDENT_REACTION_RULES: "React independently and causally; honor synchronization and stillness. Avoid unrequested repeats.",
         ASSET_REBUILD_RULES: "Replace proxies fully with matching assets. Each sheet shows one character across views. Asset face, age and gender override story labels. Keep other asset traits and resolved styling across shots. Default personas yield to requested roles and acting. Unbound roles follow prompt appearance. "
-            "Background assets define the scene-wide setting over conflicting descriptions. Match perspective, scale and support.",
+            + BACKGROUND_EXPANSION_RULE + " Match perspective, scale and support.",
     }
     common[ASSET_REBUILD_BASE_RULES + ' ' + ASSET_AUTHORITY_RULES] = common[ASSET_REBUILD_RULES].replace(
         'Each sheet shows one character across views. ', '')
     if concise:
-        from ..creative_policy import KOREAN_ATMOSPHERE_RULE
+        from ..policy.creative_policy import KOREAN_ATMOSPHERE_RULE
 
         common[MOTION_RULES] = (
             'Honor latest permitted requests. Preserve event order, counts, timing, targets and facing. '
@@ -310,7 +366,7 @@ def compact_delivery_policy(section, body, *, concise=False):
         asset = (
             'Replace each proxy with its matching asset. Asset face, age, gender and other traits govern; '
             'keep resolved styling across shots. Use requested roles and acting. Unbound roles follow the prompt. '
-            'Background assets define the scene-wide setting over conflicting descriptions. Match perspective, scale and support.'
+            + BACKGROUND_EXPANSION_RULE + ' Match perspective, scale and support.'
         )
         common[ASSET_REBUILD_RULES] = asset + ' A sheet depicts one character across views.'
         common[ASSET_REBUILD_BASE_RULES + ' ' + ASSET_AUTHORITY_RULES] = asset
@@ -331,9 +387,34 @@ def compact_delivery_policy(section, body, *, concise=False):
     return '\n'.join(replacements.get(line, line) for line in policy.split('\n')) + separator + cues
 
 
+def compact_hailuo_common_policy(body):
+    """Shorten generated common rules while passing request-specific lines through."""
+    from ..policy.creative_policy import KOREAN_ATMOSPHERE_RULE
+
+    replacements = {
+        _WAN_SCENE_SCOPE: ('Follow latest directions, event order and timing. Add no unrequested people, '
+                           'objects, events or subtitles. Preserve requested text and signs.'),
+        _WAN_ACTION_CONTINUITY: ('Keep natural weight and motion; carry position, support, contact, ownership '
+                                 'and appearance across cuts. Honor changes, stillness and time jumps.'),
+        _WAN_BACKGROUND_CAST: 'Give unassigned extras distinct clothes and hair. Honor requested matching outfits.',
+        _WAN_ANATOMY: 'Keep anatomy, proportions and limbs consistent through turns and occlusion.',
+        INDEPENDENT_REACTION_RULES: 'React independently and causally. Honor synchronized actions and counts; avoid repeats.',
+        NON_CHARACTER_ASSET_PRIORITY_RULES: (
+            'Use linked props for form and materials. Extend background references into one stable space with '
+            'natural parallax, fixed landmarks and furniture. Follow requested framing, cuts and location changes; '
+            'match reference framing only when requested.'
+        ),
+        KOREAN_ATMOSPHERE_RULE: 'Default to a natural Korean setting; honor specified places, eras, cultures and styles.',
+        WAN_ASSIGNED_VOICE_AUDIO: ('Use assigned voices and requested effects with quiet ambience. Honor silence and levels. '
+                                   'No music or extra foreground effects.'),
+    }
+    shortened = '\n'.join(replacements.get(line, line) for line in body.split('\n'))
+    return compact_delivery_policy('common_policies', shortened, concise=True)
+
+
 def compact_seedance_policy(section, original, compact):
     """Short fixed policies; never rewrite job-specific instructions or vocal cues."""
-    from ..creative_policy import KOREAN_ATMOSPHERE_RULE
+    from ..policy.creative_policy import KOREAN_ATMOSPHERE_RULE
 
     if section == 'voice_dialogue':
         base = (
@@ -357,7 +438,7 @@ def compact_seedance_policy(section, original, compact):
             MOTION_RULES: '최신 허용 요청 우선. 사건·수량·시간·방향·스타일 유지. 자연스러운 관절·접지·접촉. 인물·사건·텍스트 임의 추가 금지. 지정 문구와 현장 표지 유지, 자막은 요청 시만.',
             CONTINUITY_RULES: '공간·소품·동작·카메라 연속성 유지. 명시된 컷·시간 전환 적용.',
             INDEPENDENT_REACTION_RULES: '인물별 독립 반응. 지정된 동시 동작과 정지 유지, 임의 반복 금지.',
-            ASSET_REBUILD_RULES: '대역은 대응 에셋으로 교체. 시트는 한 인물의 여러 시점. 배역 설명보다 에셋 얼굴·나이·성별 우선. 적용 의상·헤어 유지. 장면 전체 배경은 배경 에셋 우선. 카메라에 맞춰 원근 재구성.',
+            ASSET_REBUILD_RULES: '대역은 대응 에셋으로 교체. 시트는 한 인물의 여러 시점. 배역 설명보다 에셋 얼굴·나이·성별 우선. 적용 의상·헤어 유지. 배경 에셋에 보이는 공간을 일부로 유지하고, 카메라 구도에 맞춰 같은 장소의 주변을 확장.',
             KOREAN_ATMOSPHERE_RULE: '미지정 배경은 한국적 분위기. 지정한 장소·시대·문화·스타일 우선.',
         }
         replacements[ASSET_REBUILD_BASE_RULES + ' ' + ASSET_AUTHORITY_RULES] = replacements[ASSET_REBUILD_RULES]

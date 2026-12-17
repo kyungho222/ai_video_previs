@@ -31,6 +31,55 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
   deleteVideos.type = 'button';
   hiddenView.after(selectLabel, bulkDelete, deleteVideos);
 
+  const productionSearch = document.createElement('form');
+  const productionInput = document.createElement('input');
+  productionInput.required = true;
+  productionInput.placeholder = '제작 Job ID';
+  productionInput.setAttribute('aria-label', '제작 Job ID');
+  const productionButton = document.createElement('button');
+  productionButton.textContent = '제작 기록 조회';
+  productionButton.type = 'submit';
+  const productionResult = document.createElement('div');
+  productionResult.setAttribute('aria-live', 'polite');
+  productionSearch.append(productionInput, productionButton);
+  records.before(productionSearch, productionResult);
+  productionSearch.addEventListener('submit', async event => {
+    event.preventDefault();
+    const jobId = productionInput.value.trim().toLowerCase();
+    if (!jobId) return;
+    productionButton.disabled = true;
+    productionResult.textContent = '제작 기록 조회 중…';
+    try {
+      const data = await request('/api/usage-history/production/' + encodeURIComponent(jobId));
+      renderProduction(productionResult, data);
+    } catch (error) {
+      productionResult.textContent = error.message;
+    } finally {
+      productionButton.disabled = false;
+    }
+  });
+
+  function renderProduction(content, data) {
+    content.replaceChildren();
+    const tokens = count => count == null ? '토큰 미확인' : count.toLocaleString() + ' 토큰';
+    content.append(element('p', '전체 ' + tokens(data.totalTokens)));
+    if (data.scenario) content.append(element('p', '시나리오 · ' + data.scenario.title + ' · ' + tokens(data.scenario.totalTokens)));
+    const list = element('ul');
+    for (const row of [...data.previs.map(x => ({...x, label: '프리비즈 v' + (x.version ?? '?'), url:x.media[0]?.url})),
+                       ...data.videos.map(x => ({...x, label: '영상 · ' + (x.model || x.id), url:x.videoUrl}))]) {
+      const text = row.label + ' · ' + (stateLabels[row.state] || row.state) + ' · ' + tokens(row.totalTokens);
+      const li = element('li');
+      if (row.url) {
+        const link = element('a', text);
+        link.href = row.url;
+        li.append(link);
+      } else li.textContent = text;
+      if (row.completionLog?.logId) li.append(' · 완료 로그 ' + row.completionLog.logId);
+      list.append(li);
+    }
+    content.append(list);
+  }
+
   function videoSelections() {
     return [...records.querySelectorAll('input[data-history-video]')];
   }
@@ -221,6 +270,26 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
       open.type = 'button';
       open.onclick = () => Promise.resolve(openHistoryJob(item)).catch(error => { status.textContent = error.message; });
       heading.append(open);
+    }
+    if (item.job_id) {
+      const production = element('details');
+      production.append(element('summary', '제작 기록 · ' + item.job_id));
+      const content = element('div');
+      production.append(content);
+      production.addEventListener('toggle', async () => {
+        if (!production.open || production.dataset.loaded) return;
+        production.dataset.loaded = 'loading';
+        content.textContent = '제작 기록 조회 중…';
+        try {
+          const data = await request('/api/usage-history/production/' + encodeURIComponent(item.job_id));
+          renderProduction(content, data);
+          production.dataset.loaded = 'true';
+        } catch (error) {
+          delete production.dataset.loaded;
+          content.textContent = error.message;
+        }
+      });
+      heading.append(production);
     }
     const grid = element('div', undefined, 'usage-history-grid');
     const previs = element('section', undefined, 'usage-history-previs');

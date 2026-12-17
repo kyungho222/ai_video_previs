@@ -3,6 +3,8 @@
 import asyncio
 from base64 import b64encode
 from dataclasses import replace
+from datetime import datetime
+from decimal import Decimal
 from io import BytesIO
 import json
 import math
@@ -14,14 +16,16 @@ from tempfile import TemporaryDirectory
 import httpx
 from PIL import Image, ImageOps
 
-from ..store import redact
-from .errors import MAX_REFERENCE_BYTES, PromptLengthError, VideoError
+from ..storage.store import redact
+from .errors import MAX_REFERENCE_BYTES, PromptLengthError, VideoError, VideoGenerationRejected
 from .media import download_video, inspect_video
 from .models import VideoCapabilities, validate_video_input
 
 
 API = "https://api.replicate.com/v1"
 MODEL = "bytedance/seedance-2.0-fast"
+HAILUO_MODEL = "minimax/h3"
+HAILUO_USD_PER_SECOND = {"768P": Decimal("0.08"), "2K": Decimal("0.13")}
 SEEDANCE_VARIANTS = {
     "bytedance/seedance-2.0": ("Seedance 2.0", 15, ("480P", "720P", "1080P", "4K"), 9, 3),
     MODEL: ("Seedance 2.0 Fast", 15, ("480P", "720P"), 9, 3),
@@ -123,6 +127,10 @@ def _privacy_failure(error):
     if request_id:
         failure['requestId'] = request_id[1]
     return failure
+
+
+def prediction_submission_path(model):
+    return f"/models/{model}/predictions"
 
 
 class ReplicateVideoAdapter:
@@ -230,6 +238,25 @@ class ReplicateVideoAdapter:
             raise VideoError("Replicate 작업 조회 응답의 ID가 일치하지 않습니다.")
         state = data.get("status")
         result = {"task_status": STATES.get(state, "UNKNOWN") if isinstance(state, str) else "UNKNOWN"}
+        if self.capabilities.model == HAILUO_MODEL:
+            raw_usage = data.get("usage")
+            usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
+            metrics = data.get("metrics")
+            metrics = metrics if isinstance(metrics, dict) else {}
+            output_seconds = metrics.get("video_output_duration_seconds")
+            if result["task_status"] == "SUCCEEDED" and _numeric_measurement(output_seconds) and output_seconds > 0:
+                usage.update(output_video_duration=output_seconds, duration=output_seconds)
+            result["_usage"] = usage
+            runtime = metrics.get("total_time")
+            if not _numeric_measurement(runtime):
+                try:
+                    started = datetime.fromisoformat(data["created_at"])
+                    completed = datetime.fromisoformat(data["completed_at"])
+                    runtime = (completed - started).total_seconds()
+                except (KeyError, ValueError, TypeError):
+                    pass
+            if _numeric_measurement(runtime):
+                result["_latency_ms"] = round(runtime * 1000)
         if result["task_status"] == "SUCCEEDED":
             url = data.get("output")
             if not isinstance(url, str):
@@ -276,8 +303,13 @@ class ReplicateVideoAdapter:
 
     async def _submit_prediction(self, inputs):
         # Prediction creation is asynchronous. Do not retry a paid POST.
-        response = await self._request("POST", f"/models/{self.capabilities.model}/predictions", "영상 생성 제출",
-                                       json={"input": inputs})
+        try:
+            response = await self._request("POST", prediction_submission_path(self.capabilities.model), "영상 생성 제출",
+                                           json={"input": inputs})
+        except VideoError as error:
+            if error.status_code in (400, 401, 402, 403, 404, 405, 413, 415, 422, 429):
+                raise VideoGenerationRejected(str(error), status_code=error.status_code) from error
+            raise
         task_id = response.get("id")
         if not isinstance(task_id, str) or not PREDICTION_ID.fullmatch(task_id):
             raise VideoError("Replicate 요청의 접수 ID를 확인할 수 없습니다.")
@@ -364,11 +396,41 @@ class SeedanceAdapter(ReplicateVideoAdapter):
         return await self._submit_prediction(inputs)
 
 
+def _numeric_measurement(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def hailuo_billing_usage(usage, *, duration, resolution, reference_seconds):
+    """Apply Replicate list-price metering to a successful H3 prediction."""
+    usage = dict(usage or {})
+    output_seconds = usage.get("output_video_duration")
+    source = "provider_output"
+    if not _numeric_measurement(output_seconds) or output_seconds == 0:
+        output_seconds, source = duration, "requested_output"
+    if not _numeric_measurement(output_seconds) or output_seconds == 0:
+        return usage
+    usage.update(output_video_duration=output_seconds, duration=output_seconds)
+    rate = HAILUO_USD_PER_SECOND.get(str(resolution).upper())
+    if rate is None or not _numeric_measurement(reference_seconds) or _numeric_measurement(usage.get("credits_charged")):
+        return usage
+    amount = float(rate * (Decimal(str(output_seconds)) + Decimal(str(reference_seconds))))
+    usage["credits_charged"] = amount
+    usage["pricing"] = {
+        "formula": "replicate-h3-output-and-reference-v1", "currency": "USD",
+        "resolution": resolution, "usd_per_second": float(rate),
+        "duration_seconds": output_seconds, "duration_source": source,
+        "reference_video_seconds": reference_seconds, "amount": amount,
+    }
+    return usage
+
+
 class HailuoAdapter(ReplicateVideoAdapter):
     capabilities = VideoCapabilities(
         provider="replicate_video",
         label="Hailuo 03 (MiniMax H3)",
-        model="minimax/h3",
+        model=HAILUO_MODEL,
+        prompt_limit=7000,
+        prompt_profile="hailuo-03",
         catalog_aliases=(("replicate_video", "hailuo-03"),),
         regions=("global",),
         resolutions=("768P", "2K"),

@@ -11,18 +11,19 @@ import time
 from ai_video.model_gateway import canonical_model, model_options
 from fastapi import APIRouter, HTTPException, Request, Query
 from fastapi.responses import FileResponse, Response
-from ..ai_usage import report_usage
-from ..previs_diagnostics import build_previs_diagnostics
-from ..store import revision_instruction
-from ..usage_registration import prepare_previs_usage
-from ..repositories import runtime_base
-from ..pipeline_log import log_request, logger as pipeline_logger
-from ..prompt_filter import filter_user_prompts, PromptFilterError
-from ..openai_accounts import ACCOUNT_DB_FIELD, AccountRoutingError, openai_accounts, request_account_db
+from ..usage.ai_usage import report_usage
+from .previs_diagnostics import build_previs_diagnostics
+from ..storage.store import revision_instruction
+from ..usage.usage_registration import (PREVIS, bind_usage_tenant, registration_options,
+                                       prepare_previs_usage, record_request_usage, same_usage_scope)
+from ..storage.repositories import runtime_base
+from ..service.pipeline_log import log_request, logger as pipeline_logger
+from ..policy.prompt_filter import filter_user_prompts, PromptFilterError
+from ..integrations.openai_accounts import ACCOUNT_DB_FIELD, AccountRoutingError, openai_accounts, request_account_db
 from ..scenario.sessions import MAX_PRODUCTION_CHARS, deduplicate_scenario_echo, scenario_previs_input, strip_previs_overview
-from ..work_settings import request_work_metadata, effective_chat_model
-from ..media_archive import MediaExpired, ArchiveError
-from ..retention_policy import is_expired
+from ..policy.work_settings import request_work_metadata, effective_chat_model
+from ..storage.media_archive import MediaExpired, ArchiveError
+from ..storage.retention_policy import is_expired
 from ..blender_previs.generation import MODE as DIRECT_BLENDER, MODEL as DIRECT_BLENDER_MODEL
 from .policy import GEMMA_JSON_MODE
 UUID = r"[a-f0-9-]{36}"
@@ -31,6 +32,7 @@ UUID = r"[a-f0-9-]{36}"
 def _submission_response(job, session, *, reused=False):
     response={"jobId":job["id"],"sessionId":session,"duration":job["duration"],
               "sceneId":job["sceneId"],"version":job["version"],"baseVersion":job["baseVersion"]}
+    response["job_id"] = job.get("productionJobId") or job.get("usageJobId") or job["id"]
     if job.get("previsMode"):
         response["previsMode"] = job["previsMode"]
     if reused:
@@ -113,13 +115,11 @@ def create_previs_router(service):
             raise HTTPException(400, detail="JSON 요청 형식이 올바르지 않습니다.") from None
         if not isinstance(body, dict):
             raise HTTPException(400, detail="장면 내용을 입력하세요.")
+        body = bind_usage_tenant(request, body)
         mode = body.get("previsMode", "declarative")
         if mode not in ("declarative", DIRECT_BLENDER, GEMMA_JSON_MODE):
             raise HTTPException(400, detail="지원하지 않는 프리비즈 방식입니다.")
         direct_script = mode == DIRECT_BLENDER
-        agent_enabled = body.get('executionAgentEnabled', False)
-        if type(agent_enabled) is not bool or (agent_enabled and mode not in (DIRECT_BLENDER, GEMMA_JSON_MODE)):
-            raise HTTPException(400, detail="실행 보정 에이전트는 Gemma 직접 생성 또는 Gemma JSON 방식에서만 선택할 수 있습니다.")
         header_session_id = request.headers.get("sessionId")
         body_session_id = body.get("sessionId")
         lowercase_session_id = body.get("sessionid")
@@ -135,7 +135,7 @@ def create_previs_router(service):
         if not isinstance(message_value, str):
             raise HTTPException(400, detail="장면 내용을 입력하세요.")
         if not message_value.strip() and body.get('sourceJobId') and 'duration' in body:
-            from ..work_settings import resolve_previs_duration
+            from ..policy.work_settings import resolve_previs_duration
             try:
                 requested_seconds = resolve_previs_duration(body, '')
             except ValueError as error:
@@ -172,9 +172,11 @@ def create_previs_router(service):
             raise HTTPException(400, detail="시간 배분 방식과 시나리오 카드를 확인하세요.")
         if scenario is not None:
             merged_message, message_value = scenario_previs_input(scenario, body["message"])
+            scenario_settings = scenario["settings"]
+            inherited_identity = (scenario_settings if same_usage_scope(scenario_settings, body) else {})
             body = {
+                **{key: value for key, value in inherited_identity.items() if key not in ("model", "duration")},
                 **body,
-                **{key: value for key, value in scenario["settings"].items() if key not in ("model", "duration")},
                 "message": merged_message,
                 "scenarioTitles": [scene["title"] for scene in scenario["scenes"]],
                 "sessionId": scenario_session_id,
@@ -227,15 +229,18 @@ def create_previs_router(service):
                                for title in scenario_titles)):
                 raise HTTPException(400, detail="시나리오 씬 목록을 확인하세요.")
             scenario_titles = [title.strip() for title in scenario_titles]
-        from ..work_settings import resolve_previs_aspect
+        from ..policy.work_settings import resolve_previs_aspect
         try:
             aspect = resolve_previs_aspect(body,message)
         except ValueError as error:
             raise HTTPException(400,detail=str(error)) from None
         inspection_usage = []
+        admission_context = {**work_metadata, **registration_options(body)}
+        admission_state = 'failed'
+        admitted = False
         assets = []
         if 'assets' in body or 'category' in body:
-            from ..stylesheet_assets import normalize_stylesheet_selection, StylesheetError
+            from ..assets.stylesheet_assets import normalize_stylesheet_selection, StylesheetError
             from ..video.errors import AssetError
             manager = service.video_manager
             try:
@@ -279,9 +284,8 @@ def create_previs_router(service):
                 'filter':body.get('contentFilterEnabled',True),
                 'assets':[(asset.get('sha256') or asset.get('id'),asset.get('role')) for asset in assets],
                 'selectedAssets':('assets' in body or 'category' in body),
+                'executionAgentEnabled': True,
             }
-            if agent_enabled:
-                reuse_settings['executionAgentEnabled'] = True
             if mode == GEMMA_JSON_MODE:
                 reuse_settings['previsMode'] = mode
             if timing_mode:
@@ -303,7 +307,7 @@ def create_previs_router(service):
                 if isinstance(previous_source,str):
                     revision_source=previous_source
             if revision_source and not new_scene:
-                from ..scene_revision import resolve_revision_baseline
+                from ..scene.scene_revision import resolve_revision_baseline
                 revision_base=resolve_revision_baseline(service, revision_source, session_id, previs_mode=mode)
                 session_id=session_id or revision_base.get('sessionId')
                 baseline_prompt=revision_base.get('scenePrompt') or baseline_prompt
@@ -311,7 +315,7 @@ def create_previs_router(service):
                 baseline_prompt = strip_previs_overview(baseline_prompt, scenario)
                 if revision_base and revision_base.get('scenePrompt'):
                     revision_base = {**revision_base, 'scenePrompt': baseline_prompt}
-            from ..work_settings import resolve_previs_duration
+            from ..policy.work_settings import resolve_previs_duration
             try:
                 # Resolve against the new user input, not the combined old scenario.
                 duration_body = body
@@ -325,11 +329,20 @@ def create_previs_router(service):
                                  request.state.pipeline_id, duration,
                                  (revision_base or {}).get('duration', '-'))
             pipeline_logger.info("[요청 %s] 프리비즈 프롬프트 검사 시작", request.state.pipeline_id)
+            inherited = scenario if scenario is not None else (revision_base or {})
+            inherited_settings = inherited.get('settings') or inherited.get('workSettings') or {}
+            if same_usage_scope(inherited_settings, work_metadata):
+                for key in ('db_name', 'chatbotid'):
+                    if inherited_settings.get(key):
+                        admission_context.setdefault(key, inherited_settings[key])
+                if inherited.get('usageDbName'):
+                    admission_context.setdefault('db_name', inherited['usageDbName'])
+            admission_context.update(registration_options(body, database=admission_context.get('db_name')))
             async with openai_accounts.scope(account_db):
                 prompt_filter = await filter_user_prompts(
-                    baseline_prompt, message, model=model,
+                    baseline_prompt, message,
                     content_filter_enabled=body.get("contentFilterEnabled", True), api_key=service.config.get("OPENAI_API_KEY"),
-                    transport=service.transport, usage_sink=inspection_usage.append, allow_fallback=True, combined=True,
+                    transport=service.transport, usage_sink=inspection_usage.append,
                 )
             # The scenario is already in the completed baseline; persist only the
             # new correction so it stays distinct and receives priority.
@@ -337,6 +350,7 @@ def create_previs_router(service):
                              if scenario is not None and baseline_prompt and message_value and not has_direction else
                              revision_instruction(baseline_prompt,message) if baseline_prompt else message)
             if fingerprint and (reused:=_reusable_submission(service,session_id,fingerprint)):
+                admission_state = 'completed'
                 return reused
             job, session, history = service.store.create(
                 store_message, session_id, duration, aspect, new_scene=new_scene,
@@ -345,12 +359,17 @@ def create_previs_router(service):
                 baseline=revision_base,
                 **({'request_fingerprint':fingerprint} if fingerprint else {}),
             )
+            admitted = True
         except AccountRoutingError as error:
             raise HTTPException(503, detail=str(error)) from None
         except PromptFilterError as error:
             raise HTTPException(error.status_code, detail=str(error)) from None
         except ValueError as exc:
             raise HTTPException(409, detail=str(exc)) from None
+        finally:
+            if not admitted:
+                record_request_usage(service, inspection_usage, admission_context,
+                                     request_id=request.state.pipeline_id, job_type=PREVIS, state=admission_state)
         previous_snapshot = job.get('baseSnapshot') or {}
         if scenario is not None and (has_direction or timing_mode == 'event'):
             from ..scenario.sessions import scenario_direction_snapshot
@@ -368,18 +387,23 @@ def create_previs_router(service):
             from ..scenario.sessions import scenario_source_cards
             job["scenarioSourceCards"] = scenario_source_cards(scenario)
         job["chatModel"] = model
+        job["executionAgentEnabled"] = True
         if mode != "declarative":
-            job["executionAgentEnabled"] = agent_enabled
             job["previsMode"] = mode
         if account_db is not None:
             job[ACCOUNT_DB_FIELD] = account_db
         job["sessionId"] = session
+        if saved_scenario is not None:
+            job['scenarioSessionId'] = scenario_session_id
+        elif (previous_snapshot or {}).get('scenarioSessionId'):
+            job['scenarioSessionId'] = previous_snapshot['scenarioSessionId']
         if assets or 'assets' in body or 'category' in body:
             job['previsCharacterAssets'] = assets
         elif revision_base and 'previsCharacterAssets' in revision_base:
             job['previsCharacterAssets'] = revision_base['previsCharacterAssets']
         await prepare_previs_usage(service, job, body, scenario=saved_scenario,
-                                   metadata=work_metadata, request_id=request.state.pipeline_id)
+                                   metadata=work_metadata, request_id=request.state.pipeline_id,
+                                   revision=revision_base or previous_snapshot)
         job["promptFilter"] = prompt_filter
         try:
             service.store.checkpoint(job)
@@ -412,7 +436,7 @@ def create_previs_router(service):
 
     @router.get('/api/jobs/{job_id}/revision-context')
     async def revision_context(job_id: str):
-        from ..scene_revision import resolve_revision_baseline
+        from ..scene.scene_revision import resolve_revision_baseline
         try:
             baseline=resolve_revision_baseline(service,job_id)
         except ValueError as error:
@@ -457,6 +481,7 @@ def create_previs_router(service):
                 "requestCompliance",
                 "pipeline",
                 "designValidation",
+                "designCoverage",
                 "previsRegeneration",
                 "executionPreflight",
                 "sceneRenderGate",

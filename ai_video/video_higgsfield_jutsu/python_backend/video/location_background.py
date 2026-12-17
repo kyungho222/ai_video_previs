@@ -8,11 +8,11 @@ import logging
 import httpx
 from PIL import Image
 
-from ..openai_accounts import openai_accounts
-from ..asset_roles import canonical_asset_role
-from ..spatial_guide_frames import sample_frames
-from ..spatial_guide_generation import OpenAIGuideImageEditor
-from ..spatial_guides import image_data_url
+from ..integrations.openai_accounts import openai_accounts
+from ..assets.asset_roles import canonical_asset_role
+from ..spatial.spatial_guide_frames import sample_frames
+from ..spatial.spatial_guide_generation import OpenAIGuideImageEditor
+from ..spatial.spatial_guides import image_data_url
 from .errors import GuideError
 
 
@@ -26,10 +26,11 @@ def location_spans(scenes):
 
 
 async def prepare_location_backgrounds(service, reference, directory, contract, assets, *,
-                                       output_duration, image_capacity, opening_guide, presentation, check_owner):
+                                       output_duration, image_capacity, presentation, check_owner):
     scenes = ((contract or {}).get('execution') or {}).get('scenes', [])
     registered = [asset for asset in assets if canonical_asset_role(asset.get('role')) == 'background']
-    if not scenes or (len(scenes) == 1 and not registered) or image_capacity + len(registered) < 1:
+    if (not scenes or (len(scenes) == 1 and not registered)
+            or (reference is None and not registered) or image_capacity + len(registered) < 1):
         return []
     key = await openai_accounts.resolve_openai_key(service.config.get('OPENAI_API_KEY'))
     if not key:
@@ -44,6 +45,8 @@ async def prepare_location_backgrounds(service, reference, directory, contract, 
     for index, span in enumerate(location_spans(scenes)):
         # An unscoped registered background describes the opening location.
         partials = registered if index == 0 else []
+        if reference is None and not partials:
+            continue
         if len(backgrounds) >= image_capacity + len(replaced_ids) + len(partials):
             break
         start, end = span[0]['start'], span[-1]['end']
@@ -57,8 +60,8 @@ async def prepare_location_backgrounds(service, reference, directory, contract, 
         if check_owner:
             check_owner()
         try:
-            frames = await asyncio.to_thread(sample_frames, reference, destination, len(views), 'references',
-                                             frame_fractions=fractions)
+            frames = (await asyncio.to_thread(sample_frames, reference, destination, len(views), 'references',
+                                              frame_fractions=fractions) if reference is not None else [])
             paths = [frame['path'] for frame in frames]
             opening_hint = ''
             if partials:
@@ -66,19 +69,16 @@ async def prepare_location_backgrounds(service, reference, directory, contract, 
                 opening_hint = (
                     f'The first {len(partials)} image(s) show partial views of this same place. '
                     'Treat their visible architecture, fixed landmarks, materials and relative positions as authoritative. '
-                    'Extend that environment past the image edges into a wider view. Preserve their visible regions '
-                    'as parts of one connected physical layout. The remaining previs views guide the surrounding space. '
+                    'Extend that environment past the image edges into a wider view. Rebuild the visible regions '
+                    'as parts of one connected physical layout from the wider viewpoint. Preserve natural '
+                    'perspective and scale. '
                 )
-            elif index == 0 and opening_guide and opening_guide.is_file():
-                paths.append(opening_guide)
-                opening_hint = ('The last reference is an appearance example for this location. Use its fixed '
-                                'features and materials and omit its foreground people and their poses. ')
             prompt = (
                 'Create one wide establishing image of the shared physical location for these shots. '
                 'Reveal the surrounding walkable area and retain the relative positions of fixed landmarks, '
                 'entrances, boundaries and large structures across camera viewpoints. '
-                'Replace previs proxies with the intended environment. No people, movable action props, '
-                'labels, split screens or diagrams. ' + opening_hint +
+                'Use only the static environment. Keep the room empty of people, mannequins, silhouettes, '
+                'floor markers and movable action props. No labels, split screens or diagrams. ' + opening_hint +
                 'Use these shot descriptions only to identify the environment and its static features: ' +
                 json.dumps([scene.get('description', '') for scene in span], ensure_ascii=False)
             )

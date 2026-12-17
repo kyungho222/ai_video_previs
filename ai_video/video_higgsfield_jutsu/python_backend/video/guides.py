@@ -3,19 +3,19 @@ import json
 import logging
 import re
 from pathlib import Path
-from ..spatial_guides import GuideError, SpatialGuideBuilder, OpenAIGuideImageEditor
-from ..scene_flow import FIRST_SCENE_CONTINUITY, continuous_guides
-from ..camera_reference import source_scene_reference
-from ..scenario_snapshots import limit_scenario_frames
-from ..work_settings import video_analysis_model
-from ..previs_timeline import endpoint_guides, timeline_prompt
-from ..prompt_filter import apply_presentation_rules
+from ..spatial.spatial_guides import GuideError, SpatialGuideBuilder, OpenAIGuideImageEditor
+from ..scene.scene_flow import FIRST_SCENE_CONTINUITY, continuous_guides
+from ..spatial.camera_reference import source_scene_reference
+from ..scenario.scenario_snapshots import limit_scenario_frames
+from ..policy.work_settings import video_analysis_model
+from ..previs.previs_timeline import endpoint_guides, timeline_prompt
+from ..policy.prompt_filter import apply_presentation_rules
 from .results import LostLease
-from ..guide_gate import (
+from ..spatial.guide_gate import (
     GATE_POLICY_VERSION, confirmed_guide_conflicts, guide_decision, guide_failure_summary, guide_gate_diagnostic,
 )
-from ..asset_object_bindings import AssetObjectBindings, casting_role_order
-from ..previs_reference import opening_contract_prompt, derive_execution_object_links
+from ..assets.asset_object_bindings import AssetObjectBindings, casting_role_order
+from ..previs.previs_reference import opening_contract_prompt, derive_execution_object_links
 
 
 def verified_guide_inputs(mode, spatial_input, guides, asset_count, image_limit):
@@ -54,7 +54,7 @@ def use_opening_conflict_fallback(metadata, fallback, bundle, job_id, update):
     metadata.setdefault('guideGate', {})['status'] = fallback['status']
     metadata.setdefault('guidePolicy', {})['usedInput'] = fallback['usedInput']
     metadata.pop('characterReferenceDelivery', None)
-    logging.getLogger('uvicorn.error').info(
+    logging.getLogger('uvicorn.error').warning(
         '[guide-gate] job=%s 시작 프리비즈 충돌 · 영상 연출 위임 · %s',
         job_id, ', '.join(fallback['fields']))
     update(metadata=metadata, message='시작 참조의 불일치를 기록하고 해당 항목을 영상 모델에 위임합니다.')
@@ -83,7 +83,7 @@ async def _prepare_spatial_guides(
     confirmed = metadata.get('executionContract')
     if confirmed and spatial_input == 'first_last':
         spatial_input = 'first_frame'
-    from ..openai_accounts import openai_accounts
+    from ..integrations.openai_accounts import openai_accounts
 
     api_key = await openai_accounts.resolve_openai_key(self.service.config.get("OPENAI_API_KEY"))
     capabilities = self.adapter_for(options).capabilities
@@ -208,6 +208,15 @@ async def _prepare_spatial_guides(
         from .event_delivery import _production_source, event_opening_entrances
         story, latest = _production_source(options['scenarioDirection'], options.get('prompt', ''))
         authored_entrances = event_opening_entrances(story, latest, confirmed)
+    from .event_delivery import is_event_job, validate_event_cast
+
+    def validate_mapping_cast(mapped_bundle):
+        from ..audio.audio_policy import scene_text_requirements
+        from ..assets.character_direction import character_records
+
+        validate_event_cast(options, confirmed, character_records(asset_files, mapped_bundle), asset_files,
+                            job_id=job_id, text_requirements=scene_text_requirements(casting_reference))
+
     bundle = await builder.build(
         reference,
         asset_files,
@@ -228,6 +237,7 @@ async def _prepare_spatial_guides(
         scene_manifest=native,
         execution_contract=confirmed,
         authored_entrances=authored_entrances,
+        validate_cast=validate_mapping_cast if is_event_job(options, capabilities.provider) else None,
         reuse_lookup=reuse_lookup,
         binding_store=AssetObjectBindings(self.root / 'runtime/data/asset-object-bindings.sqlite3') if native or confirmed else None,
         binding_source=json.dumps(job['source'],sort_keys=True),
@@ -247,21 +257,25 @@ async def _prepare_spatial_guides(
                                          comparison=options.get('identityComparison'), mode=mode,
                                          spatial_input=requested_spatial_input)
     opening_only = mode == 'spatial' and requested_spatial_input == 'first_frame'
-    decisions, gate_records = [], []
+    decisions, gate_records, forced_conflicts = [], [], []
+    logger = logging.getLogger('uvicorn.error')
     for guide in bundle['guides']:
         image_available = bool(guide.get('name')) and (guide_directory / guide['name']).is_file()
+        is_opening = opening_only and guide.get('index') == 0 and guide.get('time') == 0
         decision = guide_decision(guide, force=force_guides, image_available=image_available,
-                                  opening_only=opening_only and guide.get('index') == 0 and guide.get('time') == 0)
+                                  opening_only=is_opening)
         if fallback and guide.get('index') in fallback['excludedGuideIndices']:
             decision = {'action': 'delegate', 'reason': ', '.join(fallback['fields'])}
         decisions.append((guide, decision))
         record = guide_gate_diagnostic(guide, decision, force=force_guides, image_available=image_available)
         gate_records.append(record)
-        logging.getLogger('uvicorn.error').info(
-            '[guide-gate] job=%s index=%s action=%s reason=%s',
-            job_id, guide.get('index'), decision['action'], decision['reason'])
-        logging.getLogger('uvicorn.error').debug('[guide-gate] job=%s 상세=%s', job_id,
-                                               json.dumps(record, ensure_ascii=False))
+        if decision['action'] == 'block':
+            logger.warning('[guide-gate] job=%s · 영상 생성 차단 · index=%s · 사유=%s',
+                           job_id, guide.get('index'), decision['reason'])
+        elif force_guides and decision['action'] == 'override' and guide_decision(
+                guide, image_available=image_available, opening_only=is_opening)['action'] == 'block':
+            forced_conflicts.append({'index': guide.get('index'), 'reason': decision['reason']})
+        logger.debug('[guide-gate] job=%s 상세=%s', job_id, json.dumps(record, ensure_ascii=False))
     gate_context = {'policyVersion': GATE_POLICY_VERSION, 'decisions': gate_records}
     if fallback:
         metadata['guideGate'] = gate_context
@@ -286,7 +300,9 @@ async def _prepare_spatial_guides(
                                 'warnings': [{'index': guide.get('index'), 'reason': decision['reason'],
                                               'diagnostic': guide.get('verificationDiagnostic')}
                                              for guide, decision in decisions if decision['action'] == 'override']}
-        logging.getLogger('uvicorn.error').warning('[spatial-guides] job=%s 검증 조건 미달 · 경고 기록 후 계속 진행 indices=%s', job_id, overridden)
+        if forced_conflicts:
+            logger.warning('[spatial-guides] job=%s · 가이드 차단 조건에 강제 진행 적용 · %s',
+                           job_id, json.dumps(forced_conflicts, ensure_ascii=False))
         update(metadata=metadata)
     if confirmed:
         accepted = list(bundle['guides'])
@@ -313,7 +329,7 @@ async def _prepare_spatial_guides(
             raise GuideError("시작·종료 이미지 파일을 찾을 수 없습니다.")
         metadata["endpointQualityWarnings"] = warnings
         if warnings:
-            logging.getLogger("uvicorn.error").info(
+            logger.debug(
                 "[endpoint-guides] job=%s 보정 필요 indices=%s · 생성된 입력 이미지로 계속 진행",
                 job_id, warnings,
             )
@@ -401,7 +417,7 @@ def guide_appearance_repairs(report, images, bundle, timeline, *, time_scale=1):
 async def resolve_guide_appearance_review(*, report, images, bundle, timeline, input_format,
                                         force, repair, recheck, save, check_owner, time_scale=1, previous=None):
     """Repair only selected stills, sharing the builder's persisted attempt budget."""
-    from ..spatial_guides import ENDPOINT_GENERATION_ATTEMPTS, GUIDE_GENERATION_ATTEMPTS
+    from ..spatial.spatial_guides import ENDPOINT_GENERATION_ATTEMPTS, GUIDE_GENERATION_ATTEMPTS
     from .validation import exclude_linked_asset_corrections
     report = exclude_linked_asset_corrections(report, timeline)
     limit = ENDPOINT_GENERATION_ATTEMPTS if input_format in ('first_frame', 'first_last') else GUIDE_GENERATION_ATTEMPTS

@@ -300,7 +300,7 @@ def scenario_time_issues(scenes, duration, source):
 
 def scenario_timing(scenes, duration, source):
     """Inspect authored windows without rescaling, inventing time or changing words."""
-    from ..scene_intent import _source_time_range, source_scene_sections
+    from ..scene.scene_intent import _source_time_range, source_scene_sections
     source = re.sub(r'"[^"\\]*(?:\\.[^"\\]*)*"|“[^”]*”', '', source or '')
     authored = {tuple(interval) for line in source.splitlines()
                 if (interval := _source_time_range(line)) is not None}
@@ -368,7 +368,7 @@ def scenario_timing(scenes, duration, source):
 
 def move_scene_title_time_to_body(scene):
     """Place the timing line after the scene's action, preserving authored text."""
-    from ..scene_intent import _source_time_range
+    from ..scene.scene_intent import _source_time_range
 
     title, prompt = scene['title'], scene['prompt']
     headings = [match for match in re.finditer(r'(?m)^##[ \t]+([^\r\n]+)', mask_dialogue(prompt))
@@ -420,6 +420,16 @@ def move_scene_title_time_to_body(scene):
         body = (newline if heading else '') + line + newline + body.lstrip('\r\n')
     prompt = prefix + body + prompt[end:]
     return {**scene, 'title': title[:title_time.start()] if title_time else title, 'prompt': prompt.rstrip()}
+
+SCENARIO_DIALOGUE_FORMAT = {
+    "type": "json_schema", "name": "scenario_dialogue_intent", "strict": True,
+    "schema": {
+        "type": "object", "additionalProperties": False,
+        "properties": {"scope": {"type": "string", "enum": ["none", "some", "all"]}},
+        "required": ["scope"],
+    },
+}
+
 
 SCENARIO_FORMAT = {
     "type": "json_schema", "name": "shortform_scenario", "strict": True,

@@ -1,0 +1,207 @@
+"""Publish job media to the tenant upload directory."""
+
+from hashlib import file_digest, sha256
+from io import BytesIO
+import logging
+import os
+from pathlib import Path
+import re
+from shutil import copyfileobj
+from tempfile import NamedTemporaryFile
+from uuid import UUID
+
+from PIL import Image, ImageDraw
+
+from ..storage.media_archive import ArchiveError
+from .usage_database import usage_database_allowed
+
+logger = logging.getLogger('uvicorn.error')
+UPLOAD_DOMAIN_BY_DATABASE = {'dev_user': 'php8.han.kr', 'testchatbot1': 'test.han.kr'}
+PNG_SIGNATURE = bytes.fromhex('89504e470d0a1a0a')
+
+
+def _upload_path(config, relative_dir):
+    root = Path(config.get('VIDEO_LOG_IMAGE_WEB_ROOT') or '/FileUpload').resolve()
+    destination = root / relative_dir
+    if destination.resolve() != destination or destination.is_symlink():
+        raise ValueError('허용된 저장 폴더와 실제 경로가 다릅니다.')
+    return destination
+
+
+def _chatbot_upload_dir(db_name, chatbot_id):
+    if not usage_database_allowed(db_name, override=True):
+        raise ValueError('올바른 db_name을 입력하세요.')
+    try:
+        chatbot_uuid = str(UUID(chatbot_id))
+    except (AttributeError, TypeError, ValueError):
+        raise ValueError('chatbotid에 올바른 UUID를 입력하세요.') from None
+    domain = UPLOAD_DOMAIN_BY_DATABASE.get(db_name.lower(), f'{db_name}.han.kr')
+    return Path(domain) / chatbot_uuid.rsplit('-', 1)[1]
+
+
+def _upload_public_url(relative_path):
+    domain, *upload_parts = relative_path.parts
+    return f"https://{domain}/study/uploaded_files/{'/'.join(upload_parts)}"
+
+
+def _create_upload_directory(destination):
+    try:
+        destination.mkdir(mode=0o755)
+        return True
+    except FileExistsError:
+        if not destination.is_dir() or destination.is_symlink():
+            raise ValueError('업로드 경로에 폴더가 아닌 항목이 있습니다.') from None
+        return False
+
+
+def _write_upload(target, write):
+    if not target.exists():
+        temp_path = None
+        try:
+            with NamedTemporaryFile(dir=target.parent, suffix='.tmp', delete=False) as temp:
+                temp_path = Path(temp.name)
+                write(temp)
+            temp_path.chmod(0o644)
+            try:
+                os.link(temp_path, target)
+            except FileExistsError:
+                pass
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
+
+
+def _store_png(target, content):
+    _write_upload(target, lambda file: file.write(content))
+    if target.is_symlink() or not target.is_file() or target.read_bytes() != content:
+        raise ValueError('저장 파일이 원본 이미지와 일치하지 않습니다.')
+
+
+def save_guide_image_sample(config, db_name, chatbot_id):
+    relative_dir = _chatbot_upload_dir(db_name, chatbot_id) / 'guide-images'
+    destination = _upload_path(config, relative_dir)
+    created = _create_upload_directory(destination)
+    image = Image.new('RGB', (320, 180), '#d9e6ee')
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 112, 319, 179), fill='#afb9a8')
+    draw.rectangle((111, 96, 209, 130), fill='#a57759')
+    for x, color in ((75, '#2e7095'), (245, '#af6170')):
+        draw.ellipse((x - 9, 57, x + 9, 75), fill=color)
+        draw.line((x, 78, x, 114), fill=color, width=9)
+        draw.line((x - 12, 136, x, 112, x + 12, 136), fill=color, width=6)
+    content = BytesIO()
+    image.save(content, format='PNG')
+    target = destination / 'guide-sample.png'
+    _store_png(target, content.getvalue())
+    path = _upload_public_url(relative_dir)
+    return {'created': created, 'path': path, 'samplePath': f'{path}/{target.name}'}
+
+
+def _publish_guide(archive, config, db_name, chatbot_id, job_id, guide):
+    if archive is None or config.get('PREVIS_STORAGE_MODE') != 'server':
+        return ''
+    stage = '저장 폴더 확인'
+    destination_dir = Path(config.get('VIDEO_LOG_IMAGE_WEB_ROOT') or '/FileUpload')
+    try:
+        if str(UUID(job_id)) != job_id:
+            return ''
+        relative_dir = _chatbot_upload_dir(db_name, chatbot_id) / 'guide-images'
+        destination_dir = _upload_path(config, relative_dir)
+        if not destination_dir.parent.is_dir():
+            raise FileNotFoundError('chatbotid의 상위 폴더 또는 운영 컨테이너 마운트를 확인하세요.')
+
+        stage = '원본 PNG 확인'
+        source = archive.safe_path(Path('runtime/wan') / job_id / 'guides' / guide['name'])
+        content = source.read_bytes()
+        digest = sha256(content).hexdigest()
+        if not content.startswith(PNG_SIGNATURE) or digest != guide.get('sha256'):
+            raise ValueError('spatial guide PNG or checksum invalid')
+
+        stage = '저장 폴더 생성'
+        _create_upload_directory(destination_dir)
+        stage = '이미지 파일 쓰기'
+        target = destination_dir / f'guide-{job_id}-{guide["index"]}.png'
+        _store_png(target, content)
+        return _upload_public_url(relative_dir / target.name)
+    except (OSError, ValueError, ArchiveError) as error:
+        logger.warning(
+            '[영상 완료 로그] 웹 공간 가이드 저장 실패 · job=%s · 단계=%s · 폴더=%s · %s · %s',
+            job_id, stage, destination_dir, type(error).__name__, getattr(error, 'strerror', None) or str(error),
+        )
+        return ''
+
+
+def completed_video_url(archive, config, db_name, chatbot_id, job_id):
+    fallback = f'/api/video/jobs/{job_id}/video'
+    if archive is None or config.get('PREVIS_STORAGE_MODE') != 'server':
+        return fallback
+    try:
+        if str(UUID(job_id)) != job_id:
+            return fallback
+        source = archive.safe_path(Path('runtime/wan') / job_id / 'wan.mp4')
+        if not source.is_file() or source.stat().st_size == 0:
+            return fallback
+        relative_dir = _chatbot_upload_dir(db_name, chatbot_id) / 'previs-video'
+        destination = _upload_path(config, relative_dir)
+        _create_upload_directory(destination)
+        target = destination / f'video-{job_id}.mp4'
+        with source.open('rb') as stream:
+            _write_upload(target, lambda file: copyfileobj(stream, file, length=1024 * 1024))
+            if target.is_symlink() or not target.is_file() or target.stat().st_size != source.stat().st_size:
+                raise ValueError('저장 파일이 원본 영상과 일치하지 않습니다.')
+            stream.seek(0)
+            with target.open('rb') as saved:
+                if file_digest(saved, 'sha256').digest() != file_digest(stream, 'sha256').digest():
+                    raise ValueError('저장 파일이 원본 영상과 일치하지 않습니다.')
+        return _upload_public_url(relative_dir / target.name)
+    except (OSError, ValueError, ArchiveError) as error:
+        logger.warning('[영상 완료 로그] 웹 영상 저장 실패 · job=%s · %s · %s',
+                       job_id, type(error).__name__, error)
+        return fallback
+
+
+def _log_guide(guide_bundle):
+    return next((row for row in guide_bundle.get('guides') or ()
+                 if type(row.get('index')) is int
+                 and re.fullmatch(r'spatial-[0-9]{1,2}\.png', row.get('name') or '')), None)
+
+
+def publish_video_log_guide(job, metadata, *, config, archive):
+    from .video_create_log_delivery import video_create_log_enabled
+
+    options = job['options']
+    db_name = options.get('usageDbName')
+    if config.get('PREVIS_STORAGE_MODE') != 'server':
+        return
+    if not video_create_log_enabled(db_name, options.get('usageLogEnabled'), options.get('usageLogOverride')):
+        return
+    guide = _log_guide(metadata.get('spatialGuides') or {})
+    if guide:
+        chatbot_id = (options.get('workSettings') or {}).get('chatbotid')
+        _publish_guide(archive, config, db_name, chatbot_id, job['id'], guide)
+
+
+def image_log_fields(metadata, options, metering, *, job_id, db_name, chatbot_id, config, archive):
+    guide_bundle = metadata.get('spatialGuides') or {}
+    guide = _log_guide(guide_bundle)
+    image_model = guide_bundle.get('imageModel') if guide else options.get('videoLogImageModel')
+    if guide and not image_model:
+        image_models = {row['model'] for row in metering
+                        if row['modality'] == 'image' and row['call_status'] == 'completed'
+                        and row['model'] != 'unknown'}
+        if len(image_models) == 1:
+            image_model = image_models.pop()
+    target_image = ''
+    if guide:
+        target_image = _publish_guide(archive, config, db_name, chatbot_id, job_id, guide)
+        if not target_image:
+            target_image = f"/api/video/jobs/{job_id}/guides/{guide['index']}"
+    return {
+        'img_input_type': 'shortform',
+        'img_style': 'photo',
+        'img_model': image_model if isinstance(image_model, str) and len(image_model) <= 50 else None,
+        'target_image': target_image,
+        'count': 1,
+        'ratio': metadata.get('outputRatio') or options.get('aspect'),
+        'resolution': options.get('resolution'),
+    }

@@ -7,7 +7,7 @@ import time
 import httpx
 
 from ai_video.jutsu_auth.connection_state import classify_failure
-from ..remote_tools import call_tool, result_data, settle_operation, tool_kind
+from ..integrations.remote_tools import call_tool, result_data, settle_operation, tool_kind
 
 PROJECT_LOOKUP_DELAYS = (0, 1, 3)
 PROJECT_LOOKUP_PAGE_LIMIT = 5
@@ -128,7 +128,6 @@ async def ensure_project(client, job, emit):
     if not previous or previous.get('state') not in ('submitted', 'unconfirmed', 'confirmed'):
         job['projectCreation'] = {'name': name, 'state': 'submitted'}
         started = time.monotonic()
-        emit('log', f'[previs-project] 생성 요청 · 이름={name}')
         emit('checkpoint', None)
         try:
             data = await invoke(client, 'create_project', {'name': name}, emit)
@@ -142,7 +141,8 @@ async def ensure_project(client, job, emit):
             diagnostic = {'result': 'call_failed', **_rpc_diagnostic(error)}
         diagnostic['seconds'] = round(time.monotonic() - started, 2)
         job['projectCreation']['createDiagnostic'] = diagnostic
-        _project_log(emit, '생성 응답', diagnostic)
+        if diagnostic['result'] != 'id_received':
+            _project_log(emit, '생성 응답', diagnostic)
 
     if not isinstance(ident, str) or not ident:
         confirmation_source = 'list_projects'
@@ -164,12 +164,13 @@ async def ensure_project(client, job, emit):
         lookup = {'result': 'confirmed' if ident else 'call_failed' if lookup_error else 'no_confirmed_match',
                   'seconds': round(time.monotonic() - lookup_started, 2), **(lookup_error or {})}
         job['projectCreation']['lookupDiagnostic'] = lookup
-        _project_log(emit, '목록 확인 결과', lookup)
         if not ident:
+            _project_log(emit, '목록 확인 결과', lookup)
             emit('checkpoint', None)
             raise RuntimeError(PROJECT_UNCONFIRMED)
     job['sceneProjectId'] = ident
     job['remoteProjects'] = [ident]
     job['projectCreation'].update(state='confirmed', confirmationSource=confirmation_source)
+    emit('log', f'[previs-project] projectId={ident}')
     emit('checkpoint', None)
     return ident

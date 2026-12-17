@@ -1,3 +1,5 @@
+import asyncio
+import json
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -9,7 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from ai_video.video_higgsfield_jutsu.python_backend.previs import routes
-from ai_video.video_higgsfield_jutsu.python_backend.scenario import sessions
+from ai_video.video_higgsfield_jutsu.python_backend.scenario import generation, sessions
 
 
 @pytest.mark.parametrize("garment", ["한복", "루돌프 복장", "정장", "운동복", None])
@@ -80,3 +82,48 @@ def test_direction_previs_handoff(saved, monkeypatch):
     assert job["scenePrompt"].endswith("역광 유지")
     assert store.create.call_args.args[2] == 15
     assert "건넨 뒤" not in sessions.scenario_prompt(record)
+
+@pytest.mark.parametrize(("summary", "scope", "draft_spoken", "repaired_spoken"), [
+    ("둘이 눈을 마주치고 손만 흔들며 지나간다.", "none", (), None),
+    ("휴대폰에 메시지를 입력하고 화면에 문구만 표시한다.", "none", (0,), ()),
+    ("잔을 건넨 사람이 먼저 한마디 하고 상대가 답한다.", "some", (), (1,)),
+    ("장면이 바뀔 때마다 두 사람이 서로 말을 건넨다.", "all", (0,), (0, 1, 2)),
+    ("남성1이 '천천히 가요'라고 말한다.", "some", (0,), None),
+    ("마지막에 두 사람이 말을 주고받는다.", "some", (), ()),
+])
+def test_scenario_dialogue_uses_context_and_verifies_cards(monkeypatch, summary, scope, draft_spoken, repaired_spoken):
+    def response(payload):
+        return {'output': [{'content': [{'type': 'output_text', 'text': json.dumps(payload)}]}]}
+
+    def cards(spoken):
+        return {'scenes': [{
+            'title': f'장면 {index + 1}', 'direction': '정면 구도',
+            'prompt': '남성1이 잔을 내민다.' + ('\n남성1: "천천히 가요"' if index in spoken else ''),
+        } for index in range(3)]}
+
+    replies = [response({'scope': scope}), response(cards(draft_spoken))]
+    if repaired_spoken is not None:
+        replies.append(response(cards(repaired_spoken)))
+    request = AsyncMock(side_effect=replies)
+    monkeypatch.setattr(generation, '_request_cards', request)
+    monkeypatch.setattr(generation, 'filter_user_prompts', AsyncMock(return_value={'generationRules': ''}))
+
+    def generate():
+        return asyncio.run(generation.generate_scenario(
+            title='장면', summary=summary, model='gemma', api_key=None, transport=None,
+        ))
+
+    if scope == 'some' and repaired_spoken == ():
+        with pytest.raises(RuntimeError, match='대사가 사용자 요청과 일치하지 않습니다'):
+            generate()
+    else:
+        result = generate()
+        expected = draft_spoken if repaired_spoken is None else repaired_spoken
+        assert [index for index, scene in enumerate(result['scenes']) if '남성1:' in scene['prompt']] == list(expected)
+
+    calls = request.await_args_list
+    assert len(calls) == len(replies)
+    assert calls[0].args[0]['text']['format']['name'] == 'scenario_dialogue_intent'
+    assert json.loads(calls[0].args[0]['input'][0]['content'])['summary'] == summary
+    if repaired_spoken is not None:
+        assert 'previousCards' in json.loads(calls[-1].args[0]['input'][1]['content'])

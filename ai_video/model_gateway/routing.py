@@ -11,12 +11,13 @@ import logging
 import os
 from pathlib import Path
 import re
+import time
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 import httpx
 
-from .protocol import chat_payload, response_payload
+from .protocol import chat_payload, chat_usage, response_payload
 
 
 BASES = {
@@ -166,17 +167,28 @@ async def _post_once(http, openai_key, path, body, *, config=None, route=None):
     payload = {**body,'model':route.model} if native else chat_payload(body,route)
     response = await http.post(route.base_url + ('/responses' if native else '/chat/completions'),
                                headers=headers, json=payload)
-    if response.is_success and not native:
+    if not native:
+        clean_headers = {key: value for key, value in response.headers.items()
+                         if key.lower() not in ('content-length', 'content-encoding')}
+        received = None
         try:
-            value = response_payload(response.json())
+            received = response.json()
+            if response.is_success:
+                value = response_payload(received)
+            elif isinstance(received, dict):
+                value = {**received, 'usage': chat_usage(received)}
+            else:
+                value = None
         except (ValueError, KeyError, TypeError, IndexError, AttributeError):
-            response = httpx.Response(502, request=response.request,
-                                      json={'error':{'code':'INVALID_MODEL_RESPONSE'}})
-        else:
-            clean_headers = {key:value for key,value in response.headers.items()
-                             if key.lower() not in ('content-length','content-encoding')}
-            response = httpx.Response(response.status_code, headers=clean_headers,
-                                      request=response.request, json=value)
+            value = None
+        status = response.status_code
+        if value is None and response.is_success:
+            status = 502
+            value = {'error': {'code': 'INVALID_MODEL_RESPONSE'}, 'usage': chat_usage(received)}
+            if isinstance(received, dict) and received.get('id'):
+                value['id'] = received['id']
+        if value is not None:
+            response = httpx.Response(status, headers=clean_headers, request=response.request, json=value)
     response.extensions['model_route'] = {'provider':route.provider,'model':route.model}
     return response
 
@@ -294,15 +306,31 @@ def _log_failure(body, route, status, code, *, fallback, response=None):
 
 
 async def routed_post(http, openai_key, path, body, *, config=None, allow_fallback=True,
-                      openai_key_resolver=None):
+                      openai_key_resolver=None, on_attempt=None):
     """Retry the selected chat model once before falling back to GPT."""
+
+    async def post_attempt(payload, *, route=None):
+        if on_attempt is None:
+            return await _post_once(http, openai_key, path, payload, config=config, route=route)
+        started = time.monotonic()
+        provider = route.provider if route else 'openai'
+        model = route.model if route else payload.get('model')
+        try:
+            response = await _post_once(http, openai_key, path, payload, config=config, route=route)
+        except (httpx.TransportError, asyncio.CancelledError) as error:
+            on_attempt(provider, model, None, type(error).__name__, round((time.monotonic() - started) * 1000))
+            raise
+        failure, _ = _response_failure(response, payload)
+        on_attempt(provider, model, response, failure, round((time.monotonic() - started) * 1000))
+        return response
+
     if path != 'responses':
         if path == 'moderations' and openai_key_resolver is not None:
             openai_key = await openai_key_resolver(openai_key)
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
             try:
-                response = await _post_once(http, openai_key, path, body, config=config)
+                response = await post_attempt(body)
             except httpx.TransportError as error:
                 if path != 'moderations' or attempt == max_attempts:
                     raise
@@ -346,7 +374,7 @@ async def routed_post(http, openai_key, path, body, *, config=None, allow_fallba
         try:
             route = resolve_model(body.get('model'), config=config, openai_key=openai_key,
                                   openai_key_override=key_override)
-            response = await _post_once(http, openai_key, path, body, config=config, route=route)
+            response = await post_attempt(body, route=route)
             code, safety = _response_failure(response, body)
             if code is None:
                 return response
@@ -376,7 +404,7 @@ async def routed_post(http, openai_key, path, body, *, config=None, allow_fallba
     fallback_route = resolve_model(FALLBACK_MODEL, config=config, openai_key=openai_key,
                                    openai_key_override=key_override)
     try:
-        result = await _post_once(http, openai_key, path, fallback_body, config=config, route=fallback_route)
+        result = await post_attempt(fallback_body, route=fallback_route)
     except httpx.TransportError as error:
         # Preserve the selected fallback even when no HTTP response is available.
         error.model_fallback = {'provider':'openai', 'model':FALLBACK_MODEL}

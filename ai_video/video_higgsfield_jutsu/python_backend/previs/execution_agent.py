@@ -15,10 +15,56 @@ _REVIEW_FIELDS = re.compile(
     r'relations\[\d+\]\.(?:target|kind|scope)|initialOwnership\[\d+\]\.(?:owner|hand|prop))'
 )
 _REVIEW_ACTION_FIELD = re.compile(r'(beats\[(\d+)\]\.actions\[(\d+)\])\.action')
+_REVIEW_CAMERA_FIELD = re.compile(r'beats\[(\d+)\]\.camera\.(framing|movement|focus|transition)')
+
+
+def _valid_camera_proposal(path, value, evidence, section, subjects):
+    from ..scene.scene_intent import (_source_camera_focus, _source_camera_framing, _source_camera_movement,
+                               _source_transition)
+
+    field = _REVIEW_CAMERA_FIELD.fullmatch(path)[2]
+    if field == 'focus':
+        if not value or len(set(value)) != len(value) or not set(value) <= set(subjects):
+            return False
+        expected = _source_camera_focus(evidence, section, list(subjects.values()))
+        return not expected or set(value) == set(expected)
+    if field == 'framing':
+        expected = _source_camera_framing(evidence)
+    elif field == 'movement':
+        expected = _source_camera_movement(evidence)
+    else:
+        expected = _source_transition(evidence)
+    return expected is None or value == expected
+
+
+def _scoped_camera_changes(before, after, patches):
+    """Require an effective camera change without moving or replacing any shot."""
+    if len(before) != len(after):
+        return False
+    affected = {}
+    for path, value in patches.items():
+        if match := _REVIEW_CAMERA_FIELD.fullmatch(path):
+            affected.setdefault(int(match[1]), {})[match[2]] = value
+    changed = set()
+    for old, new in zip(before, after):
+        if {k: v for k, v in old.items() if k != 'camera'} != {k: v for k, v in new.items() if k != 'camera'}:
+            return False
+        beat = old.get('sourceBeat')
+        old_camera, new_camera = old['camera'], new['camera']
+        fields = {key for key in old_camera.keys() | new_camera.keys() if old_camera.get(key) != new_camera.get(key)}
+        allowed = affected.get(beat, {})
+        derived = {'directionPolicy'} if {'movement', 'focus'} & allowed.keys() else set()
+        if not fields <= allowed.keys() | derived:
+            return False
+        for field in fields & allowed.keys():
+            if new_camera[field] != allowed[field]:
+                return False
+            changed.add((beat, field))
+    return changed == {(beat, field) for beat, fields in affected.items() for field in fields}
 
 
 def _feasible_action_replacements(item, direction, repair_findings, subjects):
-    from ..scene_contract import PAIR_ACTIONS, PROP_ACTIONS, action_channel
+    from ..scene.scene_contract import PAIR_ACTIONS, PROP_ACTIONS, action_channel
     from ..resources.scene_interaction import _OPERATION_KINDS
     from ..resources.scene_props import scene_prop_key
 
@@ -63,13 +109,14 @@ def _feasible_action_replacements(item, direction, repair_findings, subjects):
 async def review_execution(request, job, design, emit, prepare_execution):
     """Ask the repair model to compare source intent with the plan before Blender."""
     from .policy import DEFAULT_REPAIR_MODEL
-    from ..contract_validation import contract_issues
-    from ..scene_contract import array, obj
-    from ..scene_direction import DIRECTION_SCHEMA
-    from ..scene_response_adapter import extract_scene_object
-    from ..scene_adapter_completion import apply_field_patches, missing_field_items, request_missing_fields
-    from ..scene_contract import SceneValidationError
-    from ..scene_recovery import recover_scene
+    from ..scene.contract_validation import contract_issues
+    from ..scene.scene_contract import array, obj
+    from ..scene.scene_direction import DIRECTION_SCHEMA
+    from ..scene.scene_response_adapter import extract_scene_object
+    from ..scene.scene_adapter_completion import apply_field_patches, missing_field_items, request_missing_fields
+    from ..scene.scene_contract import SceneValidationError
+    from ..scene.scene_recovery import recover_scene
+    from ..scene.scene_intent import source_quote_match, source_scene_sections
 
     source = deduplicate_scenario_echo(job.get('scenePrompt') or job.get('request', ''))
     direction = job.get('sceneDirection')
@@ -113,7 +160,8 @@ async def review_execution(request, job, design, emit, prepare_execution):
         'instructions': (
             ('Review ONLY the blocking-level requirements of the preview. Report issues only for missing scenes, '
              'gross body blocking (travel, posture changes and major interactions with registered objects), '
-             'required subjects, necessary object relationships, explicit camera or '
+             'required subjects, necessary object relationships, explicit camera, explicit gaze targets that guide '
+             'a scene transition, or '
              'scene timing requirements, and missing dialogue words, speaker or vocal window. '
              'Never report fine-grained performance details. Ignore facial expressions, emotion, subtle gaze, '
              'small hand and body motions, self-contact or adjustments to the actor’s own wardrobe or body, '
@@ -141,15 +189,17 @@ async def review_execution(request, job, design, emit, prepare_execution):
             'Held vocal props with a vocal grip follow the vocal track at runtime. '
             'Distinguish missing intent from ordinary proxy rendering limits. Each issue must cite a verbatim '
             'source excerpt. For an incorrect existing field give its exact path in authoredFieldIndex; '
-            'use an empty path for omissions or ambiguity. Return findings only, with no new design or coordinates. '
+            'For an incorrect camera use beats[N].camera.framing, .movement, .focus or .transition. '
+            'Use an empty path for omissions or ambiguity. Return findings only, with no new design or coordinates. '
             'Use matched only when you found no issue or uncertainty within the review scope.'
         ),
         'input': json.dumps({
             'source': source, 'execution': execution, 'pythonSupportChecks': list(support_summary.values()),
+            'pythonDesignGaps': (job.get('designCoverage') or {}).get('issues', []),
             'dialogue': {key: dialogue.get(key, []) for key in ('cues', 'issues')},
             'authoredFieldIndex': {
                 'subjects': [row['id'] for row in direction.get('subjects', [])],
-                'beats': [{'card': beat.get('card'), 'actions': [
+                'beats': [{'card': beat.get('card'), 'camera': beat.get('camera'), 'actions': [
                     {key: row[key] for key in ('subject', 'action', 'target') if key in row}
                     for row in beat.get('actions', [])
                 ]} for beat in direction.get('beats', [])],
@@ -197,17 +247,19 @@ async def review_execution(request, job, design, emit, prepare_execution):
     if report['status'] == 'unverified' and not report['issues']:
         report['issues'].append({'kind': 'ai_execution_preflight', 'status': 'unverified',
                                  'message': '실행 전 AI 검증 결과를 확인하지 못했습니다.'})
-    for issue in report['issues'][:8]:
+    for issue in [row for row in report['issues'] if row.get('status') == 'mismatch'][:3]:
         detail = ' '.join(str(issue.get('message') or issue['kind']).split())[:240]
-        emit('log', f"[previs-feedback] 검수 발견 · {detail} · 수정 경로={issue.get('path') or '미지정'}")
-    if (job.get('regenerateIncomplete') and not job.get('executionAgentEnabled')
-            or job.get('executionAgentEnabled') and report['status'] == 'unverified'):
-        emit('log', '[previs-feedback] 필드 보정 생략 · ' + (
-            '에이전트 꺼짐·재생성 경로' if not job.get('executionAgentEnabled') else '검수 미확인'))
+        path = f" · 수정 경로={issue['path']}" if issue.get('path') else ''
+        emit('log', f"[previs-feedback] 검수 발견 · {detail}{path}")
+    if job.get('regenerateIncomplete') and not job.get('executionAgentEnabled'):
+        emit('log', '[previs-feedback] 필드 보정 생략 · 에이전트 꺼짐·재생성 경로')
         emit('log', f"[previs-validation] 실행 전 AI 검증 · {report['status']} · 문제 {len(report['issues'])}건")
         emit('checkpoint', None)
         return design
     relations = direction.get('relations') or []
+    beats = direction.get('beats') or []
+    sections = source_scene_sections(source)
+    camera_sources = {}
     repair_findings, support_paths = {}, set()
     for row in report['issues']:
         path = row.get('path', '')
@@ -216,9 +268,16 @@ async def review_execution(request, job, design, emit, prepare_execution):
         indices = re.match(r'beats\[(\d+)\]\.actions\[(\d+)\]', path)
         if indices:
             beat, action = map(int, indices.groups())
-            beats = direction.get('beats') or []
             if beat >= len(beats) or action >= len(beats[beat].get('actions') or []):
                 continue
+        if job.get('executionAgentEnabled') and (camera := _REVIEW_CAMERA_FIELD.fullmatch(path)):
+            beat_index = int(camera[1])
+            card = beats[beat_index].get('card') if beat_index < len(beats) else None
+            local = sections[card]['text'] if type(card) is int and 0 <= card < len(sections) else (
+                source if len(beats) == 1 and not sections else '')
+            if source_quote_match(row['sourceQuote'], local):
+                repair_findings[path] = row
+                camera_sources[path] = local
         if _REVIEW_FIELDS.fullmatch(path):
             repair_findings[path] = row
         match = re.fullmatch(r'(relations\[(\d+)\])(?:\.(?:target|kind|scope))?', path)
@@ -255,6 +314,11 @@ async def review_execution(request, job, design, emit, prepare_execution):
         fields = missing_field_items(field_error, direction, finding['sourceQuote'], DIRECTION_SCHEMA)
         for item in fields:
             item['context'].update(issue=finding['message'])
+            if path in camera_sources:
+                beat_index = int(_REVIEW_CAMERA_FIELD.fullmatch(path)[1])
+                item['context'].update(sourceCard=beats[beat_index].get('card'),
+                    currentCamera=beats[beat_index].get('camera'),
+                    subjects=[{key: obj[key] for key in ('id', 'label', 'kind')} for obj in subjects.values()])
             if match := _REVIEW_ACTION_FIELD.fullmatch(path):
                 beat = int(match[2])
                 authored = direction['beats'][beat]['actions'][int(match[3])]
@@ -296,7 +360,7 @@ async def review_execution(request, job, design, emit, prepare_execution):
             for path in (action_path, target_path):
                 if indexed.pop(path, None):
                     skipped_fields.append({'path': path, 'reason': 'incomplete_action_target_group'})
-    if report['issues'] and not indexed:
+    if repair_findings and not indexed:
         reasons = sorted({row['reason'] for row in skipped_fields})
         emit('log', '[previs-feedback] 필드 보정 호출 생략 · 실행 가능한 수정 경로 0개'
              + (' · ' + ', '.join(reasons) if reasons else ''))
@@ -309,26 +373,33 @@ async def review_execution(request, job, design, emit, prepare_execution):
         report.setdefault('repair', {'used': 0, 'status': 'skipped_no_executable_fields',
                                      'paths': [], 'applied': []}).setdefault('skippedFields', []).extend(skipped_fields)
     repair = report.get('repair', {})
+    confirmed_paths = set()
     if patches:
         for path, value in list(patches.items()):
+            if path in camera_sources and not _valid_camera_proposal(
+                    path, value, repair_findings[path]['sourceQuote'], camera_sources[path], subjects):
+                repair.setdefault('fieldRejections', []).append({'path': path, 'reason': 'camera_source_conflict'})
+                del patches[path]
+                continue
             if path.endswith('.target') and (value != 'camera' or path.startswith('relations[')):
                 field = next(item for item in items if item['path'] == path)
                 if value not in {row['id'] for row in field['context']['subjects']}:
                     repair.setdefault('fieldRejections', []).append({'path': path, 'reason': 'unregistered_target'})
                     del patches[path]
         for action_path, target_path in coupled_actions.items():
-            confirmed_paths = {action_path, target_path}.intersection(patches)
-            if not confirmed_paths:
+            proposed_pair = {action_path, target_path}.intersection(patches)
+            if not proposed_pair:
                 continue
-            if len(confirmed_paths) == 2:
+            if len(proposed_pair) == 2:
                 candidate = apply_field_patches(direction, {target_path: patches[target_path]})
                 feasible, _ = _feasible_action_replacements(indexed[action_path], candidate, {}, subjects)
                 if patches[action_path] in feasible:
                     continue
-            for path in confirmed_paths:
+            for path in proposed_pair:
                 repair.setdefault('fieldRejections', []).append(
                     {'path': path, 'reason': 'incompatible_action_target_group'})
                 patches.pop(path, None)
+        confirmed_paths = set(patches)
         patches = {path: value for path, value in patches.items()
                    if apply_field_patches(direction, {path: value}) != direction}
         repair['applied'] = list(patches)
@@ -350,16 +421,25 @@ async def review_execution(request, job, design, emit, prepare_execution):
                         {s['id'] for s in candidate_design['subjects']} != {s['id'] for s in design['subjects']}):
                     raise ValueError('candidate_binding_changed')
 
-            from ..scene_contract import action_channel
+            from ..scene.scene_contract import action_channel
 
             def track_keys(plan, *, compare_action=True):
                 return sorted((t['subject'], t.get('channel') or action_channel(t['action'], t.get('bodyPart')),
                                t['start'], t['end'], t['action'] if compare_action else '') for t in plan['tracks'])
 
             allow_action_patch = any(path.endswith('.action') for path in patches)
+            camera_paths = {path: value for path, value in patches.items() if _REVIEW_CAMERA_FIELD.fullmatch(path)}
+            camera_valid = (_scoped_camera_changes(design['scenes'], candidate_design['scenes'], camera_paths)
+                            if camera_paths else candidate_design['scenes'] == design['scenes'])
+            camera_only = len(camera_paths) == len(patches)
             if (track_keys(candidate_design, compare_action=not allow_action_patch)
                     != track_keys(design, compare_action=not allow_action_patch)
-                    or candidate_design['scenes'] != design['scenes']
+                    or not camera_valid
+                    or (camera_only and {k: v for k, v in candidate_design.items() if k != 'scenes'}
+                        != {k: v for k, v in design.items() if k != 'scenes'})
+                    or (job.get('executionAgentEnabled') and
+                        ((candidate_job.get('sceneAdapter') or {}).get('dialogue') or {}).get('cues', [])
+                        != ((job.get('sceneAdapter') or {}).get('dialogue') or {}).get('cues', []))
                     or candidate_job['sceneState'].get('supportValidation', {}).get('issues')):
                 raise ValueError('prepared_execution_revalidation_failed')
         except (ValueError, TypeError, KeyError, AttributeError, RuntimeError) as error:
@@ -371,8 +451,12 @@ async def review_execution(request, job, design, emit, prepare_execution):
             report = job['executionPreflight']
             report['repair']['revalidation'] = {'status': 'accepted', 'scope': 'execution_preflight'}
             report['patchedPaths'] = list(patches)
-            report['issues'] = [row for row in report['issues']
-                                if not any(repair_findings[path] == row for path in patches)]
+            remaining = []
+            for row in report['issues']:
+                requested = {path for path, finding in repair_findings.items() if finding == row}
+                if not requested.intersection(patches) or not requested <= confirmed_paths:
+                    remaining.append(row)
+            report['issues'] = remaining
             report['status'] = 'issues_found' if report['issues'] else 'patched_pending_measurement'
             design = candidate_design
             support_issues = []
@@ -384,14 +468,17 @@ async def review_execution(request, job, design, emit, prepare_execution):
         for issue in support_issues[:3]:
             if issue.get('reason') == 'unresolved_support_exit' and isinstance(issue.get('start'), (int, float)):
                 emit('log', f"[previs-validation] 지지면을 벗어나는 경로 · {issue.get('subject', '?')} · {issue['start']:.3f}초")
-    if report['issues'] or report.get('patchedPaths'):
-        paths = report.get('patchedPaths') or []
-        emit('log', '[previs-feedback] 설계 반영 · patchedPaths=' + str(paths))
     if (repair := report.get('repair')) is not None:
         emit('log', f"[previs-validation] 실행 전 보정 · {(repair.get('revalidation') or {}).get('status', repair['status'])}"
                     f" · 요청 필드 {len(repair.get('paths', []))}건 · 적용 {len(repair.get('applied', []))}건"
                     f" · 생략 {len(repair.get('skippedFields', []))}건")
-    emit('log', f"[previs-validation] 실행 전 AI 검증 · {report['status']} · 문제 {len(report['issues'])}건")
+    ai_issues = [row for row in report['issues'] if row.get('kind') == 'ai_execution_preflight']
+    ai_mismatches = sum(row.get('status') == 'mismatch' for row in ai_issues)
+    ai_unverified = any(row.get('status') == 'unverified' for row in ai_issues)
+    summary = ['[previs-validation] 실행 전 검증',
+               f'AI 불일치 {ai_mismatches}건' + (' · AI 미확인 포함' if ai_unverified else ''),
+               f'Python 지지·이동 불일치 {len(support_issues)}건']
+    emit('log', ' · '.join(summary))
     emit('checkpoint', None)
     return design
 

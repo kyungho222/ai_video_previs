@@ -11,7 +11,7 @@ from pathlib import Path
 from ..resources.scene_interaction import _BODY_CONTROLLED, _HELD_TASKS
 from ..resources.scene_motion import ENVIRONMENT_PROP_ACTIONS, PROP_INTERACTION_ACTIONS
 from ..resources.scene_props import scene_prop_key
-from ..scene_contract import EXPRESSION_ACTIONS, PAIR_ACTIONS, validate_scene
+from ..scene.scene_contract import EXPRESSION_ACTIONS, PAIR_ACTIONS, validate_scene
 
 
 def diagnostics_filename(job_id=None):

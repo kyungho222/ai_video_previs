@@ -6,7 +6,7 @@ import math
 
 import httpx
 
-from ..scene_response_adapter import extract_scene_object
+from ..scene.scene_response_adapter import extract_scene_object
 
 STAGE = "프리비즈 미구현 동작 Python 생성"
 MAX_TRACKS = 8

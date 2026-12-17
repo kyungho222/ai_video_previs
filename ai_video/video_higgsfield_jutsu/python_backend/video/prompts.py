@@ -7,11 +7,11 @@ import time
 from copy import deepcopy
 
 import httpx
-from ..asset_roles import canonical_asset_role
-from ..creative_policy import KOREAN_ATMOSPHERE_RULE
-from ..audio_policy import SCENARIO_SPEAKER_PLACEHOLDER, resolve_speaker_labels, schedule_scene_dialogue
-from ..scene_flow import SCENE_FLOW_RULES
-from ..character_voice import (bind_voice_cues, verify_voice_bindings, project_voice_profile,
+from ..assets.asset_roles import canonical_asset_role
+from ..policy.creative_policy import KOREAN_ATMOSPHERE_RULE
+from ..audio.audio_policy import SCENARIO_SPEAKER_PLACEHOLDER, resolve_speaker_labels, schedule_scene_dialogue
+from ..scene.scene_flow import SCENE_FLOW_RULES
+from ..audio.character_voice import (bind_voice_cues, verify_voice_bindings, project_voice_profile,
                                timed_voice_overlaps, spoken_cue_rows, performance_expression_notes, authored_performance_notes,
                                validate_vocal_contract, render_wan_timed_dialogue, verified_spoken_cue_rows,
                                mark_offscreen_dialogue, render_wan_natural_dialogue, WAN_NATURAL_DIALOGUE, WAN_SYNCHRONIZED_DIALOGUE)
@@ -43,7 +43,7 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
     No free-prose action interpretation: exact assigned words and an explicit
     speaker/directive establish a removable duplicate. Ambiguous text stays.
     """
-    from ..scene_intent import source_scene_sections
+    from ..scene.scene_intent import source_scene_sections
     from ..scenario.contract import DIALOGUE_SPEAKER_PREFIX, scene_directive
     sections = [] if source_fragment else source_scene_sections(text)
     span = max(source_duration, max((s['range'][1] for s in sections if s.get('range')), default=0))
@@ -83,7 +83,7 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
                         r'(?<![\d.])(\d+(?:\.\d+)?\s*(?:초|s)?\s*[~～–—-]\s*\d+(?:\.\d+)?\s*(?:초|s))'
                         r'\s*(?:동안에는|동안|에는|은|는)?\s*(?:가창|발화|대사)\s*(?:없이|없음|없다|하지\s*않)',
                         line, re.I):
-                    from ..scene_intent import _source_time_range
+                    from ..scene.scene_intent import _source_time_range
                     interval = _source_time_range(rest[1])
                     if interval is None or interval[1] > span:
                         continue
@@ -149,7 +149,7 @@ def project_spoken_source(text, cues, cast, cast_ids, *, duration, source_durati
             match = re.fullmatch(r'\s*(?:[-*]\s*)?(?:대사[ \t]*[:：][ \t]*)?'+DIALOGUE_SPEAKER_PREFIX+r'([^:：\n]+)[:：]\s*(?:"([\s\S]*)"|“([\s\S]*)”)\s*', line, re.I)
             if match:
                 label = match[1].strip(); words = match[2] if match[2] is not None else match[3]
-                from ..scene_intent import _source_time_range
+                from ..scene.scene_intent import _source_time_range
                 timed = re.fullmatch(r'\(([^()]+)\)\s*(.+)|(.+?)\s*\(([^()]+)\)', label)
                 authored = _source_time_range(timed[1] or timed[4]) if timed else None
                 if authored:
@@ -682,11 +682,12 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                           scoped_wan_mp4=False, excluded_camera_objects=(), audio_driven=False,
                           replicate_prompt_limit=None, job_id=None):
     """Assemble selected direction once; all integrity/provenance stays internal."""
-    from ..previs_reference import select_video_direction, _contract_json, continuous_shot_groups
-    from ..character_direction import resolve_scene_appearance
+    from ..previs.previs_reference import select_video_direction, _contract_json, continuous_shot_groups
+    from ..assets.character_direction import resolve_scene_appearance
     from .policy import WAN_MP4_STAGING_RULE, WAN_MP4_STAGING_USE, wan_unlinked_object_directions
     started=time.monotonic()
     sends_video=reference_mode in ('video','spatial_motion')
+    wan_design = scoped_wan_mp4
     scoped_wan_mp4 = scoped_wan_mp4 and (reference_mode == 'video' or
         (reference_mode == 'spatial_motion' and spatial_input == 'references'))
     full_mp4 = (compact_profile == 'seedance-v2' and reference_mode == 'video'
@@ -749,13 +750,12 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             sections.append({'name':name,'text':name.upper().replace('_',' ')+'\n'+text,'protected':protected})
     references=[]
     if scoped_wan_mp4:
+        from .policy import WAN_CAMERA_STAGING_CAST_RULE, WAN_SHOT_BOUNDARY_RULE
+
         references.append(WAN_MP4_STAGING_RULE)
         if camera_staging:
-            references.append('Video 1 may show scenery without performers. Use the written staging, timing and '
-                              'cast references to place and move each performer. Keep the scene populated as requested.')
-        references.append('Only requested performers may appear on stage; do not add a band, backing singers or extras. '
-                          'Honor each requested framing change at its scene boundary. When the shot continues, ease from '
-                          'the preceding framing without a sudden zoom jump; preserve explicit cuts.')
+            references.append(WAN_CAMERA_STAGING_CAST_RULE)
+        references.append(WAN_SHOT_BOUNDARY_RULE)
     elif sends_video and camera_staging:
         from .camera_mp4 import CAMERA_MP4_RULE
         references.append(CAMERA_MP4_RULE)
@@ -903,7 +903,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             if asset.get('appearance'):row['appearance']=asset['appearance']
         if asset_images:row['image']=index
         cast_rows.append(row)
-    from ..character_direction import (apply_bound_wardrobe_defaults, match_wardrobe_references, project_cast_appearance,
+    from ..assets.character_direction import (apply_bound_wardrobe_defaults, match_wardrobe_references, project_cast_appearance,
                                        recover_authored_appearance, resolve_scene_appearance, wardrobe_reference_line)
     identity_references = {}
     opening_ids = {item['id'] for item in data['opening'] if item.get('presence') == 'in_frame'
@@ -950,7 +950,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         asset_objects=asset_objects)
     conflicts.extend({'kind': item['reason'], 'object': item['object'], 'status': 'unverified'}
                      for item in appearance_projection if item['status'] == 'unresolved')
-    from ..character_voice import character_delivery_defaults
+    from ..audio.character_voice import character_delivery_defaults
     default_delivery,default_delivery_diagnostics=character_delivery_defaults(cast,user_prompt or scene_prompt)
     object_delivery_defaults={cast_ids[ident]:deepcopy(attrs) for ident,attrs in default_delivery.items()
                               if cast_ids.get(ident) in known_ids}
@@ -964,7 +964,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             'change appearance. Explicit changes describe intended transitions; do not treat this as an instant cut '
             'or invent a transformation. Unlisted appearance details retain the assigned asset identity.')
     if scoped_wan_mp4:
-        from ..character_direction import authored_wardrobe_events
+        from ..assets.character_direction import authored_wardrobe_events
         wardrobe = authored_wardrobe_events(contract['execution'], user_prompt, scene_prompt, output_duration)
         if wardrobe:
             appearance_timeline['wardrobeEvents'] = wardrobe
@@ -1005,6 +1005,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         appearance_delivery['rule'] += (' descriptionFromCast refers to CAST ASSETS.')
         add('appearance_timeline', appearance_delivery)
     add('opening',{'objects':data['opening'],'relations':data['openingLayout']})
+    if wan_design:
+        from ..previs.previs_reference import shared_scene_direction
+        add('shared_scene_direction', shared_scene_direction(contract, output_duration))
     add('key_actions',data['actions'])
     take_groups=continuous_shot_groups(contract,output_duration,source=user_prompt or scene_prompt)
     camera_delivery=[];continuous_cards=set();grouped_indices=set()
@@ -1044,7 +1047,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     add('camera',camera_delivery)
     if data.get('sceneFlow'):
         flow=deepcopy(data['sceneFlow'])
-        from ..scene_intent import source_scene_sections
+        from ..scene.scene_intent import source_scene_sections
         if any(source_scene_sections(text) for text in (user_prompt,scene_prompt)):
             # This AI-authored synopsis has no actor/action binding. The exact
             # source cards remain in USER CONTEXT and measured actions govern
@@ -1089,7 +1092,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     continuity={'rule':data['continuity'],'changes':data['changes']}
     if data.get('rootContinuity'):continuity['root']=data['rootContinuity']
     if data.get('supportRelations'):continuity['supports']=data['supportRelations']
-    from ..previs_reference import measured_prop_holds
+    from ..previs.previs_reference import measured_prop_holds
     held_props=measured_prop_holds(contract,output_duration)
     if held_props:
         continuity['heldProps']=held_props
@@ -1121,7 +1124,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                         round(s['end']*output_duration/contract['duration'],6)]
                        for s in contract['execution']['scenes']])
     cues=voice_links['cues'];cue_voices=voice_links['bindings']
-    from ..character_profiles import strip_applied_common_voice
+    from ..assets.character_profiles import strip_applied_common_voice
     projected_sources=[];no_speech=[]
     for source_name,text in (('latest',user_prompt),('original',scene_prompt)):
         projected,intervals,changes=project_spoken_source(strip_applied_common_voice(text or '',cast),cues,cast,cast_ids,
@@ -1179,7 +1182,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                 if not quote.search(block) and re.search(r'(?im)^\s*(?:가사|lyrics|대사|dialogue|script)\s*[:：]',block):literals.append(block)
             else:retained.append((source_name,block))
     scene_dialogue_timing = schedule_scene_dialogue(voice_links['cues'], vocal_cues or {}, no_speech)
-    from ..scene_intent import source_scene_sections
+    from ..scene.scene_intent import source_scene_sections
     speech_source = user_prompt if source_scene_sections(user_prompt) else scene_prompt or user_prompt
     mark_offscreen_dialogue(voice_links['cues'], speech_source, contract['execution']['scenes'])
     for actor in cast_rows:
@@ -1559,7 +1562,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             asset_rules = asset_rules.replace(ASSET_AUTHORITY_RULES, ASSET_DELIVERY_AUTHORITY_RULES)
         policies = delivery_common_policies(asset_rules=asset_rules, presentation=presentation,
             audio_rule=audio_rule, reference_edit=sends_video and supports_reference_edit)
-    from ..audio_policy import visual_text_instructions
+    from ..audio.audio_policy import visual_text_instructions
     text_directions = visual_text_instructions((vocal_cues or {}).get('textDirections', ()))
     if text_directions:
         add('in_scene_text', 'IN-SCENE TEXT\n' + text_directions)
@@ -1844,14 +1847,14 @@ def _wan_visual_completion(direction):
 
 
 def _delegate_wan_performance(delivery, *, include_camera_checkpoints=False):
-    from ..previs_reference import _contract_json
+    from ..previs.previs_reference import _contract_json
     from .policy import WAN_CONTEXTUAL_MP4_USE, WAN_MP4_STAGING_USE
 
     original = delivery['sections']
     internal_sections = _WAN_PROXY_SECTIONS if include_camera_checkpoints else _WAN_CONTEXTUAL_PROXY_SECTIONS
     sections = [section for section in original if section['name'] not in internal_sections]
     text_led = (delivery.get('requestedReferenceUse') == WAN_MP4_STAGING_USE
-                and delivery.get('referencePolicyVersion') == 3)
+                and delivery.get('referencePolicyVersion') in (3, 4, 5))
     if text_led:
         visual_tasks = _wan_visual_completion(delivery['selectedDirection'])
         if visual_tasks:
@@ -1871,7 +1874,7 @@ def _delegate_wan_performance(delivery, *, include_camera_checkpoints=False):
                    'videoModelDirectsFinePerformance': True,
                    'internalProxySections': [row['name'] for row in original if row not in sections]}
     if text_led:
-        diagnostics.update(visualDirectionAuthority='latest_user_request', mp4Authority='optional_visual_reference',
+        diagnostics.update(visualDirectionAuthority='latest_user_request', mp4Authority=('verified_staging' if delivery.get('referencePolicyVersion') in (4, 5) else 'optional_visual_reference'),
                            visualCompletionCount=len(visual_tasks))
     result = {**delivery, 'sections': sections, 'prompt': prompt, 'diagnostics': diagnostics,
               'wanPerformanceProjection': {'sourceSections': original, 'sourceHash': delivery['sha256'],
@@ -1929,7 +1932,7 @@ def _timed_direction_section(section):
 
 
 def _compact_wan_timed_direction(delivery):
-    from ..previs_reference import _contract_json
+    from ..previs.previs_reference import _contract_json
 
     source = delivery['sections']
     sections = [_timed_direction_section(section) for section in source]
@@ -1952,7 +1955,7 @@ def _compact_wan_timed_direction(delivery):
 
 def compact_delivery_for_budget(delivery, target, *, profile="", mp4_samples=(),
                                 replicate_prompt_limit=None, opening_text=False):
-    from ..previs_reference import _contract_json
+    from ..previs.previs_reference import _contract_json
 
     revision = WAN_OPENING_TEXT_REVISION if opening_text else 5
     sections = compact_delivery_sections(delivery['sections'], profile=profile, revision=revision, mp4_samples=mp4_samples)
@@ -1984,7 +1987,7 @@ def compact_delivery_for_budget(delivery, target, *, profile="", mp4_samples=(),
 
 
 def verify_delivery_prompt(contract, delivery, prompt):
-    from ..previs_reference import verify_execution_contract, _contract_json
+    from ..previs.previs_reference import verify_execution_contract, _contract_json
     from .policy import WAN_MP4_STAGING_USE, wan_mp4_reference_rule
     verify_execution_contract(contract)
     if delivery.get('timingMode') == 'event':

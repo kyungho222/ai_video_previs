@@ -6,17 +6,18 @@ import logging
 import time
 
 from fastapi import HTTPException
-from .errors import AssetError, VideoError
+from .errors import AssetError, VideoError, VideoGenerationRejected
+from .replicate import HAILUO_MODEL, hailuo_billing_usage
 
-from .validation import validate_video_result
-from .submission_diagnostics import log_cast_review, log_unreferenced_object_review
-from ..ai_usage import TERMINAL_VIDEO_STATES, report_usage, usage_row
-from ..usage_registration import record_video_usage
-from ..work_settings import video_analysis_model
-from ..openai_accounts import openai_accounts
-from ..bgm import inspect_audio_activity, inspect_native_audio, mix_background_music, remove_native_audio
-from ..camera_reference import source_scene_reference
-from ..previs_timeline import bind_source_identity
+from .validation import continuity_boundaries, validate_video_result
+from .submission_diagnostics import log_unreferenced_object_review
+from ..usage.ai_usage import TERMINAL_VIDEO_STATES, report_usage, usage_row
+from ..usage.usage_registration import record_video_usage
+from ..policy.work_settings import video_analysis_model
+from ..integrations.openai_accounts import openai_accounts
+from ..audio.bgm import inspect_audio_activity, inspect_native_audio, mix_background_music, remove_native_audio
+from ..spatial.camera_reference import source_scene_reference
+from ..previs.previs_timeline import bind_source_identity
 
 
 TERMINAL = ("completed", "failed")
@@ -53,15 +54,6 @@ async def finish_video_audio(candidate, assets, options, *, voice_expected=False
     if audio_changed:
         final_activity = (await inspect_audio_activity(candidate, dialogue_windows)
                           if final_audio and dialogue_windows is not None else None)
-    if dialogue_windows is not None:
-        logger = logging.getLogger('uvicorn.error')
-        logger.info(
-            '[video-audio-timing] job=%s · 소스=%s · 허용 발화 구간=%s · 오디오 처리=%s · '
-            '후처리 전 오디오=%s · 후처리 후 오디오=%s · 구간 밖 활동은 환경음 포함 · 음성 내용·입모양 미판정',
-            job_id or '-', audio_source, dialogue_windows,
-            '오디오 끔으로 원본 트랙 제거' if mute_action == 'remove_track' else '발화 구간 밖 소리 유지',
-            json.dumps(native_activity or {'status': 'no_track'}, ensure_ascii=False),
-            json.dumps(final_activity or {'status': 'no_track'}, ensure_ascii=False))
     issues = []
     if music_enabled and not final_audio:
         issues.append("soundtrack_missing")
@@ -69,6 +61,38 @@ async def finish_video_audio(candidate, assets, options, *, voice_expected=False
         issues.append("voice_track_missing")
     if not voice_enabled and not music_enabled and final_audio:
         issues.append("unexpected_audio_track")
+    logger = logging.getLogger('uvicorn.error')
+    if dialogue_windows is not None or issues:
+        before = native_activity or {'status': 'no_track'}
+        after = final_activity or {'status': 'no_track'}
+        detail = {
+            'source': audio_source, 'allowedWindows': dialogue_windows, 'nativeTrack': native_audio,
+            'finalTrack': final_audio, 'muteAction': mute_action, 'mixedBgm': mix_music,
+            'before': before, 'after': after,
+        }
+        problems = {
+            'soundtrack_missing': '요청된 사운드트랙 누락',
+            'voice_track_missing': '발화가 필요한 영상의 원본 오디오 트랙 누락',
+            'unexpected_audio_track': '오디오 비활성 요청에 최종 트랙이 남음',
+        }
+        reasons = [problems[issue] for issue in issues]
+        measurement_errors = dict.fromkeys(str(activity.get('reason') or 'unknown')
+                                          for activity in (before, after) if activity['status'] == 'unavailable')
+        reasons.extend(f'오디오 에너지 측정 실패({reason})' for reason in measurement_errors)
+        if reasons:
+            logger.warning('[video-audio-timing] job=%s · %s · 상세=%s', job_id or '-',
+                           ' · '.join(reasons), json.dumps(detail, ensure_ascii=False))
+        else:
+            first = after.get('firstActivity')
+            action = '원본 트랙 제거' if mute_action == 'remove_track' else '원본 오디오 유지'
+            if mix_music:
+                action += '·배경음 합성'
+            logger.info('[video-audio-timing] job=%s · %s · 허용 발화 구간 %d개 · 첫 소리 %s · 구간 밖 소리 %d건(환경음 포함)',
+                        job_id or '-', action, len(dialogue_windows or ()),
+                        f'{first:g}초' if first is not None else '없음', after.get('outsideDialogueCount', 0))
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug('[video-audio-timing] job=%s · 상세=%s', job_id or '-',
+                             json.dumps(detail, ensure_ascii=False))
     return {
         "status": "issues_found" if issues else "track_checked",
         "voiceEnabled": voice_enabled, "musicEnabled": music_enabled,
@@ -128,6 +152,10 @@ async def _review_completed_video(self, job, owner, reference, candidate, folder
     ]
     delivery = current['metadata'].get('deliveryDirection') or {}
     event_review = delivery.get('timingMode') == 'event'
+    contract = current['metadata'].get('executionContract')
+    segments = (current['metadata'].get('segmentedDelivery') or {}).get('parts', ())
+    event_pairs = continuity_boundaries(contract, options['duration'],
+        segment_starts=[part['start'] for part in segments[1:]]) if event_review else None
     output_report = await validate_video_result(
         optimize_request if analysis_available else None,
         model=review_model,
@@ -144,7 +172,8 @@ async def _review_completed_video(self, job, owner, reference, candidate, folder
         character_direction={key: current["metadata"]["characterDirection"][key]
                              for key in ("status", "cast", "plan")}
                             if current["metadata"].get("characterDirection") else None,
-        execution_contract=None if event_review else current['metadata'].get('executionContract'),
+        execution_contract=None if event_review else contract,
+        event_boundary_pairs=event_pairs,
         output_duration=options['duration'],
         appearance_timeline=delivery.get('appearanceTimeline'),
         audio_timing=current["metadata"].get("audioDelivery"),
@@ -168,6 +197,8 @@ async def _review_completed_video(self, job, owner, reference, candidate, folder
         'issues': [c for c in output_report['checks'] if c['status']=='issue'],
         'audio': (output_report.get('audioVerification') or {}).get('status', 'not_assessed'),
     }
+    if event_pairs:
+        request_compliance['boundaryContinuity'] = output_report['boundaryContinuity']['status']
     source_conflicts=(current['metadata'].get('deliveryDiagnostics') or {}).get('conflicts') or []
     if source_conflicts:
         request_compliance['sourceConflicts']=source_conflicts
@@ -207,14 +238,11 @@ async def _review_completed_video(self, job, owner, reference, candidate, folder
     parts.append(f"audio={request_compliance['audio']}")
     logger = logging.getLogger('uvicorn.error')
     logger.info('[video-validation] job=%s %s', job_id, ' '.join(parts))
-    layout = output_report.get('frameLayout') or {}
-    layout_check = next((row for row in output_report['checks'] if row['category'] == 'frame_layout'), {})
-    if layout:
-        logger.info('[video-frame-layout] job=%s · 판정=%s · 화면 분할 요청=%s · 결과 표본=%s · 경계 후보=%s · %s',
-                    job_id, layout_check.get('status', 'unknown'), layout['explicitMultiViewRequested'],
-                    layout_check.get('times', []), json.dumps(layout['seamCandidates'], ensure_ascii=False),
-                    ' '.join(layout_check.get('detail', '').split())[:400])
-    log_cast_review(job_id, output_report)
+    if event_pairs:
+        boundary = output_report['boundaryContinuity']
+        logger.info('[video-boundary-review] 작업 %s · 판정=%s · 경계 %d개 · 문제 %s',
+                    job_id, boundary['status'], len(boundary['checks']),
+                    ', '.join(f"{issue['time']:g}초" for issue in boundary['issues']) or '없음')
     log_unreferenced_object_review(job_id, current['metadata'].get('submittedPrompt') or '',
                                    output_report['checks'])
     if logger.isEnabledFor(logging.DEBUG):
@@ -249,11 +277,24 @@ async def _wait_for_result(self, job, owner, reference, candidate, folder, updat
         state = result.get("task_status")
         if state in TERMINAL_VIDEO_STATES:
             provider = client.capabilities.provider
+            model = client.capabilities.model
+            metering = result.get("_usage")
+            if provider == "replicate_video" and model == HAILUO_MODEL and state == "SUCCEEDED":
+                delivery = job["metadata"].get("referenceDelivery") or {}
+                reference_seconds = delivery.get("referenceVideoDurationSeconds")
+                if delivery.get("referenceVideoSent") is False:
+                    reference_seconds = 0
+                metering = hailuo_billing_usage(
+                    metering, duration=options["duration"], resolution=options["resolution"],
+                    reference_seconds=reference_seconds,
+                )
             report_usage(save_usage, usage_row(
-                "dashscope" if provider == "wan" else provider, client.capabilities.model,
-                {"usage": result.get("_usage")}, video=True,
+                "dashscope" if provider == "wan" else provider, model,
+                {"usage": metering}, video=True,
                 job_id=job_id, provider_request_id=result.get("_request_id") or job["provider_id"],
-                status=state.lower(), error_code=result.get("code"),
+                video_task_id=(job["provider_id"] if job["metadata"].get("videoGenerationRetry")
+                               and not job["metadata"].get("videoModelFallback") else None),
+                status=state.lower(), error_code=result.get("code"), latency_ms=result.get("_latency_ms"),
             ))
         if state == "SUCCEEDED":
             update(state="downloading", message="완성된 영상을 저장합니다.")
@@ -294,7 +335,7 @@ async def _wait_for_result(self, job, owner, reference, candidate, folder, updat
                 raise LostLease()
             logging.getLogger("uvicorn.error").info("[작업 %s] 영상 생성 완료", job_id)
             self.result_asset(self.store.get(job_id))
-            finalize_video_usage(self, job_id)
+            await asyncio.to_thread(finalize_video_usage, self, job_id)
             return
         if state in ("FAILED", "CANCELED", "UNKNOWN"):
             metadata = {**self.store.get(job_id)["metadata"]}
@@ -309,8 +350,11 @@ async def _wait_for_result(self, job, owner, reference, candidate, folder, updat
                 result = {**result, 'provider_failure': failure}
             message = client.failure_message(result)
             metadata['providerError'] = message
+            if state == "FAILED":
+                update(metadata=metadata)
+                raise VideoGenerationRejected(message)
             update(state="failed", message=message, metadata=metadata, lease=0)
-            finalize_video_usage(self, job_id)
+            await asyncio.to_thread(finalize_video_usage, self, job_id)
             return
         if state not in ("PENDING", "RUNNING") or time.monotonic() > deadline:
             raise VideoError(

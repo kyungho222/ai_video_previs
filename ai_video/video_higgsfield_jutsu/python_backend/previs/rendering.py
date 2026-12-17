@@ -6,10 +6,10 @@ import re
 import time
 from uuid import uuid4
 
-from ..cloud_python import check_cloud_python_size, prepare_cloud_python, motion_requirements
+from ..integrations.cloud_python import check_cloud_python_size, prepare_cloud_python, motion_requirements
 
 
-from ..remote_tools import tool_kind, result_data, call_tool, settle_operation, operation_recovery_needed
+from ..integrations.remote_tools import tool_kind, result_data, call_tool, settle_operation, operation_recovery_needed
 
 
 SCENE_REVIEW_LIMIT = 5
@@ -189,7 +189,7 @@ def count_scene_review(job, kind, code, emit):
 def completion_outcome(job):
     quality = job.get('intentQuality')
     from copy import deepcopy
-    from ..scene_adapter_completion import semantic_completion_handoff
+    from ..scene.scene_adapter_completion import semantic_completion_handoff
     issues=deepcopy((quality or {}).get('issues',[]))
     fallback_mode = (job.get('previsFallback') or {}).get('mode')
     if fallback_mode == 'minimal':

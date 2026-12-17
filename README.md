@@ -185,6 +185,24 @@ Docker에서도 서비스 중지 후 서버의 위 다섯 폴더를 초기화합
 MP4뿐 아니라 DB와 JSON 메타데이터도 함께 복사해야 기존 History를 유지할 수 있습니다.
 이관 확인 전에는 기존 볼륨을 삭제하지 않습니다.
 `deploy.sh`는 배포 전에 마운트된 폴더의 소유자를 서비스 사용자로 설정합니다.
+
+운영 `deploy.compose.yaml`은 호스트의 `/FileUpload` 전체를 컨테이너의 `/FileUpload`에 읽기·쓰기 마운트합니다.
+호스트 경로를 바꾸려면 `VIDEO_LOG_IMAGE_HOST_ROOT`에 모든 업로드 도메인이 들어 있는 루트를 지정합니다.
+기존 `VIDEO_LOG_IMAGE_HOST_PARENT_DIR`의 테넌트별 경로는 새 마운트에서 사용하지 않습니다.
+운영 콘솔의 **공간 가이드 샘플 저장** 버튼과 이미지 저장은
+`<업로드 도메인>/<chatbotid 마지막 12자리>` 폴더를 찾아 그 아래에 `guide-images`를 생성합니다.
+업로드 도메인은 `dev_user`에 `php8.han.kr`, `testchatbot1`에 `test.han.kr`을 사용합니다.
+다른 DB는 `<db_name>.han.kr`을 사용합니다.
+콘솔 버튼은 해당 폴더에 `guide-sample.png`를 저장하고 경로를 표시합니다.
+폴더 생성에는 기존 chatbotid 폴더, 이미지 저장에는 `guide-images`에 컨테이너 사용자(UID 10001)의
+쓰기 권한이 필요합니다. 저장 성공 후 `target_image`에는
+`https://<업로드 도메인>/study/uploaded_files/<chatbotid 마지막 12자리>/guide-images/guide-<작업 UUID>-<가이드 인덱스>.png`를 기록합니다.
+웹서버가 테넌트의 `/study/uploaded_files/`를 운영 저장소의 대응 `/FileUpload/<업로드 도메인>/`에 연결합니다.
+영상 생성 완료 후에는 같은 chatbotid 폴더에 `previs-video`를 준비하고 최종 MP4를 저장합니다.
+`create_video`에는 `https://<업로드 도메인>/study/uploaded_files/<chatbotid 마지막 12자리>/previs-video/video-<작업 UUID>.mp4`를 기록합니다.
+콘솔에서 GIF를 요청하면 `preview-<작업 UUID>.gif`로 저장하고 내려받습니다.
+웹 폴더 저장에 실패하면 `create_video`에는 기존 작업 영상 조회 API 경로를 기록합니다.
+로컬 Compose에는 이 마운트가 없습니다.
 [배포 및 로그 명령어](배포_및_로그_명령어.md)
 
 영상모델 관련 코드는 두 파일로 통합했습니다.

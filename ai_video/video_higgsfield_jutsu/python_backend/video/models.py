@@ -6,6 +6,7 @@ from .errors import VideoError
 
 
 VIDEO_PROMPT_TARGET = 15000
+DEFAULT_VIDEO_PROMPT_LIMIT = 20000
 
 
 def video_prompt_target(prompt_limit, target=None):
@@ -22,7 +23,7 @@ class VideoCapabilities:
     reference_modes: tuple[str, ...] = ("images", "video", "spatial", "spatial_motion")
     spatial_inputs: tuple[str, ...] = ("references", "first_frame", "first_last")
     reference_image_limit: int = 10
-    prompt_limit: int = 20000
+    prompt_limit: int = DEFAULT_VIDEO_PROMPT_LIMIT
     image_min_side: int = 240
     image_max_side: int = 8000
     image_max_aspect: float = 8
@@ -37,6 +38,12 @@ class VideoCapabilities:
     prompt_profile: str = ""
     use_wan_direction: bool = False
     require_concrete_ratio: bool = False
+
+    @property
+    def assembly_prompt_limit(self):
+        if self.prompt_profile == "hailuo-03":
+            return DEFAULT_VIDEO_PROMPT_LIMIT
+        return self.prompt_limit
 
     @property
     def direction_provider(self):
@@ -80,7 +87,7 @@ def register_video_adapter(provider, factory):
 
 def register_builtin_adapters():
     if "wan" not in _FACTORIES:
-        from ..wan import WanClient
+        from ..integrations.wan import WanClient
 
         register_video_adapter(
             "wan",
@@ -123,6 +130,30 @@ def video_model_adapters(adapters):
     return models
 
 
+def supports_video_output(capabilities, *, duration=None, resolution=None):
+    return ((resolution is None or resolution in capabilities.resolutions)
+            and (duration is None or (duration >= capabilities.min_duration
+                 and (capabilities.max_duration is None or duration <= capabilities.max_duration))))
+
+
+def default_video_adapter(adapters, model_adapters, *, provider=None, duration=None, resolution=None):
+    from .replicate import HAILUO_MODEL
+
+    wan = adapters.get("wan")
+    if provider is not None:
+        if provider not in adapters:
+            raise ValueError("VIDEO_DEFAULT_PROVIDER must name a registered video adapter")
+        preferred = adapters[provider]
+    else:
+        preferred = model_adapters.get(("replicate_video", HAILUO_MODEL)) or wan or next(iter(adapters.values()))
+    if (wan is not None and wan.configured and
+            (not preferred.configured or not supports_video_output(
+                preferred.capabilities, duration=duration, resolution=resolution)) and
+            supports_video_output(wan.capabilities, duration=duration, resolution=resolution)):
+        return wan
+    return preferred
+
+
 def resolve_video_model(model_adapters, default_adapter, provider, model):
     """Resolve a public model ID to a configured execution adapter."""
     requested_provider = provider if isinstance(provider, str) and 0 < len(provider) <= 64 else None
@@ -151,8 +182,17 @@ def resolve_video_model(model_adapters, default_adapter, provider, model):
     }
 
 
+def wan_fallback_resolution(resolution):
+    return {"768P": "720P", "2K": "1080P"}.get(resolution, resolution)
+
+
+def effective_video_options(job):
+    fallback = job["metadata"].get("videoModelFallback") or {}
+    return {**job["options"], **fallback.get("options", {})}
+
+
 def registered_video_models(model_adapters):
-    from ..whoami import get_video_catalog
+    from ..integrations.whoami import get_video_catalog
 
     connected = set(model_adapters)
     for adapter in model_adapters.values():

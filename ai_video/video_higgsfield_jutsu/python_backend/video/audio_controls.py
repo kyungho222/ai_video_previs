@@ -1,7 +1,7 @@
 """Independent Wan voice and soundtrack settings."""
 
-from ..audio_policy import generated_audio_rule, is_music_performance
-from .policy import WAN_QUIET_AMBIENCE
+from ..audio.audio_policy import generated_audio_rule, is_music_performance
+from .policy import WAN_ASSIGNED_VOICE_AUDIO
 
 
 def wan_audio_options(body, previous, *, has_music, prompt=''):
@@ -44,7 +44,4 @@ def video_audio_rule(provider, options):
             "Keep instrumental and melody-only sections free of singing, vocal ad-libs and speech. "
             "Keep mouths at rest during those sections. Add no unrequested dialogue or narration."
         )
-    return (
-        "Audio: generate only assigned character voices and preserve requested environmental effects. "
-        + WAN_QUIET_AMBIENCE + " Do not add music or unrequested foreground effects."
-    )
+    return WAN_ASSIGNED_VOICE_AUDIO

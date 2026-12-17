@@ -1,10 +1,10 @@
 """Stable previs agent entry point; planning, execution and remote I/O have separate owners."""
 import time
 from ai_video.jutsu_auth import AuthenticationManager
-from .. import previs_execution
-from .. import previs_planning
+from . import previs_execution
+from . import previs_planning
 from . import workflow as scene_pipeline
-from ..remote_tools import (
+from ..integrations.remote_tools import (
     tool_kind,
     result_data,
     load_workflow_instructions,
@@ -12,8 +12,8 @@ from ..remote_tools import (
     call_tool,
     settle_operation,
 )
-from ..model_client import request_openai
-from ..openai_accounts import openai_accounts
+from ..integrations.model_client import request_openai
+from ..integrations.openai_accounts import openai_accounts
 from .rendering import (
     SCENE_REVIEW_LIMIT,
     CAMERA_QUALITY_REPORT_CODE,
@@ -23,7 +23,7 @@ from .rendering import (
     count_scene_review,
     finalize_current_previs,
 )
-from ..previs_planning import PrevisPreparation
+from .previs_planning import PrevisPreparation
 from .policy import DEFAULT_INITIAL_DESIGN_MODEL, DEFAULT_REPAIR_MODEL
 
 

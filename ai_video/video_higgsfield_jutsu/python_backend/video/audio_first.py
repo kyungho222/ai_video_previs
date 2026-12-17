@@ -7,7 +7,7 @@ import re
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from ..bgm import _run_audio_tool
+from ..audio.bgm import _run_audio_tool
 from .errors import VideoError
 from .errors import MAX_AUDIO_SECONDS, UUID
 

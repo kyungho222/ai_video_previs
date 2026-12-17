@@ -1,4 +1,4 @@
-from ai_video.video_higgsfield_jutsu.python_backend.scene_execution_links import prepare_execution_links
+from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_execution_links import prepare_execution_links
 
 
 def test_camera_bow_turns_the_body_before_bending():
@@ -29,7 +29,7 @@ def test_camera_bow_turns_the_body_before_bending():
 def test_explicit_front_camera_keeps_stage_axis_and_turns_focused_actor():
     from ai_video.video_higgsfield_jutsu.python_backend.resources.scene_motion import sample_track
     from ai_video.video_higgsfield_jutsu.python_backend.resources.scene_runtime import _scene_view_angles
-    from ai_video.video_higgsfield_jutsu.python_backend.scene_direction import direction_candidate
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_direction import direction_candidate
 
     actors = [
         {'id': name, 'kind': 'human', 'position': [x, 0, 0], 'size': [1, 1, 1], 'yaw': 70}
@@ -61,7 +61,7 @@ def test_object_bow_keeps_authored_angle_and_one_fixed_camera_envelope():
     from ai_video.video_higgsfield_jutsu.python_backend.resources.scene_motion import (
         camera_lock_intervals, camera_quality, human_pose, sample_track,
     )
-    from ai_video.video_higgsfield_jutsu.python_backend.scene_execution_links import prepare_execution_links
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_execution_links import prepare_execution_links
 
     actor = {'id': 'woman', 'label': '여성 1', 'kind': 'human', 'position': [0, 1, 0], 'yaw': 360, 'size': [1, 1, 1]}
     prop = {'id': 'tree', 'label': '나무', 'kind': 'prop', 'position': [0, 0, 0], 'yaw': 0, 'size': [1, 1, 2]}

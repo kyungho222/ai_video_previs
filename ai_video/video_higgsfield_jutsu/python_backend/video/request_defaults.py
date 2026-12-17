@@ -3,7 +3,7 @@ import re
 from uuid import uuid4
 
 from fastapi import HTTPException
-from ..previs_reference import ensure_video_reference
+from ..previs.previs_reference import ensure_video_reference
 from .errors import UUID
 
 ASPECTS = frozenset(('21:9', '16:9', '4:3', '1:1', '3:4', '9:16'))

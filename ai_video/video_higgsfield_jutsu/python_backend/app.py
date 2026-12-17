@@ -19,15 +19,16 @@ from .previs.routes import create_previs_router
 from .previs.workflow import execute_job
 from .previs.agent import JutsuAgent
 from .previs.policy import DEFAULT_REPAIR_MODEL
-from .job_repository import VIDEO_QUEUE_LIMIT
-from .history_deletion import HistoryDeletionQueue
-from .runtime_cleanup import IDENTIFIER, RuntimeCleanup
-from .usage_database import UsageDatabase
-from .repositories import FEATURE_ROOT, local_repositories, runtime_base
-from .pipeline_log import logger as pipeline_logger
+from .storage.job_repository import VIDEO_QUEUE_LIMIT
+from .storage.history_deletion import HistoryDeletionQueue
+from .storage.runtime_cleanup import IDENTIFIER, RuntimeCleanup
+from .usage.usage_database import UsageDatabase
+from .usage.video_create_log_images import save_guide_image_sample
+from .storage.repositories import FEATURE_ROOT, local_repositories, runtime_base
+from .service.pipeline_log import logger as pipeline_logger
 from .scenario.routes import create_shortform_router
 from .scenario.sessions import ScenarioSessions
-from .media_archive import ArchiveError, CLEANUP_INTERVAL
+from .storage.media_archive import ArchiveError, CLEANUP_INTERVAL
 
 DEFAULT_ROOT = FEATURE_ROOT
 UUID = r"[a-f0-9-]{36}"
@@ -72,6 +73,11 @@ class JobSlots(asyncio.Semaphore):
 
 class HistoryDeleteRequest(BaseModel):
     jobIds: list[str]
+
+
+class SpatialGuideDirectoryRequest(BaseModel):
+    db_name: str
+    chatbotid: str
 
 
 class Service:
@@ -146,7 +152,7 @@ class Service:
                 await asyncio.to_thread(self.archive.cleanup)
                 manager = getattr(self, 'video_manager', None)
                 if manager is not None and hasattr(manager.assets, 'cleanup_shared'):
-                    from .runtime_cleanup import RuntimeCleanup
+                    from .storage.runtime_cleanup import RuntimeCleanup
                     result = await asyncio.to_thread(RuntimeCleanup(self, manager).cleanup_shared_assets)
                     if result['filesDeleted']:
                         logging.getLogger(__name__).info('[shared-assets] expired files=%s bytes=%s',
@@ -219,6 +225,22 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
             'maxQueuedVideoJobs': VIDEO_QUEUE_LIMIT,
         }, headers={'Cache-Control': 'no-store'})
 
+    @router.post('/api/console/spatial-guide-directory')
+    async def provision_spatial_guide_directory(body: SpatialGuideDirectoryRequest):
+        if service.config.get('PREVIS_STORAGE_MODE') != 'server':
+            raise HTTPException(409, detail='운영 서버에서 공간 가이드 폴더를 생성할 수 있습니다.')
+        try:
+            return await asyncio.to_thread(save_guide_image_sample, service.config, body.db_name, body.chatbotid)
+        except FileNotFoundError:
+            raise HTTPException(409, detail='chatbotid의 업로드 상위 폴더 또는 컨테이너 마운트를 확인하세요.') from None
+        except PermissionError:
+            raise HTTPException(403, detail='영상 서비스의 업로드 폴더 쓰기 권한을 확인하세요.') from None
+        except ValueError as error:
+            raise HTTPException(409, detail=str(error)) from None
+        except OSError:
+            pipeline_logger.exception('공간 가이드 샘플 저장 실패')
+            raise HTTPException(500, detail='공간 가이드 샘플을 저장하지 못했습니다.') from None
+
     @router.get("/api/usage-history")
     async def usage_history(offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100), hidden: bool = False):
         return await asyncio.to_thread(service.usage_history.list_records, service, video_router.manager,
@@ -262,6 +284,18 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
                              result['filesUpdated'],result['videoJobsUpdated'],result['missingFiles'])
         return result
 
+    @router.get("/api/usage-history/production/{job_id}")
+    async def production_usage_history(job_id: str, request: Request):
+        if not re.fullmatch(UUID, job_id):
+            raise HTTPException(404, detail="제작 기록을 찾을 수 없습니다.")
+        data = await asyncio.to_thread(
+            service.usage_history.production_details, job_id, service, video_router.manager,
+            tenant=getattr(request.state, 'tenant_db_name', None),
+        )
+        if data is None:
+            raise HTTPException(404, detail="제작 기록을 찾을 수 없습니다.")
+        return data
+
     @router.get("/api/usage-history/{job_id}")
     async def usage_history_details(job_id: str):
         if not re.fullmatch(UUID, job_id):
@@ -272,7 +306,7 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
         return data
 
     async def run_file_cleanup(action):
-        from .runtime_cleanup import CleanupBusy, CleanupChanged, CleanupFailed
+        from .storage.runtime_cleanup import CleanupBusy, CleanupChanged, CleanupFailed
         try:
             return await asyncio.to_thread(action)
         except (CleanupBusy, CleanupChanged) as error:

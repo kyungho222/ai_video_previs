@@ -2,8 +2,8 @@ import json
 import logging
 
 from ai_video.video_higgsfield_jutsu.python_backend.video.camera_mp4 import wan_reference_trace
-from ai_video.video_higgsfield_jutsu.python_backend.video.submission_diagnostics import log_cast_review, log_object_delivery
-from ai_video.video_higgsfield_jutsu.python_backend.voice_diagnostics import record_voice_trace
+from ai_video.video_higgsfield_jutsu.python_backend.video.submission_diagnostics import log_object_delivery
+from ai_video.video_higgsfield_jutsu.python_backend.audio.voice_diagnostics import record_voice_trace
 
 
 def test_failed_cues_log_prompt_evidence_and_mismatch_without_dialogue(caplog):
@@ -97,7 +97,7 @@ def test_wan_visual_trace_reports_reference_bytes_and_unconfirmed_background(cap
         log_object_delivery('job', 'wan', 'wan3.0-video', 'Image 2: character reference for man.',
                             metadata, images, native_audio=True, reference_audio_count=0)
     assert '[wan-visual-reference]' in caplog.text
-    assert '배경 이미지 [1] · 장면 전체 배경 지시 미확인' in caplog.text
+    assert '배경 이미지 [1] · 공간 참조 지시 미확인' in caplog.text
     assert 'assetId=portrait' in caplog.text and 'sha256=bbbbbbbbbbbb' in caplog.text
     assert '내부 외형 대상 man · 제출문 외형 대상 man' in caplog.text
     assert '얼굴 크롭 미적용(face_identity_ambiguous)' in caplog.text
@@ -116,7 +116,7 @@ def test_output_review_uses_actual_panel_order_for_face_and_resolved_clothes():
     assert result[0]['appearance'] == {'hair': '검은 머리'}
 
 
-def test_event_background_is_scene_wide_even_with_an_object_binding(caplog):
+def test_event_background_extends_the_depicted_region_even_with_an_object_binding(caplog):
     from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
     from ai_video.video_higgsfield_jutsu.python_backend.video.policy import BACKGROUND_USE
 
@@ -126,13 +126,24 @@ def test_event_background_is_scene_wide_even_with_an_object_binding(caplog):
             'scenes': [{'title': '야외', 'prompt': '거리에서 손을 흔든다.'}]}}
     delivery = build_event_delivery(opts, contract, provider='wan', mode='video', assets=images)
     assert f'Image 1: {BACKGROUND_USE}.' in delivery['prompt']
-    assert 'as the same physical space across shots' in delivery['prompt']
-    assert 'Extend unseen areas from that layout' in delivery['prompt']
+    assert 'Use the depicted area as one part of the location' in delivery['prompt']
+    assert 'Extend beyond the image edges' in delivery['prompt']
+    assert 'requested camera viewpoint' in delivery['prompt']
     assert 'reference for tree' not in delivery['prompt']
     with caplog.at_level(logging.INFO, logger='uvicorn.error'):
         log_object_delivery('job', 'wan', 'wan3.0-video', delivery['prompt'], {}, images,
                             native_audio=True, reference_audio_count=0)
-    assert '이미지 1 living room · 첨부\n    장면 전체 배경 우선 적용 지시' in caplog.text
+    assert '이미지 1 living room · 첨부\n    공간 일부·확장 참조 지시' in caplog.text
+
+    expanded = [{**images[0], 'locationWindow': [0, 5]}]
+    result = build_event_delivery(opts, contract, provider='wan', mode='video', assets=expanded)
+    assert 'Image 1: expanded location reference for 0–5s' in result['prompt']
+    assert 'Extend beyond the image edges' in result['prompt']
+    assert 'Video 1: framing, camera moves' in result['prompt']
+    with caplog.at_level(logging.INFO, logger='uvicorn.error'):
+        log_object_delivery('expanded', 'wan', 'wan3.0-video', result['prompt'], {}, expanded,
+                            native_audio=True, reference_audio_count=0)
+    assert '공간 일부·확장 참조 이미지 [1]' in caplog.text
 
 
 def test_wan_generates_only_the_unreferenced_scene_object(caplog):
@@ -167,29 +178,12 @@ def test_wan_generates_only_the_unreferenced_scene_object(caplog):
             assert 'cup' not in entries[0]
 
 
-def test_cast_review_logs_only_issues_in_korean_without_repeating_sample_context(caplog):
-    checks = [
-        {'category': 'cast', 'status': 'pass', 'detail': '인원수 일치', 'times': [0, 5]},
-        {'category': 'identity', 'status': 'issue', 'detail': '5초에 여성 1의 얼굴이 바뀌었습니다.', 'times': [5]},
-        {'category': 'staging', 'status': 'issue',
-         'detail': 'The costume (루돌프.png) is floating behind the character.', 'times': [0, 5]},
-    ]
-    with caplog.at_level(logging.INFO, logger='uvicorn.error'):
-        log_cast_review('pass', {'checks': checks[:1], 'sampledTimes': [0, 5]})
-        log_cast_review('issue', {'checks': checks, 'sampledTimes': [0, 5]})
-
-    assert [record.getMessage().splitlines() for record in caplog.records] == [[
-        '[video-cast-review] 작업 issue · 화면 표본 이슈 2건',
-        '  외형·의상 · 5초 · 5초에 여성 1의 얼굴이 바뀌었습니다.',
-        '  공간·배치 · 0, 5초 · 배치 불일치 발견. 원문은 검수 결과 상세에서 확인할 수 있습니다.',
-    ]]
-    assert checks[2]['detail'] == 'The costume (루돌프.png) is floating behind the character.'
-
-
 def test_unreferenced_submission_groups_positions_and_common_policy(caplog):
+    from ai_video.video_higgsfield_jutsu.python_backend.video.policy import BACKGROUND_USE
+
     prompt = ('Previs staging: opening keyboard in_frame right/middle; opening mouse in_frame center/middle\n'
               'Unreferenced object keyboard: 키보드 1.\nUnreferenced object mouse: 마우스 1.\n'
-              'Image 1: primary scene-wide setting; takes precedence over conflicting setting descriptions and previs scenery.')
+              f'Image 1: {BACKGROUND_USE}.')
     with caplog.at_level(logging.INFO, logger='uvicorn.error'):
         log_object_delivery('job', 'wan', 'wan3.0-video', prompt, {},
                             [{'id': 'office', 'role': 'background'}], native_audio=False,
@@ -236,3 +230,12 @@ def test_wan_first_frame_log_identifies_explicit_opening_input(caplog):
         wan_reference_trace('job', {}, image_count=0, first_frame_count=1, has_video=False)
     assert '시작 프레임 지정 · first_frame 1장' in caplog.text
     assert 'MP4 참조와 first_frame 동시 제출 불가' not in caplog.text
+def test_object_delivery_labels_replicate_models_by_model_family(caplog):
+    with caplog.at_level("INFO"):
+        for model in ("minimax/h3", "bytedance/seedance-2.0"):
+            log_object_delivery("job", "replicate_video", model, "", {}, [],
+                                native_audio=True, reference_audio_count=0)
+
+    assert "· minimax/h3 · 오디오 생성 켬" in caplog.text
+    assert "시댄스 minimax/h3" not in caplog.text
+    assert "· 시댄스 bytedance/seedance-2.0 · 오디오 생성 켬" in caplog.text

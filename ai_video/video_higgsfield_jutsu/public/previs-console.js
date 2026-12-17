@@ -49,8 +49,10 @@ export function createPrevisTasks(storage, key) {
   };
 }
 
+const DEFAULT_VIDEO_MODEL = {provider: 'replicate_video', model: 'minimax/h3', label: 'Hailuo 03 (MiniMax H3)'};
+
 export function videoModelTarget(choice) {
-  const requested = choice ?? {provider: 'wan', model: 'wan3.0-video'};
+  const requested = choice ?? DEFAULT_VIDEO_MODEL;
   const fallback = requested.status === 'adapter_pending' || requested.configured === false;
   return {
     provider: fallback ? requested.fallbackProvider ?? 'wan' : requested.provider,
@@ -82,16 +84,12 @@ export function scenarioOnlyRequirements(requirements, scenario) {
 
 const DEFAULT_PREVIS_MODE = 'gemma_json';
 
-export function bindPrevisChatModel(mode, select, agentToggle) {
+export function bindPrevisChatModel(mode, select) {
   let config = null;
   let declarativeModel = '';
   let directModel = '';
   const available = value => [...select.options].some(option => option.value === value && !option.disabled);
   const sync = () => {
-    if (agentToggle) {
-      agentToggle.disabled = !['gemma_json', 'direct_blender'].includes(mode.value);
-      if (agentToggle.disabled) agentToggle.checked = false;
-    }
     if (!config) return;
     if (mode.value !== 'declarative') {
       const defaultModel = available(config.directBlenderModel)
@@ -123,8 +121,57 @@ export function bindPrevisChatModel(mode, select, agentToggle) {
   };
 }
 
+export function bindUsageDatabaseToggle(toggle, label) {
+  const key = 'previs-console-usage-db-enabled';
+  try {
+    toggle.checked = localStorage.getItem(key) !== 'false';
+  } catch {
+    toggle.checked = true;
+  }
+
+  const render = () => {
+    label.textContent = toggle.checked ? 'ON · 다음 생성 요청부터 등록' : 'OFF';
+  };
+  toggle.addEventListener('change', () => {
+    try {
+      localStorage.setItem(key, String(toggle.checked));
+    } catch {}
+    render();
+  });
+  render();
+  return () => toggle.checked;
+}
+
 export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSettings, previsChatModel, refreshChatModels}) {
   const $ = id => document.getElementById(id);
+  const guideDirectoryButton = $('create-spatial-guide-directory');
+  const guideDirectoryStatus = $('spatial-guide-directory-status');
+  const guideDirectoryEndpoint = '/api/console/spatial-guide-directory';
+  if (guideDirectoryButton && guideDirectoryStatus && apiUrl(guideDirectoryEndpoint) !== guideDirectoryEndpoint) {
+    guideDirectoryButton.hidden = false;
+    guideDirectoryButton.addEventListener('click', async () => {
+      const {db_name, chatbotid} = getWorkSettings();
+      if (!db_name || !chatbotid) {
+        guideDirectoryStatus.textContent = 'dbname과 chatbotid를 입력하세요.';
+        return;
+      }
+      guideDirectoryButton.disabled = true;
+      guideDirectoryStatus.textContent = '공간 가이드 샘플 저장 중…';
+      try {
+        const result = await request(guideDirectoryEndpoint, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({db_name, chatbotid}),
+        });
+        const state = result.created ? '폴더 생성 및 샘플 저장 완료' : '샘플 이미지 확인 완료';
+        guideDirectoryStatus.textContent = state + ' · ' + result.samplePath;
+      } catch (error) {
+        guideDirectoryStatus.textContent = error.message;
+      } finally {
+        guideDirectoryButton.disabled = false;
+      }
+    });
+  }
   const modeSelect = $('previs-mode');
   const currentPrevisMode = () => modeSelect?.value || DEFAULT_PREVIS_MODE;
   function selectPrevisMode(mode = DEFAULT_PREVIS_MODE) {
@@ -667,7 +714,6 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     const submissionSessionId = (!revisionJob && (alongsideRunningPrevis || revisionSourceJobId)) ? null : sessionId;
     const payload = directScript ? {
       ...settings, previsMode, duration, aspect:$('aspect').value,
-      usageLogEnabled:settings.usageLogEnabled === true,
       contentFilterEnabled:settings.contentFilterEnabled !== false,
       ...(revisionJob ? {sourceJobId:revisionJob, sessionId:submissionSessionId, message:requirements}
         : scenarioSessionId ? {sessionId:scenarioSessionId, message:requirements, ...(scenarioDraft ? {timingMode:'event'} : {})}
@@ -676,7 +722,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
           timingMode:'event'
         } : {message:text})
     } : scenarioSessionId ? {
-      previsMode, model: settings.model, usageLogEnabled: settings.usageLogEnabled === true,
+      ...settings, previsMode,
       contentFilterEnabled: settings.contentFilterEnabled !== false,
       sessionId: scenarioSessionId,
       ...(scenarioDraft ? {timingMode:'event'} : {}),
@@ -692,7 +738,6 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       ...settings, previsMode, duration, aspect:$('aspect').value,
       scenarioTitles:pendingScenarioTitles
     };
-    if (usesGemmaDefault && $('execution-agent')?.checked) payload.executionAgentEnabled = true;
     const submittedScenarioSessionId = scenarioSessionId;
     const retryDraft = {
       requirements, scenarioPrompt, scenarioSessionId, scenarioDraft, scenarioTitles:pendingScenarioTitles,
@@ -1072,7 +1117,13 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     return el;
   }
   async function attachWan(result, source, scenePrompt = '', sourceDuration = 5, workSettings, initialVideoDuration) {
+    const initialDuration = initialVideoDuration ?? (Number.isFinite(sourceDuration) ? Math.max(2, Math.round(sourceDuration)) : 5);
     let config = await getVideoConfig();
+    if (config.configured && (initialDuration < config.minDuration ||
+        (config.maxDuration != null && initialDuration > config.maxDuration))) {
+      config = await request('/api/video/config?' + new URLSearchParams({duration: initialDuration}))
+        .catch(() => config);
+    }
     let panelBusy = false;
     let stylesheetPicker = null;
 
@@ -1101,14 +1152,14 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     duration.min = String(Math.max(2, config.minDuration ?? 2));
     duration.max = String(config.maxDuration ?? 30);
     duration.step = '1';
-    duration.value = String(initialVideoDuration ?? (Number.isFinite(sourceDuration) ? Math.max(2, Math.round(sourceDuration)) : 5));
+    duration.value = String(initialDuration);
     duration.required = true;
     const resolutions = config.resolutions ?? ['480P', '720P', '1080P'];
     const resolution = select(resolutions.map(value => [value, value.toLowerCase()]));
     resolution.value = resolutions.includes('480P') ? '480P' : resolutions[0];
     const modelKey = ({provider, model}) => provider + ':' + model;
     const modelChoices = new Map([
-      ...(config.models ?? [{provider: 'wan', model: 'wan3.0-video', label: 'Wan 3.0'}])
+      ...(config.models ?? [DEFAULT_VIDEO_MODEL])
         .map(model => [modelKey(model), model]),
       ...(config.registryModels ?? [])
         .map(model => ['registry:' + model.modelKey, model])
@@ -1117,7 +1168,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       key,
       model.label + (model.status === 'adapter_pending' || model.configured === false ? ' · WAN 대체' : '')
     ]));
-    providerSelect.value = config.model ? modelKey(config) : 'wan:wan3.0-video';
+    providerSelect.value = modelKey(config.model ? config : DEFAULT_VIDEO_MODEL);
     let loadedModelChoice = providerSelect.value;
     const referenceMode = select([
       ['auto', '자동 · MP4 + 에셋 + 시작 구도 참조'],
@@ -1245,11 +1296,13 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       try {
         const characterAssetId = await registerAsset(character);
         const wardrobeAssetId = await registerAsset(outfit);
-        const {db_name, chatbotid} = workSettings ?? getWorkSettings();
+        const consoleSettings = getWorkSettings();
+        const {db_name, chatbotid, mb_id} = consoleSettings.db_name ? consoleSettings : (workSettings ?? consoleSettings);
         const saved = await request('/api/video/worn-styles', {
           method: 'POST',
           headers: {'content-type': 'application/json'},
-          body: JSON.stringify({characterAssetId, wardrobeAssetId, name, db_name, chatbotid})
+          body: JSON.stringify({characterAssetId, wardrobeAssetId, name, db_name, chatbotid, mb_id,
+                                usageLogEnabled: consoleSettings.usageLogEnabled})
         });
         styleStatus.textContent = saved.reused ? '저장된 착용 참조를 불러왔습니다. ' : '착용 참조를 저장했습니다. ';
         const view = document.createElement('a');
@@ -1546,12 +1599,13 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       let trace;
       try {
         const selection = [...selectedAssets];
-        const settings = workSettings ?? getWorkSettings();
-        const {db_name, chatbotid} = settings;
+        const consoleSettings = getWorkSettings();
+        const settings = workSettings ?? consoleSettings;
+        const {db_name, chatbotid, mb_id} = consoleSettings.db_name ? consoleSettings : settings;
         const chatModel = !workSettings && previsChatModel ? previsChatModel.declarativeModel() || undefined : settings.model;
         const body = {
-          usageLogEnabled: getWorkSettings().usageLogEnabled === true,
-          contentFilterEnabled: getWorkSettings().contentFilterEnabled !== false,
+          usageLogEnabled: consoleSettings.usageLogEnabled,
+          contentFilterEnabled: consoleSettings.contentFilterEnabled !== false,
           source,
           prompt: prompt.value.trim(),
           duration: Number(duration.value),
@@ -1560,6 +1614,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
           chatModel: chatModel || undefined,
           db_name,
           chatbotid,
+          mb_id,
           referenceMode: referenceMode.value,
           allowUnverifiedGuides: guideOverride.checked,
           characterMotion: 'independent',
@@ -1814,7 +1869,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       link.textContent = 'MP4 다운로드';
       const gifLink = document.createElement('a');
       gifLink.href = apiUrl(job.gifUrl || '/api/video/jobs/' + job.id + '/gif');
-      gifLink.download = job.gifFileName || 'video-' + job.id + '.gif';
+      gifLink.download = job.gifFileName || 'preview-' + job.id + '.gif';
       gifLink.textContent = 'GIF 다운로드';
       const downloads = document.createElement('div');
       downloads.className = 'downloads';

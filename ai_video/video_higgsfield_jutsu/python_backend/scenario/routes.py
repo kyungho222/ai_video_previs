@@ -3,15 +3,15 @@ import re
 import unicodedata
 from uuid import UUID, uuid4
 from fastapi import APIRouter, HTTPException, Request
-from ..pipeline_log import log_request
+from ..service.pipeline_log import log_request
 from .admission import ScenarioAdmissionCache
-from ..work_settings import request_work_metadata, effective_chat_model
+from ..policy.work_settings import request_work_metadata, effective_chat_model
 from .contract import SCENARIO_REQUEST, resolve_scenario_duration, validate_draft_cards
-from ..prompt_filter import PromptFilterError
-from ..usage_registration import begin_scenario_usage
+from ..policy.prompt_filter import PromptFilterError
+from ..usage.usage_registration import begin_scenario_usage, bind_usage_tenant, same_usage_scope
 from .generation import generate_directions
 from .workflow import create_scenario, ScenarioGenerationError
-from ..openai_accounts import AccountRoutingError, openai_accounts, request_account_db
+from ..integrations.openai_accounts import AccountRoutingError, openai_accounts, request_account_db
 
 # Forty editable cards of up to 12,120 Unicode characters each.
 MAX_CARD_REQUEST_BYTES = 2_000_000
@@ -65,6 +65,7 @@ def create_shortform_router(service):
             raise HTTPException(400, detail="JSON 요청 형식이 올바르지 않습니다.") from None
         if not isinstance(body, dict):
             raise HTTPException(400, detail="제목과 내용을 입력하세요.")
+        body = bind_usage_tenant(request, body)
         title, summary = body.get("title"), body.get("summary")
         if (not isinstance(title, str) or not 1 <= len(title.strip()) <= 120
                 or not isinstance(summary, str) or not 1 <= len(summary.strip()) <= 4000):
@@ -98,6 +99,7 @@ def create_shortform_router(service):
             body = await request.json()
             if not isinstance(body, dict):
                 raise ValueError("시나리오 요청을 확인하세요.")
+            body = bind_usage_tenant(request, body)
             scenes = validate_draft_cards(body.get("scenes"))
             title, summary = _draft_banner(body, {})
             _check_scenario_input(title, summary, *(scene.get(key, "") for scene in scenes
@@ -121,8 +123,18 @@ def create_shortform_router(service):
             raise HTTPException(400, detail=str(error)) from None
         request_id = request.state.pipeline_id
         account_db = request_account_db(request, body, service.config)
-        usage = await begin_scenario_usage(service, body, job_id=str(uuid4()), session_id=session_id,
-                                           request_id=request_id)
+        execution_id = str(uuid4())
+        scenario = {}
+        if session_id:
+            try:
+                saved = service.scenarios.get(session_id)
+                if same_usage_scope(saved.get('settings') or {}, body):
+                    scenario = saved
+            except (OSError, ValueError):
+                pass
+        root_id = scenario.get('job_id') or execution_id
+        usage = await begin_scenario_usage(service, body, job_id=root_id, session_id=session_id,
+                                           request_id=request_id, execution_id=execution_id)
         state = "failed"
         try:
             async with openai_accounts.scope(account_db), service.slots:
@@ -130,7 +142,7 @@ def create_shortform_router(service):
                     scenes=scenes, indexes=indexes, title=title, summary=summary, duration=duration, model=model,
                     api_key=service.config.get("OPENAI_API_KEY"), transport=service.transport,
                     usage_sink=usage.capture, content_filter_enabled=body.get("contentFilterEnabled", True))
-            result = {"scenes": cards}
+            result = {"scenes": cards, "job_id": root_id}
             usage.annotate_result(result)
             state = "completed"
             return result
@@ -142,6 +154,7 @@ def create_shortform_router(service):
             raise HTTPException(502, detail=str(error)) from None
         finally:
             usage.finish(state)
+            usage.save_local_history(service)
 
     @router.put("/scenario/{session_id}")
     async def update_scenario(session_id: str, request: Request):
@@ -162,6 +175,6 @@ def create_shortform_router(service):
         except ValueError as error:
             raise HTTPException(400, detail=str(error)) from None
         service.scenarios.save(record, session_id)
-        return {"sessionId": session_id}
+        return {"sessionId": session_id, "job_id": record.get("job_id") or session_id}
 
     return router

@@ -3,8 +3,8 @@
 import json
 import logging
 import re
-from .policy import BACKGROUND_USE, submitted_unreferenced_objects
-from ..asset_roles import canonical_asset_role
+from .policy import BACKGROUND_USE, BACKGROUND_WIDE_USE, submitted_unreferenced_objects
+from ..assets.asset_roles import canonical_asset_role
 
 
 logger = logging.getLogger("uvicorn.error")
@@ -35,10 +35,10 @@ def _log_wan_visual_references(job_id, metadata, images, attachments, segment):
         lines.append(f"시작 프레임 {reference['startingImageCount']}장")
     if directed:
         missing = sorted(set(backgrounds) - set(directed))
-        lines.append(f"장면 전체 배경 지시 이미지 {directed}"
+        lines.append(f"공간 일부·확장 참조 이미지 {directed}"
                      + (f" · 지시 미확인 이미지 {missing}" if missing else ""))
     elif backgrounds:
-        lines.append(f"배경 이미지 {backgrounds} · 장면 전체 배경 지시 미확인")
+        lines.append(f"배경 이미지 {backgrounds} · 공간 참조 지시 미확인")
     else:
         lines.append("별도 배경 참조 이미지 없음")
     for row, image in zip(attachments, images):
@@ -104,9 +104,13 @@ def log_object_delivery(job_id, provider, model, prompt, metadata, images, *,
         return
     try:
         record = _object_delivery_record(prompt, metadata, images, segment)
-        provider_name = {"wan": "WAN", "replicate_video": "시댄스"}.get(provider, provider)
+        if provider == "replicate_video":
+            model_label = f"시댄스 {model}" if model.startswith("bytedance/seedance-") else model
+        else:
+            provider_name = "WAN" if provider == "wan" else provider
+            model_label = f"{provider_name} {model}"
         audio = "켬" if native_audio else "끔"
-        lines = [f"작업 {job_id} · {provider_name} {model} · 오디오 생성 {audio}"]
+        lines = [f"작업 {job_id} · {model_label} · 오디오 생성 {audio}"]
         if segment is not None:
             lines.append(f"구간 {segment['index']} · {segment['start']:g}~{segment['end']:g}초")
         if reference_audio_count:
@@ -128,7 +132,7 @@ def log_object_delivery(job_id, provider, model, prompt, metadata, images, *,
         for image in record["images"]:
             if image["sceneBackground"]:
                 lines.append(f"이미지 {image['imageIndex']} {image['label']} · 첨부")
-                lines.append("  장면 전체 배경 우선 적용 지시")
+                lines.append("  공간 일부·확장 참조 지시")
             elif not image["promptLinks"]:
                 label = " " + image["label"] if image["label"] else ""
                 bindings = ', '.join(dict.fromkeys(
@@ -167,30 +171,6 @@ def log_object_delivery(job_id, provider, model, prompt, metadata, images, *,
                         job_id, scope, len(unreferenced), "\n  ".join(entries))
     except (AttributeError, KeyError, TypeError, ValueError) as error:
         logger.warning("[video-object-delivery] 작업 %s · 연결 로그 작성 실패 (%s)", job_id, type(error).__name__)
-
-
-def log_cast_review(job_id, report):
-    labels = {
-        "cast": ("인원", "인원수 불일치"),
-        "identity": ("외형·의상", "외형 또는 의상 불일치"),
-        "staging": ("공간·배치", "배치 불일치"),
-    }
-    issues = []
-    for check in report["checks"]:
-        category = check.get("category")
-        if category not in labels or check.get("status") != "issue":
-            continue
-        label, fallback = labels[category]
-        observed_times = ", ".join(f"{value:g}" for value in check.get("times", [])[:12])
-        detail = " ".join((check.get("detail") or "").split())
-        # A Korean filename embedded in an English finding is not a Korean description.
-        prose = re.sub(r"[\w.-]+\.(?:png|jpe?g|webp|gif|mp4)\b", "", detail, flags=re.I)
-        if not re.search(r"[가-힣]{2,}", prose):
-            detail = f"{fallback} 발견. 원문은 검수 결과 상세에서 확인할 수 있습니다."
-        issues.append(f"{label} · {observed_times + '초 · ' if observed_times else ''}{detail[:350]}")
-    if issues:
-        logger.warning("[video-cast-review] 작업 %s · 화면 표본 이슈 %d건\n  %s",
-                       job_id, len(issues), "\n  ".join(issues))
 
 
 def log_unreferenced_object_review(job_id, prompt, checks):
@@ -270,7 +250,8 @@ def _object_delivery_record(prompt, metadata, images, segment):
                 prompt_links.append({"objectId": row["objectId"], "use": purpose})
         label = " ".join((asset.get("label") or asset.get("name") or "").split())
         background = canonical_asset_role(asset.get("role")) == "background" and (
-            any(line.startswith(f"Image {index}: {BACKGROUND_USE}.") for line in prompt_lines)
+            any(line.startswith((f"Image {index}: {BACKGROUND_USE}.",
+                                 f"Image {index}: {BACKGROUND_WIDE_USE} for ")) for line in prompt_lines)
             or any(row.get("image") == index and row.get("referenceUse") == BACKGROUND_USE for row in submitted_rows))
         projection = projections.get((asset_id, asset.get("sha256")))
         attachments.append({"imageIndex": index, "label": label, "promptLinks": prompt_links,
