@@ -9,7 +9,8 @@ from .common_scene_adapter import CONVENTIONS, _named_axes, complete_authored_ex
 from .canonical_scene import normalize_scene
 
 
-def recover_scene(raw, *, source, duration, titles=(), skip_overlapping_actions=False):
+def recover_scene(raw, *, source, duration, titles=(), skip_overlapping_actions=False,
+                  defer_occupied_hands=False):
     if not isinstance(raw, dict) or not isinstance(raw.get('subjects'), list) or not any(
             isinstance(s, dict)
             and any(isinstance(s.get(k), str) and s[k].strip() for k in ('id','label'))
@@ -126,6 +127,8 @@ def recover_scene(raw, *, source, duration, titles=(), skip_overlapping_actions=
             for issue in track_error.issues:
                 match = re.fullmatch(r'tracks\[(\d+)\]\.([A-Za-z]+)', issue.get('path', ''))
                 if not match or (match[2] not in reference_fields
+                                 and not (defer_occupied_hands and match[2] == 'hand'
+                                          and issue.get('kind') == 'occupied_hand')
                                  and not (skip_overlapping_actions and match[2] == 'motion'
                                           and issue['message'].startswith('object physics requires a prop'))):
                     raise
@@ -143,12 +146,15 @@ def recover_scene(raw, *, source, duration, titles=(), skip_overlapping_actions=
                     reason = 'unverified_throw_trajectory'
                 else:
                     skipped.add(slot)
-                    reason = 'unverified_track_physics' if motion_only else 'unverified_track_reference'
+                    if any(row.get('kind') == 'occupied_hand' for row in issues):
+                        reason = 'occupied_hand_action_deferred'
+                    else:
+                        reason = 'unverified_track_physics' if motion_only else 'unverified_track_reference'
                 changes.append({'path': f'tracks[{slot}]', 'reason': reason,
                                 'sourceCards': [original['sourceCard']] if original.get('sourceCard') is not None else [],
                                 'originalAction': deepcopy(original),
                                 'issues': deepcopy(issues), 'status': 'deferred'})
-            if not affected or len(skipped) >= len(execution['tracks']):
+            if not affected or (not defer_occupied_hands and len(skipped) >= len(execution['tracks'])):
                 raise
             patched['tracks'] = [row for slot, row in enumerate(patched['tracks']) if slot not in skipped]
             design = validate_scene(patched, duration)
@@ -189,7 +195,10 @@ def fallback_previs_scene(job, *, prefer_existing=True):
             if not isinstance(candidate,dict) or candidate in seen:continue
             seen.append(candidate)
             try:
-                recovered=recover_scene(candidate,source=source,duration=job['duration'],titles=job.get('scenarioTitles') or ())
+                recovered=recover_scene(
+                    candidate, source=source, duration=job['duration'], titles=job.get('scenarioTitles') or (),
+                    skip_overlapping_actions=True, defer_occupied_hands=True,
+                )
             except (ValueError,TypeError,KeyError,AttributeError) as error:
                 candidate_attempts.append({'status':'failed','errorType':type(error).__name__,
                     'issues':deepcopy(getattr(error,'issues',[])),'message':str(error)})
@@ -245,6 +254,12 @@ def fallback_previs_scene(job, *, prefer_existing=True):
         job['normalizationChanges']=recovered['changes']
         job.setdefault('directionAdjustments',[]).extend(recovered['adjustments'])
         job['sceneAdapter']={'version':1,'status':'recovered','conventions':recovered['conventions']}
+        deferred = [{**change, 'status': 'unverified', 'completionTarget': 'final_video_model'}
+                    for change in recovered['changes'] if change.get('status') == 'deferred']
+        if deferred:
+            job.setdefault('pythonValidationWarnings', []).append({
+                'stage': 'partial_direction_recovery', 'status': 'warning', 'issues': deferred,
+            })
     job['sceneDesign']=design
     job['plan']=legacy_plan(design)
     job['canonicalSceneStatus']='recovered' if mode=='recovered' else 'warning'

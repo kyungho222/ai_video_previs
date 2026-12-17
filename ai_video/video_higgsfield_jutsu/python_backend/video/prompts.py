@@ -680,7 +680,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                           supports_reference_edit=False, camera_staging=False, requirements=(), object_links=None, asset_bindings=None,
                           max_length=None, opening_conflicts=(), wan_dialogue=False, compact_profile="",
                           scoped_wan_mp4=False, excluded_camera_objects=(), audio_driven=False,
-                          replicate_prompt_limit=None, job_id=None):
+                          replicate_prompt_limit=None, job_id=None, execution_speakers=()):
     """Assemble selected direction once; all integrity/provenance stays internal."""
     from ..previs.previs_reference import select_video_direction, _contract_json, continuous_shot_groups
     from ..assets.character_direction import resolve_scene_appearance
@@ -804,6 +804,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         contract['execution']['subjects'], cast,
         asset_bindings if asset_bindings is not None else contract.get('bindings', []))
     references.append(cast_summary)
+    execution_speaker_ids = {actor['character_id'] for actor in execution_speakers}
+    cast = [*cast, *execution_speakers]
     references.append('IDs, headings and state labels are instructions, never on-screen text.')
     profiles={c.get('character_id'):c for c in (voice_plan or {}).get('characters',[])}
     bindings={b['characterId']:b for b in (asset_bindings if asset_bindings is not None else contract.get('bindings',[]))}
@@ -813,7 +815,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     cast_ids={};cast_rows=[];used_assets=set()
     bound_character_images = False
     for index,actor in enumerate(cast,1):
-        binding=bindings.get(actor['character_id'],{});objects=binding.get('objectIds',[])
+        binding=bindings.get(actor['character_id'],{})
+        objects = (actor['source_object_ids'] if actor['character_id'] in execution_speaker_ids
+                   else binding.get('objectIds', []))
         ident=objects[0] if len(objects)==1 else 'unresolved_cast_'+str(index)
         cast_ids[actor['character_id']]=ident
         row={'id':ident,'label':actor.get('label',''),'appearance':actor.get('appearance','')}
@@ -955,7 +959,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     object_delivery_defaults={cast_ids[ident]:deepcopy(attrs) for ident,attrs in default_delivery.items()
                               if cast_ids.get(ident) in known_ids}
     for row in cast_rows:
-        if row.get('id') in object_delivery_defaults and row.get('voice'):
+        if row.get('id') in object_delivery_defaults and (row.get('voice') or row['id'] in execution_speaker_ids):
             row['voice']['delivery']=deepcopy(object_delivery_defaults[row['id']])
     add('cast_assets',cast_rows)
     if appearance_timeline['states']:

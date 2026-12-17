@@ -47,6 +47,7 @@ from .errors import (
     MAX_REFERENCE_BYTES,
     ROLES,
     UUID,
+    TemporaryVideoDnsError,
     VideoError,
 )
 
@@ -87,7 +88,8 @@ async def _public_addresses(host,port):
     try:
         addresses=await asyncio.to_thread(socket.getaddrinfo,host,port,type=socket.SOCK_STREAM)
     except OSError as error:
-        raise VideoError(f'영상 저장소 DNS 조회 실패 · host={host} · errno={error.errno}',status_code=503) from None
+        failure = TemporaryVideoDnsError if error.errno == socket.EAI_AGAIN else VideoError
+        raise failure(f'영상 저장소 DNS 조회 실패 · host={host} · errno={error.errno}', status_code=503) from None
     if not addresses:
         raise VideoError(f'영상 저장소 DNS 응답이 비어 있습니다 · host={host}',status_code=503)
     try:
@@ -607,6 +609,8 @@ async def download_video(
 ):
     try:
         await public_https(url)
+    except TemporaryVideoDnsError:
+        raise
     except VideoError as error:
         try:
             parsed=urlparse(url)

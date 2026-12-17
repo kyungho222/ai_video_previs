@@ -21,7 +21,7 @@ from .camera_mp4 import (
 from .media import inspect_video
 from ..audio.bgm import VOICE_ONLY
 from ..audio.character_voice import vocal_overlap_contract
-from ..audio.audio_policy import scene_text_requirements, visual_text_instructions
+from ..audio.audio_policy import execution_speaker_cast, scene_text_requirements, visual_text_instructions
 from .audio_controls import music_drives_lip_sync, video_audio_rule
 from ..audio.voice_diagnostics import build_voice_diagnostics
 from ..scene.scene_flow import FIRST_SCENE_CONTINUITY, SCENE_FLOW_RULES
@@ -836,13 +836,19 @@ def _assemble_fixed_delivery(job, update, *, metadata, contract, direction, asse
         generation_prompt, character_context, presentation, client, source_scene):
     options = job['options']
     sends_video = mode in ('video', 'spatial_motion')
-    vocal=vocal_overlap_contract(direction['cast'],options['prompt'],character_context,options['duration'],
+    cast = direction['cast']
+    bindings = metadata.get('executionAssetBindings')
+    speakers = execution_speaker_cast(contract['execution']['subjects'], cast,
+                                      contract.get('bindings', ()) if bindings is None else bindings)
+    vocal=vocal_overlap_contract([*cast, *speakers],options['prompt'],character_context,options['duration'],
         source_duration=metadata.get('previsTranscript',{}).get('sourceDuration'),execution_contract=contract,
         source_prompt=source_scene.get('request') or source_scene.get('scenePrompt'),
         dialogue_field_only=client.capabilities.direction_provider == 'wan',
         wan_language=client.capabilities.direction_provider == 'wan',
         preserve_source_overlap=client.capabilities.prompt_profile == 'seedance-v2',
         text_requirements=scene_text_requirements(source_scene))
+    active_speakers = {speaker for cue in vocal['cues'] for speaker in cue['speaker_ids']}
+    active_speakers.update(row['subject'] for row in vocal['performances'])
     audio_rule=video_audio_rule(client.capabilities.direction_provider, options)
     from ..audio.character_voice import VoiceContractError
     metadata['vocalOverlap']=vocal
@@ -864,6 +870,7 @@ def _assemble_fixed_delivery(job, update, *, metadata, contract, direction, asse
             max_length=video_prompt_target(client.capabilities.assembly_prompt_limit, client.capabilities.prompt_target),
             compact_profile=client.capabilities.prompt_profile,
             job_id=job['id'],
+            execution_speakers=[actor for actor in speakers if actor['character_id'] in active_speakers],
             replicate_prompt_limit=(client.capabilities.assembly_prompt_limit
                                     if client.capabilities.prompt_profile == 'seedance-v2' else None))
     except VoiceContractError as error:

@@ -673,6 +673,13 @@ def finalize_submission_prompt(prompt, cues=(), *, segmented=False, user_templat
     return final, report
 
 
+def generated_character_direction(object_ids):
+    """Give characters without reference images a consistent, authored appearance."""
+    return (f"Create a distinct cast identity for each: {', '.join(sorted(object_ids))}. "
+            'Use the scene and resolved styling. Keep the same face, hair and build throughout, '
+            'and keep wardrobe until a directed change. Follow each role’s entrance and visibility.')
+
+
 def cast_reference_summary(subjects, cast, bindings):
     """Distinguish registered characters from unverified execution-only human slots.
 
@@ -691,9 +698,7 @@ def cast_reference_summary(subjects, cast, bindings):
         text = (f'Cast: {len(humans)} people, including hidden/offscreen ones. '
                 'Unresolved references use these slots; never add actors to resolve them.')
     else:
-        text = (f'Registered characters: {len(characters)}; additional execution human slots are unverified. '
-                'Use CAST ASSETS for registered roles. Keep source-required unbound roles; '
-                'an unverified slot alone never authorizes another person, voice or narrator.')
+        text = ('Use linked assets for their assigned roles. ' if resolved else '') + generated_character_direction(unbound)
     return text, details
 
 

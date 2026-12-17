@@ -1175,7 +1175,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     providerSelect.value = modelKey(config.model ? config : DEFAULT_VIDEO_MODEL);
     let loadedModelChoice = providerSelect.value;
     const referenceMode = select([
-      ['auto', '자동 · 모델별 참조 방식'],
+      ['auto', '자동 · 모델 기본값'],
       ['text_endpoints', '시작 이미지 고정 + 카메라·마무리 텍스트'],
       ['text_continuity', '첫 씬 기준 · 후속 씬 연속 연결 (테스트)'],
       ['camera_mp4', '카메라·배치 MP4 + 시작 구도 참조'],
@@ -1183,7 +1183,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       ['compare_first_frame', '합성 구도 이미지 + MP4'],
       ['compare_references', '멤버별 참조 이미지 + MP4']
     ]);
-    referenceMode.value = 'auto';
+    referenceMode.value = config.defaultReferenceMode ?? 'video';
     if (!config.identityComparisonModes) {
       for (const option of [...referenceMode.options])
         if (option.value.startsWith('compare_')) option.remove();
@@ -1449,13 +1449,6 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     function updatePanel() {
       const locked = panelLocked(),
         mode = effectiveMode();
-      const autoUsesOpeningGuide = (config.directionProvider ?? config.provider) === 'wan'
-        && config.referenceModes?.includes('spatial_motion')
-        && config.spatialInputFormats?.includes('references');
-      const autoOption = [...referenceMode.options].find(option => option.value === 'auto');
-      autoOption.textContent = autoUsesOpeningGuide
-        ? '자동 · MP4 + 에셋 + 시작 구도 참조'
-        : '자동 · 모델별 참조 방식';
       const opening = mode === 'compare_first_frame',
         comparing = mode.startsWith('compare_');
       const endpoints = mode === 'text_endpoints';
@@ -1502,9 +1495,6 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       if (cameraMp4) {
         guideCount.value = '1';
         if (available) note.textContent = '카메라·배치 MP4와 합성 시작 구도 한 장을 참조합니다. 캐릭터의 세부 동작은 영상모델이 구성합니다.';
-      }
-      if (mode === 'auto' && autoUsesOpeningGuide && config.configured) {
-        note.textContent = '카메라·배치 MP4와 에셋을 전달합니다. 에셋과 공간 가이드 생성 조건을 충족하면 시작 구도 한 장을 참조 이미지로 추가합니다.';
       }
       if (fullPrevis && config.configured && (mode !== 'auto' || config.provider !== 'wan'
           || Number(duration.value) > (config.maxDuration ?? 30))) {

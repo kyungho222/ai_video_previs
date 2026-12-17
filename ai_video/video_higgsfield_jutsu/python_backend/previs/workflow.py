@@ -117,7 +117,7 @@ async def build_scene(request, client, job, history, emit):
             raise
         record(error,'planning')
         design=fallback_previs_scene(job)
-        emit('log','[previs-fallback] 설계 오류 기록 · 기존 장면 또는 최소 프리비즈로 계속 · 추가 AI 호출 없음')
+        emit('log',f"[previs-fallback] 설계 오류 기록 · 대체 방식={job['previsFallback']['mode']} · 추가 AI 호출 없음")
     resumed_before_submission = False
     prepared = False
     while True:

@@ -48,14 +48,7 @@ from .results import TERMINAL
 
 
 
-def _automatic_reference_mode(capabilities, *, source, source_duration, duration, asset_count,
-                              guide_configured):
-    if capabilities.direction_provider == "wan" and source.get("jobId") and asset_count and guide_configured:
-        if ("spatial_motion" in capabilities.reference_modes and "references" in capabilities.spatial_inputs
-                and asset_count < capabilities.reference_image_limit
-                and type(source_duration) in (int, float)
-                and max(duration, source_duration) <= REFERENCE_CLIP_SECONDS):
-            return CAMERA_MP4_MODE
+def _default_reference_mode(capabilities):
     return "video" if "video" in capabilities.reference_modes else "images"
 
 
@@ -235,7 +228,7 @@ def create_video_router(service):
                     else []
                 )
             ),
-            "defaultReferenceMode": "video" if "video" in capabilities.reference_modes else "images",
+            "defaultReferenceMode": _default_reference_mode(capabilities),
             "defaultCharacterMotion": "independent",
             "cameraReferenceRequiresScene": True,
             "defaultGuideSelection": "key_scenes_v1",
@@ -591,11 +584,7 @@ def create_video_router(service):
                     )
                 )
             else:
-                requested_mode = _automatic_reference_mode(
-                    capabilities, source=source, source_duration=reference_scene.get("duration") or duration,
-                    duration=duration, asset_count=len(assets),
-                    guide_configured=bool(account_db is not None or service.config.get("OPENAI_API_KEY")),
-                )
+                requested_mode = _default_reference_mode(capabilities)
         include_video = body.get(
             "referenceVideo",
             previous_job["options"].get("referenceVideo", False) if previous_job else True,

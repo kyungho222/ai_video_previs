@@ -13,7 +13,7 @@ import time
 from ..usage.ai_usage import report_usage, usage_row
 from ..audio.audio_policy import is_music_performance
 from ..audio.bgm import extract_music_reference, upload_music_reference
-from .audio_controls import music_drives_lip_sync
+from .audio_controls import music_drives_lip_sync, wan_audio_control, wan_generates_audio
 from ..audio.character_voice import (authored_performance_notes, render_wan_timed_dialogue,
                                spoken_cue_rows, timed_voice_overlaps)
 from ..audio.reference_audio import upload_reference_audio
@@ -23,7 +23,7 @@ from .errors import PromptLengthError, VideoError
 from .media import inspect_video
 from .policy import (WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CONTEXTUAL_MP4_USE,
                      WAN_MP4_STAGING_USE, wan_mp4_reference_rule, wan_silent_audio, wan_voice_rules)
-from .results import LostLease, finish_video_audio
+from .results import LostLease, download_provider_result, finish_video_audio
 from .segment_direction import segment_visual_sections
 from .prompt_sections import finalize_submission_prompt
 from .submission_diagnostics import log_object_delivery
@@ -357,6 +357,7 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
     reference_index = 0
     paths = []
     dialogue_windows = (metadata.get("deliveryDirection") or {}).get("dialogueAudioWindows")
+    audio_control = metadata.get("wanAudioControl") or wan_audio_control(options, metadata)
     index = 1
     while index <= len(parts):
         part = parts[index - 1]
@@ -423,7 +424,10 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                     raise VideoError("보관된 참조 영상 구간이 제출 준비 시점과 다릅니다.")
                 url = await client.upload(path, options["region"])
             audio_args = {}
-            if "voiceEnabled" in options:
+            if client.capabilities.provider == "wan":
+                audio_args["generate_audio"] = wan_generates_audio(
+                    audio_control, dialogue_windows, start=part["start"], end=part["end"])
+            elif "voiceEnabled" in options:
                 audio_args["generate_audio"] = options["voiceEnabled"]
             segment_audio = audio
             if music_drives_lip_sync(options):
@@ -539,7 +543,10 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                     raise VideoError("영상 구간 결과 주소가 비어 있습니다.")
                 temp = directory / f"{owner}-result-{index:03d}.mp4"
                 try:
-                    await client.download(url, temp, max_bytes=500 * 1024 * 1024)
+                    await download_provider_result(
+                        client, url, temp, job_id=job_id,
+                        owns_job=lambda: self.store.heartbeat(job_id, owner=owner),
+                    )
                     checkpoint(state="running")
                     temp.replace(result_path)
                 finally:
@@ -559,7 +566,8 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
     voice = metadata.get("voiceContractValidation") or {}
     audio_delivery = await finish_video_audio(
         candidate, self.assets, options, voice_expected=bool(voice.get("utterances") or voice.get("performances")),
-        dialogue_windows=dialogue_windows, job_id=job_id, audio_source='joined_provider_segments')
+        dialogue_windows=dialogue_windows, job_id=job_id, audio_source='joined_provider_segments',
+        wan_control=audio_control if client.capabilities.provider == "wan" else None)
     if audio_delivery:
         current = self.store.get(job_id)["metadata"]
         update(metadata={**current, "audioDelivery": audio_delivery})

@@ -212,6 +212,33 @@ def test_invalid_worn_style_image_retains_usage():
     assert (row["total_tokens"], row["provider_request_id"], row["call_status"]) == (60, "image-1", "failed")
 
 
+def test_guide_image_auth_failure_surfaces_status_without_provider_body():
+    import asyncio
+
+    import httpx
+    import pytest
+    from ai_video.video_higgsfield_jutsu.python_backend.spatial.guide_gate import (
+        guide_decision, guide_failure_summary, guide_gate_diagnostic,
+    )
+    from ai_video.video_higgsfield_jutsu.python_backend.spatial.spatial_guide_generation import (
+        GuideImageRequestError, OpenAIGuideImageEditor,
+    )
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(
+        401, json={'error': {'message': 'sensitive example supplied by provider'}},
+    ))
+    editor = OpenAIGuideImageEditor('mock', transport=transport)
+    with pytest.raises(GuideImageRequestError) as failure:
+        asyncio.run(editor({'prompt': 'A room'}))
+    guide = {'index': 0, 'status': 'unknown', 'generationHttpStatus': failure.value.provider_status}
+    decision = guide_decision(guide, image_available=False, force=True)
+    report = guide_gate_diagnostic(guide, decision, image_available=False)
+    assert decision == {'action': 'block', 'reason': 'guide_image_unavailable'}
+    assert report['generationHttpStatus'] == 401
+    assert '인증이 거부' in guide_failure_summary(guide, decision['reason'])
+    assert 'sensitive example' not in str(failure.value)
+
+
 def test_malformed_chat_response_retains_provider_metering(monkeypatch):
     import asyncio
     from types import SimpleNamespace

@@ -47,6 +47,11 @@ def guide_failure_summary(guide, reason):
     """Build a user-facing explanation from known checks and supported evidence."""
     codes = {code.strip() for code in reason.split(',')}
     if 'guide_image_unavailable' in codes:
+        status = guide.get('generationHttpStatus')
+        if status == 401:
+            return '공간 가이드 이미지 생성에 사용한 OpenAI 인증이 거부됐습니다 (HTTP 401).'
+        if type(status) is int and 400 <= status < 600:
+            return f'공간 가이드 이미지 생성 요청이 실패했습니다 (HTTP {status}).'
         return '사용할 수 있는 공간 가이드 이미지가 없습니다.'
     messages = []
     if codes & {'assetIdentityPreserved', 'APPEARANCE_CONFLICT'}:
@@ -132,6 +137,8 @@ def guide_gate_diagnostic(guide, decision, *, force=False, image_available=None)
     return {'policyVersion': GATE_POLICY_VERSION, 'index': guide.get('index'),
             'guideStatus': guide.get('status'), 'imageAvailable': image_available,
             'force': force is True, **decision,
+            **({'generationHttpStatus': guide['generationHttpStatus']}
+               if 'generationHttpStatus' in guide else {}),
             'failedFields': [key for key in _CHECKS if verification.get(key) is False],
             'missingFields': [key for key in _CHECKS if key not in verification],
             'invalidFields': [key for key in _CHECKS if key in verification and type(verification[key]) is not bool],

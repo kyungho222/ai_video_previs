@@ -21,6 +21,10 @@ class VideoError(RuntimeError):
 
 
 
+class TemporaryVideoDnsError(VideoError):
+    """The resolver reported a temporary failure for the result host."""
+
+
 class VideoGenerationRejected(VideoError):
     """The provider explicitly rejected submission or confirmed generation failure."""
 

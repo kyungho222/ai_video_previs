@@ -647,6 +647,98 @@ def test_explicit_same_occurrence_can_be_typed_and_spoken():
     assert [(cue['speaker_ids'], cue['text']) for cue in result['cues']] == [(['a'], 'Exactly this.')]
     assert result['textDirections'][0]['kind'] == 'typed_text'
 
+@pytest.mark.parametrize('dialogue_field_only', [False, True])
+def test_separate_speaker_fields_bind_dialogue_and_delivery_in_order(dialogue_field_only):
+    from ai_video.video_higgsfield_jutsu.python_backend.audio.audio_policy import vocal_overlap_contract
+
+    cast = [{'character_id': 'a', 'label': '남성', 'appearance': {'gender': 'male'}},
+            {'character_id': 'b', 'label': '여성', 'appearance': {'gender': 'female'}}]
+    request = (
+        '## 씬 1. 대화\n**발화 1:**\n- 발화자: 남자\n- 대사: "잠깐만!"\n- 발성: 분노에 찬 고함.\n'
+        '여자는 발화하지 않는다.\n**발화 2:**\n- 화자: 여자\n- 대사:\n“괜찮아.”\n- 발성: 차분한 목소리.'
+    )
+    result = vocal_overlap_contract(cast, request, {}, 5, dialogue_field_only=dialogue_field_only)
+    assert not result['unresolved']
+    assert [(cue['speaker_ids'], cue['text'], cue['deliveryContext'], cue['order'])
+            for cue in result['cues']] == [
+                (['a'], '잠깐만!', '분노에 찬 고함.', 1), (['b'], '괜찮아.', '차분한 목소리.', 2),
+            ]
+
+
+@pytest.mark.parametrize('speaker', ['미등록 화자', '여자'])
+def test_separate_speaker_fields_do_not_guess_missing_or_ambiguous_cast(speaker):
+    from ai_video.video_higgsfield_jutsu.python_backend.audio.audio_policy import vocal_overlap_contract
+
+    cast = [{'character_id': 'a', 'label': '여성 1', 'appearance': {'gender': 'female'}},
+            {'character_id': 'b', 'label': '여성 2', 'appearance': {'gender': 'female'}}]
+    request = f'## 씬 1. 대화\n- 발화자: {speaker}\n- 대사: "잠깐만!"'
+    result = vocal_overlap_contract(cast, request, {}, 5, dialogue_field_only=True, wan_language=True)
+    assert not result['cues']
+    assert [(issue['kind'], issue['text']) for issue in result['unresolved']] == [
+        ('speaker_unresolved', '잠깐만!'),
+    ]
+
+
+def test_fixed_delivery_binds_two_previs_speakers_without_registered_assets():
+    from ai_video.video_higgsfield_jutsu.python_backend.previs.previs_reference import build_execution_contract
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_recovery import recover_scene
+    from ai_video.video_higgsfield_jutsu.python_backend.video.preparation import _assemble_fixed_delivery
+    from ai_video.video_higgsfield_jutsu.python_backend.video.replicate import HailuoAdapter
+
+    woman, man = 'requested_female_1', 'requested_male_1'
+    request = ('## 씬 1. 대화\n- 발화자: 여자\n- 대사: "준비됐어?"\n'
+               '- 발화자: 남자\n- 대사: "응, 가자!"')
+    raw = {'subjects': [
+        {'id': actor, 'label': label, 'kind': 'human', 'position': [index * 2, 0, 0], 'size': [1, 1, 1]}
+        for index, (actor, label) in enumerate(((woman, '여성 1'), (man, '남성 1')))
+    ], 'beats': [{'card': 0, 'intent': '두 사람이 대화한다.', 'seconds': 5,
+                  'camera': {'focus': [woman, man], 'framing': 'medium', 'movement': 'locked'}}]}
+    scene = {'request': request, 'sceneDesign': recover_scene(raw, source=request, duration=5)['execution']}
+    contract = build_execution_contract(scene, {})
+    metadata = {'executionAssetBindings': []}
+    direction = {'cast': [], 'plan': None}
+    delivery, diagnostics = _assemble_fixed_delivery(
+        {'id': 'test', 'options': {'prompt': request, 'duration': 5}}, lambda **fields: None,
+        metadata=metadata, contract=contract, direction=direction, asset_files=[], bundle=None,
+        mode='video', spatial=False, spatial_input='references', model_reference=None, reference=None,
+        scene_prompt=request, generation_prompt=request, character_context={}, presentation='',
+        client=HailuoAdapter('test-key'), source_scene=scene,
+    )
+    assert [(cue['speakers'], cue['text']) for cue in delivery['vocalCueContract']] == [
+        ([woman], '준비됐어?'), ([man], '응, 가자!'),
+    ]
+    assert all(delivery['prompt'].count(cue['text']) == 1 for cue in delivery['vocalCueContract'])
+    assert diagnostics['vocalContractValidation']['videoModelGeneratedVoices'] == [woman, man]
+    assert diagnostics['castNormalization']['registeredCharacters'] == 0
+    assert 'Create a distinct cast identity for each: requested_female_1, requested_male_1.' in delivery['prompt']
+    assert direction['cast'] == metadata['executionAssetBindings'] == []
+
+
+def test_event_delivery_generates_only_the_role_without_a_registered_reference():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+
+    woman, man = 'requested_female_1', 'requested_male_1'
+    opts = {'duration': 5, 'scenarioDirection': {'title': '대화', 'summary': '', 'scenes': [
+        {'title': '인사', 'prompt': '여자: "안녕!"\n남자: "반가워!"'},
+    ]}}
+    contract = {'duration': 5, 'execution': {'subjects': [
+        {'id': woman, 'label': '여성 1', 'kind': 'human'},
+        {'id': man, 'label': '남성 1', 'kind': 'human'},
+    ], 'scenes': [{'sourceCard': 0, 'start': 0, 'end': 5}]}}
+    cast = [{'character_id': 'registered', 'label': '여성 1', 'source_object_ids': [woman],
+             'asset_refs': [{'asset_id': 'portrait'}]}]
+    assets = [{'id': 'portrait', 'role': 'character'}]
+
+    delivery = build_event_delivery(opts, contract, provider='wan', mode='video', assets=assets, cast=cast)
+    references = next(row['text'] for row in delivery['sections'] if row['name'] == 'references')
+    assert f'Image 1: character reference for {woman}.' in references
+    assert f'Create a distinct cast identity for each: {man}.' in references
+    cues = delivery['vocalCueContract']
+    assert [(cue['speakers'], cue['text']) for cue in cues] == [
+        (['registered'], '안녕!'), ([man], '반가워!'),
+    ]
+
+
 def test_wan_generates_shared_text_wardrobe_without_outfit_asset():
     from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
 
@@ -695,7 +787,7 @@ def test_wan_places_bound_speaker_and_clock_on_each_repeated_line(source_evidenc
     result = build_event_delivery(opts, contract, provider='wan', mode='video', cast=cast,
                                   text_requirements=requirements)
 
-    first = 'woman_1 (0–4s): "Merry Christmas!" (brightly)'
+    first = 'woman_1 (0–4s): "Merry Christmas!"\n(brightly)'
     second = 'woman_2 (4–7.5s): "Merry Christmas!" [gently]'
     prompt = result['prompt']
     assert first in prompt and second in prompt
@@ -1032,3 +1124,41 @@ def test_wan_continuous_delivery_keeps_readable_lines_and_protects_anchored_perf
     legacy = build_event_delivery(opts, contract, **common)
     assert f'{spoken} [Low, with a pause]' in legacy['prompt']
     assert legacy['vocalCueContract'] == record['vocalCueContract']
+
+
+def test_wan_separates_inline_story_actions_from_dialogue_and_voice_profile():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import (
+        build_event_delivery, verify_event_delivery,
+    )
+
+    opts = options()
+    opts.update(prompt='', duration=15)
+    opts['scenarioDirection']['scenes'] = [
+        {'title': '시작', 'prompt': '남자가 손을 든다. 남자는 (0–3초): "잠깐만요." [낮게]. 여자는 고개를 든다.'},
+        {'title': '응답', 'prompt': '여자가 손을 내린다. 여자는: "알겠어요." [또렷하게]. 남자는 미소 짓는다.'},
+        {'title': '마무리', 'prompt': '두 사람이 서로 마주 본다.'},
+    ]
+    contract = {'duration': 15, 'execution': {'scenes': [
+        {'sourceCard': i, 'start': i * 5, 'end': (i + 1) * 5} for i in range(3)
+    ]}}
+    cast = [
+        {'character_id': f'cast-{i}', 'source_object_ids': [f'requested_{gender}_1'],
+         'voice_description': voice}
+        for i, gender, voice in [(1, 'male', '차분한 중음'), (2, 'female', '맑은 중음')]
+    ]
+    record = build_event_delivery(opts, contract, provider='wan', mode='video', cast=cast,
+                                  continuous_sequence=True)
+    prompt = record['prompt']
+    expected = [
+        ('남자가 손을 든다.', 'requested_male_1 (0–3s): "잠깐만요."', '낮게', '여자는 고개를 든다.'),
+        ('여자가 손을 내린다.', 'requested_female_1: "알겠어요."', '또렷하게', '남자는 미소 짓는다.'),
+    ]
+    for before, line, delivery, after in expected:
+        assert f'{line}\nNon-spoken delivery for the preceding cue: {delivery}\n{after}' in prompt
+        assert prompt.index(before) < prompt.index(line)
+        assert prompt.count(before) == 1
+    assert record['eventVoiceLines'] == {
+        'cast-1': 'requested_male_1 voice: 차분한 중음',
+        'cast-2': 'requested_female_1 voice: 맑은 중음',
+    }
+    assert verify_event_delivery(contract, record, prompt, submission=True)['status'] == 'passed'

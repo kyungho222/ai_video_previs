@@ -114,6 +114,12 @@ def guide_snapshot_context(contract, time):
                                          if row.get('kind') == 'supported_by']}
 
 
+class GuideImageRequestError(GuideError):
+    def __init__(self, status_code):
+        self.provider_status = status_code
+        super().__init__(f"공간 가이드 이미지 생성 실패 (HTTP {status_code}).")
+
+
 class OpenAIGuideImageEditor:
     def __init__(self, api_key, *, model="gpt-image-2", transport=None, presentation_rules="",
                  usage_stage="spatial_guide_image"):
@@ -158,7 +164,7 @@ class OpenAIGuideImageEditor:
             raise
         if not response.is_success:
             record(response, f"http_{response.status_code}")
-            raise GuideError(f"공간 가이드 이미지 생성 실패 (HTTP {response.status_code}).")
+            raise GuideImageRequestError(response.status_code)
         try:
             content = base64.b64decode(response.json()["data"][0]["b64_json"], validate=True)
             if not 0 < len(content) <= 20 * 1024 * 1024:
@@ -448,8 +454,8 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     "Resolve input conflicts by these separate authorities, before considering scene descriptions: "
                     "Authored offscreen exclusions override projected visibility. Remove those actors from this frame "
                     "even if the rough layout contains a partial proxy or an earlier reference shows them. "
-                    "1. APPEARANCE: Preserve each linked character's face from its assigned asset image. Apply the resolved styling attributes in requestedAppearance from this frame; use the asset for other features. Unbound subjects follow the prompt. "
-                    "Rebuild each visible story entity from its assetReferences/editImageNumbers. "
+                    "1. APPEARANCE: Preserve each linked character's face from its assigned asset image. Apply the resolved styling attributes in requestedAppearance from this frame; use the asset for other features. For a visible role without a character asset, create its appearance from requestedAppearance and sceneBrief. Keep its established look across guide frames. "
+                    "Apply supplied assetReferences/editImageNumbers to their assigned visible entities. "
                     "A wardrobe reference shows the named person's clothing. Dress that person in it; never stage it as a separate object or copy clothing from the identity reference. "
                     "Image 1 supplies NO final character appearance. "
                     "Replace its neutral proxy bodies completely; do not retain proxy geometry with a texture applied. "
@@ -540,6 +546,9 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                         image.verify()
                 except (httpx.HTTPError, GuideError, OSError, ValueError) as error:
                     entry.update(status="unknown", generationIssue=type(error).__name__)
+                    entry.pop("generationHttpStatus", None)
+                    if isinstance(error, GuideImageRequestError):
+                        entry["generationHttpStatus"] = error.provider_status
                     save()
                     break
                 if check_owner:
@@ -550,6 +559,8 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                 with Image.open(target) as image:
                     entry.update(width=image.width, height=image.height)
                 entry.update(status="generated", sha256=hashlib.sha256(content).hexdigest())
+                entry.pop("generationIssue", None)
+                entry.pop("generationHttpStatus", None)
                 if entry.get("inputAppearanceCorrections"):
                     entry["inputAppearanceRepairStatus"] = "generated"
                 save()

@@ -9,7 +9,7 @@ import json
 import httpx
 from ..compat.video_errors import (
     AUDIO_MEDIA_TYPES, MAX_AUDIO_BYTES, MAX_AUDIO_CLIPS, MAX_IMAGE_BYTES,
-    MAX_REFERENCE_BYTES, PromptLengthError, VideoError as WanError,
+    MAX_REFERENCE_BYTES, PromptLengthError, TemporaryVideoDnsError, VideoError as WanError,
 )
 from ..compat.video_media import PublicHTTPTransport, public_https, download_video
 from ..compat.video_prompt import build_reference_prompt
@@ -388,6 +388,8 @@ class WanClient:
                 return await download_video(
                     result_url, target, headers=headers, max_bytes=max_bytes, transport=self.transport
                 )
+            except TemporaryVideoDnsError:
+                raise
             except WanError as error:
                 if attempt == 2 or error.status_code not in (502, 503, 504):
                     raise

@@ -6,7 +6,7 @@ import logging
 import time
 
 from fastapi import HTTPException
-from .errors import AssetError, VideoError, VideoGenerationRejected
+from .errors import AssetError, TemporaryVideoDnsError, VideoError, VideoGenerationRejected
 from .replicate import HAILUO_MODEL, hailuo_billing_usage
 
 from .validation import continuity_boundaries, validate_video_result
@@ -15,7 +15,8 @@ from ..usage.ai_usage import TERMINAL_VIDEO_STATES, report_usage, usage_row
 from ..usage.usage_registration import record_video_usage
 from ..policy.work_settings import video_analysis_model
 from ..integrations.openai_accounts import openai_accounts
-from ..audio.bgm import inspect_audio_activity, inspect_native_audio, mix_background_music, remove_native_audio
+from ..audio.bgm import (inspect_audio_activity, inspect_native_audio, keep_audio_in_windows,
+                         mix_background_music, remove_native_audio)
 from ..spatial.camera_reference import source_scene_reference
 from ..previs.previs_timeline import bind_source_identity
 
@@ -27,20 +28,41 @@ class LostLease(Exception):
     pass
 
 
+async def download_provider_result(client, url, target, *, job_id, owns_job):
+    """Retry a transient DNS failure on the existing provider result."""
+    delay = 0
+    while True:
+        try:
+            return await client.download(url, target, max_bytes=500 * 1024 * 1024)
+        except TemporaryVideoDnsError as error:
+            if delay == 0:
+                logging.getLogger('uvicorn.error').info(
+                    '[video-download] 작업 %s · DNS 일시 오류 · 기존 결과 즉시 재시도 · %s', job_id, error,
+                )
+            else:
+                await asyncio.sleep(delay)
+            if not owns_job():
+                raise LostLease()
+            delay = min(5, max(1, delay * 2))
+
+
 def finalize_video_usage(self, job_id):
     """Publish one receipt per model only after the local video job is terminal."""
     record_video_usage(self, job_id)
 
 
 async def finish_video_audio(candidate, assets, options, *, voice_expected=False, dialogue_windows=None,
-                             job_id=None, audio_source='provider_result'):
+                             job_id=None, audio_source='provider_result', wan_control=None):
     voice_enabled = options.get("voiceEnabled")
     native_audio = await inspect_native_audio(candidate) if voice_enabled is not None or dialogue_windows is not None else None
     native_activity = await inspect_audio_activity(candidate, dialogue_windows) if native_audio and dialogue_windows is not None else None
     mute_action = 'none'
-    if voice_enabled is False and native_audio:
+    if (voice_enabled is False or wan_control == "silent") and native_audio:
         await remove_native_audio(candidate)
         mute_action = 'remove_track'
+    elif wan_control == "dialogue_windows" and native_audio and dialogue_windows:
+        await keep_audio_in_windows(candidate, dialogue_windows)
+        mute_action = 'mute_outside_windows'
     mix_music = options.get("audioMode") == "bgm"
     if mix_music:
         await mix_background_music(candidate, assets, options["audioAssets"],
@@ -84,10 +106,11 @@ async def finish_video_audio(candidate, assets, options, *, voice_expected=False
                            ' · '.join(reasons), json.dumps(detail, ensure_ascii=False))
         else:
             first = after.get('firstActivity')
-            action = '원본 트랙 제거' if mute_action == 'remove_track' else '원본 오디오 유지'
+            action = {'remove_track': '원본 트랙 제거',
+                      'mute_outside_windows': '확정 발화 구간만 유지'}.get(mute_action, '원본 오디오 유지')
             if mix_music:
                 action += '·배경음 합성'
-            logger.info('[video-audio-timing] job=%s · %s · 허용 발화 구간 %d개 · 첫 소리 %s · 구간 밖 소리 %d건(환경음 포함)',
+            logger.info('[video-audio-timing] job=%s · %s · 허용 발화 구간 %d개 · 첫 소리 %s · 구간 밖 소리 %d건 · 에너지 측정(환경음 포함)',
                         job_id or '-', action, len(dialogue_windows or ()),
                         f'{first:g}초' if first is not None else '없음', after.get('outsideDialogueCount', 0))
             if logger.isEnabledFor(logging.DEBUG):
@@ -98,12 +121,13 @@ async def finish_video_audio(candidate, assets, options, *, voice_expected=False
         "voiceEnabled": voice_enabled, "musicEnabled": music_enabled,
         "nativeAudioTrack": native_audio, "finalAudioTrack": final_audio,
         "nativeAudioRemoved": mute_action == "remove_track",
+        **({"wanAudioControl": wan_control} if wan_control else {}),
         **({"dialogueAudioWindows": dialogue_windows} if dialogue_windows is not None else {}),
         **({"audioTimingEvidence": {'source': audio_source, 'muteAction': mute_action,
                                     'before': native_activity or {'status': 'no_track'},
                                     'after': final_activity or {'status': 'no_track'}}}
            if dialogue_windows is not None else {}),
-        "voiceContent": "not_assessed" if voice_enabled else "disabled",
+        "voiceContent": "not_assessed" if voice_enabled and wan_control != "silent" else "disabled",
         "generatedMusic": "not_assessed" if voice_enabled else "disabled",
         "lipSync": "not_assessed", "issues": issues,
     }
@@ -301,7 +325,10 @@ async def _wait_for_result(self, job, owner, reference, candidate, folder, updat
             url = result.get("video_url")
             if not isinstance(url, str):
                 raise VideoError("영상 결과 영상 주소가 비어 있습니다.")
-            await client.download(url, candidate, max_bytes=500 * 1024 * 1024)
+            await download_provider_result(
+                client, url, candidate, job_id=job_id,
+                owns_job=lambda: self.store.heartbeat(job_id, owner=owner),
+            )
             metadata = self.store.get(job_id)["metadata"]
             voice = metadata.get("voiceContractValidation") or {}
             if options.get("voiceClips"):
@@ -316,6 +343,7 @@ async def _wait_for_result(self, job, owner, reference, candidate, folder, updat
                     "musicEnabled": metadata["voiceMaster"]["hasMusic"],
                     "finalAudioTrack": True,
                     "referenceAudioReused": True,
+                    "wanAudioControl": "voice_master",
                     "voiceContent": "not_assessed",
                     "lipSync": "not_assessed",
                 }
@@ -327,6 +355,7 @@ async def _wait_for_result(self, job, owner, reference, candidate, folder, updat
                     voice_expected=bool(voice.get("utterances") or voice.get("performances")),
                     dialogue_windows=(metadata.get("deliveryDirection") or {}).get("dialogueAudioWindows"),
                     job_id=job_id,
+                    wan_control=metadata.get("wanAudioControl") if client.capabilities.provider == "wan" else None,
                 )
             if audio_delivery:
                 update(metadata={**metadata, "audioDelivery": audio_delivery})

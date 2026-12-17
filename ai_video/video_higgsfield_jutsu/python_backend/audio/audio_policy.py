@@ -122,6 +122,16 @@ def resolve_speaker_labels(label, aliases):
     return names if len(identities) == len(names) and '__narrator__' not in identities else []
 
 
+def execution_speaker_cast(subjects, cast, bindings):
+    """Use existing unbound human roles for authored cues without registering an asset or a voice."""
+    claimed = {object_id for actor in cast for object_id in actor.get('source_object_ids', ())}
+    claimed.update(object_id for binding in bindings for object_id in binding.get('objectIds', ()))
+    claimed.update(actor['character_id'] for actor in cast)
+    return [{'character_id': row['id'], 'source_object_ids': [row['id']],
+             'label': row.get('label') or row['id']}
+            for row in subjects if row.get('kind') == 'human' and row['id'] not in claimed]
+
+
 def registered_speaker_aliases(cast):
     """Collect labels by identity while retaining ambiguity within each priority tier."""
     # Resolve against registered identities before deriving broad role synonyms.
@@ -444,6 +454,8 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
         delivery_block = False
         dialogue_start = 1
         dialogue_payload = False
+        dialogue_words_found = False
+        pending_speaker = None
         lyrics_block = False
         last_spoken=[]
         lines=re.sub(r'([”"])[ \t]+(?=[^:："“”\n]{1,80}[:：]\s*[“"])',r'\1\n',section['text'])
@@ -533,6 +545,14 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                         source_joint_groups.add(frozenset(members))
         for line_index, line in enumerate(logical):
             directive_line = directives[line_index]
+            # A speaker field applies only to the following explicit utterance.
+            speaker = re.fullmatch(r'(?:발화자|화자|speaker)\s*[:：]\s*(.+)', directive_line, re.I)
+            if speaker:
+                pending_speaker = speaker[1].strip()
+                delivery_block = False
+                last_spoken = []
+                continue
+            field_speaker, pending_speaker = pending_speaker, None
             if verify_source_vocals:
                 source_silence |= bool(re.fullmatch(
                     r'(?:발성|대사|말투|dialogue|delivery)\s*[:：]\s*(?:없음|없다|대사\s*없음|무발화|none|no\s+speech)[.。]?',
@@ -593,10 +613,12 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 kind,body=directive
                 if kind != 'action':
                     legacy_allowed = False
-                if kind=='delivery' and not dialogue_field_only:
+                explicit_field = (dialogue_field_only or field_speaker) and re.match(
+                    r'^(?:대사|dialogue)\s*[:：]', directive_line, re.I)
+                if kind=='delivery' and not dialogue_field_only and not explicit_field:
                     line='대사: '+body
                     pending_delivery=body
-                elif not (dialogue_field_only and re.match(r'^(?:대사|dialogue)\s*[:：]', directive_line, re.I)):
+                elif not explicit_field:
                     active=None;in_dialogue=False;joint_members=set();joint_group=None
                     delivery_context=None;context_speakers=set();pending_delivery=None
                     continue
@@ -615,10 +637,14 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                 dialogue_payload |= bool(line)
                 if dialogue_field_only and len(cast) == 1:
                     active = [cast[0]['character_id']]
-                if not line:continue
+                if not line:
+                    pending_speaker = field_speaker
+                    continue
             elif re.match(r'^(?:#{1,6}\s*)?(?:카메라|음향|행동 및 상황|camera|sound)\s*[:：]',line,re.I):
                 active=None;in_dialogue=False;joint_members=set();joint_group=None
                 delivery_context=None;context_speakers=set();continue
+            if field_speaker and in_dialogue and line.startswith(('“', '"')):
+                line = f'{field_speaker}: {line}'
             inline = inline_pattern.fullmatch(line)
             analyzed = [
                 row for source_line, row in explicit_speech
@@ -755,13 +781,15 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             order+=1
             speakers=label if isinstance(label,list) else [label.strip()]
             label=label.strip() if isinstance(label,str) else ''
+            dialogue_words_found |= bool(words.strip())
             if re.fullmatch(r'전체|모두|전원|다 함께|두 사람|세 사람|두 명|세 명|all|everyone',label,re.I):
                 count={'두 사람':2,'두 명':2,'세 사람':3,'세 명':3}.get(label,len(cast))
                 if len(cast)<2 or count!=len(cast):
                     unresolved.append({'kind':'group_members_unresolved','label':label});continue
                 speakers=[a['character_id'] for a in cast]
             if not speakers:
-                unresolved.append({'kind':'speaker_unresolved','text':words,'order':order});continue
+                unresolved.append({'kind':'speaker_unresolved','text':words,'order':order,
+                                   'sourceScene':section_index});continue
             identities={next(iter(aliases[s])) for s in speakers if len(aliases.get(s,()))==1}
             if inline_context:
                 delivery_context=inline_context if len(inline_context)<=600 else None
@@ -817,9 +845,9 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
                          and c['text']==words and set(c['speaker_ids'])==identities]
             if len(last_spoken)!=1:last_spoken=[]
             if inline:active=speakers
-        if dialogue_field_only and dialogue_payload and len(cues) == cue_start:
+        if dialogue_field_only and dialogue_payload and not dialogue_words_found and len(cues) == cue_start:
             unresolved.append({'kind': 'source_dialogue_unresolved', 'sourceScene': section_index,
-                               'reason': 'explicit_dialogue_field_has_no_resolved_utterance'})
+                               'reason': 'explicit_dialogue_field_has_no_extracted_utterance'})
         placed = cues[cue_start:]
         _mark_timed_vocal_overlap(placed, section_index)
         if verify_source_vocals or preserve_source_overlap:

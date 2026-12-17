@@ -1,5 +1,5 @@
 from ai_video.video_higgsfield_jutsu.python_backend.scene.object_union import bind_object_registry, build_object_registry
-from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_recovery import recover_scene
+from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_recovery import fallback_previs_scene, recover_scene
 
 
 def test_throw_and_invalid_release_do_not_discard_the_scene():
@@ -36,3 +36,40 @@ def test_throw_and_invalid_release_do_not_discard_the_scene():
     deferred = {row['reason']: row['originalAction'] for row in recovered['changes'] if row.get('status') == 'deferred'}
     assert deferred['unverified_throw_trajectory']['motion']['mode'] == 'ballistic'
     assert deferred['unverified_track_reference']['releaseTarget'] == 'requested_person_2'
+
+
+def test_failed_ownership_repair_preserves_valid_actions_and_each_camera():
+    from ai_video.video_higgsfield_jutsu.python_backend.previs.rendering import completion_outcome
+
+    source = 'A holds a ball, then looks at a book. In the last scene A smiles.'
+    subjects = [{'id': ident, 'label': label, 'kind': kind, 'position': pos, 'size': [1, 1, 1], 'yaw': 0}
+                for ident, label, kind, pos in [('actor', 'A', 'human', [0, 0, 0]),
+                                               ('ball', 'ball', 'prop', [1, 0, 0]),
+                                               ('book', 'book', 'prop', [2, 0, 0])]]
+    beats = [
+        ('A holds a ball.', 'close', [{'subject': 'actor', 'action': 'hold', 'target': 'ball', 'hand': 'right'}]),
+        ('A looks at the book.', 'medium', [
+            {'subject': 'actor', 'action': 'hold', 'target': 'book', 'hand': 'right'},
+            {'subject': 'actor', 'action': 'look_forward', 'target': 'book'},
+        ]),
+        ('A smiles.', 'close', [{'subject': 'actor', 'action': 'smile'}]),
+    ]
+    raw = {'subjects': subjects, 'beats': [
+        {'card': i, 'intent': intent, 'seconds': 5, 'actions': actions,
+         'camera': {'framing': framing, 'movement': 'locked', 'focus': ['actor'], 'transition': 'cut'}}
+        for i, (intent, framing, actions) in enumerate(beats)
+    ]}
+    job = {'scenePrompt': source, 'duration': 15, 'rawSceneDirection': raw}
+    execution = fallback_previs_scene(job)
+
+    assert job['previsFallback']['mode'] == 'recovered'
+    assert job['previsFallback']['aiCalls'] == 0
+    assert [s['camera']['framing'] for s in execution['scenes']] == ['close', 'medium', 'close']
+    assert [(t['action'], t.get('target')) for t in execution['tracks']] == [
+        ('hold', 'ball'), ('look_forward', 'book'), ('smile', None),
+    ]
+    warning, = job['pythonValidationWarnings'][0]['issues']
+    assert warning['reason'] == 'occupied_hand_action_deferred'
+    assert warning['originalAction']['target'] == 'book'
+    assert warning['sourceCards'] == [1]
+    assert completion_outcome(job)['completionStatus'] == 'incomplete'

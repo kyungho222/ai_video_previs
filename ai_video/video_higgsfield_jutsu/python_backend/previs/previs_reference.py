@@ -388,7 +388,7 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
         deferred.append({'kind':'unresolved_execution_input','stage':'previs','purpose':'structure',
                          'validationStatus':'unverified',**deepcopy(item)})
     fallback=source.get('previsFallback') or {}
-    if fallback.get('used'):
+    if fallback.get('used') and fallback.get('mode') != 'recovered':
         deferred.append({'kind':'unresolved_execution_input','stage':'previs','purpose':'structure',
             'validationStatus':'unverified','reason':'previs_fallback',
             'completionTarget':fallback.get('delegatedIntent') or scene_source,
@@ -454,13 +454,16 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
                     if ambiguous else 'Preserve the requested prop ownership; realize the grip naturally in the final video.')})
         for issue in warning.get('issues',[]):
             if issue.get('reason') in ('unverified_movement_destination', 'unverified_track_reference',
-                                       'unverified_throw_trajectory', 'unverified_track_physics'):
+                                       'unverified_throw_trajectory', 'unverified_track_physics',
+                                       'occupied_hand_action_deferred', 'overlapping_action_skipped'):
                 original = issue['originalAction']
                 kind = 'movement' if issue['reason'] == 'unverified_movement_destination' else 'action'
+                frame_scope = ({'target': original['target'], 'time': [original['start'], original['end']]}
+                               if issue['reason'] == 'occupied_hand_action_deferred' else {})
                 deferred.append({'kind': kind, 'stage': 'previs', 'purpose': 'structure',
                                  'validationStatus': 'unverified', 'reason': issue['reason'],
                                  'subjects': [original['subject']], 'sourceCards': issue.get('sourceCards', []),
-                                 'value': original['action'], 'originalAction': deepcopy(original)})
+                                 'value': original['action'], 'originalAction': deepcopy(original), **frame_scope})
                 continue
             deferred.append({'kind':'unresolved_execution_input','stage':'previs','purpose':'structure',
                 'validationStatus':'unverified','reason':'python_validation_unmet',

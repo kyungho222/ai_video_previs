@@ -36,7 +36,8 @@ def test_submission_log_distinguishes_sent_wardrobe_from_a_generic_reference(cap
             'appearanceTimeline': {'states': [{'id': 1, 'object': 'woman',
                                               'appearance': {'clothing': '한복'}}]},
             'vocalVoiceBindings': {'registered': {'voice_description': 'Bright voice'}},
-            'vocalCueContract': [{'speakers': ['registered'], 'text': '안녕', 'start': 1, 'end': 3}],
+            'vocalCueContract': [{'speakers': ['registered'], 'text': '안녕', 'start': 1, 'end': 3,
+                                  'mode': 'speech', 'language': 'ko'}],
         },
     }
     images = [{'id': 'wardrobe', 'role': 'object'}, {'id': 'portrait', 'role': 'character'},
@@ -48,6 +49,9 @@ def test_submission_log_distinguishes_sent_wardrobe_from_a_generic_reference(cap
     with caplog.at_level(logging.INFO, logger='uvicorn.error'):
         log_object_delivery('job', 'wan', 'wan3.0-video', prompt, metadata, images,
                             native_audio=True, reference_audio_count=0)
+    assert 'WAN 오디오 생성 켬 · 첨부 참조 음원 0개' in caplog.text
+    assert '계약 1~3초 · woman · 대사 · 언어 ko · 텍스트 보이스 1/1' in caplog.text
+    assert '안녕' not in caplog.text
     assert caplog.records[-1].getMessage().splitlines() == [
         '[video-object-delivery] 작업 job · WAN wan3.0-video · 오디오 생성 켬',
         '  woman',
@@ -61,6 +65,24 @@ def test_submission_log_distinguishes_sent_wardrobe_from_a_generic_reference(cap
         '  이미지 3 Unlinked clothing · 첨부',
         '    프롬프트에서 객체 연결 미확인',
     ]
+
+
+def test_wan_speech_log_distinguishes_attached_master_and_omits_other_segments(caplog):
+    metadata = {
+        'voiceMaster': {'hasMusic': False},
+        'deliveryDirection': {'vocalCueContract': [
+            {'text': 'later line', 'speakers': ['actor'], 'start': 16, 'end': 18, 'mode': 'speech'},
+            {'text': 'earlier line', 'speakers': ['actor'], 'start': 2, 'end': 4, 'mode': 'speech'},
+        ]},
+    }
+    with caplog.at_level(logging.INFO, logger='uvicorn.error'):
+        log_object_delivery('job', 'wan', 'wan3.0-video', 'earlier line\nlater line', metadata, [],
+                            native_audio=False, reference_audio_count=1,
+                            segment={'index': 2, 'start': 15, 'end': 20})
+    message = next(record.getMessage() for record in caplog.records
+                   if record.getMessage().startswith('[wan-speech-delivery]'))
+    assert '구간 2 · 별도 음원 합성 · 첨부 참조 음원 1개' in message
+    assert '계약 16~18초' in message and '계약 2~4초' not in message
 
 
 def test_wan_reference_summary_uses_korean_lines_without_raw_metadata(caplog):

@@ -9,7 +9,7 @@ from ..previs.previs_reference import _contract_json
 from ..scenario.sessions import (ADDITIONAL_REQUIREMENTS, SCENARIO_INTRO, scenario_prompt,
                                  _strip_scenario_echo)
 from ..audio.character_voice import bind_voice_cues, validate_vocal_contract
-from ..audio.audio_policy import (SPEECH_PROSODY_RULES, is_music_performance, registered_speaker_aliases,
+from ..audio.audio_policy import (SPEECH_PROSODY_RULES, execution_speaker_cast, is_music_performance, registered_speaker_aliases,
                             project_text_channels, resolve_speaker_labels, resolve_wan_vocal_language,
                             visual_text_instructions)
 from .camera_mp4 import REFERENCE_CLIP_FPS
@@ -17,6 +17,7 @@ from ..scenario.sections import COMMON_HEADINGS, mask_dialogue
 from .audio_controls import video_audio_rule
 from .policy import WAN_QUIET_AMBIENCE
 from .errors import VideoError
+from .prompt_sections import generated_character_direction
 from ..assets.asset_roles import canonical_asset_role
 from ..scene.scene_intent import authored_entrance_cards
 from .policy import BACKGROUND_REBUILD_RULES, BACKGROUND_USE, BACKGROUND_WIDE_USE, wan_unlinked_object_directions
@@ -281,6 +282,13 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
                        if len(indices) == 1 and identities[ident] in indices}
     if selection is not None and wan:
         selection['linkedIdentity'] = unique_identity
+    character_asset_ids = {asset['id'] for asset in assets if asset.get('id')
+                           and canonical_asset_role(asset.get('role')) == 'character'}
+    linked_characters = asset_objects | {row['objectId'] for row in scene_bindings
+                                        if row.get('purpose') == 'cast' and row['assetId'] in character_asset_ids}
+    generated = {row['id'] for row in execution.get('subjects', ()) if row.get('kind') == 'human'} - linked_characters
+    if generated:
+        refs.append(generated_character_direction(generated))
     if has_background_reference:
         refs.append(BACKGROUND_REBUILD_RULES)
     if refs:
@@ -642,9 +650,12 @@ def _distinct_scene_direction(body, direction):
     return '\n'.join(kept).strip()
 
 
-def _event_speaker_aliases(story, cast, contract):
+def _event_speaker_aliases(story, cast, contract, bindings=()):
     from ..scene.object_union import authored_cast_labels
 
+    execution = (contract or {}).get('execution') or {}
+    cast = [*cast, *execution_speaker_cast(execution.get('subjects', ()), cast,
+                                          bindings or (contract or {}).get('bindings', ()))]
     scenario_labels = authored_cast_labels(scenario_prompt(story, include_direction=True))
     labels_by_object = {f'requested_{gender}_{ordinal}': label for (gender, ordinal), label in scenario_labels.items()}
     # Bilingual execution labels also identify the authored speaker by their
@@ -665,8 +676,8 @@ def _event_speaker_aliases(story, cast, contract):
 
     subjects = {row['id']: row for row in ((contract or {}).get('execution') or {}).get('subjects', ())}
     for gender, terms in (
-        ('female', ('여', '여자', '여성', '여자가', '여성이', 'female', 'woman', 'girl')),
-        ('male', ('남', '남자', '남성', '남자가', '남성이', 'male', 'man', 'boy')),
+        ('female', ('여', '여자', '여성', '여자가', '여성이', '여자는', '여성은', 'female', 'woman', 'girl')),
+        ('male', ('남', '남자', '남성', '남자가', '남성이', '남자는', '남성은', 'male', 'man', 'boy')),
     ):
         identities = set()
         for actor in cast:
@@ -738,7 +749,8 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
                          assets=(), guides=(), cast=(), presentation='', asset_bindings=(), job_id=None,
                          text_requirements=(), continuous_sequence=False):
     story, latest = _production_source(options['scenarioDirection'], options.get('prompt', ''))
-    cast, speaker_aliases = _event_speaker_aliases(story, cast, contract)
+    reference_cast = cast
+    cast, speaker_aliases = _event_speaker_aliases(story, cast, contract, asset_bindings)
     cast_by_id = {actor['character_id']: actor for actor in cast}
     spoken_labels = {}
     duration = options['duration']
@@ -809,6 +821,11 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
             who = identity if identity in cast_by_id else label
             cue = {'text': match['plain'] if match['plain'] is not None else match['curly'],
                    'speakers': [who], 'sourceCard': index}
+            # An explicit speech requirement can bind a quoted turn whose raw
+            # label also contains preceding action. Keep that prose in the scene.
+            source_label = label
+            if dialogue_only and identity and not aliases:
+                label = re.split(r'(?<=[.!?。！？])[ \t]+', label)[-1]
             if identity in cast_by_id:
                 spoken_labels.setdefault(who, {}).setdefault(label, None)
                 confirmed_lines.add((_speaker_key(label), cue['text']))
@@ -840,6 +857,8 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
                 offset = source_body.find(raw, search_start)
             if offset >= 0:
                 search_start = offset + len(raw)
+                if source_label != label:
+                    offset += len(source_label) - len(label)
                 objects = cast_by_id.get(identity, {}).get('source_object_ids', ())
                 if len(objects) == 1:
                     anchor = None
@@ -882,7 +901,7 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
     images_sent = mode not in ('spatial', 'spatial_motion') or spatial_input == 'references'
     selection = {}
     refs, appearance = _event_references(story, latest or scenario_prompt(story, include_direction=True),
-        contract, assets, images_sent, cast, asset_bindings or (contract or {}).get('bindings', ()), duration,
+        contract, assets, images_sent, reference_cast, asset_bindings or (contract or {}).get('bindings', ()), duration,
         wan=provider == 'wan', job_id=job_id, selection=selection)
     entrances = event_opening_entrances(story, latest, contract) if provider == 'wan' else {}
     if provider == 'wan':
@@ -930,8 +949,12 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
         objects = actor.get('source_object_ids', ())
         voice = actor.get('voice_description')
         if len(objects) == 1:
-            owners = '; '.join(f'{label} is the on-screen character {objects[0]}' for label in labels)
-            voices[identity] = owners + (f'. Voice profile: {voice}' if voice else '.')
+            if dialogue_only and continuous_sequence:
+                if voice:
+                    voices[identity] = f'{objects[0]} voice: {voice}'
+            else:
+                owners = '; '.join(f'{label} is the on-screen character {objects[0]}' for label in labels)
+                voices[identity] = owners + (f'. Voice profile: {voice}' if voice else '.')
         elif voice:
             voices[identity] = f"{', '.join(labels)}: {voice}"
     if provider != 'wan':
@@ -1046,18 +1069,19 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
                     prefix = '\n' if anchor and source[anchor - 1] != '\n' else ''
                     edits.append((anchor, anchor, f'{prefix}Visual event {event_id}: '))
                     trigger = f'{_EVENT_TRIGGER}event {event_id}\n'
-                    if left and source[left - 1] != '\n':
-                        trigger = '\n' + trigger
                 targets = card_addresses.get(actor, ())
                 if len(targets) == 1 and (target := next(iter(targets))):
-                    prefix = '\n' if left and source[left-1] != '\n' else ''
-                    trigger = f'{prefix}{_ADDRESSEE}{actor} addresses {target}.\n' + trigger.lstrip('\n')
+                    trigger = f'{_ADDRESSEE}{actor} addresses {target}.\n' + trigger
                     has_visual_direction = True
                 if continuous_sequence and cue.get('delivery'):
                     # The parser has already identified the bracketed suffix on this bound turn.
                     spoken = spoken[:-(len(cue['delivery']) + 2)].rstrip()
                     spoken += f"\n{_CUE_PERFORMANCE}{cue['delivery']}"
-                edits.append((left, right, f'{trigger}{subject}: {spoken}'))
+                prefix = '\n' if left and source[left - 1] != '\n' else ''
+                separator = re.match(r'[ \t]*[.。]?[ \t]*', source[right:])
+                right += separator.end()
+                suffix = '\n' if right < len(source) and source[right] != '\n' else ''
+                edits.append((left, right, f'{prefix}{trigger}{subject}: {spoken}{suffix}'))
                 projected.add(id(cue))
             for left, right, replacement in sorted(edits, reverse=True):
                 rendered = rendered[:left] + replacement + rendered[right:]

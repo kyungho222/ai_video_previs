@@ -76,19 +76,16 @@ def test_scene_plan_compaction_round_trips_alias_defaults_state_and_clock():
 
 
 
-def test_wan_and_hailuo_automatic_mode_prefers_previs_mp4_with_assets_and_opening_guide():
+def test_supported_models_default_to_mp4_with_assets_and_keep_explicit_guides():
     from ai_video.video_higgsfield_jutsu.python_backend.integrations.wan import WanClient
+    from ai_video.video_higgsfield_jutsu.python_backend.video.models import video_adapters, video_model_adapters
     from ai_video.video_higgsfield_jutsu.python_backend.video.replicate import HailuoAdapter
-    from ai_video.video_higgsfield_jutsu.python_backend.video.routes import _automatic_reference_mode
+    from ai_video.video_higgsfield_jutsu.python_backend.video.routes import _default_reference_mode
 
-    inputs = dict(source={'jobId': 'previs'}, source_duration=15, duration=15, asset_count=3,
-                  guide_configured=True)
+    adapters = video_model_adapters(video_adapters({}))
+    assert adapters
+    assert all(_default_reference_mode(adapter.capabilities) == 'video' for adapter in adapters.values())
     for adapter in (WanClient('test-key'), HailuoAdapter('test-key')):
-        capabilities = adapter.capabilities
-        assert _automatic_reference_mode(capabilities, **inputs) == 'camera_mp4'
-        assert _automatic_reference_mode(capabilities, **{**inputs, 'asset_count': 0}) == 'video'
-        assert _automatic_reference_mode(capabilities, **{**inputs, 'guide_configured': False}) == 'video'
-        assert _automatic_reference_mode(capabilities, **{**inputs, 'duration': 60}) == 'video'
         media = adapter.build_media('spatial_motion', 'references',
                                     [{'url': 'asset'}], [{'url': 'guide', 'time': 0}], 'mp4')
         assert media == [{'type': 'reference_image', 'url': 'asset'},

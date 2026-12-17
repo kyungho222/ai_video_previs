@@ -270,8 +270,9 @@ async def _prepare_spatial_guides(
         record = guide_gate_diagnostic(guide, decision, force=force_guides, image_available=image_available)
         gate_records.append(record)
         if decision['action'] == 'block':
-            logger.warning('[guide-gate] job=%s · 영상 생성 차단 · index=%s · 사유=%s',
-                           job_id, guide.get('index'), decision['reason'])
+            logger.warning('[guide-gate] job=%s · 영상 생성 차단 · index=%s · 사유=%s · %s',
+                           job_id, guide.get('index'), decision['reason'],
+                           guide_failure_summary(guide, decision['reason']))
         elif force_guides and decision['action'] == 'override' and guide_decision(
                 guide, image_available=image_available, opening_only=is_opening)['action'] == 'block':
             forced_conflicts.append({'index': guide.get('index'), 'reason': decision['reason']})
@@ -290,9 +291,13 @@ async def _prepare_spatial_guides(
         metadata['guideGate'] = {**gate_context, 'status': 'blocked', 'failures': blocked}
         update(metadata=metadata)
         summary = ' '.join(dict.fromkeys(failure['summary'] for failure in blocked))
-        retry = (' 가이드 결과를 확인한 후 강제 진행을 선택해 다시 요청할 수 있습니다.'
-                 if all(failure['reason'] != 'guide_image_unavailable' for failure in blocked)
-                 else ' 가이드 이미지를 다시 준비해 주세요.')
+        if any(guide.get('generationHttpStatus') == 401 for guide, decision in decisions
+               if decision['action'] == 'block' and decision['reason'] == 'guide_image_unavailable'):
+            retry = ' 설정된 OpenAI API 키를 확인한 뒤 다시 요청해 주세요.'
+        else:
+            retry = (' 가이드 결과를 확인한 후 강제 진행을 선택해 다시 요청할 수 있습니다.'
+                     if all(failure['reason'] != 'guide_image_unavailable' for failure in blocked)
+                     else ' 가이드 이미지를 다시 준비해 주세요.')
         raise GuideError(summary + ' 영상 생성을 중단했습니다.' + retry)
     overridden = [guide.get('index') for guide, decision in decisions if decision['action'] == 'override']
     if overridden:

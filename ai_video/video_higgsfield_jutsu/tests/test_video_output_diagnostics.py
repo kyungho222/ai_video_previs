@@ -3,9 +3,11 @@ from array import array
 
 import cv2
 import numpy as np
+import pytest
 
 from ai_video.video_higgsfield_jutsu.python_backend.audio.bgm import audio_activity_windows
 from ai_video.video_higgsfield_jutsu.python_backend.video import results, validation
+from ai_video.video_higgsfield_jutsu.python_backend.video.audio_controls import wan_audio_control, wan_generates_audio
 
 
 def test_audio_energy_distinguishes_early_signal_from_allowed_window():
@@ -48,6 +50,73 @@ def test_native_audio_outside_dialogue_windows_is_retained(monkeypatch, caplog):
     assert len(messages) == 2
     assert all('구간 밖 소리 1건' in message and 'outsideDialogueCount' not in message
                for message in messages)
+
+
+@pytest.mark.parametrize(('windows', 'prompt', 'settings', 'expected'), [
+    ([], '고개를 끄덕인다. 배경음악 없음.', {}, 'silent'),
+    ([], '휴대폰 화면에 "말한다"가 표시된다.', {}, 'silent'),
+    ([], '여자는 숨을 고르고 작게 흐느낀다.', {}, 'native_audio'),
+    ([], '작게 빗소리가 들린다.', {}, 'native_audio'),
+    ([], '', {'scenarioDirection': {'scenes': [{'direction': '뒤쪽 빗소리를 살린다.'}]}}, 'native_audio'),
+    ([], '등장인물이 한마디를 속삭인다.', {}, 'native_audio'),
+    ([], '', {'musicEnabled': True, 'audioAssets': ['music']}, 'native_audio'),
+    ([[2, 4]], '인물이 손을 든다.', {}, 'dialogue_windows'),
+    ([[0, 3], [3, 6]], '', {}, 'native_audio'),
+    (None, '', {}, 'native_audio'),
+    ([[2, 4]], '', {'voiceClips': ['assigned-clip']}, 'voice_master'),
+])
+def test_wan_audio_control_preserves_requested_sounds_and_unresolved_timing(windows, prompt, settings, expected):
+    options = {'duration': 6, 'voiceEnabled': True, 'prompt': prompt, **settings}
+    metadata = {
+        'voiceContractValidation': {'status': 'passed'},
+        'deliveryDirection': {
+            'timingMode': 'event', 'diagnostics': {'scenePlanSpeech': 'cues_only'},
+            'dialogueAudioWindows': windows,
+        },
+    }
+    assert wan_audio_control(options, metadata) == expected
+    metadata['voiceContractValidation']['status'] = 'unverified'
+    assert wan_audio_control(options, metadata) == (
+        'voice_master' if expected == 'voice_master' else 'native_audio')
+    if expected == 'dialogue_windows':
+        assert not wan_generates_audio(expected, windows, start=0, end=2)
+        assert wan_generates_audio(expected, windows, start=2, end=4)
+        assert not wan_generates_audio(expected, windows, start=4, end=6)
+    elif expected in ('silent', 'voice_master'):
+        assert not wan_generates_audio(expected)
+
+
+@pytest.mark.parametrize(('control', 'windows', 'action'), [
+    ('silent', [], 'remove_track'),
+    ('dialogue_windows', [[2.75, 4.75]], 'mute_outside_windows'),
+])
+def test_enforced_wan_audio_control_is_visible_in_output_evidence(monkeypatch, control, windows, action):
+    operations = []
+
+    async def inspect(_path):
+        return not operations or operations[-1] != 'remove_track'
+
+    async def measure(_path, _windows):
+        return {'status': 'measured', 'firstActivity': 3 if operations else 1,
+                'outsideDialogueCount': 0 if operations else 1}
+
+    async def remove(_path):
+        operations.append('remove_track')
+
+    async def gate(_path, actual):
+        assert actual == windows
+        operations.append('mute_outside_windows')
+
+    monkeypatch.setattr(results, 'inspect_native_audio', inspect)
+    monkeypatch.setattr(results, 'inspect_audio_activity', measure)
+    monkeypatch.setattr(results, 'remove_native_audio', remove)
+    monkeypatch.setattr(results, 'keep_audio_in_windows', gate)
+    evidence = asyncio.run(results.finish_video_audio(
+        'video.mp4', None, {'voiceEnabled': True}, dialogue_windows=windows, wan_control=control))
+    assert operations == [action]
+    assert evidence['audioTimingEvidence']['muteAction'] == action
+    assert evidence['finalAudioTrack'] is bool(windows)
+    assert evidence['lipSync'] == 'not_assessed'
 
 
 def test_missing_requested_voice_track_keeps_warning_detail(monkeypatch, caplog):
@@ -135,3 +204,61 @@ def test_event_boundary_review_compares_exact_join_and_reports_missing_evidence(
     reviewed = validation.assess_continuity_checks(pairs, [finding], samples)
     assert reviewed['status'] == 'violated'
     assert reviewed['issues'][0]['time'] == 19.1
+
+
+def test_wan_result_download_retries_temporary_dns_until_saved(tmp_path, monkeypatch):
+    import asyncio
+    import socket
+
+    import httpx
+
+    from ai_video.video_higgsfield_jutsu.python_backend.integrations.wan import WanClient
+    from ai_video.video_higgsfield_jutsu.python_backend.video import media, results
+
+    delays = []
+    downloads = []
+    lookups = []
+    content = b'\x00\x00\x00\x18ftypisom'
+    url = 'https://test.oss-accelerate.aliyuncs.com/video.mp4?signature=mock'
+
+    def resolve(host, port, *, type):
+        lookups.append(host)
+        if len(lookups) <= 6:
+            raise socket.gaierror(socket.EAI_AGAIN, 'temporary failure')
+        return [(socket.AF_INET, type, 0, '', ('8.8.8.8', port))]
+
+    async def sleep(delay):
+        delays.append(delay)
+
+    def handle(request):
+        downloads.append(str(request.url))
+        return httpx.Response(200, content=content)
+
+    monkeypatch.setattr(media.socket, 'getaddrinfo', resolve)
+    monkeypatch.setattr(results.asyncio, 'sleep', sleep)
+    client = WanClient('mock', transport=httpx.MockTransport(handle))
+    target = tmp_path / 'result.mp4'
+    asyncio.run(results.download_provider_result(client, url, target, job_id='mock', owns_job=lambda: True))
+    assert len(lookups) == 7
+    assert delays == [1, 2, 4, 5, 5]
+    assert downloads == [url]
+    assert target.read_bytes() == content
+    assert not (tmp_path / 'result.mp4.part').exists()
+
+
+def test_result_download_stops_retries_after_losing_lease():
+    import asyncio
+    from types import SimpleNamespace
+
+    import pytest
+    from ai_video.video_higgsfield_jutsu.python_backend.video.errors import TemporaryVideoDnsError
+    from ai_video.video_higgsfield_jutsu.python_backend.video.results import LostLease, download_provider_result
+
+    checks = iter([False])
+
+    async def download(*args, **kwargs):
+        raise TemporaryVideoDnsError('temporary DNS issue', status_code=503)
+
+    with pytest.raises(LostLease):
+        asyncio.run(download_provider_result(SimpleNamespace(download=download), 'url', 'target',
+                                            job_id='mock', owns_job=lambda: next(checks)))

@@ -5,7 +5,7 @@ import logging
 from .errors import PromptLengthError
 from ..audio.reference_audio import upload_reference_audio
 from ..audio.bgm import upload_music_reference
-from .audio_controls import music_drives_lip_sync
+from .audio_controls import music_drives_lip_sync, wan_audio_control, wan_generates_audio
 from .prompts import PROMPT_POLICY_VERSION, verify_delivery_prompt
 from ..previs.previs_timeline import bind_source_identity
 from .results import LostLease
@@ -157,6 +157,11 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
             'providerVoiceIdSupported':getattr(capabilities,'voice_id_support',False),
             'referenceAudioSupport':getattr(capabilities,'audio_reference_control','none'),
             'outputVoiceIdentity':'not_guaranteed_not_assessed'}
+    if capabilities.provider == "wan":
+        metadata["wanAudioControl"] = (
+            wan_audio_control(options, metadata) if not comparison or options.get("voiceClips") else
+            "audio_disabled" if options.get("voiceEnabled") is False else "native_audio"
+        )
     segmented = (capabilities.provider == "wan" and (
         (mode == "video" and sends_video
          and max(options["duration"], metadata.get("duration") or 0) > REFERENCE_CLIP_SECONDS)
@@ -408,8 +413,8 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     )
     if reference_audio:
         extra["reference_audio"] = reference_audio
-    if capabilities.provider == "wan" and "voiceEnabled" in options:
-        extra["generate_audio"] = voice_master is None and options["voiceEnabled"]
+    if capabilities.provider == "wan":
+        extra["generate_audio"] = wan_generates_audio(metadata["wanAudioControl"])
     if user_template:
         logging.getLogger("uvicorn.error").info(
             "[작업 %s] Seedance 사용자 템플릿 · %d/%d자 · MP4 1개 · 이미지 %d장",

@@ -97,6 +97,42 @@ def _in_prompt(value, prompt):
     )
 
 
+def _log_wan_speech(job_id, prompt, metadata, *, native_audio, reference_audio_count, segment):
+    delivery = metadata.get("deliveryDirection") or {}
+    trace = (metadata.get("voiceDiagnostics") or {}).get("trace") or {}
+    assigned = trace.get("assignedCues") if segment is None and trace.get("stage") == "submission_boundary" else None
+    cues = assigned if assigned else delivery.get("vocalCueContract") or ()
+    cast = (metadata.get("characterDirection") or {}).get("cast", ())
+    actors = {ident: actor for actor in cast for ident in
+              (actor.get("character_id"), *actor.get("source_object_ids", ())) if ident}
+    scope = f" · 구간 {segment['index']}" if segment else ""
+    source = ("WAN 오디오 생성 켬" if native_audio else
+              "별도 음원 합성" if metadata.get("voiceMaster") else "WAN 오디오 생성 끔")
+    mode_labels = {"speech": "대사", "dialogue": "대사", "spoken": "대사", "sing": "가창",
+                   "singing": "가창", "rap": "랩", "hum": "허밍", "humming": "허밍",
+                   "narration": "내레이션", "nonverbal": "비언어 발성"}
+    lines = [f"작업 {job_id}{scope} · {source} · 첨부 참조 음원 {reference_audio_count}개"]
+    for cue in cues:
+        if not _in_prompt(cue.get("text"), prompt):
+            continue
+        window = [cue["start"], cue["end"]] if "start" in cue and "end" in cue else cue.get("sceneInterval")
+        if segment and window and (window[0] >= segment["end"] or window[1] <= segment["start"]):
+            continue
+        speakers = cue.get("speakers") or cue.get("speaker_ids") or ()
+        names = [", ".join(actors.get(ident, {}).get("source_object_ids") or [ident]) for ident in speakers]
+        profiles = sum(_in_prompt(actors.get(ident, {}).get("voice_description"), prompt) for ident in speakers)
+        time = f"{window[0]:g}~{window[1]:g}초" if window else "시간 미지정"
+        if window and "start" not in cue:
+            time += " (씬 범위)"
+        mode = cue.get("mode")
+        language = cue.get("language") or "미확인"
+        lines.append(f"계약 {time} · {', '.join(names) or '화자 미확인'} · "
+                     f"{mode_labels.get(mode, '모드 미지정')} · 언어 {language} · 텍스트 보이스 {profiles}/{len(speakers)}")
+    if len(lines) == 1:
+        lines.append("제출문에서 계약 대사 확인 0건")
+    logger.info("[wan-speech-delivery] %s", "\n  ".join(lines))
+
+
 def log_object_delivery(job_id, provider, model, prompt, metadata, images, *,
                         native_audio, reference_audio_count, segment=None):
     """Report submitted evidence without treating it as verified output."""
@@ -147,6 +183,8 @@ def log_object_delivery(job_id, provider, model, prompt, metadata, images, *,
             lines.append("연결 객체 없음")
         if provider == "wan":
             _log_wan_visual_references(job_id, metadata, images, record["images"], segment)
+            _log_wan_speech(job_id, prompt, metadata, native_audio=native_audio,
+                            reference_audio_count=reference_audio_count, segment=segment)
         logger.info("[video-object-delivery] %s", "\n  ".join(lines))
         unreferenced = submitted_unreferenced_objects(prompt)
         if unreferenced:
