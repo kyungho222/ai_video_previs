@@ -31,6 +31,9 @@ titles, sound effects, and discussion of dialogue are insufficient on their own.
 Return scope=none when no spoken dialogue is authorized, all only when every scene is
 explicitly requested to contain dialogue, and some for a general request, specific scenes,
 or a mix of dialogue and explicitly silent scenes. Honor explicit silence and exclusions.
+Set allowRepeatedDialogue=true only if the brief authorizes the same speaker to say the
+same words more than once. A quoted line mentioned once, several visual beats, multiple
+scenes with dialogue, and different speakers saying the same words do not authorize replay.
 """.strip()
 
 
@@ -45,7 +48,9 @@ the user requests dialogue there or provides words intended to be spoken.
   requested scenes. A request for dialogue in every scene applies to each generated scene.
 - If the user supplies a spoken line, keep its exact wording and language. Put it in the
   specified scene, or in the scene that matches its context if none is named. Preserve
-  the assigned speaker, order, timing and number of occurrences where specified.
+  the assigned speaker, order, timing and number of occurrences where specified. Place
+  each line once by default, in its best-matching scene. A continuous action, change in
+  delivery, or a new camera angle does not create another spoken occurrence.
 Honor explicit silence. Gestures, visible text and typing never authorize speech.
 For each requested exchange, give the visible lead-in, then the speaker's quoted line
 with its delivery on that same line: 캐릭터: "대사" [발성·감정]. When delivery matters, put

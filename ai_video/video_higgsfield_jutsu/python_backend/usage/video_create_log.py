@@ -1,6 +1,7 @@
 """Build the completed shortform video log from the final job and usage receipts."""
 
 from datetime import datetime, timezone
+from decimal import Decimal
 import logging
 import re
 from urllib.parse import urlsplit
@@ -18,7 +19,8 @@ logger = logging.getLogger('uvicorn.error')
 def prepare_video_log_options(options, body, previous_job):
     if video_create_log_enabled(options['usageDbName'], options['usageLogEnabled'], options['usageLogOverride']):
         if previous_job is not None:
-            for key in ('videoLogImageModel', 'videoLogBaseUrl', 'videoLogTitle'):
+            for key in ('videoLogImageModel', 'videoLogBaseUrl', 'videoLogTitle',
+                        'videoLogMemberName', 'videoLogImagePrompt'):
                 if key in previous_job['options']:
                     options[key] = previous_job['options'][key]
         else:
@@ -66,7 +68,22 @@ def video_log_title(options):
     return None
 
 
-def record_video_creation(database, current, options, context, metering, *, archive=None):
+def _provider_credits(metering):
+    values = []
+    for row in metering:
+        for call in (row.get('raw_usage') or {}).get('calls', ()):
+            amount = call.get('credits_charged')
+            pricing = (call.get('raw_usage') or {}).get('pricing') or {}
+            if type(amount) in (int, float) and 0 <= amount < float('inf') and not pricing.get('currency'):
+                values.append(Decimal(str(amount)))
+    if values:
+        total = format(sum(values), 'f')
+        if len(total) <= 20:
+            return total
+    return None
+
+
+def record_video_creation(database, current, options, context, metering, *, source=None, archive=None):
     if current['state'] != 'completed' or not video_create_log_enabled(
         context.get('db_name'), context.get('usageLogEnabled'), context.get('usageLogOverride')
     ):
@@ -79,14 +96,22 @@ def record_video_creation(database, current, options, context, metering, *, arch
     token_totals = [row['total_tokens'] for row in metering if row.get('total_tokens') is not None]
     token_total = str(sum(token_count(value) for value in token_totals)) if token_totals else None
 
+    source = source or {}
+    member_id = resolve_member_id(context, database.config, allow_lookup=False) or ''
+    member_name = options.get('videoLogMemberName')
+    if not member_name and member_id and member_id == source.get('usageMemberId'):
+        member_name = source.get('usageMemberName')
+    image_prompt = options.get('videoLogImagePrompt') or source.get('videoLogScenarioSummary')
     data = {
         'chatbot_id': str(context.get('chatbotid') or ''),
-        'mb_id': resolve_member_id(context, database.config, allow_lookup=False) or '',
-        'mb_name': '',
+        'mb_id': member_id,
+        'mb_name': member_name or '',
+        'img_prompt': image_prompt,
         'video_title': video_log_title(options),
         'video_prompt': options.get('prompt'),
         **_video_model_fields(options),
         'device': 'p',
+        'credits': _provider_credits(metering),
         'token': token_total,
         'created_at': datetime.fromtimestamp(completed_at, timezone.utc).replace(
             tzinfo=None).isoformat(sep=' '),
@@ -105,9 +130,7 @@ def record_video_creation(database, current, options, context, metering, *, arch
         url = data[column]
         path = urlsplit(url).path
         filename = path.rsplit('/', 1)[-1]
-        if path == f'/api/video/jobs/{job_id}/video':
-            filename = f'video-{job_id}.mp4'
-        elif path == f'/api/video/jobs/{job_id}/guides/{filename}' and filename.isascii() and filename.isdecimal():
+        if path == f'/api/video/jobs/{job_id}/guides/{filename}' and filename.isascii() and filename.isdecimal():
             filename = f'spatial-{filename}.png'
         if filename.endswith(extension):
             files[kind] = {'file_name': filename, 'url': url}

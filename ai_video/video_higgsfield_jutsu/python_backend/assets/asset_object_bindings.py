@@ -11,9 +11,41 @@ import sqlite3
 from .asset_mapping_inventory import _sample_valid, attach_environment_references
 
 
-def asset_key(asset):
+def asset_key(asset, *, legacy=False):
     value = [asset.get('id') or asset.get('assetId'), asset.get('role'), asset.get('bbox')]
+    if not legacy:
+        digest = asset.get('sha256')
+        if not digest and asset.get('path'):
+            try:
+                digest = hashlib.sha256(Path(asset['path']).read_bytes()).hexdigest()
+            except OSError:
+                pass
+        value.extend(('content-v2', digest))
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def compatible_character_bindings(records, assets):
+    """Keep explicit links and reject competing inferred character identities."""
+    from .character_profiles import db_asset_id
+
+    profiles = {asset_key(a): db_asset_id(a) for a in assets if a.get('role') == 'character'}
+    by_target = {}
+    for row in records:
+        if row.get('role') == 'character':
+            for target in row['sourceObjectIds']:
+                by_target.setdefault(target, []).append(row)
+    rejected = set()
+    for rows in by_target.values():
+        explicit = [r for r in rows if r.get('origin') == 'explicit']
+        identities = {profiles[r['assetKey']] for r in rows if profiles.get(r['assetKey'])}
+        same_entity = len({r['entityId'] for r in rows}) == 1 and len(identities) <= 1
+        same_profile = len(identities) == 1 and all(profiles.get(r['assetKey']) for r in rows)
+        if same_entity or same_profile:
+            continue
+        explicit_profiles = {profiles[r['assetKey']] for r in explicit if profiles.get(r['assetKey'])}
+        rejected.update(r['assetKey'] for r in rows if r.get('origin') != 'explicit'
+                        and profiles.get(r['assetKey']) not in explicit_profiles)
+    return [r for r in records if r['assetKey'] not in rejected]
 
 
 def binding_scope(source_hash, manifest):
@@ -41,9 +73,16 @@ class AssetObjectBindings:
 
     def load(self, scope, assets):
         wanted = {asset_key(asset) for asset in assets}
+        legacy = {asset_key(asset, legacy=True): asset_key(asset) for asset in assets}
         with self.db() as db:
             rows = db.execute('SELECT asset_key,data FROM asset_object_bindings WHERE scope=?', (scope,)).fetchall()
-        return [json.loads(data) for key, data in rows if key in wanted]
+        records = {key: json.loads(data) for key, data in rows if key in wanted}
+        for key, data in rows:
+            if key in legacy:
+                row = json.loads(data)
+                if row.get('origin') == 'explicit':
+                    records[legacy[key]] = {**row, 'assetKey': legacy[key], 'stableAssetKey': key}
+        return compatible_character_bindings(list(records.values()), assets)
 
     def save(self, scope, records):
         with self.db() as db:
@@ -53,7 +92,8 @@ class AssetObjectBindings:
                 sql = ('INSERT INTO asset_object_bindings VALUES(?,?,?) ON CONFLICT(scope,asset_key) '
                        + ('DO UPDATE SET data=excluded.data' if record.get('origin') == 'explicit' else
                           "DO UPDATE SET data=excluded.data WHERE json_extract(asset_object_bindings.data,'$.origin')='automatic_cast'" if record.get('origin') == 'automatic_cast' else 'DO NOTHING'))
-                db.execute(sql, (scope, record['assetKey'], json.dumps(record, ensure_ascii=False)))
+                key = record.get('stableAssetKey', record['assetKey']) if record.get('origin') == 'explicit' else record['assetKey']
+                db.execute(sql, (scope, key, json.dumps(record, ensure_ascii=False)))
 
 
 def _compatible(asset, source_ids, manifest):
@@ -181,6 +221,7 @@ def explicit_bindings(assets, manifest):
         if sources and all(_compatible(asset, [source], manifest) for source in sources):
             source = sources[0]
             records.append({'assetKey':asset_key(asset), 'assetId':asset.get('id') or asset.get('assetId'),
+                'stableAssetKey':asset_key(asset, legacy=True),
                 'role':asset.get('role'), 'entityId':'native_' + source,
                 'sourceObjectIds':list(dict.fromkeys(sources)), 'label':asset.get('label') or asset.get('name') or source,
                 'appearance':asset.get('appearance') or 'Use the registered asset image as the appearance authority.',
@@ -205,13 +246,13 @@ def capture_bindings(mapping, assets, manifest):
         entity = matches[0]
         confidence = entity.get('confidence')
         if (not _compatible(asset, entity.get('sourceObjectIds', []), manifest)
-                or type(confidence) not in (float,int) or not math.isfinite(confidence) or not .65 <= confidence <= 1
+                or type(confidence) not in (float,int) or not math.isfinite(confidence) or not 0 <= confidence <= 1
                 or any(not isinstance(entity.get(k), str) or not entity[k].strip() for k in ('id','label','appearance'))):
             continue
         records.append({'assetKey':asset_key(asset), 'assetId':asset.get('id') or asset.get('assetId'),
             'role':asset.get('role'), 'entityId':entity['id'],
             **{k:deepcopy(entity[k]) for k in ('sourceObjectIds','label','appearance','confidence')}, 'origin':'model'})
-    return records
+    return [r for r in compatible_character_bindings(records, assets) if r['confidence'] >= .65]
 
 
 def frame_samples(source_ids, frames, manifest):
@@ -234,7 +275,7 @@ def frame_samples(source_ids, frames, manifest):
 
 
 def mapping_from_bindings(records, assets, frames, manifest):
-    by_key = {r['assetKey']: r for r in records}
+    by_key = {r['assetKey']: r for r in compatible_character_bindings(records, assets)}
     result = {'cameraSummary':'Use the actual Blender layout camera for every frame.', 'entities':[]}
     report, by_object = [], {}
     for index, asset in enumerate(assets, 1):
@@ -414,6 +455,14 @@ def apply_execution_geometry(mapping, contract, frames, *, assets=(), request=''
             elif sample.get('visible') and isinstance(box,list) and len(box)==4:
                 clipped=[min(1,max(0,v)) for v in box]
                 if clipped[0]<clipped[2] and clipped[1]<clipped[3]:
+                    old_box = sample['bbox']
+                    pixel = [1 / (frame.get(key) or 1000) for key in ('width', 'height')] * 2
+                    if any(abs(old - new) > tolerance for old, new, tolerance in zip(old_box, clipped, pixel)):
+                        change = {'index': sample['index'], 'objectId': ids[0],
+                                  'beforeBBox': old_box[:], 'afterBBox': clipped[:],
+                                  'reason': 'measured_execution_bounds_changed'}
+                        next(r for r in report if r['characterId'] == entity['id']).setdefault(
+                            'geometryCorrections', []).append(change)
                     sample['bbox']=clipped
                     entity['frameSource']='confirmed_execution_projection_with_image_visibility'
     return result,report
@@ -721,6 +770,7 @@ def apply_automatic_casting(mapping, assets, design, *, store=None, scope=None, 
         entity['castingAssignment'] = {'source': row['source'], 'kind': 'casting_intent', 'identityVerified': False}
         for asset in entity_assets[entity['id']]:
             records.append({'assetKey': asset_key(asset), 'assetId': asset.get('id') or asset.get('assetId'),
+                'stableAssetKey': asset_key(asset, legacy=True),
                 'role': 'character', 'entityId': entity['id'], 'sourceObjectIds': ids[:],
                 'origin': 'explicit' if basis[entity['id']] in explicit_sources else 'automatic_cast',
                 'assignmentSource': row['source'], 'appearanceStatus': 'unverified'})

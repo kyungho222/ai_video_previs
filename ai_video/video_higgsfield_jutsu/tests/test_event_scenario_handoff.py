@@ -83,27 +83,34 @@ def test_direction_previs_handoff(saved, monkeypatch):
     assert store.create.call_args.args[2] == 15
     assert "건넨 뒤" not in sessions.scenario_prompt(record)
 
-@pytest.mark.parametrize(("summary", "scope", "draft_spoken", "repaired_spoken"), [
-    ("둘이 눈을 마주치고 손만 흔들며 지나간다.", "none", (), None),
-    ("휴대폰에 메시지를 입력하고 화면에 문구만 표시한다.", "none", (0,), ()),
-    ("잔을 건넨 사람이 먼저 한마디 하고 상대가 답한다.", "some", (), (1,)),
-    ("장면이 바뀔 때마다 두 사람이 서로 말을 건넨다.", "all", (0,), (0, 1, 2)),
-    ("남성1이 '천천히 가요'라고 말한다.", "some", (0,), None),
-    ("마지막에 두 사람이 말을 주고받는다.", "some", (), ()),
+@pytest.mark.parametrize(("summary", "scope", "draft_spoken", "repaired_spoken", "last_spoken"), [
+    ("둘이 눈을 마주치고 손만 흔들며 지나간다.", "none", (), None, None),
+    ("휴대폰에 메시지를 입력하고 화면에 문구만 표시한다.", "none", (0,), (), None),
+    ("잔을 건넨 사람이 먼저 한마디 하고 상대가 답한다.", "some", (), (1,), None),
+    ("장면이 바뀔 때마다 두 사람이 서로 말을 건넨다.", "all", (0,), (0, 1, 2), None),
+    ("남성1이 '천천히 가요'라고 말한다.", "some", (0,), None, None),
+    ("마지막 손인사에 '천천히 가요'라고 말한다.", "some", (0, 1, 2), (2,), None),
+    ("마지막에 두 사람이 말을 주고받는다.", "some", (), (), ()),
+    ("모든 장면에서 인물들이 한마디씩 한다.", "all", (0,), (0, 1), (0, 1, 2)),
 ])
-def test_scenario_dialogue_uses_context_and_verifies_cards(monkeypatch, summary, scope, draft_spoken, repaired_spoken):
+def test_scenario_dialogue_uses_context_and_verifies_cards(
+        monkeypatch, summary, scope, draft_spoken, repaired_spoken, last_spoken):
     def response(payload):
         return {'output': [{'content': [{'type': 'output_text', 'text': json.dumps(payload)}]}]}
 
     def cards(spoken):
         return {'scenes': [{
             'title': f'장면 {index + 1}', 'direction': '정면 구도',
-            'prompt': '남성1이 잔을 내민다.' + ('\n남성1: "천천히 가요"' if index in spoken else ''),
+            'prompt': '남성1이 잔을 내민다.' + (
+                f' 남성1: "천천히 가요{index if scope == "all" else ""}" [부드럽게]' if index in spoken else ''
+            ),
         } for index in range(3)]}
 
-    replies = [response({'scope': scope}), response(cards(draft_spoken))]
+    replies = [response({'scope': scope, 'allowRepeatedDialogue': False}), response(cards(draft_spoken))]
     if repaired_spoken is not None:
         replies.append(response(cards(repaired_spoken)))
+    if last_spoken is not None:
+        replies.append(response(cards(last_spoken)))
     request = AsyncMock(side_effect=replies)
     monkeypatch.setattr(generation, '_request_cards', request)
     monkeypatch.setattr(generation, 'filter_user_prompts', AsyncMock(return_value={'generationRules': ''}))
@@ -113,12 +120,14 @@ def test_scenario_dialogue_uses_context_and_verifies_cards(monkeypatch, summary,
             title='장면', summary=summary, model='gemma', api_key=None, transport=None,
         ))
 
-    if scope == 'some' and repaired_spoken == ():
+    if scope == 'some' and last_spoken == ():
         with pytest.raises(RuntimeError, match='대사가 사용자 요청과 일치하지 않습니다'):
             generate()
     else:
         result = generate()
-        expected = draft_spoken if repaired_spoken is None else repaired_spoken
+        expected = replies[-1]
+        expected = json.loads(expected['output'][0]['content'][0]['text'])['scenes']
+        expected = [index for index, scene in enumerate(expected) if '남성1:' in scene['prompt']]
         assert [index for index, scene in enumerate(result['scenes']) if '남성1:' in scene['prompt']] == list(expected)
 
     calls = request.await_args_list
@@ -127,3 +136,42 @@ def test_scenario_dialogue_uses_context_and_verifies_cards(monkeypatch, summary,
     assert json.loads(calls[0].args[0]['input'][0]['content'])['summary'] == summary
     if repaired_spoken is not None:
         assert 'previousCards' in json.loads(calls[-1].args[0]['input'][1]['content'])
+
+
+
+@pytest.mark.parametrize(('speakers', 'allow_repeat', 'rejected'), [
+    (('인물1', '인물1'), False, True),
+    (('인물1', '인물1'), True, False),
+    (('인물1', '인물2'), False, False),
+])
+def test_scenario_dialogue_repetition_preserves_explicit_repeats_and_distinct_speakers(
+        speakers, allow_repeat, rejected):
+    from ai_video.video_higgsfield_jutsu.python_backend.scenario.response import scenario_dialogue_issues
+
+    scenes = [
+        {'prompt': f'두 사람이 미소 짓는다. {speakers[0]}: "어서 오세요!" [밝게]'},
+        {'prompt': f'{speakers[1]}: “어서 오세요.” [조용히]'},
+    ]
+    issue = scenario_dialogue_issues(scenes, 'some', allow_repeated_dialogue=allow_repeat)
+    assert bool(issue) is rejected
+
+
+def test_scenario_retries_incomplete_cards_without_repeating_admission(monkeypatch):
+    def response(payload):
+        return {'output': [{'content': [{'type': 'output_text', 'text': json.dumps(payload)}]}]}
+
+    scenes = [{'title': f'장면 {index}', 'prompt': '인물이 손을 흔든다.', 'direction': '정면 구도'}
+              for index in range(1, 4)]
+    request = AsyncMock(side_effect=[response({'scope': 'none'}), response({'scenes': scenes[:1]}),
+                                    response({'scenes': scenes[:2]}), response({'scenes': scenes})])
+    admission = AsyncMock(return_value={'generationRules': ''})
+    monkeypatch.setattr(generation, '_request_cards', request)
+    monkeypatch.setattr(generation, 'filter_user_prompts', admission)
+
+    result = asyncio.run(generation.generate_scenario(
+        title='인사', summary='두 사람이 말없이 손만 흔든다.', model='gemma', api_key=None, transport=None,
+    ))
+
+    assert result['scenes'] == scenes
+    assert request.await_count == 4
+    admission.assert_awaited_once()

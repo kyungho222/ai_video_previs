@@ -327,7 +327,7 @@ function renderJob(job) {
     const container = document.createElement('article');
     container.className = 'job';
     const title = document.createElement('h3');
-    title.textContent = (job.options.model ?? 'Wan') + ' · ' + job.options.duration + '초 · ' + job.options.resolution + ' · ' + job.id.slice(0, 8) + (job.options.referenceRange ? ' · 원본 ' + job.options.referenceRange.start + '~' + job.options.referenceRange.end + '초 구간' : '');
+    title.textContent = (job.options.model ?? 'Wan') + ' · ' + job.options.duration + '초 · ' + job.options.resolution + ' · ' + (job.job_id || job.id).slice(0, 8) + (job.options.referenceRange ? ' · 원본 ' + job.options.referenceRange.start + '~' + job.options.referenceRange.end + '초 구간' : '');
     const state = document.createElement('p');
     state.setAttribute('role', 'status');
     const expiry = document.createElement('p');

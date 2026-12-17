@@ -25,7 +25,10 @@ BACKGROUND_REBUILD_RULES = (
 
 
 def submitted_unreferenced_objects(prompt):
-    return dict(re.findall(r'^Unreferenced object ([\w-]+): (.+)\.$', prompt, re.MULTILINE))
+    objects = dict(re.findall(r'^Unreferenced object ([\w-]+): (.+)\.$', prompt, re.MULTILINE))
+    for group in re.findall(r'^Props without image refs:\n((?:[\w-]+: [^\n]+\.(?:\n|$))+)', prompt, re.MULTILINE):
+        objects.update(re.findall(r'^([\w-]+): (.+)\.$', group, re.MULTILINE))
+    return objects
 
 
 WAN_UNLINKED_OBJECT_RULE = (
@@ -33,6 +36,11 @@ WAN_UNLINKED_OBJECT_RULE = (
     'when it can serve the authored role and placement; otherwise create it from the story. '
     'Count reused objects toward the authored total. Never add a duplicate. '
     'Keep authored count, placement, visibility and timing; preserve all other assigned references.'
+)
+WAN_UNLINKED_OBJECT_COMPACT_RULE = (
+    'Reuse a matching background object for each role and position; generate only what is missing. '
+    'Count reused objects toward the authored total. Never add a duplicate. '
+    'Preserve placement, visibility, timing and assigned references.'
 )
 
 
@@ -50,13 +58,7 @@ def wan_unlinked_object_directions(subjects, linked, assets, bindings, *, compac
     missing = [s for s in subjects if s.get('id') and s['id'] not in linked]
     if not missing:
         return []
-    policy = (
-        'Reuse a matching background object for each role and position; generate only what is missing. '
-        'Count reused objects toward the authored total. Never add a duplicate. '
-        'Preserve placement, visibility, timing and assigned references.'
-        if compact else
-        WAN_UNLINKED_OBJECT_RULE
-    )
+    policy = WAN_UNLINKED_OBJECT_COMPACT_RULE if compact else WAN_UNLINKED_OBJECT_RULE
     return [policy, *(f"Unreferenced object {s['id']}: {s.get('label') or s['id']}." for s in missing)]
 
 

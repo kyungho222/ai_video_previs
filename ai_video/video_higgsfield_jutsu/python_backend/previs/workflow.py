@@ -218,6 +218,7 @@ async def run(agent, job, history, emit):
             try:
                 response = await request_openai(http, agent.api_key, path, body, emit,
                                         stage_label=stage_label, allow_fallback=not (admission or repair_record or execution_review or direct_stage),
+                                        gemma_fallback_read_timeout=(90 if stage_label == INITIAL_DESIGN_STAGE else None),
                                         usage_sink=record_usage,
                                         job_id=job['id'], session_id=job.get('sessionId'))
             except Exception as error:

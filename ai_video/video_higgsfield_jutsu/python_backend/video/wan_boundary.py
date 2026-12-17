@@ -4,6 +4,7 @@ from pathlib import Path
 import hashlib
 import json
 import logging
+import math
 import re
 
 import httpx
@@ -22,6 +23,38 @@ DECISION = {
                    "evidence": {"type": "string"}},
     "required": ["conflict", "evidence"],
 }
+
+def _valid_box(box):
+    return (isinstance(box, (list, tuple)) and len(box) == 4
+            and all(type(v) in (float, int) and math.isfinite(v) for v in box)
+            and box[0] < box[2] and box[1] < box[3])
+
+
+def _scale_target_exclusion(contract, ids, time, issue):
+    """A clipped full-object projection is placement evidence, not a visible silhouette."""
+    source, observed = issue.get('sourceBox'), issue.get('observedBox')
+    if len(ids) != 1 or not all(_valid_box(box) and all(0 <= v <= 1 for v in box)
+                                for box in (source, observed)):
+        return 'unconfirmed_geometry'
+    edges = sum(abs(v - edge) <= .005 for v, edge in zip(source, (0, 0, 1, 1)))
+    if edges >= 3:
+        return 'frame_saturated'
+    samples = (contract or {}).get('samples') or ()
+    if not samples:
+        return 'unconfirmed_projection'
+    sample = next((row for row in samples if abs(row['time'] - time) <= 1e-5), None)
+    obj = next((row for row in (sample or {}).get('subjects', ()) if row['id'] == ids[0]), {})
+    raw = obj.get('bbox')
+    if not _valid_box(raw) or any(obj.get(key) is False for key in ('inFront', 'intersectsFrame', 'rendered')):
+        return 'unconfirmed_projection'
+    clipped = [min(1, max(0, v)) for v in raw]
+    if any(abs(a - b) > .005 for a, b in zip(source, clipped)):
+        return 'projection_disagreement'
+    raw_area = (raw[2] - raw[0]) * (raw[3] - raw[1])
+    clipped_area = (clipped[2] - clipped[0]) * (clipped[3] - clipped[1])
+    if clipped_area / raw_area < .65:
+        return 'projection_substantially_clipped'
+    return None
 
 
 def scope_clip_cues(prompt, direction, parts, window):
@@ -59,6 +92,11 @@ async def review_boundary(manager, job, metadata, prompt, assets, media_types, l
     direction = metadata.get("deliveryDirection") or {}
     parts = (metadata.get("segmentedDelivery") or {}).get("parts", [])
     prompt, removed = scope_clip_cues(prompt, direction, parts, window)
+    before_compaction = len(prompt)
+    if direction.get('timingMode') == 'event':
+        from .wan_scene_plan import compact_wan_scene_plan
+
+        prompt = compact_wan_scene_plan(prompt)
     issues = ["out_of_scope_cues_removed"] if removed else []
     submitted = {asset.get("id") for asset in assets}
     for row in (metadata.get("deliveryDiagnostics") or {}).get("omittedReferenceAssets", []):
@@ -94,20 +132,12 @@ async def review_boundary(manager, job, metadata, prompt, assets, media_types, l
     # Explicit dialogue-only windows include overlaps. Their complement is silent
     # even when a scene contains a conversational gesture.
     if direction.get("dialogueAudioWindows") is not None:
-        cursor = left
-        gaps = []
-        for start, end in sorted(direction["dialogueAudioWindows"]):
-            if end <= left or start >= right:
-                continue
-            if start > cursor:
-                gaps.append([cursor-left, start-left])
-            cursor = max(cursor, min(right, end))
-        if cursor < right:
-            gaps.append([cursor-left, right-left])
+        from .event_delivery import dialogue_gap_rule, dialogue_gaps
+
+        gaps = dialogue_gaps(direction["dialogueAudioWindows"], left, right)
         silence = gaps
         if gaps:
-            ranges = ", ".join(f"{a:g}–{b:g}s" for a, b in gaps)
-            rule = f"At clip-local {ranges}, no spoken words or speech-like lip movement. Keep requested nonverbal sounds."
+            rule = dialogue_gap_rule(gaps)
             if rule not in prompt:
                 if len(prompt) + 1 + len(rule) > limit:
                     raise VideoError("WAN 제출 한도 내에 확정된 무발화 구간을 전달할 수 없습니다.")
@@ -118,10 +148,13 @@ async def review_boundary(manager, job, metadata, prompt, assets, media_types, l
     speech = direction.get("dialogueAudioWindows") is None and bool(silence) and bool(re.search(r"말하|말한|말을 건|이야기를 시작|\bspeaks?\b|\btalking\b", prompt, re.I))
     report = {"speechControl": voice_check, "issues": issues, "mediaTypes": list(media_types), "window": [left, right],
               "assetIds": [row.get("id") for row in assets], "removedCues": removed, "decision": "unchanged"}
+    if len(prompt) != before_compaction:
+        report['beforePlanCompaction'] = before_compaction
     if guides and guide_bundle:
         submitted_names = {path.name for path in map(Path, guides)}
         entities = {row["id"]: row for row in (guide_bundle.get("mapping") or {}).get("entities", [])}
         corrections = []
+        skipped = []
         for guide in guide_bundle.get("guides", []):
             if guide.get("name") not in submitted_names:
                 continue
@@ -134,9 +167,13 @@ async def review_boundary(manager, job, metadata, prompt, assets, media_types, l
                 ids = entity.get("executionObjectIds") or entity.get("sourceObjectIds") or []
                 target = ids[0] if len(ids) == 1 else entity.get("label") or ident
                 box = issue.get("sourceBox")
-                if not target or not isinstance(box, (tuple, list)) or len(box) != 4:
+                if not target:
                     continue
                 time = guide.get("time", 0)
+                if reason := _scale_target_exclusion(metadata.get('executionContract'), ids, time, issue):
+                    skipped.append({'subject': target, 'time': time, 'reason': reason,
+                                    'sourceBox': box, 'observedBox': issue.get('observedBox')})
+                    continue
                 coords = ", ".join(f"{v:.3f}" for v in box)
                 hint = (f"At {time:g}s frame {target} within the planned normalized screen box "
                         f"(left, top, right, bottom) [{coords}]. Adjust framing to preserve the intended "
@@ -152,6 +189,13 @@ async def review_boundary(manager, job, metadata, prompt, assets, media_types, l
             issues.append("guide_framing_corrected")
             report["decision"] = "guide_framing_corrected"
             logger.info("[wan-geometry] 작업 %s · 공간가이드 구도 보정 %s", job["id"], corrections)
+        if skipped:
+            report['geometryScaleSkipped'] = skipped
+            issues.append('guide_scale_target_excluded')
+            hint = ('Keep the authored framing, visible placement, posture and support/contact at the guide time. '
+                    'Preserve the planned camera move.')
+            if hint not in prompt and len(prompt) + len(hint) + 1 <= limit:
+                prompt += '\n' + hint
     budget = metadata.setdefault("wanBoundaryAgent", {})
     key = hashlib.sha256(json.dumps([prompt, left, right, media_types, silence,
         [(a.get("id"), a.get("sha256"), str(a.get("path", ""))) for a in assets],

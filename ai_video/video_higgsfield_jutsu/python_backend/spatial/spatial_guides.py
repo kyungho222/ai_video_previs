@@ -25,9 +25,13 @@ from ..assets.character_sheet_adapter import compare_sheet_layout
 from ..assets.analysis_sheet import create_analysis_sheets, analysis_image_max_side
 from ..assets.asset_mapping_inventory import build_asset_inventory, assess_asset_inventory, complement_mapping_from_native, attach_environment_references, refresh_mapping_quality
 from ..assets.asset_diagnostics import asset_rows, log_asset_event, log_mapping_attempt
-from ..assets.asset_analysis_contract import build_asset_analysis_contract, asset_mapping_schema, normalize_asset_mapping
+from ..assets.asset_analysis_contract import (
+    build_asset_analysis_contract, asset_mapping_schema, merge_asset_entities, normalize_asset_mapping,
+)
+from ..integrations.model_client import MappingRequestInterrupted
+from .mapping_coordinates import normalize_cached_hidden_boxes
 from ..assets.asset_object_bindings import (asset_key, binding_scope as make_binding_scope, explicit_bindings,
-    capture_bindings, mapping_from_bindings, apply_confirmed_links)
+    capture_bindings, compatible_character_bindings, mapping_from_bindings, apply_confirmed_links)
 from ..assets.character_asset_policy import SINGLE_CHARACTER_RULE, single_character_parts
 
 
@@ -40,7 +44,7 @@ from .spatial_guide_verification import (read_json_response, _response_diagnosti
 from .spatial_guide_generation import (OpenAIGuideImageEditor, ACTIVITY_SPACE_RULES, GUIDE_ASSET_AUTHORITY_RULES,
     guide_activity_context, generate_guide_frames)
 from .spatial_guide_storage import (replace_guide_manifest, reuse_guide_bundle,
-    invalidate_visibility_guides, prepare_guide_bundle, save_guide_bundle, guide_implementation_digest)
+    invalidate_mapping_guides, prepare_guide_bundle, save_guide_bundle, guide_implementation_digest)
 
 GUIDE_VERSION = "spatial-guides-v14-background-mood"
 
@@ -48,7 +52,6 @@ GUIDE_VERSION = "spatial-guides-v14-background-mood"
 GUIDE_GENERATION_ATTEMPTS = 1
 ENDPOINT_GENERATION_ATTEMPTS = 1
 MAPPING_REPAIR_ATTEMPTS = 2
-MAPPING_REGENERATION_ATTEMPTS = 0
 
 VIDEO_ONLY_MAPPING_RULES = (
     "This is video-frame-only asset mapping. No original 3D object metadata is available in this task. "
@@ -539,6 +542,8 @@ def validate_mapping(mapping, assets, frames, scene_manifest, *, allow_ambiguous
                 raise GuideError("공간 가이드의 2D 위치 정보가 올바르지 않습니다.")
             if sample["visible"] and (box[2] <= box[0] or box[3] <= box[1]):
                 raise GuideError("보이는 대상의 화면 경계가 올바르지 않습니다.")
+            if not sample["visible"] and box != [0, 0, 0, 0]:
+                raise GuideError("화면 밖 대상의 경계는 [0, 0, 0, 0]이어야 합니다.")
     refs=mapping.get('environmentReferences',[])
     if not isinstance(refs,list):
         raise GuideError('배경 참조 목록 형식이 올바르지 않습니다.')
@@ -606,8 +611,8 @@ class SpatialGuideBuilder:
         }
         return read_json_response(await self.request("responses", body))
 
-    async def repair_mapping(self, bundle, prompt, images, assets, frames, scene_manifest,
-                             save, check_owner, *, mapping_request=None, analysis_sheets=None, sheet_refs=None,
+    async def repair_mapping(self, bundle, assets, frames, scene_manifest,
+                             save, check_owner, *, mapping_request, analysis_sheets=None, sheet_refs=None,
                              binding_store=None, binding_scope=None):
         attempts = bundle.setdefault("mappingAttempts", [])
         inventory = build_asset_inventory(assets)
@@ -622,17 +627,19 @@ class SpatialGuideBuilder:
         confirmed = binding_store.load(binding_scope, assets) if binding_store and binding_scope and known_source_ids else []
         confirmed_by_key = {r['assetKey']:r for r in confirmed}
         confirmed_by_key.update({r['assetKey']:r for r in explicit_bindings(assets, scene_manifest)})
-        confirmed = list(confirmed_by_key.values())
+        confirmed = compatible_character_bindings(list(confirmed_by_key.values()), assets)
+        confirmed_by_key = {r['assetKey']: r for r in confirmed}
         native_seed = None
 
         def remember_links(value):
             records = {r['assetKey']:r for r in capture_bindings(value, assets, scene_manifest)}
             records.update(confirmed_by_key)
-            bundle['assetObjectBindings'] = list(records.values())
+            records = compatible_character_bindings(list(records.values()), assets)
+            bundle['assetObjectBindings'] = records
             _, bundle['assetBindingStatus'] = mapping_from_bindings(
-                list(records.values()), assets, frames, scene_manifest)
+                records, assets, frames, scene_manifest)
             if binding_store and binding_scope and records:
-                binding_store.save(binding_scope, list(records.values()))
+                binding_store.save(binding_scope, records)
 
         if confirmed and scene_manifest:
             native_mapping, report = mapping_from_bindings(confirmed, assets, frames, scene_manifest)
@@ -694,7 +701,7 @@ class SpatialGuideBuilder:
 
         for previous in attempts:
             log_mapping_attempt(bundle,previous,assets)
-            warnings = consider(previous.get("candidate"), previous)
+            warnings = consider(normalize_cached_hidden_boxes(previous.get("candidate")), previous)
             if warnings == []:
                 bundle.update(mapping=candidates[-1][0], mappingWarnings=[], mappingStatus="ready")
                 remember_links(bundle['mapping'])
@@ -731,7 +738,6 @@ class SpatialGuideBuilder:
                     bundle['assetMappingInventory'] = assess_asset_inventory(inventory, native_mapping, frames, scene_manifest)
                     save()
                     return
-        total_limit = MAPPING_REPAIR_ATTEMPTS + MAPPING_REGENERATION_ATTEMPTS
         mapping_schema = deepcopy(MAPPING_SCHEMA)
         source_id_schema = mapping_schema['properties']['entities']['items']['properties']['sourceObjectIds']
         if known_source_ids:
@@ -757,36 +763,22 @@ class SpatialGuideBuilder:
         numbering_rules = source_id_rules + (SINGLE_CHARACTER_RULE if self.character_layout=='single' else '') + (
             "LAYOUT IMAGES ARE FIRST. Measure boxes ONLY in those layout images, never in asset images. "
             "bbox convention is [y_min,x_min,y_max,x_max], four integer coordinates on 0..1000. "
-            "The server converts this explicit convention to internal normalized xyxy. "
-            "Asset images follow layouts and supply identity only, not object positions. "
-            "Describe only the asset. For people, use separate sentences for face/body/skin, hair, clothing, footwear, accessories and makeup. "
-            "Never describe a layout's gray/wooden proxy as the final asset appearance. "
-            "Return each requested assetMappings key exactly once; Python assigns its registered asset index. "
-            "Hidden objects use visible=false and [0,0,0,0]. "
-            "Background/environment references are required assets too: map their intended regions "
-            "under their registered asset key even when they are not a discrete foreground object. "
-            "Multiple complementary references may share one stable identity. "
-            "EVERY requested asset analysis MUST have exactly one sample for EACH "
-            "layout index listed in layoutIndices, including index 0. Never omit unchanged, hidden, "
-            "or offscreen samples. Inspect each layout independently for visibility and position; "
-            "do not copy another frame's box or treat missing observations as hidden. "
-            "Entity id is a new stable mapping identity, distinct from sourceObjectIds. "
-            "Do not invent visible boxes for hidden props. "
+            "Use asset references for identity and appearance; omit layout proxy materials. For people, describe "
+            "face/body/skin, hair, clothing, footwear, accessories and makeup separately. "
+            "For foreground assets, observe each required layout independently. A hidden or offscreen object "
+            "uses visible=false and [0,0,0,0] only when supported by the layout. An omitted observation is incomplete. "
+            "For environment assets, describe the intended region and appearance without frame boxes or native links. "
+            "Only references to the same entity may share a stable mapping id and consistent observations. "
         )
         if analysis_sheets:
             numbering_rules += (
                 ' After the layout images, asset references are ANALYSIS CONTACT SHEETS, '
-                'not one image per asset. Use analysisSheetReferences to locate each numbered '
-                'asset by imageNumber and bbox. assetIndex identifies the registered asset, '
+                'not one image per asset. Use referenceImageNumber and referenceRegion in pythonAssetFacts. '
+                'assetIndex identifies the registered asset, '
                 'never contact sheet number. Preserve distinct identities. '
             )
         contract = {
-            "sceneRequest": prompt if mapping_request is None else mapping_request,
-            "assetIndices": list(range(1, len(assets) + 1)),
-            "assets": [{"index": index, "imageNumber":len(frames)+index, "role": asset["role"],
-                        **({'characterLayout':'single'} if asset['role']=='character' and self.character_layout=='single' else {}),
-                        "label": asset.get("label", ""), "sourceIndex": asset.get("sourceIndex")}
-                       for index, asset in enumerate(assets, 1)],
+            "sceneRequest": mapping_request,
             "layoutIndices": list(range(len(frames))),
             "layoutImages": [{"index":f["index"],"imageNumber":i+1,"time":f["time"]} for i,f in enumerate(frames)],
             "knownSourceObjectIds": known_source_ids,
@@ -795,12 +787,9 @@ class SpatialGuideBuilder:
                                   if isinstance(obj,dict) and not obj.get('parentId')
                                   and obj.get('type') not in ('CAMERA','LIGHT')],
             "mappingMode": "native_objects" if known_source_ids else "video_frames_only",
-            "hiddenEntitySample": {"index": 0, "visible": False, "bbox": [0, 0, 0, 0]},
         }
-        if analysis_sheets:
-            contract['analysisSheetReferences'] = [{**ref, 'imageNumber': len(frames) + ref['sheetIndex']} for ref in sheet_refs]
-            for asset, ref in zip(contract['assets'], sheet_refs):
-                asset['imageNumber'] = len(frames) + ref['sheetIndex']
+        environment_indices = {i for i, asset in enumerate(assets, 1)
+                               if asset.get('role') in ('background', 'environment')}
         asset_facts = build_asset_analysis_contract(assets, frames, sheet_refs if analysis_sheets else (), len(frames))
         contract['pythonAssetFacts'] = asset_facts
         for asset, facts in zip(assets, asset_facts.values()):
@@ -809,21 +798,20 @@ class SpatialGuideBuilder:
                 facts['confirmedSourceObjectIds'] = previous_binding['sourceObjectIds'][:]
         bundle['assetAnalysisContract'] = deepcopy(asset_facts)
         save()
-        while len(attempts) < total_limit:
-            # Ambiguous but structurally usable mappings already have a warning fallback.
-            if len(attempts) >= MAPPING_REPAIR_ATTEMPTS and candidates:
-                break
-            regenerating = len(attempts) >= MAPPING_REPAIR_ATTEMPTS
+        while len(attempts) < MAPPING_REPAIR_ATTEMPTS:
+            retrying = bool(attempts and attempts[-1].get('retryableResponse'))
+            if retrying and attempts[-1].get('retryDelay'):
+                await asyncio.sleep(attempts[-1]['retryDelay'])
             if check_owner:
                 check_owner()
             target_indices, target_frames, target_entity, prior_mapping = [], [], None, None
-            if not attempts and native_seed:
+            if (not attempts or retrying) and native_seed:
                 prior_mapping = deepcopy(native_seed)
                 covered = {i for entity in prior_mapping['entities'] for i in entity['assetIndices']}
                 covered.update(r['assetIndex'] for r in prior_mapping.get('environmentReferences', []))
                 target_indices = [i for i in range(1,len(assets)+1) if i not in covered]
-            if attempts and not regenerating:
-                prior_mapping = attempts[-1].get('candidate')
+            if attempts and not retrying:
+                prior_mapping = normalize_cached_hidden_boxes(attempts[-1].get('candidate'))
                 try:
                     validate_mapping(prior_mapping, assets, frames, scene_manifest)
                 except GuideError as error:
@@ -856,36 +844,10 @@ class SpatialGuideBuilder:
                 if not target_indices:
                     break
             feedback = ""
-            if attempts:
-                feedback = (
-                    "\nREPAIR THE MAPPING. Correct the reported issue and return the complete mapping. "
-                    "Preserve valid assignments and camera framing. Confidence reflects assignment consistency. "
-                    "For background references, determine their intended environment regions and appearance roles "
-                    "from the brief and assets. Several background assets may form complementary regions of one "
-                    "environment. Use layout frames for viewpoint and placement; proxy texture resemblance is not "
-                    "an identity requirement. Keep genuinely uncertain assignments marked uncertain. "
-                    + json.dumps({"validationIssue": attempts[-1].get("issue"),
-                                  "previousCandidate": attempts[-1].get("candidate")}, ensure_ascii=False)
-                )
-            if regenerating:
-                feedback = (
-                    "\nREGENERATE THE COMPLETE MAPPING FROM THE ORIGINAL IMAGES. "
-                    "Previous repair responses lack usable required data. Re-evaluate the current assets and layouts "
-                    "and return a fresh complete mapping; retain only identities supported by the current inputs. "
-                    "Hidden or not-yet-introduced characters still require one visible=false, zero-bbox sample "
-                    "per layout. Do not force an offscreen character into the shot or invent positions. "
-                    + json.dumps({"validationIssues": [attempt.get("issue") for attempt in attempts],
-                                  "fieldIssues": attempts[-1].get("fieldIssues", [])}, ensure_ascii=False)
-                )
             request_schema = deepcopy(mapping_schema)
             request_contract = deepcopy(contract)
             request_rules = numbering_rules
             if target_indices and isinstance(prior_mapping, dict):
-                request_contract['assetIndices'] = target_indices
-                request_contract['assets'] = [row for row in contract['assets'] if row['index'] in target_indices]
-                if 'analysisSheetReferences' in request_contract:
-                    request_contract['analysisSheetReferences'] = [row for row in request_contract['analysisSheetReferences']
-                                                                  if row.get('assetIndex') in target_indices]
                 request_schema['properties']['entities']['items']['properties']['assetIndices']['items']['enum'] = target_indices
                 feedback = ('\nAnalyze ONLY the missing asset indices. Return assetMappings only for their requested keys; '
                             'do not repeat or change already mapped analyses. '
@@ -902,27 +864,25 @@ class SpatialGuideBuilder:
                     feedback = ('\nAnalyze ONLY the missing layout frames for identity ' + target_entity['id'] +
                                 '. Return the requested assetMappings keys with the same id and only the missing frame observations. '
                                 'Do not guess visibility or positions.')
+                else:
+                    feedback += (' Existing identity ids and observations are evidence for matching references only:\n'
+                                 + json.dumps(prior_mapping['entities'], ensure_ascii=False))
             if target_indices:
-                request_contract['pythonAssetFacts'] = {key: value for key, value in asset_facts.items()
+                request_contract['pythonAssetFacts'] = {key: deepcopy(value) for key, value in asset_facts.items()
                                                         if value['assetIndex'] in target_indices}
+                if target_frames:
+                    for facts in request_contract['pythonAssetFacts'].values():
+                        facts['requiredFrameIndices'] = target_frames
             requested_indices = target_indices or list(range(1, len(assets) + 1))
-            request_schema = asset_mapping_schema(request_schema, requested_indices)
+            request_schema = asset_mapping_schema(request_schema, requested_indices,
+                                                  environment_indices=environment_indices)
             feedback += (
-                '\nPYTHON-OWNED ASSET ANALYSIS CONTRACT: Return cameraSummary and assetMappings. '
-                'assetMappings must contain EVERY key in pythonAssetFacts, each with its actual analysis. '
-                'Copy no additional keys. Python owns registration, roles, IDs, indices and measured image facts; '
-                'do not omit, renumber, replace or reclassify registered assets. Do not return an entities array or assetIndices. '
-                'Analyze appearance, entity identity, confidence, native linkage and every requested layout frame for EACH asset. '
-                'The declared referenceImageNumber and referenceRegion locate the asset reference; they are NOT its position in the scene. '
-                'Use only layout images or supplied native evidence for scene boxes and visibility. '
-                'An omitted analysis is an incomplete response, never an offscreen asset. '
-                'Use visible=false and zero bbox ONLY when the observed layout supports absence. '
-                'If multiple references truly depict the same entity, reuse its id and consistent layout observations. '
-                'Otherwise keep character, object and environment analyses separate. '
-                'No invented observations or unknown placeholders.\n'
+                '\nReturn cameraSummary and exactly one assetMappings entry per pythonAssetFacts key. '
+                'Python owns registered asset IDs, indices, roles and reference regions. Keep character, prop '
+                'and environment entries separate. Do not return an entities array or assetIndices.\n'
                 'MANDATORY MAPPING INPUT/OUTPUT CONTRACT\n' + json.dumps(request_contract, ensure_ascii=False))
             record = {"attempt": len(attempts) + 1, "candidate": None,
-                      "mode": "regenerate" if regenerating else "repair"}
+                      "mode": "retry" if retrying else "repair"}
             record['requiredAssetKeys'] = list(request_contract['pythonAssetFacts'])
             if target_indices:
                 record['targetAssetIndices'] = target_indices
@@ -934,7 +894,8 @@ class SpatialGuideBuilder:
                     [f["path"] for f in frames] + (list(analysis_sheets) if analysis_sheets else [Path(a["path"]) for a in assets]),
                 )
                 record["rawCandidate"] = deepcopy(record["candidate"])
-                record['candidate'] = normalize_asset_mapping(record['candidate'], requested_indices)
+                record['candidate'] = normalize_asset_mapping(record['candidate'], requested_indices,
+                                                              environment_indices=environment_indices)
                 record["coordinateConvention"] = "yxyx_1000"
                 coordinate_issues = []
                 record['coordinateIssues'] = coordinate_issues
@@ -963,8 +924,27 @@ class SpatialGuideBuilder:
                         existing['frames'].sort(key=lambda row: row['index'])
                         record['candidate'] = merged
                     else:
-                        record['candidate'] = {**deepcopy(prior_mapping),
-                            'entities': deepcopy(prior_mapping['entities']) + deepcopy(new_entities)}
+                        merged = deepcopy(prior_mapping)
+                        existing = {e['id']: e for e in merged['entities']}
+                        for entity in new_entities:
+                            if entity['id'] in existing:
+                                merge_asset_entities(existing[entity['id']], entity)
+                            else:
+                                merged['entities'].append(deepcopy(entity))
+                        refs = {r['assetIndex']: r for r in merged.get('environmentReferences', [])}
+                        for ref in record['candidate'].get('environmentReferences', []):
+                            index = ref['assetIndex']
+                            if index not in refs:
+                                refs[index] = deepcopy(ref)
+                            elif ref.get('sourceEntities'):
+                                source = refs[index].setdefault('sourceEntities', [])
+                                for evidence in ref['sourceEntities']:
+                                    if evidence not in source:
+                                        source.append(deepcopy(evidence))
+                                if not refs[index].get('appearance'):
+                                    refs[index]['appearance'] = ref.get('appearance', '')
+                        merged['environmentReferences'] = list(refs.values())
+                        record['candidate'] = merged
                 if changes:
                     record['sourceObjectIdAdjustments'] = changes
                 record['candidate'], native_changes = complement_mapping_from_native(
@@ -1005,7 +985,20 @@ class SpatialGuideBuilder:
                         record['sourceObjectIdAdjustments'] = adjustments
                     record['fieldIssues'] = mapping_field_issues(record['candidate'])
                 record["issue"] = None
-            except (GuideError, ValueError, TypeError, KeyError, AttributeError, httpx.HTTPError) as error:
+            except (GuideError, ValueError, TypeError, KeyError, AttributeError, httpx.HTTPError,
+                    MappingRequestInterrupted) as error:
+                diagnostic = getattr(error, 'guide_diagnostic', {})
+                record['retryableResponse'] = (
+                    diagnostic.get('responseStatus') == 'incomplete'
+                    or isinstance(error, httpx.TransportError)
+                    or isinstance(error, MappingRequestInterrupted)
+                    or isinstance(error, httpx.HTTPStatusError) and
+                    (error.response.status_code in (408, 429) or error.response.status_code >= 500)
+                )
+                if diagnostic:
+                    record['responseDiagnostic'] = diagnostic
+                if isinstance(error, MappingRequestInterrupted):
+                    record['retryDelay'] = error.retry_delay
                 if isinstance(error, httpx.HTTPStatusError):
                     record["issue"] = f"모델 요청 실패: HTTP {error.response.status_code}"
                 elif isinstance(error, httpx.HTTPError):
@@ -1039,7 +1032,7 @@ class SpatialGuideBuilder:
                 return
             logging.getLogger("uvicorn.error").info(
                 "[asset-mapping] 검증 실패 %d/%d · %s",
-                record["attempt"], total_limit, record["issue"],
+                record["attempt"], MAPPING_REPAIR_ATTEMPTS, record["issue"],
             )
         if candidates:
             mapping, warnings = min(candidates, key=lambda item: (
@@ -1050,7 +1043,7 @@ class SpatialGuideBuilder:
             bundle['assetMappingInventory'] = assess_asset_inventory(inventory, mapping, frames, scene_manifest)
             save()
             logging.getLogger("uvicorn.error").info(
-                "[asset-mapping] 보정 3회 완료 · 보정 필요 %d건 · 이미지 생성 계속", len(warnings),
+                "[asset-mapping] 매핑 %d회 시도 · 보정 필요 %d건 · 이미지 생성 계속", len(attempts), len(warnings),
             )
             return
         bundle["mappingStatus"] = "unresolved"
@@ -1213,7 +1206,7 @@ class SpatialGuideBuilder:
             scene_manifest=scene_manifest, on_sampled=on_sampled,
             sample_frames=sample_frames, scene_candidates=scene_candidates)
 
-    async def _prepare_guide_mapping(self, *, assets, directory, frames, timeline, bundle,
+    async def _prepare_guide_mapping(self, *, assets, directory, frames, bundle,
             scene_manifest, signature, brief, mapping_request, user_request, job_id,
             binding_store, binding_source, casting_scope, casting_order,
             appearance_contract, execution_contract, save, check_owner):
@@ -1248,77 +1241,18 @@ class SpatialGuideBuilder:
             save()
         if "mapping" in bundle:
             try:
-                validate_mapping(bundle["mapping"], assets, frames, scene_manifest, allow_ambiguous=True)
+                cached_mapping = normalize_cached_hidden_boxes(bundle["mapping"])
+                validate_mapping(cached_mapping, assets, frames, scene_manifest, allow_ambiguous=True)
+                bundle['mapping'] = cached_mapping
+                keys = {asset_key(asset) for asset in assets}
+                if 'assetObjectBindings' in bundle:
+                    bundle['assetObjectBindings'] = compatible_character_bindings(
+                        [row for row in bundle['assetObjectBindings'] if row['assetKey'] in keys], assets)
             except (GuideError, ValueError, TypeError, KeyError, AttributeError):
                 bundle.pop("mapping")
                 bundle["mappingStatus"] = "repairing"
                 save()
         if "mapping" not in bundle:
-            native = {"objects": (scene_manifest or {}).get("objects", []), "frames": []}
-            for frame in frames:
-                candidates = (scene_manifest or {}).get("frames", [])
-                if candidates:
-                    native["frames"].append(
-                        min(candidates, key=lambda value: abs(value.get("time", 0) - frame["time"]))
-                    )
-            prompt = (
-                "Map asset identities to the same entities across every layout frame. The first "
-                + str(len(assets))
-                + " images are ASSETS in listed order; the next "
-                + str(len(frames))
-                + " are SELECTED layouts to map. The final "
-                + str(len(timeline))
-                + " images are TIMELINE-ONLY context, not additional mapping samples. "
-                "Assets supply identity, proportions and default styling. Separate character identity and styling into distinct sentences. Layouts supply position/camera/visibility. "
-                "Use a separate entity for every labeled member panel of the same original sheet. "
-                "Group separate references of the same person under one ID. Include every input asset once. "
-                "Anchor assignments in a clear wide frame. If identical proxy models lack identity cues, assign the sheet "
-                "members in panel order to distinct people in that anchor frame, then follow motion continuity or stable "
-                "native object IDs through every frame. Keep IDs during occlusion and do not reassign by screen order "
-                "after the camera moves. Confidence measures the consistency of the assignment, not the face resemblance "
-                "of a stylized proxy to the asset. "
-                "For background assets, map their intended final environment regions using the brief and asset "
-                "roles. Multiple background references can describe complementary regions of one environment. "
-                "A plain proxy sea or terrain need not resemble the final background texture. "
-                "For each entity provide one sample per selected layout index ONLY; do not create mapping samples for timeline-only images. bbox=[left,top,right,bottom] normalized 0..1; hidden entities have visible=false and bbox=[0,0,0,0]. "
-                "Only assign sourceObjectIds present in native metadata; leave empty for uploaded MP4. Do not invent 3D positions. "
-                "Give low confidence for unresolved visible identities; an offscreen asset need not be matched to a visible proxy. Camera summary must state viewpoint/framing, travel direction and end framing, not mannequin poses. "
-                "Input data: "
-                + json.dumps(
-                    {
-                        "brief": brief,
-                        "assets": [
-                            {
-                                "index": i + 1,
-                                "role": asset["role"],
-                                **{
-                                    key: asset[key]
-                                    for key in ("sourceIndex", "label", "bbox")
-                                    if key in asset
-                                },
-                            }
-                            for i, asset in enumerate(assets)
-                        ],
-                        "layouts": [
-                            {
-                                "index": frame["index"],
-                                "time": frame["time"],
-                                "imageNumber": len(assets) + i + 1,
-                            }
-                            for i, frame in enumerate(frames)
-                        ],
-                        "timelineOnly": [
-                            {
-                                "time": frame["time"],
-                                "imageNumber": len(assets) + len(frames) + i + 1,
-                            }
-                            for i, frame in enumerate(timeline)
-                        ],
-                        "native": native,
-                    },
-                    ensure_ascii=False,
-                )
-            )
             if len(frames) >= 4:
                 raise GuideError('에셋 매핑 프레임이 분석 이미지 4장 한도를 초과합니다. 가이드 수를 줄여 주세요.')
             analysis_sheets, sheet_refs = await asyncio.to_thread(
@@ -1332,11 +1266,7 @@ class SpatialGuideBuilder:
             bundle['analysisSheetReferences'] = sheet_refs
             save()
             await self.repair_mapping(
-                bundle, prompt,
-                [Path(asset["path"]) for asset in assets]
-                + [frame["path"] for frame in frames]
-                + [frame["path"] for frame in timeline],
-                assets, frames, scene_manifest, save, check_owner,
+                bundle, assets, frames, scene_manifest, save, check_owner,
                 mapping_request=brief if mapping_request is None else mapping_request,
                 analysis_sheets=analysis_sheets, sheet_refs=sheet_refs,
                 binding_store=binding_store,
@@ -1361,7 +1291,7 @@ class SpatialGuideBuilder:
             bundle['mapping'],bundle['executionLinkStatus']=apply_execution_geometry(
                 bundle['mapping'],execution_contract,frames,assets=assets,
                 request=brief if user_request is None else user_request)
-            invalidate_visibility_guides(bundle,bundle['executionLinkStatus'])
+            invalidate_mapping_guides(bundle,bundle['executionLinkStatus'])
             save()
         # Normalize cached and newly returned mappings on the delivery copy.
         # Original AI candidates remain in mappingAttempts/rawCandidate.
@@ -1430,14 +1360,14 @@ class SpatialGuideBuilder:
         def save():
             save_guide_bundle(bundle, manifest_path, progress, replace=replace_guide_manifest)
 
-        frames, timeline = await prepare_guide_frames(
+        frames = await prepare_guide_frames(
             self, source=source, directory=directory, count=count, input_format=input_format,
             scenario_frames=scenario_frames, selection=selection, brief=brief,
             scene_manifest=scene_manifest, bundle=bundle, save=save, sample_frames=sample_frames)
         save()  # Retain/register sampled files even if subsequent mapping fails.
         original_assets = assets
         assets = await self._prepare_guide_mapping(
-            assets=assets, directory=directory, frames=frames, timeline=timeline, bundle=bundle,
+            assets=assets, directory=directory, frames=frames, bundle=bundle,
             scene_manifest=scene_manifest, signature=signature, brief=brief,
             mapping_request=mapping_request, user_request=user_request, job_id=job_id,
             binding_store=binding_store, binding_source=binding_source, casting_scope=casting_scope,

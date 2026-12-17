@@ -253,14 +253,15 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
   }
 
   function card(item) {
+    const displayId = item.job_id || item.jobId;
     const article = element('article', undefined, 'usage-history-record');
     const heading = element('div', undefined, 'usage-history-heading');
     const selection = document.createElement('input');
     selection.type = 'checkbox';
     selection.dataset.historyJob = item.jobId;
-    selection.setAttribute('aria-label', 'Job ' + item.jobId + ' 선택');
+    selection.setAttribute('aria-label', 'Job ' + displayId + ' 선택');
     selection.addEventListener('change', updateSelection);
-    heading.append(selection, element('h2', 'Job ' + item.jobId));
+    heading.append(selection, element('h2', 'Job ' + displayId));
     const date = new Date(item.createdAt * 1000).toLocaleString('ko-KR');
     const completion = item.state === 'completed' ?
       ({incomplete:'미완성 · 파일 저장됨',unverified:'파일 저장됨 · 연출 미검증'}[item.completionStatus]) : null;
@@ -273,7 +274,7 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
     }
     if (item.job_id) {
       const production = element('details');
-      production.append(element('summary', '제작 기록 · ' + item.job_id));
+      production.append(element('summary', '제작 기록'));
       const content = element('div');
       production.append(content);
       production.addEventListener('toggle', async () => {
@@ -295,7 +296,7 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
     const previs = element('section', undefined, 'usage-history-previs');
     previs.append(element('h3', '프리비즈'));
     if (item.previs.length) {
-      for (const media of item.previs) previs.append(video(media.url, '프리비즈 ' + item.jobId));
+      for (const media of item.previs) previs.append(video(media.url, '프리비즈 ' + displayId));
     } else {
       previs.append(element('p', item.state === 'running' ? '생성 중입니다.' : '보관된 영상 파일이 없습니다.'));
     }
@@ -351,13 +352,14 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
       const label = element('label', undefined, 'usage-history-video-id');
       const checkbox = document.createElement('input');
       checkbox.type = 'checkbox';
+      const videoDisplayId = job.job_id || displayId;
       checkbox.dataset.historyVideo = job.id;
-      checkbox.setAttribute('aria-label', '생성 영상 Job ' + job.id + ' 선택');
+      checkbox.setAttribute('aria-label', '생성 영상 Job ' + videoDisplayId + ' 선택');
       checkbox.addEventListener('change', updateSelection);
-      label.append(checkbox, document.createTextNode(' 영상 Job ' + job.id));
+      label.append(checkbox, document.createTextNode(' 영상 Job ' + videoDisplayId));
       entry.append(label, element('p', stateLabels[job.state] || job.state));
       if (job.videoUrl) {
-        entry.append(video(job.videoUrl, '생성 영상 ' + job.id));
+        entry.append(video(job.videoUrl, '생성 영상 ' + videoDisplayId));
         if (job.expiresAt === null) entry.append(element('small', '영구 보관'));
       } else {
         entry.append(element('p', '영상 보관기간이 만료됐거나 파일이 없습니다.'));
@@ -397,14 +399,14 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
     const deleteButton = element('button', '기록 삭제');
     deleteButton.type = 'button';
     deleteButton.dataset.historyDelete = '';
-    deleteButton.setAttribute('aria-label', 'Job ' + item.jobId + ' 기록 삭제');
+    deleteButton.setAttribute('aria-label', 'Job ' + displayId + ' 기록 삭제');
     deleteButton.addEventListener('click', () => {
-      if (!window.confirm('Job ' + item.jobId + '의 사용기록과 응답 JSON을 삭제할까요?\n연결된 원본·생성 영상과 전용 파일도 삭제됩니다. 다른 기록에서 공유하는 파일은 유지됩니다.')) return;
+      if (!window.confirm('Job ' + displayId + '의 사용기록과 응답 JSON을 삭제할까요?\n연결된 원본·생성 영상과 전용 파일도 삭제됩니다. 다른 기록에서 공유하는 파일은 유지됩니다.')) return;
       void submitDeletion([selection]);
     });
     const hideButton = element('button', item.hidden ? '숨기기 해제' : '숨기기');
     hideButton.type = 'button';
-    hideButton.setAttribute('aria-label', 'Job ' + item.jobId + (item.hidden ? ' 숨기기 해제' : ' 숨기기'));
+    hideButton.setAttribute('aria-label', 'Job ' + displayId + (item.hidden ? ' 숨기기 해제' : ' 숨기기'));
     hideButton.addEventListener('click', async () => {
       hideButton.disabled = true;
       try {

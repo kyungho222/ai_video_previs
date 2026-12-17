@@ -18,6 +18,7 @@ from ..usage.ai_usage import TERMINAL_VIDEO_STATES
 
 PROMPT_EXTEND = False
 MODEL = "wan3.0-video"
+WAN_FIRST_FRAME_DURATION = range(2, 31)
 REGIONS = {
     "singapore": "https://dashscope-intl.aliyuncs.com",
     "beijing": "https://dashscope.aliyuncs.com",
@@ -95,7 +96,8 @@ class WanClient:
     def reference_delivery(mode, spatial_input, *, has_video, guide_count):
         first = mode in ('spatial', 'spatial_motion') and spatial_input in ('first_frame', 'first_last')
         return {'provider': 'wan', 'referenceVideoSent': bool(has_video and not first),
-                'imageCount': guide_count, 'controlGuarantee': 'generative_reference_only',
+                'imageCount': guide_count,
+                'controlGuarantee': 'frame_conditioned' if first else 'generative_reference_only',
                 'videoExclusionReason': 'provider_first_frame_reference_video_mutually_exclusive' if first else None,
                 'source': 'https://www.alibabacloud.com/help/en/model-studio/wan3-video-generation-api-reference/'}
 
@@ -257,6 +259,8 @@ class WanClient:
             reference_mode == "video" and not reference
         ):
             raise WanError("참고 입력 방식을 확인하세요.")
+        if reference_mode == "spatial" and spatial_input == "first_frame" and duration not in WAN_FIRST_FRAME_DURATION:
+            raise WanError("WAN 시작 프레임 방식은 2~30초를 지원합니다.")
         if reference_mode == "images" and not reference_images:
             raise WanError("이미지 전용 생성에는 참고 에셋이 필요합니다.")
         if reference_audio and (

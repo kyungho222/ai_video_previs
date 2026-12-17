@@ -106,6 +106,24 @@ def normalize_verification_observations(value, *, bbox_format='xyxy', coordinate
                           'expectedContract': {'bboxFormat':bbox_format,'coordinateSpace':coordinate_space}})
     return result, notes
 
+def normalize_cached_hidden_boxes(value):
+    """Upgrade legacy normalized observations without altering visible geometry."""
+    if not isinstance(value, dict) or not isinstance(value.get('entities'), list):
+        return value
+    result = deepcopy(value)
+    for entity in result.get('entities', []):
+        if not isinstance(entity, dict) or not isinstance(entity.get('frames'), list):
+            continue
+        for sample in entity.get('frames', []):
+            if not isinstance(sample, dict) or sample.get('visible') is not False:
+                continue
+            box = sample.get('bbox')
+            if isinstance(box, list) and len(box) == 4 and all(
+                    type(v) in (int, float) and 0 <= v <= 1 for v in box):
+                sample['bbox'] = [0, 0, 0, 0]
+    return result
+
+
 def normalize_model_mapping(value, *, error_type=ValueError):
     """Convert the explicit model yxyx/1000 contract, never guess unknown units."""
     value = deepcopy(value)
@@ -123,6 +141,7 @@ def normalize_model_mapping(value, *, error_type=ValueError):
             y1,x1,y2,x2 = box
             if sample.get('visible') and (x1>=x2 or y1>=y2):
                 raise error_type('visible bbox requires ordered nonempty yxyx_1000 bounds')
-            sample['bbox'] = [x1/1000,y1/1000,x2/1000,y2/1000]
+            sample['bbox'] = ([0, 0, 0, 0] if sample.get('visible') is False else
+                              [x1/1000,y1/1000,x2/1000,y2/1000])
     return value
 

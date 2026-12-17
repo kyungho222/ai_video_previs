@@ -20,7 +20,7 @@
 - 운영 프론트는 요청에 `db_name`과 `chatbotid`를 전달한다. 일반 테넌트 DB는 `usageLogEnabled`를 생략하면 등록되며, `false`를 보내면 두 테이블의 등록이 꺼진다.
 - `aniestkh`는 `usageLogEnabled`를 생략하면 자동 등록된다. 콘솔의 **사용량·영상 완료 로그 등록**은 기본 ON이며, 저장된 선택을 기억한다. OFF로 새로 생성하면 사용량과 영상 완료 로그를 모두 기록하지 않는다. `dev_user`의 시나리오·프리비즈 생성은 `usageLogEnabled`를 생략하면 사용량을 등록한다. 최종 영상 단계에서는 명시적으로 켰을 때 등록된다.
 - `AIPRO_API_USAGE_LOG`는 시나리오·프리비즈·영상 단계의 사용량을 기록한다. `chatbot_video_create_log`는 같은 DB에 완료된 영상마다 한 행을 추가한다. 각 테넌트 DB에 해당 테이블과 쓰기 권한이 있어야 한다.
-- 완료 작업의 `AIPRO_API_USAGE_LOG.raw_usage.output_files`에는 웹 폴더에 저장한 PNG·MP4의 파일명과 `chatbot_video_create_log.target_image`·`create_video`의 동일한 URL을 기록한다. 웹 폴더 대신 작업 조회 API를 사용하는 경우에도 두 로그에 같은 조회 URL을 기록한다. 요청 시 변환되는 GIF의 파일명과 조회 API도 함께 기록한다.
+- 완료 작업의 `AIPRO_API_USAGE_LOG.raw_usage.output_files`에는 웹 폴더에 저장한 PNG·MP4의 파일명과 `chatbot_video_create_log.target_image`·`create_video`의 동일한 URL을 기록한다. MP4를 웹 폴더에 올리지 못하면 완료 로그의 `create_video`를 비워 둔다. 업로드된 MP4가 있으면 요청 시 변환되는 GIF의 파일명과 조회 API도 함께 기록한다.
 - 인증 경로에서 확인된 테넌트 DB가 있으면 요청의 DB도 일치해야 한다. 동일 영상 요청을 재시도할 때는 처음 접수한 DB와 등록 상태를 사용한다.
 - 필수 `chatbotid`가 없으면 등록을 건너뛰고, 생성 작업은 계속 진행한다.
 

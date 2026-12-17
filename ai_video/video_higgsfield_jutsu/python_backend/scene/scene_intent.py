@@ -144,6 +144,7 @@ def _rows(value):
 def resolve_scene_membership(direction, request, *, evidence=None):
     """Recover card annotations from scene-local evidence, never shared policy."""
     result=deepcopy(direction);sections=source_scene_sections(request);votes={};changes=[]
+    dialogue_cues = None
     for requirement in _rows(result.get('requirements')):
         if not isinstance(requirement,dict):continue
         indices=_rows(requirement.get('beats'))
@@ -156,6 +157,31 @@ def resolve_scene_membership(direction, request, *, evidence=None):
         if not priority:continue
         index=indices[0]
         beats = _rows(result.get('beats'))
+        if requirement.get('kind') == 'dialogue' and type(index) is int and 0 <= index < len(beats):
+            speakers = {row.get('subject') for row in _rows(beats[index].get('actions'))
+                        if isinstance(row, dict) and row.get('action') == 'speak'}
+            required = set(requirement.get('subjects') or ())
+            if not required or not speakers or not speakers <= required:
+                # A quote can locate its own card but cannot move another actor's turn.
+                changes.append({'beat': index, 'reason': 'dialogue_requirement_speaker_mismatch',
+                                'requirement': requirement.get('id')})
+                continue
+            if dialogue_cues is None:
+                from ..audio.audio_policy import vocal_overlap_contract
+
+                cast = [{'character_id': row['id'], 'label': row.get('label'),
+                         'source_object_ids': [row['id']]}
+                        for row in _rows(result.get('subjects'))
+                        if row.get('kind') == 'human' and row.get('id')]
+                duration = max((row['range'][1] for row in sections if row.get('range')), default=15)
+                dialogue_cues = vocal_overlap_contract(cast, request, {}, duration, previs_script=True)['cues']
+            quote = requirement.get('value') or requirement.get('sourceQuote')
+            matches_cue = [cue for cue in dialogue_cues if cue.get('sourceScene') == matches[0]
+                           and cue.get('text') == quote and set(cue['speaker_ids']) == required]
+            if len(matches_cue) != 1:
+                changes.append({'beat': index, 'reason': 'dialogue_requirement_occurrence_unverified',
+                                'requirement': requirement.get('id')})
+                continue
         if priority == 1 and type(index) is int and 0 <= index < len(beats):
             framing = requirement.get('value')
             if framing in ('wide', 'full', 'medium', 'close'):

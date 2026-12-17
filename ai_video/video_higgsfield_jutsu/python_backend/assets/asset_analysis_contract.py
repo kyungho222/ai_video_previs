@@ -16,12 +16,14 @@ def build_asset_analysis_contract(assets, frames, sheet_refs=(), layout_count=0)
         index = item['index']
         row = {key: deepcopy(item[key]) for key in
                ('assetId', 'inventoryId', 'sourceIndex', 'sourceCrop', 'registrationStatus')}
+        environment = asset.get('role') in ('background', 'environment')
         row.update(assetIndex=index, declaredRole=asset.get('role'),
                    suppliedLabel=asset.get('label', ''),
                    fileName=Path(str(asset.get('name') or asset.get('path', ''))).name,
-                   requiredFrameIndices=[frame['index'] for frame in frames],
+                   requiredFrameIndices=[] if environment else [frame['index'] for frame in frames],
                    declaredSourceObjectId=asset.get('sourceObjectId'),
-                   requiredAnalysis=['id', 'label', 'appearance', 'sourceObjectIds', 'confidence', 'frames'])
+                   requiredAnalysis=(['id', 'label', 'appearance', 'confidence'] if environment else
+                                     ['id', 'label', 'appearance', 'sourceObjectIds', 'confidence', 'frames']))
         size = None
         try:
             with Image.open(asset['path']) as source:
@@ -44,11 +46,17 @@ def build_asset_analysis_contract(assets, frames, sheet_refs=(), layout_count=0)
     return result
 
 
-def asset_mapping_schema(mapping_schema, indices):
+def asset_mapping_schema(mapping_schema, indices, *, environment_indices=()):
     entity = deepcopy(mapping_schema['properties']['entities']['items'])
     entity['properties'].pop('assetIndices')
     entity['required'].remove('assetIndices')
     properties = {'asset_' + str(i): deepcopy(entity) for i in indices}
+    for i in environment_indices:
+        entry = properties.get('asset_' + str(i))
+        if entry:
+            for field in ('frames', 'sourceObjectIds'):
+                entry['properties'].pop(field)
+                entry['required'].remove(field)
     return {'type': 'object', 'properties': {
         'cameraSummary': deepcopy(mapping_schema['properties']['cameraSummary']),
         'assetMappings': {'type': 'object', 'properties': properties,
@@ -56,7 +64,26 @@ def asset_mapping_schema(mapping_schema, indices):
         'required': ['cameraSummary', 'assetMappings'], 'additionalProperties': False}
 
 
-def normalize_asset_mapping(value, indices):
+def merge_asset_entities(previous, entry):
+    identifier = entry['id']
+    if any(previous.get(k, []) != entry.get(k, []) for k in ('frames', 'sourceObjectIds', 'executionObjectIds')):
+        raise ValueError('Conflicting observations for shared asset entity: ' + identifier)
+    if set(previous['assetIndices']).intersection(entry['assetIndices']):
+        raise ValueError('Duplicate asset analysis for shared entity: ' + identifier)
+    for field in ('label', 'appearance'):
+        if not all(isinstance(row.get(field), str) for row in (previous, entry)):
+            raise ValueError('Invalid analysis for shared asset entity: ' + identifier)
+    confidences = [row.get('confidence') for row in (previous, entry)]
+    if any(type(c) not in (int, float) or not math.isfinite(c) or not 0 <= c <= 1 for c in confidences):
+        raise ValueError('Invalid confidence for shared asset entity: ' + identifier)
+    for field in ('label', 'appearance'):
+        if previous[field] != entry[field]:
+            previous[field] += '; ' + entry[field]
+    previous['assetIndices'].extend(entry['assetIndices'])
+    previous['confidence'] = min(confidences)
+
+
+def normalize_asset_mapping(value, indices, *, environment_indices=()):
     """Assign Python indices; retain incomplete responses for missing-only repair."""
     if not isinstance(value, dict) or 'assetMappings' not in value:
         return deepcopy(value)  # Compatibility with earlier model response shapes.
@@ -78,26 +105,18 @@ def normalize_asset_mapping(value, indices):
             raise ValueError('assetIndices is owned by Python, not by asset analysis: ' + key)
         entry['assetIndices'] = [index]
         identifier = entry.get('id')
-        previous = by_id.get(identifier) if isinstance(identifier, str) and identifier else None
+        environment = index in environment_indices
+        if environment:
+            entry.update(frames=[], sourceObjectIds=[])
+        # A background region and a foreground identity have different evidence.
+        identity = (environment, identifier) if isinstance(identifier, str) and identifier else None
+        previous = by_id.get(identity)
         if previous is not None:
-            # Same-identity views may share an entity only with matching spatial evidence.
-            if any(previous.get(k) != entry.get(k) for k in ('frames', 'sourceObjectIds')):
-                raise ValueError('Conflicting observations for shared asset entity: ' + identifier)
-            previous['assetIndices'].append(index)
-            for field in ('label', 'appearance'):
-                if previous.get(field) != entry.get(field):
-                    if not isinstance(previous.get(field), str) or not isinstance(entry.get(field), str):
-                        raise ValueError('Invalid analysis for shared asset entity: ' + identifier)
-                    previous[field] += '; ' + entry[field]
-            confidence = entry.get('confidence')
-            if any(type(c) not in (int, float) or not math.isfinite(c) or not 0 <= c <= 1
-                   for c in (confidence, previous.get('confidence'))):
-                raise ValueError('Invalid confidence for shared asset entity: ' + identifier)
-            previous['confidence'] = min(previous['confidence'], confidence)
+            merge_asset_entities(previous, entry)
         else:
             entities.append(entry)
-            if isinstance(identifier, str) and identifier:
-                by_id[identifier] = entry
+            if identity is not None:
+                by_id[identity] = entry
     result = {k: deepcopy(v) for k, v in value.items() if k not in ('assetMappings', 'entities')}
     if 'entities' in value and value['entities'] != entities:
         raise ValueError('Conflicting assetMappings and entities response lists')

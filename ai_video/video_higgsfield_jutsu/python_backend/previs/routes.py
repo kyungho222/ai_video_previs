@@ -29,10 +29,14 @@ from .policy import GEMMA_JSON_MODE
 UUID = r"[a-f0-9-]{36}"
 
 
+def _production_job_id(job, execution_id):
+    return job.get("productionJobId") or job.get("usageJobId") or execution_id
+
+
 def _submission_response(job, session, *, reused=False):
     response={"jobId":job["id"],"sessionId":session,"duration":job["duration"],
               "sceneId":job["sceneId"],"version":job["version"],"baseVersion":job["baseVersion"]}
-    response["job_id"] = job.get("productionJobId") or job.get("usageJobId") or job["id"]
+    response["job_id"] = _production_job_id(job, job["id"])
     if job.get("previsMode"):
         response["previsMode"] = job["previsMode"]
     if reused:
@@ -441,7 +445,8 @@ def create_previs_router(service):
             baseline=resolve_revision_baseline(service,job_id)
         except ValueError as error:
             raise HTTPException(409,detail=str(error)) from None
-        return {'sourceJobId':baseline['id'], 'sessionId':baseline.get('sessionId'),
+        return {'sourceJobId':baseline['id'], 'job_id':_production_job_id(baseline, baseline['id']),
+                'sessionId':baseline.get('sessionId'),
                 'sceneId':baseline.get('sceneId'), 'version':baseline.get('version'),
                 'scenePrompt':baseline.get('scenePrompt'), 'scenarioTitles':baseline.get('scenarioTitles'),
                 'duration':baseline.get('duration'), 'aspect':baseline.get('aspect'),
@@ -525,7 +530,8 @@ def create_previs_router(service):
                         value['completionStatus'] = 'incomplete'
                     event={'sequence':0,'type':'complete','value':value,
                            'time':datetime.fromtimestamp(record['createdAt'],timezone.utc).isoformat()}
-                    return {'state':'completed','events':[event] if complete_only or after<0 else [],
+                    return {'state':'completed','job_id':archived['job_id'],
+                            'events':[event] if complete_only or after<0 else [],
                             'ai_usage':service.usage_history.usage(job_id),'previsDiagnostics':{}}
                 raise HTTPException(404, detail="작업을 찾을 수 없습니다.")
             if not complete_only or data['state'] != 'running':
@@ -534,7 +540,7 @@ def create_previs_router(service):
                     data = service.store.get(job_id, -1)
                 events = data['events']
                 visible = ({'complete'} if data['state'] == 'completed' else {'error','complete'})
-                return {"state":data['state'],
+                return {"state":data['state'], "job_id":_production_job_id(data['data'], job_id),
                         "events":[event for event in events if not complete_only or event['type'] in visible],
                         "ai_usage":[event['value'] for event in events if event['type'] == 'ai_usage'],
                         "previsDiagnostics": build_previs_diagnostics(data.get('data') or {})}

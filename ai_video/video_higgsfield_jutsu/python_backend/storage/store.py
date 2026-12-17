@@ -326,17 +326,19 @@ class JobStore(MemoryDatabase):
                 "SELECT v.scene,v.version,j.id,j.state,j.data FROM scene_versions v JOIN jobs j ON j.id=v.job WHERE v.session=? ORDER BY v.rowid",
                 (session_id,),
             ).fetchall()
-        return [
-            {
+        versions = []
+        for scene, version, job, state, data in rows:
+            snapshot = json.loads(data)
+            versions.append({
                 "sceneId": scene,
                 "version": version,
                 "jobId": job,
+                "job_id": snapshot.get("productionJobId") or snapshot.get("usageJobId") or job,
                 "state": state,
-                "baseVersion": json.loads(data).get("baseVersion"),
-                "request": json.loads(data).get("request", ""),
-            }
-            for scene, version, job, state, data in rows
-        ]
+                "baseVersion": snapshot.get("baseVersion"),
+                "request": snapshot.get("request", ""),
+            })
+        return versions
 
     def emit(self, job_id, kind, value):
         with self.db() as db:

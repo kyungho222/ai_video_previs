@@ -18,7 +18,7 @@ from ai_video.video_higgsfield_jutsu.python_backend.usage.usage_registration imp
 )
 from ai_video.video_higgsfield_jutsu.python_backend.usage.video_create_log_delivery import submit_video_creation
 from ai_video.video_higgsfield_jutsu.python_backend.usage.video_create_log_images import (
-    image_log_fields, publish_video_log_guide, save_guide_image_sample,
+    completed_video_url, image_log_fields, publish_video_log_guide, save_guide_image_sample,
 )
 from ai_video.video_higgsfield_jutsu.python_backend.usage.video_create_log import _video_model_fields
 
@@ -65,6 +65,8 @@ def test_completed_video_log_uses_same_database_and_checkbox_as_usage(tmp_path, 
             **registration, "usageDbName": database,
             "usageMemberId": "member", "workSettings": {"chatbotid": "bot"},
             "videoLogDevice": "m", "stylesheetSelection": [1],
+            "videoLogImagePrompt": "시나리오 원본 요청",
+            "videoLogMemberName": "요청 회원",
             "provider": "replicate_video", "model": "minimax/h3", "resolution": "768P",
             "prompt": "추가 요청사항:\n# 창가의 아침\n\n장면 1. 창가를 바라본다.",
         },
@@ -99,6 +101,8 @@ def test_completed_video_log_uses_same_database_and_checkbox_as_usage(tmp_path, 
         assert item["database"] == database
         assert item["data"]["chatbot_id"] == "bot"
         assert item["data"]["mb_id"] == "member"
+        assert item["data"]["mb_name"] == "요청 회원"
+        assert item["data"]["img_prompt"] == "시나리오 원본 요청"
         assert item["data"]["device"] == "p"
         assert item["data"]["img_input_type"] == "shortform"
         assert item["data"]["img_style"] == "photo"
@@ -109,7 +113,7 @@ def test_completed_video_log_uses_same_database_and_checkbox_as_usage(tmp_path, 
         assert item["data"]["ratio"] == "16:9"
         assert item["data"]["video_title"] == "창가의 아침"
         assert item["data"]["video_prompt"] == job["options"]["prompt"]
-        assert item["data"]["create_video"] == f"/api/video/jobs/{job_id}/video"
+        assert item["data"]["create_video"] == ""
 
 
         repeat_id = 'repeat'
@@ -124,7 +128,7 @@ def test_completed_video_log_uses_same_database_and_checkbox_as_usage(tmp_path, 
         assert {k: v for k, v in repeated[0].items() if k != 'created_at'} == {
             **{k: v for k, v in item['data'].items() if k != 'created_at'},
             'video_title': None, 'video_prompt': 'repeat', 'target_image': f'/api/video/jobs/{repeat_id}/guides/0',
-            'create_video': f'/api/video/jobs/{repeat_id}/video',
+            'create_video': '',
         }
 
 
@@ -134,7 +138,7 @@ def test_completed_video_log_uses_same_database_and_checkbox_as_usage(tmp_path, 
     ([], ''),
     ([('member', '이름 A'), ('member', '이름 B')], ''),
 ])
-def test_video_create_log_reuses_committed_row_on_delivery_retry(tmp_path, monkeypatch, members, expected_name):
+def test_video_create_log_reuses_committed_row_on_delivery_retry(tmp_path, monkeypatch, caplog, members, expected_name):
     inserted = []
     endpoint = 'https://api.replicate.com/v1/models/minimax/h3/predictions'
 
@@ -148,11 +152,11 @@ def test_video_create_log_reuses_committed_row_on_delivery_retry(tmp_path, monke
         def execute(self, query, params=()):
             self.result = (1,) if query.startswith('SELECT GET_LOCK') else None
             if query.startswith('SELECT log_id'):
-                assert params == ('bot', 1 if inserted else None, endpoint,
+                assert params == ('bot', 1 if inserted else None, '',
                                   '/api/video/jobs/test/video', '/api/video/jobs/test/video',
                                   '/previs-video/video-test.mp4', '/previs-video/video-test.mp4',
                                   '/previs-video/test.mp4', '/previs-video/test.mp4')
-                self.result = (1,) if inserted else None
+                self.rows = [(1, '', 'member', expected_name, None, None, None)] if inserted else []
             if query.startswith('SELECT user_id, name'):
                 assert 'FROM chatty.chatty_apply_list' in query
                 assert params == ('member', 'member')
@@ -185,10 +189,49 @@ def test_video_create_log_reuses_committed_row_on_delivery_retry(tmp_path, monke
     })
     delivery._insert(delivery.pending()[0])
     assert delivery.pending()[0]['videoLogId'] == 1
-    delivery._insert(delivery.pending()[0])
-    assert inserted == [('bot', endpoint, 'member', expected_name)]
+    with caplog.at_level('INFO', logger='uvicorn.error'):
+        asyncio.run(delivery.flush())
+    assert inserted == [('bot', '', 'member', expected_name)]
+    assert delivery.video_creation_receipts(['test'])['test'] == {'delivered': True, 'logId': 1}
+    assert '백엔드 저장 확인 · job=test · DB=aniestkh · 행=1' in caplog.text
     with pytest.raises(ValueError, match='unapproved database'):
         delivery._insert({**item, 'database': 'dev_user', 'overrideExcludedDatabase': False})
+
+
+def test_completion_enriches_existing_upload_with_legacy_fields(tmp_path, caplog):
+    from ai_video.video_higgsfield_jutsu.python_backend.usage.video_create_log_delivery import insert_video_creation
+
+    delivery = UsageDatabase({}, tmp_path / 'outbox.sqlite3')
+    url = 'https://example.test/study/uploaded_files/bot/previs-video/video-job.mp4'
+    data = {'chatbot_id': 'bot', 'create_video': url, 'mb_id': 'same-member', 'mb_name': '',
+            'img_prompt': None, 'credits': None, 'video_model': 'hailuo-03'}
+    delivery.enqueue('video-create:job', 'aniestkh', 'chatbot_video_create_log', data, False)
+    statements = []
+    cursor = SimpleNamespace(
+        execute=lambda sql, params: statements.append((sql, params)),
+        fetchall=lambda: [
+            (520, url, 'same-member', '', None, None, 'hailuo-03'),
+            (521, 'https://example.test/api/video/jobs/job/video', 'same-member', '회원', '원본 요청', '', 'wan-3.0'),
+        ],
+    )
+    assert insert_video_creation(cursor, delivery.pending()[0], delivery._db)
+    assert statements[-1] == (
+        'UPDATE `chatbot_video_create_log` SET `mb_name`=%s,`img_prompt`=%s WHERE log_id=%s',
+        ('회원', '원본 요청', 520),
+    )
+    assert delivery.video_creation_receipts(['job'])['job']['logId'] == 520
+    assert '기존 행 충돌 · job=job · DB=aniestkh · 선택 행=520 · 실제 모델=hailuo-03' in caplog.text
+    assert "(521, 'wan-3.0', '재생 API')" in caplog.text
+    assert 'https://example.test' not in caplog.text
+
+
+def test_completion_credits_exclude_usd_price_estimates():
+    from ai_video.video_higgsfield_jutsu.python_backend.usage.video_create_log import _provider_credits
+
+    estimate = {'credits_charged': 0.75, 'raw_usage': {'pricing': {'currency': 'USD'}}}
+    metered = {'credits_charged': 12.5}
+    assert _provider_credits([{'raw_usage': {'calls': [estimate]}}]) is None
+    assert _provider_credits([{'raw_usage': {'calls': [estimate, metered]}}]) == '12.5'
 
 
 def test_video_log_image_model_is_snapshotted():
@@ -280,6 +323,7 @@ def test_console_saves_sample_png_in_the_existing_chatbot_directory(tmp_path, db
 
 
 def test_aniestkh_guide_is_published_to_web_directory(tmp_path, caplog):
+    caplog.set_level('INFO', logger='uvicorn.error')
     archive = MediaArchive(tmp_path / 'archive')
     job_id = '92e6c430-c208-43a1-9053-b9d54938a578'
     chatbot_id = '6a905a5e-e697-43da-b4ab-67484c292eb9'
@@ -310,6 +354,7 @@ def test_aniestkh_guide_is_published_to_web_directory(tmp_path, caplog):
     }}
     publish_video_log_guide(job, metadata, config=config, archive=archive)
     assert not target.exists()
+    assert '[FileUpload] 공간 가이드 저장 생략' in caplog.text
     job['options']['usageLogEnabled'] = True
     publish_video_log_guide(job, metadata, config=local['config'], archive=archive)
     assert not target.exists()
@@ -321,13 +366,16 @@ def test_aniestkh_guide_is_published_to_web_directory(tmp_path, caplog):
     )
     assert target.read_bytes() == source.read_bytes()
     assert image_log_fields(metadata, {}, [], **context) == fields
+    assert caplog.text.count('[FileUpload] 공간 가이드 저장 완료') == 1
+    assert str(target) in caplog.text
 
     target.write_bytes(b'existing file')
     assert image_log_fields(metadata, {}, [], **context)['target_image'] == internal
     assert target.read_bytes() == b'existing file'
 
 
-def test_completed_media_filenames_match_in_both_log_tables(tmp_path):
+def test_completed_media_filenames_match_in_both_log_tables(tmp_path, caplog):
+    caplog.set_level('INFO', logger='uvicorn.error')
     job_id = '92e6c430-c208-43a1-9053-b9d54938a578'
     chatbot_id = '6a905a5e-e697-43da-b4ab-67484c292eb9'
     archive = MediaArchive(tmp_path / 'a')
@@ -362,6 +410,9 @@ def test_completed_media_filenames_match_in_both_log_tables(tmp_path):
     target_guide = parent / 'guide-images' / f'guide-{job_id}-0.png'
     assert target.read_bytes() == source.read_bytes()
     assert target_guide.read_bytes() == guide.read_bytes()
+    assert '[FileUpload] 최종 영상 저장 완료' in caplog.text
+    assert '[FileUpload] 최종 영상 기존 파일 확인' in caplog.text
+    assert str(target) in caplog.text
     rows = {row['table']: row['data'] for row in delivery.pending()}
     assert len(delivery.pending()) == 2
     completion = rows['chatbot_video_create_log']
@@ -373,6 +424,20 @@ def test_completed_media_filenames_match_in_both_log_tables(tmp_path):
     assert files['video'] == {'file_name': target.name, 'url': completion['create_video']}
     assert files['gif'] == {'file_name': f'preview-{job_id}.gif',
                             'url': f'/api/video/jobs/{job_id}/gif', 'on_demand': True}
+
+
+
+def test_completed_video_logs_fileupload_failure_without_storing_api_url(tmp_path, caplog):
+    archive = MediaArchive(tmp_path / 'archive')
+    job_id = '92e6c430-c208-43a1-9053-b9d54938a578'
+    url = completed_video_url(
+        archive, {'PREVIS_STORAGE_MODE': 'server', 'VIDEO_LOG_IMAGE_WEB_ROOT': str(tmp_path / 'web')},
+        'aniestkh', '6a905a5e-e697-43da-b4ab-67484c292eb9', job_id,
+    )
+
+    assert url == ''
+    assert '[FileUpload] 최종 영상 저장 실패' in caplog.text
+    assert '단계=원본 MP4 확인' in caplog.text
 
 
 def test_console_video_recovers_member_and_scope_from_linked_scenario(tmp_path):
@@ -574,11 +639,11 @@ def test_video_database_rows_use_final_provider_and_completed_result(tmp_path, f
     assert completion['video_model'] == ('wan-3.0' if fallback else 'hailuo-03')
     assert completion['resolution'] == ('720P' if fallback else '768P')
     assert completion['token'] == '29'
-    assert completion['create_video'] == f'/api/video/jobs/{job_id}/video'
+    assert completion['create_video'] == ''
     raw = json.loads(usage['raw_usage'])
     assert raw['provider_request_id'] == 'final-provider-task'
     assert 'provider_request_ids' not in raw
-    assert raw['output_files']['video']['url'] == completion['create_video']
+    assert 'video' not in raw.get('output_files', {})
 
 
 def test_production_history_reuses_root_with_usage_disabled_and_keeps_output_ids(tmp_path):

@@ -104,12 +104,26 @@ def prepare_source_dialogue(design, source, duration, registry=(), *, text_requi
 
     silent_shots = [shot for index,shot in enumerate(design['scenes'])
                     if card_for(shot,index) in set(vocal['silentSourceScenes']) | nonspoken_cards]
+    cues_by_card = {}
+    for cue in vocal['cues']:
+        cues_by_card.setdefault(cue.get('sourceScene'), []).append(cue)
+    unresolved_cards = {row.get('sourceScene') for row in issues}
     changes=[]
     changed=0
     kept=[]
     for track in design['tracks']:
         pieces=[track]
         if track['action']=='speak':
+            card = track.get('sourceCard')
+            scripted = cues_by_card.get(card, ())
+            if scripted and None not in unresolved_cards and card not in unresolved_cards:
+                matching = [cue for cue in scripted if track['subject'] in cue['speaker_ids']]
+                if not matching or all(cue.get('start') is not None
+                                       and (track['end'] <= cue['start'] or cue['end'] <= track['start'])
+                                       for cue in matching):
+                    changed += 1
+                    changes.append({'reason':'unassigned_previs_speech', 'before':[track], 'after':[]})
+                    continue
             for shot in silent_shots:
                 parts=[]
                 for piece in pieces:

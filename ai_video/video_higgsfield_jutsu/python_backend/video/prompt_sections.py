@@ -1,4 +1,5 @@
 """Pure model-input section normalization; execution/source data are never changed."""
+from collections import Counter
 from copy import deepcopy
 from itertools import groupby
 import json
@@ -175,15 +176,26 @@ _HAILUO_CAMERA_POLICY = re.compile(
 
 
 _HAILUO_LIVE_ACTION_STYLE = (
-    "Follow any explicitly requested style or color grade. Default to photorealistic live-action footage. "
-    "For live action, retain natural skin detail, fine hair and fabric texture across motion and cuts. "
-    "Use realistic lighting, shadows and motion blur. Avoid beauty smoothing, waxy skin and CGI sheen."
+    "Natural photorealistic live-action appearance. Use soft, balanced lighting and moderate contrast. "
+    "Preserve natural skin tones, realistic exposure, and details in both highlights and shadows. "
+    "Avoid harsh shadows and excessive color grading. Follow explicit scene lighting and color directions."
 )
 
 
 _HAILUO_SHORT_LIVE_ACTION_STYLE = (
-    "User style wins. Default to photoreal live action: natural skin, hair and fabric, "
-    "realistic light and motion blur. Avoid waxy skin and CGI sheen."
+    "Photoreal live action: soft light, moderate contrast, natural skin tones, detail in highlights and shadows."
+)
+
+_HAILUO_AUTHORED_LOOK = re.compile(
+    r'(?im)^\s*[-*#>]*\s*(?:(?:영상|전체|비주얼)\s*)?(?:스타일|화풍|색감|색보정|명암|채도|조명)'
+    r'\s*[:：]|^\s*[-*#>]*\s*(?:(?:visual|rendering|overall)\s+)?'
+    r'(?:style|colou?r grade|lighting style|contrast|saturation)\s*[:：]'
+    r'|\b(?:black[ -]and[ -]white|monochrome|cel[ -]shaded|anime|watercolou?r|'
+    r'\dD animation|film noir|dramatic lighting|hard lighting|high[ -]contrast|low[ -]key lighting|'
+    r'teal and orange)\b'
+    r'|웹툰풍|만화풍|수채화풍|흑백\s*(?:영상|화면|톤|실사|스타일)|'
+    r'(?:차가운|따뜻한|푸른|붉은)\s*[가-힣]*\s*톤(?:의)?\s*(?:조명|색감)|'
+    r'(?:강한|높은|낮은|극적인)\s*(?:명암|대비|채도)'
 )
 
 
@@ -216,13 +228,114 @@ def _compact_hailuo_camera_row(line):
     return line
 
 
+_HAILUO_CAMERA_WINDOW = re.compile(
+    r'^Scene plan \d+, (?P<start>[0-9.eE+-]+)–(?P<end>[0-9.eE+-]+)s (?P<camera>camera .+)$'
+)
+
+
+_HAILUO_CAMERA_FIELD = re.compile(r' (?P<name>[A-Za-z_]+)=')
+_HAILUO_PLAN_OBJECT = re.compile(r'\b(?:requested_[a-zA-Z0-9_]+|candidate_\d+)\b')
+_HAILUO_PLAN_WINDOW = re.compile(r'(?m)^Scene plan (\d+, [^ ]+s)')
+_HAILUO_CONTINUITY = re.compile(r'(?m)^( *)(continuity) mode="continue"(?= |$)')
+_HAILUO_DEFAULT_BOW = re.compile(r'(?m)^(  (?!intent |continuity ).+?) bowAngle=0$')
+
+
+def _hailuo_camera_timeline(body):
+    """Move verified camera rows to the global clock and merge continuous locked coverage."""
+    scenes = []
+    cameras = []
+    for line in body.splitlines():
+        match = _HAILUO_CAMERA_WINDOW.fullmatch(line)
+        if not match:
+            scenes.append(line)
+            continue
+        start, end, camera = match['start'], match['end'], match['camera']
+        if (
+            cameras and cameras[-1][1] == start and cameras[-1][2] == camera
+            and ' movement="locked" ' in camera and ' transition="continuous" ' in camera
+        ):
+            cameras[-1] = (cameras[-1][0], end, camera, cameras[-1][3])
+        else:
+            cameras.append((start, end, camera, line))
+    if not cameras:
+        return body
+
+    # Each camera field is generated from a JSON value. Keep common values once
+    # and let individual windows explicitly override them when they differ.
+    fields = []
+    decoder = json.JSONDecoder()
+    for _, _, camera, _ in cameras:
+        row = {}
+        offset = len('camera')
+        while offset < len(camera):
+            match = _HAILUO_CAMERA_FIELD.match(camera, offset)
+            if not match:
+                break
+            try:
+                _, end = decoder.raw_decode(camera, match.end())
+            except ValueError:
+                break
+            row[match['name']] = camera[match.end():end]
+            offset = end
+        fields.append(row if offset == len(camera) else {})
+    defaults = {}
+    for key in ('movement', 'transition', 'azimuth', 'end_azimuth', 'elevation', 'directionPolicy'):
+        if not all(key in row for row in fields):
+            continue
+        value, count = Counter(row[key] for row in fields).most_common(1)[0]
+        if count >= 3:
+            defaults[key] = value
+
+    timeline = ['Camera timeline (global time):']
+    if defaults:
+        timeline.append('Camera defaults unless overridden: ' + ' '.join(f'{key}={value}' for key, value in defaults.items()))
+    for (start, end, _, original), row in zip(cameras, fields):
+        if defaults:
+            brief = ' '.join(f'{key}={value}' for key, value in row.items() if defaults.get(key) != value)
+        else:
+            brief = _compact_hailuo_camera_row(original).split(' camera ', 1)[1]
+        timeline.append(f'{start}–{end}s {brief}')
+    return '\n'.join([*scenes, *timeline])
+
+
+def _compact_hailuo_execution_plan(body):
+    projected = _hailuo_camera_timeline(body)
+    if projected == body:
+        return body
+    projected = _group_hailuo_scene_rows(projected)
+    projected = _HAILUO_PLAN_WINDOW.sub(r'S\1', projected)
+    projected = re.sub(r'(?m)^  (intent .+)$', lambda match: '  ' + ' '.join(match[1].split()), projected)
+    notes = []
+    if len(_HAILUO_CONTINUITY.findall(projected)) >= 3:
+        projected = _HAILUO_CONTINUITY.sub(r'\1\2', projected)
+        projected = re.sub(
+            r'(?m)^( *)continuity outcome=("(?:[^"\\]|\\.)*")$',
+            lambda match: match[1] + 'End state: ' + json.loads(match[2]),
+            projected,
+        )
+        notes.append('Continuity mode is continue unless stated.')
+    if len(_HAILUO_DEFAULT_BOW.findall(projected)) >= 5:
+        projected = _HAILUO_DEFAULT_BOW.sub(r'\1', projected)
+        notes.append('Action bowAngle=0 unless stated.')
+    aliases = {}
+    for label, count in Counter(_HAILUO_PLAN_OBJECT.findall(projected)).items():
+        alias = f'@{len(aliases) + 1}'
+        if (count - 1) * (len(label) - len(alias)) > len(alias) + 8 and alias not in projected:
+            aliases[label] = alias
+    if aliases:
+        projected = _HAILUO_PLAN_OBJECT.sub(lambda match: aliases.get(match[0], match[0]), projected)
+        notes.append('Plan IDs: ' + ', '.join(f'{alias}={label}' for label, alias in aliases.items()) + '.')
+    first, remainder = projected.split('\n', 1)
+    return '\n'.join((first, *notes, remainder))
+
+
 def _group_hailuo_scene_rows(body):
     from ..previs.previs_reference import SCENE_PLAN_POLICY
 
     first, separator, remainder = body.partition('\n')
     if first != SCENE_PLAN_POLICY or not separator:
         return body
-    lines = ['Scene plan is non-spoken. Follow authored order, reactions and continuity; user directions override proxies.']
+    lines = ['Silent plan: follow authored order, reactions and continuity; user directions override proxies.']
     rows = []
     for line in remainder.split('\n'):
         match = _SCENE_PLAN_ROW.fullmatch(_compact_hailuo_camera_row(line))
@@ -338,8 +451,8 @@ def _compact_hailuo_repeated_sections(prompt, verified_sections):
     return '\n\n'.join(blocks)
 
 
-def compact_hailuo_prompt(prompt, *, limit=None, verified_sections=None):
-    """Compact generated policies and add the default look within the provider budget."""
+def compact_hailuo_prompt(prompt, *, verified_sections=None):
+    """Compact generated policies without editing authored scene text."""
     from .event_delivery import _WAN_ACTING, _dialogue_audio_text
     from .policy import BACKGROUND_REBUILD_RULES
 
@@ -361,47 +474,127 @@ def compact_hailuo_prompt(prompt, *, limit=None, verified_sections=None):
     }
     compacted = _compact_hailuo_repeated_sections(prompt, verified_sections)
     lines = [_compact_hailuo_camera_row(policies.get(line, line)) for line in compacted.split('\n')]
-    compacted = '\n'.join(lines)
-    styles = (_HAILUO_LIVE_ACTION_STYLE, _HAILUO_SHORT_LIVE_ACTION_STYLE)
-    if limit is not None and not any(style in lines for style in styles):
-        # Use the short style when the longer default would consume remaining headroom.
-        for style, budget in zip(styles, (limit - 256, limit)):
-            styled = compacted + '\n\n' + style
-            if len(styled) <= budget:
-                return styled
-    return compacted
+    return '\n'.join(lines)
+
+
+def _add_hailuo_visual_style(prompt, limit):
+    if len(prompt) + 2 + len(_HAILUO_LIVE_ACTION_STYLE) <= limit:
+        return prompt + '\n\n' + _HAILUO_LIVE_ACTION_STYLE
+    return prompt + '\n\n' + _HAILUO_SHORT_LIVE_ACTION_STYLE
 
 
 def _compact_hailuo_native_audio(body):
+    from ..audio.audio_policy import SPEECH_PROSODY_RULES
     from .event_delivery import _DIALOGUE_ONLY_AUDIO
     from .policy import WAN_QUIET_AMBIENCE
 
-    return body.replace(
-        _DIALOGUE_ONLY_AUDIO,
-        'Only assigned speakers say each exact line once, within its window. Never speak directions. '
-        'Honor cue pace, emotion, breath, pauses and intonation. If unspecified, speak naturally and slightly briskly. '
-        'For visible speakers, sync lips from first to last audible syllable, then rest. Outside own windows, '
-        'keep lips at rest except requested wordless reactions. Preserve their sound levels. Use only requested music and effects.',
+    # Prepared jobs can still carry the previous generated policy verbatim.
+    legacy_policy = (
+        'Assigned speaker and exact line once, with stated pace and delivery. No speech outside assigned windows. '
+        "Outside each character's own assigned dialogue windows, keep their lips closed except for requested "
+        'nonverbal actions. Never read directions aloud. Preserve requested wordless reactions at the directed volume. '
+        'Use only requested music and effects.\n' + SPEECH_PROSODY_RULES
+        + ' For a visible assigned speaker, start articulating on the first audible syllable, match the lip shapes to the words, '
+        'and return to a resting mouth immediately after the final audible syllable. Preserve requested wordless mouth movements.'
+    )
+    policy = legacy_policy if legacy_policy in body else _DIALOGUE_ONLY_AUDIO
+    compact = body.replace(
+        policy + '\n' + WAN_QUIET_AMBIENCE,
+        'Only assigned speakers: exact lines once in-window. Directions stay silent. '
+        + SPEECH_PROSODY_RULES + ' Natural cue-language pronunciation, including connected Korean speech. '
+        'Lip-sync audible syllables, then rest outside own speech except for directed wordless actions. '
+        'Keep directed wordless reactions at their specified levels. Honor explicit silence and sound levels. '
+        'Quiet ambience; requested music/effects only.',
         1,
-    ).replace(WAN_QUIET_AMBIENCE, 'Keep quiet setting ambience under and between lines. Honor silence and sound levels.', 1)
+    )
+    return re.sub(
+        r'(?m)^([^\n]+?) is the on-screen character ([\w-]+)\. Voice profile: ',
+        r'\1 = \2. Voice: ', compact,
+    )
 
 
 def _compact_hailuo_native_references(body):
-    from .policy import BACKGROUND_REBUILD_RULES, WAN_MP4_STAGING_RULE
+    from .event_delivery import _EVENT_BACKGROUND
+    from .policy import (BACKGROUND_REBUILD_RULES, WAN_MP4_STAGING_RULE,
+                         WAN_UNLINKED_OBJECT_COMPACT_RULE, WAN_UNLINKED_OBJECT_RULE)
 
     lines = body.split('\n')
     if BACKGROUND_REBUILD_RULES in lines:
         lines = [line for line in lines if line != 'Use the image references for the depicted parts of each location.']
-    staging = ('Video 1 guides camera, framing, layout, paths and verified support/contact. Honor authored actions, order, '
-               'timing, joint reactions and continuity. Linked assets set appearance. Omit proxy visuals.')
-    return '\n'.join(staging if line == WAN_MP4_STAGING_RULE else line for line in lines)
+    background = ('Extend the depicted location from each directed viewpoint. Keep architecture, landmarks and fixed '
+                  'furniture spatially stable with natural parallax. Honor cuts/location changes; no morphs, slides or dissolves within shots.')
+    rules = {
+        BACKGROUND_REBUILD_RULES: background,
+        _EVENT_BACKGROUND: background,
+        WAN_MP4_STAGING_RULE: ('Video 1 guides shots, moves, layout, paths and verified contact/support. Follow '
+                              'authored action, timing, reactions and continuity. Linked assets set looks; omit proxies.'),
+        WAN_UNLINKED_OBJECT_COMPACT_RULE: ('Reuse matching background props by role and position; create only missing ones. '
+                                           'Keep counts, visibility, timing and asset bindings.'),
+        WAN_UNLINKED_OBJECT_RULE: ('Reuse matching background props and count them toward requested totals. '
+                                  'Generate only missing props; preserve positions, visibility and timing.'),
+        'Maintain identity and resolved styling across shots and re-entry. Never reproduce reference panels.':
+            'Keep identity and styling across shots and re-entry. No reference panels.',
+        'Keep the authored setting and layout until a requested change.':
+            'Keep setting and layout until directed to change.',
+    }
+    missing = [line.removeprefix('Unreferenced object ') for line in lines
+               if line.startswith('Unreferenced object ')]
+    if missing:
+        first = next(index for index, line in enumerate(lines) if line.startswith('Unreferenced object '))
+        lines = [line for line in lines if not line.startswith('Unreferenced object ')]
+        lines.insert(first, 'Props without image refs:\n' + '\n'.join(missing))
+    return '\n'.join(rules.get(line, line) for line in lines)
 
 
-def compress_hailuo_submission(prompt, *, limit, verified_sections=None):
-    """Compact over-limit prompts without editing authored sections."""
-    if len(prompt) <= limit:
-        return prompt, []
-    submitted = compact_hailuo_prompt(prompt, limit=limit, verified_sections=verified_sections)
+def compress_hailuo_submission(prompt, *, limit, verified_sections=None, has_spoken_cues=False,
+                               authored_prompt=None):
+    """Apply H3 defaults and compact over-limit prompts without editing authored sections."""
+    from ..audio.audio_policy import SPEECH_PROSODY_RULES
+    from .event_delivery import _GAZE_POLICY, _WAN_ACTING
+
+    blocks = prompt.split('\n\n')
+    camera_plan = next((row['text'] for row in verified_sections or ()
+                        if row.get('name') == 'shared_scene_direction' and row['text'] in blocks), '')
+    compact_plan = _compact_hailuo_execution_plan(camera_plan) if camera_plan else ''
+    sections = []
+    for section in verified_sections or ():
+        name, body = section.get('name'), section['text']
+        updated = body
+        if name == 'dialogue_audio' and compact_plan != camera_plan:
+            updated = _compact_hailuo_native_audio(body)
+        elif name == 'shared_scene_direction' and body == camera_plan:
+            updated = compact_plan
+        elif compact_plan != camera_plan:
+            if name == 'references':
+                updated = _compact_hailuo_native_references(body)
+            elif name == 'acting_policy' and body == _WAN_ACTING:
+                updated = 'Carry each actor’s directed gaze, posture, expression, breath and reactions across cuts, even if proxies simplify them.'
+            elif name == 'gaze_policy' and body in (
+                    _GAZE_POLICY, 'Carry the intended gaze through changes of framing; only look into the lens when the scene explicitly directs it.'):
+                updated = 'Look into the lens only when directed.'
+        if updated != body and body in blocks:
+            blocks[blocks.index(body)] = updated
+            section = {**section, 'text': updated}
+        sections.append(section)
+    prompt = '\n\n'.join(blocks)
+    verified_sections = sections
+    if has_spoken_cues and SPEECH_PROSODY_RULES not in prompt:
+        with_pace = prompt + '\n\n' + SPEECH_PROSODY_RULES
+        if len(with_pace) <= limit:
+            prompt = with_pace
+    authored = prompt if authored_prompt is None else authored_prompt
+    use_default_look = not _HAILUO_AUTHORED_LOOK.search(authored)
+    use_default_look = use_default_look and not any(
+        line in (_HAILUO_LIVE_ACTION_STYLE, _HAILUO_SHORT_LIVE_ACTION_STYLE) for line in prompt.splitlines()
+    )
+
+    def with_style(body):
+        return _add_hailuo_visual_style(body, limit) if use_default_look else body
+
+    submitted = with_style(prompt)
+    if len(submitted) <= limit:
+        return submitted, []
+    submitted = with_style(compact_hailuo_prompt(prompt, verified_sections=verified_sections))
     lengths = [len(submitted)]
     verified = {row['text']: row.get('name') for row in verified_sections or ()}
     blocks = prompt.split('\n\n')
@@ -416,7 +609,7 @@ def compress_hailuo_submission(prompt, *, limit, verified_sections=None):
             transform = transforms.get(verified.get(block))
             if transform:
                 blocks[index] = transform(block)
-        candidate = compact_hailuo_prompt('\n\n'.join(blocks), limit=limit, verified_sections=verified_sections)
+        candidate = with_style(compact_hailuo_prompt('\n\n'.join(blocks), verified_sections=verified_sections))
         if len(candidate) < len(submitted):
             submitted = candidate
         lengths.append(len(submitted))

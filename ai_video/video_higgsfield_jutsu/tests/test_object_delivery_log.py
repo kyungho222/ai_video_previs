@@ -126,9 +126,9 @@ def test_event_background_extends_the_depicted_region_even_with_an_object_bindin
             'scenes': [{'title': '야외', 'prompt': '거리에서 손을 흔든다.'}]}}
     delivery = build_event_delivery(opts, contract, provider='wan', mode='video', assets=images)
     assert f'Image 1: {BACKGROUND_USE}.' in delivery['prompt']
-    assert 'Use the depicted area as one part of the location' in delivery['prompt']
-    assert 'Extend beyond the image edges' in delivery['prompt']
-    assert 'requested camera viewpoint' in delivery['prompt']
+    assert 'beyond the image edges into the same location' in delivery['prompt']
+    assert 'reframe from the directed viewpoint' in delivery['prompt']
+    assert 'fixed furniture in place with natural parallax' in delivery['prompt']
     assert 'reference for tree' not in delivery['prompt']
     with caplog.at_level(logging.INFO, logger='uvicorn.error'):
         log_object_delivery('job', 'wan', 'wan3.0-video', delivery['prompt'], {}, images,
@@ -138,7 +138,7 @@ def test_event_background_extends_the_depicted_region_even_with_an_object_bindin
     expanded = [{**images[0], 'locationWindow': [0, 5]}]
     result = build_event_delivery(opts, contract, provider='wan', mode='video', assets=expanded)
     assert 'Image 1: expanded location reference for 0–5s' in result['prompt']
-    assert 'Extend beyond the image edges' in result['prompt']
+    assert 'beyond the image edges into the same location' in result['prompt']
     assert 'Video 1: framing, camera moves' in result['prompt']
     with caplog.at_level(logging.INFO, logger='uvicorn.error'):
         log_object_delivery('expanded', 'wan', 'wan3.0-video', result['prompt'], {}, expanded,

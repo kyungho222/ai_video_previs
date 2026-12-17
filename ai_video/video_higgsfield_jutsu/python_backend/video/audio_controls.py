@@ -3,6 +3,11 @@
 from ..audio.audio_policy import generated_audio_rule, is_music_performance
 from .policy import WAN_ASSIGNED_VOICE_AUDIO
 
+VOICE_TIMBRE_REFERENCE = (
+    "Audio 1 guides only the assigned speaker's timbre and vocal texture. "
+    "Deliver the scripted words and timing. Never copy the sample's words or background sound."
+)
+
 
 def wan_audio_options(body, previous, *, has_music, prompt=''):
     performance_audio = has_music and is_music_performance(prompt)

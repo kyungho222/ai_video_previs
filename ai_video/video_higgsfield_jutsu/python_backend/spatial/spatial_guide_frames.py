@@ -341,11 +341,4 @@ async def prepare_guide_frames(builder, *, source, directory, count, input_forma
                 )
     else:
         frames = await asyncio.to_thread(sample_frames, source, directory, count, input_format)
-    timeline_directory = directory / "timeline"
-    timeline_directory.mkdir(exist_ok=True)
-    timeline = (
-        []
-        if input_format == "first_frame"
-        else await asyncio.to_thread(sample_frames, source, timeline_directory, 3, "references")
-    )
-    return frames, timeline
+    return frames

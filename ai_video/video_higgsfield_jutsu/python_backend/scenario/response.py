@@ -19,23 +19,37 @@ from .sections import GUIDE_HEADING, SCENE_HEADING, order_scenario_sections, sce
 
 
 _SPOKEN_LINE = re.compile(
-    r'(?m)^[ \t]*(?:[-*+][ \t]+)?(?:대사[ \t]*[:：][ \t]*)?'
-    r'(?:(?:화자|speaker)[ \t]*[:：][ \t]*)?([^:：\r\n"“]{1,80})[:：][ \t]*'
+    r'(?m)(?:^|(?<=[.!?。！？])[ \t]+)[ \t]*(?:[-*+][ \t]+)?(?:대사[ \t]*[:：][ \t]*)?'
+    r'(?:(?:화자|speaker)[ \t]*[:：][ \t]*)?([^:：\r\n"“!.?。！？]{1,80})[:：][ \t]*'
     r'(?:"([^"\r\n]+)"|“([^”\r\n]+)”)', re.I,
 )
+_NON_SPEAKER_LABELS = {
+    '대사', '발성', '자막', '화면 텍스트', '인용문', '나레이션', '내레이션',
+    '제목', '화면 문구', '간판', '화면 자막', 'title', 'dialogue', 'caption',
+    'subtitle', 'on-screen text', 'narration',
+}
 
 
-def scenario_dialogue_issues(scenes, scope):
-    spoken = []
+def scenario_dialogue_issues(scenes, scope, *, allow_repeated_dialogue=False):
+    spoken = set()
+    occurrences = {}
     for index, scene in enumerate(scenes, 1):
-        if any((text or curly).strip() and speaker.strip().casefold() not in {
-                   '대사', '발성', '자막', '화면 텍스트', '인용문', '나레이션', '내레이션',
-                   '제목', '화면 문구', '간판', '화면 자막', 'title', 'dialogue', 'caption',
-                   'subtitle', 'on-screen text', 'narration',
-               } for speaker, text, curly in _SPOKEN_LINE.findall(scene['prompt'])):
-            spoken.append(index)
+        for speaker, plain, curly in _SPOKEN_LINE.findall(scene['prompt']):
+            speaker = ' '.join(speaker.split()).casefold()
+            words = ' '.join((plain or curly).split())
+            if not words or speaker in _NON_SPEAKER_LABELS:
+                continue
+            spoken.add(index)
+            key = (speaker.replace(' ', ''), words.casefold().rstrip(' .!?,…。！？'))
+            occurrences.setdefault(key, []).append(index)
     if scope == 'none' and spoken:
-        return f'Remove unauthorized spoken lines from scene cards {spoken}.'
+        return f'Remove unauthorized spoken lines from scene cards {sorted(spoken)}.'
+    if not allow_repeated_dialogue:
+        duplicates = sorted({index for cards in occurrences.values() if len(cards) > 1 for index in cards})
+        if duplicates:
+            return (f'The same speaker repeats identical words in scene cards {duplicates}. '
+                    'Keep each line once in the scene that fits the original request and remove extra copies. '
+                    'Where dialogue is requested in every scene, write a distinct appropriate line for the other scenes.')
     if scope == 'all' and len(spoken) < len(scenes):
         missing = [index for index in range(1, len(scenes) + 1) if index not in spoken]
         return f'Add speaker-labelled spoken lines to scene cards {missing}.'

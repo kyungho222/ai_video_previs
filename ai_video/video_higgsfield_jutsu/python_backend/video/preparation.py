@@ -948,7 +948,8 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
             spatial_input=spatial_input, assets=asset_files, guides=(bundle or {}).get('guides', ()),
             cast=direction['cast'], presentation=presentation, asset_bindings=metadata.get('executionAssetBindings', ()),
             job_id=job['id'],
-            text_requirements=scene_text_requirements(source_scene))
+            text_requirements=scene_text_requirements(source_scene),
+            continuous_sequence=client.capabilities.provider == 'wan')
         diagnostics = delivery['diagnostics']
         asset_files = [asset_files[index-1] for index in delivery['referenceAssetIndices']]
         if mode == 'images' and not asset_files and not (bundle or {}).get('guides'):

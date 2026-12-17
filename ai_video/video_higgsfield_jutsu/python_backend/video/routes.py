@@ -40,11 +40,23 @@ from .models import (registered_video_models, resolve_video_model, supports_vide
 from .seedance_assembly import uses_seedance_user_template
 from ..previs.previs_timeline import bind_source_identity
 from ..policy.prompt_filter import check_local_terms, filter_user_prompts, PromptFilterError
+from ..integrations.wan import WAN_FIRST_FRAME_DURATION
 from ..integrations.openai_accounts import ACCOUNT_DB_FIELD, AccountRoutingError, openai_accounts, request_account_db
 
 
 from .results import TERMINAL
 
+
+
+def _automatic_reference_mode(capabilities, *, source, source_duration, duration, asset_count,
+                              guide_configured):
+    if capabilities.direction_provider == "wan" and source.get("jobId") and asset_count and guide_configured:
+        if ("spatial_motion" in capabilities.reference_modes and "references" in capabilities.spatial_inputs
+                and asset_count < capabilities.reference_image_limit
+                and type(source_duration) in (int, float)
+                and max(duration, source_duration) <= REFERENCE_CLIP_SECONDS):
+            return CAMERA_MP4_MODE
+    return "video" if "video" in capabilities.reference_modes else "images"
 
 
 def create_video_router(service):
@@ -517,6 +529,15 @@ def create_video_router(service):
             except ValueError as error:
                 raise HTTPException(400, detail=str(error)) from None
             audio_mode = "bgm" if audio_options["musicEnabled"] else "generated"
+        voice_reference = body.get('audioMode', saved_options.get('audioMode')) == 'voice_reference'
+        if voice_reference:
+            from .replicate import HAILUO_MODEL
+
+            if (capabilities.model != HAILUO_MODEL or len(audio_assets) != 1
+                    or not audio_options.get('voiceEnabled') or audio_options.get('musicEnabled')
+                    or 'voiceClips' in body or 'voiceClips' in saved_options):
+                raise HTTPException(400, detail="H3 음색 참조에는 참고 음원 1개, 음성 켬, 음악 끔 설정이 필요합니다.")
+            audio_mode = 'voice_reference'
         if len(audio_assets) > capabilities.reference_audio_limit:
             raise HTTPException(400, detail="선택한 영상모델의 참고 음원 지원 범위를 확인하세요.")
         options = {
@@ -570,16 +591,11 @@ def create_video_router(service):
                     )
                 )
             else:
-                requested_mode = "video" if "video" in capabilities.reference_modes else "images"
-                source_duration = reference_scene.get("duration") or duration
-                if (capabilities.direction_provider == "wan" and source.get("jobId")
-                        and "spatial_motion" in capabilities.reference_modes
-                        and "references" in capabilities.spatial_inputs
-                        and 0 < len(assets) < capabilities.reference_image_limit
-                        and type(source_duration) in (int, float)
-                        and max(duration, source_duration) <= REFERENCE_CLIP_SECONDS
-                        and (account_db is not None or service.config.get("OPENAI_API_KEY"))):
-                    requested_mode = CAMERA_MP4_MODE
+                requested_mode = _automatic_reference_mode(
+                    capabilities, source=source, source_duration=reference_scene.get("duration") or duration,
+                    duration=duration, asset_count=len(assets),
+                    guide_configured=bool(account_db is not None or service.config.get("OPENAI_API_KEY")),
+                )
         include_video = body.get(
             "referenceVideo",
             previous_job["options"].get("referenceVideo", False) if previous_job else True,
@@ -687,6 +703,8 @@ def create_video_router(service):
             if previous_job is None:
                 options["sceneProjectId"] = project_id
         options["referenceMode"] = mode
+        if voice_reference and mode not in ('video', 'images', 'spatial', 'spatial_motion'):
+            raise HTTPException(400, detail="H3 음색 참조에는 이미지 또는 영상 참조가 필요합니다.")
         if mode in ("spatial", "spatial_motion"):
             if account_db is None and not service.config.get("OPENAI_API_KEY"):
                 raise HTTPException(
@@ -700,8 +718,10 @@ def create_video_router(service):
                 if options.get("identityComparison") == "B"
                 else body.get("spatialInput", "references")
             )
+            if provider == "wan" and spatial_input == "first_frame" and duration not in WAN_FIRST_FRAME_DURATION:
+                raise HTTPException(400, detail="WAN 시작 프레임 방식은 2~30초를 지원합니다.")
             music_reference = audio_options.get("musicEnabled") and not audio_options.get("voiceEnabled")
-            if audio_assets and (music_reference or capabilities.direction_provider != "wan" and audio_mode != "bgm") and spatial_input != "references":
+            if audio_assets and (voice_reference or music_reference or capabilities.direction_provider != "wan" and audio_mode != "bgm") and spatial_input != "references":
                 raise HTTPException(400, detail="참고 음원을 쓰려면 시작·종료 이미지 대신 참조 방식으로 바꾸세요.")
             count = body.get("spatialGuideCount", "auto")
             if spatial_input not in capabilities.spatial_inputs or not (
@@ -777,7 +797,7 @@ def create_video_router(service):
             options['stylesheetSelection'] = sheet_request
             options['stylesheetAssetIds'] = [a['id'] for a in sheet_assets]
         options['assetGroups']={role:[asset['id'] for asset in items] for role,items in asset_groups.items()}
-        if audio_assets and audio_options.get("musicEnabled", True):
+        if audio_assets and (voice_reference or audio_options.get("musicEnabled", True)):
             options["audioAssets"] = audio_assets
         if audio_mode:
             options["audioMode"] = audio_mode

@@ -400,7 +400,8 @@ class VideoManager:
             "state": job["state"],
             "message": message,
             "source": job["source"],
-            "options": effective_video_options(job),
+            "options": {key: value for key, value in effective_video_options(job).items()
+                        if key != 'videoLogMemberName'},
             "metadata": {**job["metadata"], **({"expiresAt":asset['expiresAt']} if asset else {})},
             "ai_usage": job["metadata"].get("ai_usage", []),
             "expired": expired,

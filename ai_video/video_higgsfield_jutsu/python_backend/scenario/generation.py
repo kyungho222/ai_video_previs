@@ -45,17 +45,24 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         'text': {'format': SCENARIO_DIALOGUE_FORMAT},
     }, api_key, transport, capture, "시나리오 발화 의도 분석")
     try:
-        scope = model_object(intent_response)['scope']
+        intent = model_object(intent_response)
+        scope = intent['scope']
+        allow_repeated_dialogue = intent.get('allowRepeatedDialogue') is True
         if scope not in ('none', 'some', 'all'):
             raise ValueError('invalid dialogue scope')
     except (KeyError, TypeError, ValueError):
         raise RuntimeError('시나리오의 발화 요청 여부를 확인하지 못했습니다.') from None
-    logger.info('[요청 %s] 시나리오 발화 범위 · %s', request_id, scope)
+    logger.info('[요청 %s] 시나리오 발화 범위 · %s · 동일 화자 반복=%s',
+                request_id, scope, '허용' if allow_repeated_dialogue else '기본 1회')
     dialogue_rule = {
         'none': 'Use no spoken dialogue in any scene.',
         'some': 'Include the authorized spoken dialogue in the scenes determined by the user request.',
         'all': 'Every scene card must contain at least one authorized speaker-labelled spoken line.',
     }[scope]
+    if allow_repeated_dialogue:
+        dialogue_rule += ' Preserve explicitly requested repetitions at their assigned beats and counts.'
+    else:
+        dialogue_rule += ' In this brief, each speaker delivers any given line once across the entire video.'
     atmosphere = random.choice(SCENARIO_ATMOSPHERES)
     body = {
         "model": model,
@@ -74,25 +81,36 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
     body = apply_presentation_rules("responses", body, review["generationRules"])
     logger.info("[요청 %s] 시나리오 AI 생성 시작 · 모델 %s · 전체 %s초 · 최소 씬 %d개",
                 request_id, model, duration, MIN_SCENES)
-    for attempt in range(2):
-        response = await _request_cards(body, api_key, transport, capture, "숏폼 시나리오 생성")
-        scenes = normalize_scenario_response(response, title=title, summary=summary, duration=duration,
-                                             request_id=request_id)
-        issue = scenario_dialogue_issues(scenes, scope)
+    max_attempts = 3
+    attempt_body = body
+    for attempt in range(1, max_attempts + 1):
+        response = await _request_cards(attempt_body, api_key, transport, capture, "숏폼 시나리오 생성")
+        try:
+            scenes = normalize_scenario_response(response, title=title, summary=summary, duration=duration,
+                                                 request_id=request_id)
+        except RuntimeError as error:
+            logger.warning('[요청 %s] 시나리오 카드 검증 실패 · 시도 %d/%d · %s',
+                           request_id, attempt, max_attempts, error)
+            if attempt == max_attempts:
+                raise
+            attempt_body = body
+            continue
+        issue = scenario_dialogue_issues(scenes, scope, allow_repeated_dialogue=allow_repeated_dialogue)
         if not issue:
             return {"scenes": scenes, "ai_usage": usage}
-        logger.warning('[요청 %s] 시나리오 발화 검증 불일치 · 범위=%s · 시도=%d', request_id, scope, attempt + 1)
-        if attempt == 0:
-            body = {
-                **body,
-                'instructions': body['instructions'] + (
-                    f'\nFix the dialogue mismatch: {issue} Preserve the previous card titles, actions, '
-                    'camera directions, and all already valid dialogue.'
-                ),
-                'input': [*body['input'], {'role': 'user', 'content': json.dumps(
-                    {'previousCards': scenes}, ensure_ascii=False)}],
-            }
-    raise RuntimeError('시나리오 대사가 사용자 요청과 일치하지 않습니다. 시나리오를 다시 생성해 주세요.')
+        logger.warning('[요청 %s] 시나리오 발화 검증 불일치 · 범위=%s · 시도 %d/%d · %s',
+                       request_id, scope, attempt, max_attempts, issue)
+        if attempt == max_attempts:
+            raise RuntimeError('시나리오 대사가 사용자 요청과 일치하지 않습니다. 시나리오를 다시 생성해 주세요.')
+        attempt_body = {
+            **body,
+            'instructions': body['instructions'] + (
+                f'\nFix the dialogue mismatch: {issue} Preserve the previous card titles, actions, '
+                'camera directions, and all already valid dialogue.'
+            ),
+            'input': [*body['input'], {'role': 'user', 'content': json.dumps(
+                {'previousCards': scenes}, ensure_ascii=False)}],
+        }
 
 
 async def _request_cards(body, api_key, transport, usage_sink, label):

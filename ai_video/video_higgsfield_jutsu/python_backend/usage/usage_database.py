@@ -180,8 +180,10 @@ class UsageDatabase:
                     items = self.pending()
                 for item in items:
                     self._delivery_cursor = item['_queue_sequence']
-                    target = '영상 완료 로그' if item['table'] == VIDEO_CREATE_LOG_TABLE else '사용량 DB'
-                    job = item['data'].get('job_id') or item['id']
+                    video_creation = item['table'] == VIDEO_CREATE_LOG_TABLE
+                    job = (item['id'].removeprefix('video-create:') if video_creation
+                           else item['data'].get('job_id') or item['id'])
+                    target = '영상 완료 로그' if video_creation else '사용량 DB'
                     try:
                         await asyncio.to_thread(self._insert, item)
                     except Exception as error:
@@ -191,10 +193,21 @@ class UsageDatabase:
                     db = self._db()
                     try:
                         with db:
-                            db.execute('UPDATE deliveries SET delivered=1 WHERE id=?', (item['id'],))
+                            if video_creation:
+                                receipt = db.execute(
+                                    "UPDATE deliveries SET delivered=1 WHERE id=? RETURNING json_extract(data,'$.videoLogId')",
+                                    (item['id'],),
+                                ).fetchone()
+                            else:
+                                db.execute('UPDATE deliveries SET delivered=1 WHERE id=?', (item['id'],))
                     finally:
                         db.close()
-                    logger.info('[%s] 등록 완료 · job=%s', target, job)
+                    if video_creation:
+                        logger.info('[영상 완료 로그] 백엔드 저장 확인 · job=%s · DB=%s · 행=%s · 실제 모델=%s',
+                                    job, item['database'], receipt[0] if receipt else None,
+                                    item['data'].get('video_model') or '-')
+                    else:
+                        logger.info('[%s] 등록 완료 · job=%s', target, job)
             except Exception as error:
                 logger.warning('[사용량 DB] 대기열 점검 실패 · %s', type(error).__name__)
 

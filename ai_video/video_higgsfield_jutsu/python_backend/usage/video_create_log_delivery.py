@@ -48,14 +48,56 @@ def insert_video_creation(cursor, item, open_queue):
     route = f'/api/video/jobs/{job_id}/video'
     upload_suffix = f'/previs-video/video-{job_id}.mp4'
     previous_suffix = f'/previs-video/{job_id}.mp4'
+    # Older queued rows may still contain a playback or provider API URL.
+    video_url = data.get('create_video') or ''
+    if not video_url.startswith('https://') or not video_url.endswith((upload_suffix, previous_suffix)):
+        data = {**data, 'create_video': ''}
     receipt_id = _video_log_receipt(open_queue, queue_id)
-    cursor.execute('SELECT log_id FROM chatbot_video_create_log WHERE chatbot_id=%s AND '
+    cursor.execute('SELECT log_id, create_video, mb_id, mb_name, img_prompt, credits, video_model '
+                   'FROM chatbot_video_create_log WHERE chatbot_id=%s AND '
                    '((log_id=%s AND create_video=%s) OR RIGHT(create_video, CHAR_LENGTH(%s))=%s '
-                   'OR RIGHT(create_video, CHAR_LENGTH(%s))=%s OR RIGHT(create_video, CHAR_LENGTH(%s))=%s) LIMIT 1',
+                   'OR RIGHT(create_video, CHAR_LENGTH(%s))=%s OR RIGHT(create_video, CHAR_LENGTH(%s))=%s) '
+                   'ORDER BY log_id',
                    (data['chatbot_id'], receipt_id, data['create_video'], route, route,
                     upload_suffix, upload_suffix, previous_suffix, previous_suffix))
-    if cursor.fetchone() is not None:
-        return False
+    existing = cursor.fetchall()
+    if existing:
+        primary = next((row for row in existing if (row[1] or '').endswith((upload_suffix, previous_suffix))),
+                       existing[0])
+        log_id, address, member_id, member_name, image_prompt, credits, stored_model = primary
+        expected_model = data.get('video_model')
+        if len(existing) > 1 or (stored_model and expected_model and stored_model != expected_model):
+            matches = [
+                (row_id, model, '재생 API' if (url or '').endswith(route)
+                 else '업로드 파일' if (url or '').endswith((upload_suffix, previous_suffix)) else '주소 없음')
+                for row_id, url, _, _, _, _, model in existing
+            ]
+            logger.warning(
+                '[영상 완료 로그] 기존 행 충돌 · job=%s · DB=%s · 선택 행=%s · 실제 모델=%s · 조회 행(번호, 저장 모델, 주소 형식)=%s',
+                job_id, item['database'], log_id, expected_model or '-', matches,
+            )
+        same_member = [row for row in existing if row[2] and row[2] == data.get('mb_id')]
+        names = {row[3].strip() for row in same_member if row[3] and row[3].strip()}
+        changes = {}
+        if not member_name and member_id and member_id == data.get('mb_id'):
+            if name := (next(iter(names)) if len(names) == 1 else data.get('mb_name')):
+                changes['mb_name'] = name
+        if not image_prompt:
+            if prompt := (data.get('img_prompt') or next((row[4] for row in existing if row[4]), None)):
+                changes['img_prompt'] = prompt
+        if not credits:
+            if amount := data.get('credits') or next((row[5] for row in existing if row[5]), None):
+                changes['credits'] = amount
+        if (address or '').endswith(route) and data['create_video']:
+            changes.update({key: data[key] for key in (
+                'create_video', 'img_model', 'target_image', 'img_style', 'resolution', 'ratio', 'token',
+            ) if data.get(key) not in (None, '')})
+        if changes:
+            columns = ','.join(f'`{key}`=%s' for key in changes)
+            cursor.execute(f'UPDATE `{VIDEO_CREATE_LOG_TABLE}` SET {columns} WHERE log_id=%s',
+                           (*changes.values(), log_id))
+        _video_log_receipt(open_queue, queue_id, log_id)
+        return bool(changes)
 
     if data.get('mb_id') and not data.get('mb_name'):
         try:

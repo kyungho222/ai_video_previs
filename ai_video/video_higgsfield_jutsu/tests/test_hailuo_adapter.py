@@ -363,30 +363,27 @@ def test_hailuo_combines_repeated_scene_windows_and_scoped_completion():
     assert compact_hailuo_prompt(result) == result
 
 
-@pytest.mark.parametrize("limit, expected", [(7000, True), (100, False)])
-def test_hailuo_default_tone_preserves_user_style_and_prompt_limit(limit, expected):
-    from ai_video.video_higgsfield_jutsu.python_backend.video.prompt_sections import compact_hailuo_prompt
+@pytest.mark.parametrize("limit", [7000, 100])
+def test_hailuo_default_tone_preserves_user_style_and_prompt_limit(limit):
+    from ai_video.video_higgsfield_jutsu.python_backend.video.prompt_sections import compress_hailuo_submission
 
     prompt = 'Style: animated opening, vivid colors.\nImage 1: character reference.\nVideo 1: camera movement.'
-    result = compact_hailuo_prompt(prompt, limit=limit)
+    result, lengths = compress_hailuo_submission(prompt, limit=limit)
 
-    assert result.startswith(prompt)
-    assert ("natural skin" in result) is expected
-    if expected:
-        assert "Follow any explicitly requested style or color grade" in result
+    assert result == prompt
+    assert lengths == []
     assert len(result) <= limit
-    assert compact_hailuo_prompt(result, limit=limit) == result
 
 
 def test_hailuo_uses_short_default_style_when_budget_is_tight():
-    from ai_video.video_higgsfield_jutsu.python_backend.video.prompt_sections import compact_hailuo_prompt
+    from ai_video.video_higgsfield_jutsu.python_backend.video.prompt_sections import compress_hailuo_submission
 
     prompt = "Image 1: preserve the opening composition."
-    submitted = compact_hailuo_prompt(prompt, limit=200)
+    submitted, _ = compress_hailuo_submission(prompt, limit=200)
     assert submitted.startswith(prompt)
-    assert "User style wins. Default to photoreal live action" in submitted
+    assert "Photoreal live action: soft light, moderate contrast" in submitted
     assert len(submitted) <= 200
-    assert compact_hailuo_prompt(submitted, limit=200) == submitted
+    assert compress_hailuo_submission(submitted, limit=200) == (submitted, [])
 
 
 def test_hailuo_compacts_only_verified_fixed_policies_and_factors_explicit_angle_defaults():
@@ -513,12 +510,86 @@ def test_hailuo_failed_latency_uses_provider_timestamps_when_metrics_are_missing
     assert result['_usage'] == {}
 
 
+def test_hailuo_camera_timeline_merges_only_contiguous_identical_locked_cameras():
+    from ai_video.video_higgsfield_jutsu.python_backend.previs.previs_reference import SCENE_PLAN_POLICY
+    from ai_video.video_higgsfield_jutsu.python_backend.video.prompt_sections import compress_hailuo_submission
+
+    camera = 'focus=["A"] framing="medium" movement="locked" transition="continuous" azimuth=20'
+    pan = camera.replace('movement="locked"', 'movement="pan"')
+    cut = camera.replace('transition="continuous"', 'transition="cut"')
+    authored = 'Scene plan 1, 0–1s camera ' + camera + '\nA: "Keep this dialogue."'
+    action = 'Scene plan 2, 1–2s A wave'
+    verified = '\n'.join([
+        SCENE_PLAN_POLICY,
+        f'Scene plan 1, 0–1s camera {camera}',
+        f'Scene plan 2, 1–2s camera {camera}',
+        action,
+        f'Scene plan 2, 2–3s camera {camera.replace("medium", "close")}',
+        f'Scene plan 2, 3–4s camera {camera}',
+        f'Scene plan 3, 4–5s camera {pan}',
+        f'Scene plan 3, 5–6s camera {pan}',
+        f'Scene plan 3, 6–7s camera {cut}',
+        f'Scene plan 3, 8–9s camera {camera}',
+        f'Scene plan 3, 10–11s camera {camera}',
+    ])
+    original = authored + '\n\n' + verified
+    result, lengths = compress_hailuo_submission(
+        original, limit=7000, verified_sections=[{'name': 'shared_scene_direction', 'text': verified}],
+    )
+    _, timeline = result.split('Camera timeline (global time):\n', 1)
+    rows = [line for line in timeline.split('\n\n', 1)[0].splitlines() if line[0].isdigit()]
+
+    assert [(row.split(' ', 1)[0]) for row in rows] == [
+        '0–2s', '2–3s', '3–4s', '4–5s', '5–6s', '6–7s', '8–9s', '10–11s',
+    ]
+    assert authored in result and 'S2, 1–2s A wave' in result
+    assert 'framing="close"' in rows[1]
+    assert 'transition="cut"' in rows[5]
+    assert lengths == []
+
+
+def test_hailuo_builds_lean_prompt_with_camera_defaults_and_keeps_generated_mappings():
+    from ai_video.video_higgsfield_jutsu.python_backend.previs.previs_reference import SCENE_PLAN_POLICY
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import _GAZE_POLICY
+    from ai_video.video_higgsfield_jutsu.python_backend.video.policy import submitted_unreferenced_objects
+    from ai_video.video_higgsfield_jutsu.python_backend.video.prompt_sections import compress_hailuo_submission
+
+    direction = '\n'.join([SCENE_PLAN_POLICY, *[
+        f'Scene plan 1, {i}–{i+1}s camera focus=["requested_person_1"] framing="{framing}" '
+        f'movement="locked" transition="continuous" azimuth={angle} end_azimuth={angle} elevation=8'
+        for i, (framing, angle) in enumerate([('close', 20), ('medium', 20), ('close', 20), ('wide', 0)])
+    ], 'Scene plan 1, 1–2s continuity mode="continue" endStates={"requested_cup":"on table"}'])
+    references = '\n'.join([
+        'Image 1: character reference for requested_person_1.',
+        'Unreferenced object requested_cup: cup.',
+        'Unreferenced object requested_table: table.',
+    ])
+    authored = 'Person A: "Exact words." [gently]'
+    sections = [
+        {'name': 'scene_0', 'text': authored}, {'name': 'shared_scene_direction', 'text': direction},
+        {'name': 'references', 'text': references}, {'name': 'gaze_policy', 'text': _GAZE_POLICY},
+    ]
+
+    result, passes = compress_hailuo_submission(
+        '\n\n'.join(section['text'] for section in sections), limit=7000, verified_sections=sections,
+    )
+
+    assert authored in result and passes == []
+    assert 'Camera defaults unless overridden:' in result
+    assert result.count('azimuth=20') == 2
+    assert 'azimuth=0 end_azimuth=0' in result
+    assert 'endStates={"requested_cup":"on table"}' in result
+    assert 'Image 1: character reference for requested_person_1.' in result
+    assert submitted_unreferenced_objects(result) == {'requested_cup': 'cup', 'requested_table': 'table'}
+
+
 @pytest.mark.parametrize("over_limit, expected_attempts, fits", [
-    (30, 2, True),
-    (220, 3, True),
+    (60, 2, True),
+    (240, 3, True),
     (1000, 3, False),
 ])
 def test_hailuo_native_event_compression_stops_at_limit_or_after_three_passes(over_limit, expected_attempts, fits):
+    from ai_video.video_higgsfield_jutsu.python_backend.audio.audio_policy import SPEECH_PROSODY_RULES
     from ai_video.video_higgsfield_jutsu.python_backend.previs.previs_reference import SCENE_PLAN_POLICY
     from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import _dialogue_audio_text
     from ai_video.video_higgsfield_jutsu.python_backend.video.prompt_sections import compress_hailuo_submission
@@ -551,8 +622,67 @@ def test_hailuo_native_event_compression_stops_at_limit_or_after_three_passes(ov
     assert lengths[-1] == len(result)
     assert (len(result) <= 7000) is fits
     assert authored in result and voice_profile in result and references in result
+    assert result.count(SPEECH_PROSODY_RULES) == 1
     assert 'Allowed dialogue windows on the global clock: 1–2s.' in result
+    assert ('directed wordless reactions at their specified levels' in result
+            or 'requested wordless reactions at the directed volume' in result)
+    assert 'Honor explicit silence' in result and 'sound levels' in result
     assert context in result
+
+def test_hailuo_in_budget_defaults_respect_cue_delivery_and_authored_grade():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import _dialogue_audio_text
+    from ai_video.video_higgsfield_jutsu.python_backend.video.prompt_sections import compress_hailuo_submission
+
+    authored = 'Hard lighting at the entrance.\nactor (1–2s): "한 문장." [천천히]'
+    dialogue = _dialogue_audio_text([(1, 2)], clip=True)
+    silent = _dialogue_audio_text([])
+    submitted, lengths = compress_hailuo_submission(
+        authored + '\n\n' + dialogue, limit=7000,
+        verified_sections=[{'name': 'dialogue_audio', 'text': dialogue}],
+    )
+    silent_submission, _ = compress_hailuo_submission(silent, limit=7000)
+
+    assert authored in submitted
+    from ai_video.video_higgsfield_jutsu.python_backend.audio.audio_policy import SPEECH_PROSODY_RULES
+
+    assert submitted.count(SPEECH_PROSODY_RULES) == 1
+    assert 'Default to brisk' not in submitted
+    assert 'Allowed dialogue windows on the global clock: 1–2s.' in submitted
+    assert 'Natural photorealistic live-action appearance' not in submitted
+    assert 'soft, balanced lighting and moderate contrast' in silent_submission
+    assert 'brisk' not in silent_submission
+    assert lengths == []
+
+
+def test_hailuo_reserves_default_look_before_compacting_verified_directions():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import _WAN_ACTING
+    from ai_video.video_higgsfield_jutsu.python_backend.video.prompt_sections import compress_hailuo_submission
+
+    authored = 'A woman sits by the window.'
+    prompt = authored + '\n\n' + _WAN_ACTING
+    submitted, lengths = compress_hailuo_submission(
+        prompt, limit=len(prompt) + 8, authored_prompt=authored,
+        verified_sections=[{'name': 'acting_policy', 'text': _WAN_ACTING}],
+    )
+
+    assert lengths and len(submitted) <= len(prompt) + 8
+    assert authored in submitted
+    assert 'soft light' in submitted and 'moderate contrast' in submitted
+
+
+@pytest.mark.parametrize('authored', [
+    '영상 스타일: 2D 애니메이션, 선명한 원색',
+    'Black-and-white documentary footage.',
+    '로우 앵글, 차가운 블루톤의 조명.',
+])
+def test_hailuo_does_not_add_default_where_the_user_directed_the_look(authored):
+    from ai_video.video_higgsfield_jutsu.python_backend.video.prompt_sections import compress_hailuo_submission
+
+    prompt = 'Create a finished cinematic video.\n\n' + authored
+    submitted, _ = compress_hailuo_submission(prompt, limit=7000, authored_prompt=authored)
+
+    assert submitted == prompt
+
 
 @pytest.mark.parametrize('size', [6999, 7000])
 def test_hailuo_submits_in_budget_prompt_unchanged_without_compression(monkeypatch, size):

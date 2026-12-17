@@ -22,16 +22,24 @@ def replace_guide_manifest(temporary, target):
             time.sleep(.02*2**attempt)
 
 
-def invalidate_visibility_guides(bundle, report):
-    """A changed visible cast invalidates its derived image, without resetting budgets."""
-    changes=[c for row in report for c in row.get('visibilityCorrections',[])]
+def invalidate_mapping_guides(bundle, report):
+    """Invalidate only guides whose source visibility or projected bounds changed."""
+    visibility = [c for row in report for c in row.get('visibilityCorrections', [])]
+    geometry = [c for row in report for c in row.get('geometryCorrections', [])]
     for guide in bundle.get('guides',[]):
-        affected=[c for c in changes if c['index']==guide['index']]
-        if not affected or guide.get('status') not in ('generated','verified','unverified'):continue
-        guide.setdefault('sourceVisibilityCorrections',[]).extend(deepcopy(affected))
+        if guide.get('status') not in ('generated', 'verified', 'unverified'):
+            continue
+        affected_visibility = [c for c in visibility if c['index'] == guide['index']]
+        affected_geometry = [c for c in geometry if c['index'] == guide['index']]
+        if not (affected_visibility or affected_geometry):
+            continue
+        if affected_visibility:
+            guide.setdefault('sourceVisibilityCorrections', []).extend(deepcopy(affected_visibility))
+        if affected_geometry:
+            guide.setdefault('sourceGeometryCorrections', []).extend(deepcopy(affected_geometry))
         guide['status']='invalid'
         guide.setdefault('verification',{}).setdefault('issues',[]).append(
-            'Source visibility was corrected from measured unoccluded geometry. Restore the now-visible cast from the original layout.')
+            'Source visibility or framing changed according to execution measurements. Use the corrected layout.')
 
 
 def reuse_guide_bundle(candidate, directory, fingerprint, policy=None):
@@ -181,8 +189,10 @@ def save_guide_bundle(bundle, manifest_path, progress, *, replace=replace_guide_
 
 def guide_implementation_digest():
     """Fingerprint the sources resolved by Python's package imports."""
-    from . import spatial_guides, spatial_guide_frames, spatial_guide_verification, spatial_guide_generation
-    from ..assets import character_direction, character_profiles, asset_object_bindings
+    from . import (mapping_coordinates, spatial_guides, spatial_guide_frames,
+                   spatial_guide_verification, spatial_guide_generation)
+    from ..assets import (asset_analysis_contract, asset_mapping_inventory, character_direction,
+                          character_profiles, asset_object_bindings)
 
     sources = (
         spatial_guides.__file__,
@@ -193,5 +203,8 @@ def guide_implementation_digest():
         character_direction.__file__,
         character_profiles.__file__,
         asset_object_bindings.__file__,
+        asset_analysis_contract.__file__,
+        asset_mapping_inventory.__file__,
+        mapping_coordinates.__file__,
     )
     return hashlib.sha256(b''.join(Path(source).read_bytes() for source in sources)).hexdigest()

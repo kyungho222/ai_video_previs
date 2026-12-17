@@ -425,8 +425,11 @@ SCENARIO_DIALOGUE_FORMAT = {
     "type": "json_schema", "name": "scenario_dialogue_intent", "strict": True,
     "schema": {
         "type": "object", "additionalProperties": False,
-        "properties": {"scope": {"type": "string", "enum": ["none", "some", "all"]}},
-        "required": ["scope"],
+        "properties": {
+            "scope": {"type": "string", "enum": ["none", "some", "all"]},
+            "allowRepeatedDialogue": {"type": "boolean"},
+        },
+        "required": ["scope", "allowRepeatedDialogue"],
     },
 }
 

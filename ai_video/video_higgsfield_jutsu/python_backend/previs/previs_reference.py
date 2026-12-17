@@ -2,6 +2,7 @@
 import json
 import math
 import hashlib
+import re
 from copy import deepcopy
 
 
@@ -376,7 +377,9 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
     from ..scene.scene_intent import resolve_scene_membership
     scene_source=source.get('scenePrompt') or source.get('request') or ''
     direction,membership=resolve_scene_membership(source.get('sceneDirection') or {},scene_source)
-    corrected={row['beat']:row['after'] for row in membership}
+    corrected = {row['beat']: row['after'] for row in membership
+                 if row.get('reason') == 'source_section_membership'
+                 and type(row.get('beat')) is int and type(row.get('after')) is int}
     for scene in design.get('scenes',[]):
         if scene.get('sourceBeat') in corrected:scene['sourceCard']=corrected[scene['sourceBeat']]
     represented={s.get('sourceCard') for s in design.get('scenes',[])}
@@ -717,8 +720,46 @@ SCENE_PLAN_POLICY = (
     'All plan entries are non-spoken.'
 )
 
+_PLAN_SPEECH = re.compile(
+    r'\b(?:speaks?|'
+    r'(?:finishes?|starts?|continues?)\s+(?:speaking|talking)|'
+    r'conversations?\s+(?:continues?|begins?|resumes?)|'
+    r'(?:responds?|replies?)\s+to\b|agrees?\s+to\s+(?:go|join)\b|'
+    r'(?:says?|asks?|whispers?|tells?)\b|answers?\s+(?:a question|the question|aloud)\b)|'
+    r'(?:말을\s*(?:한다|이어간다|마친다)|말한다|발화한다|대답한다|속삭인다|읊조린다|대화가\s*이어진다)',
+    re.I,
+)
+_PLAN_CLAUSE = re.compile(r'\s+(?:and|while|then|as|before|after|with)\s+|[,;]\s*|(?<=[며고])\s+(?=[가-힣])', re.I)
+_PLAN_NONVERBAL = re.compile(r'\b(?:nonverbal|wordless|silently|without (?:speaking|words))\b|말없이|무언으로', re.I)
 
-def shared_scene_direction(contract, duration, start=0, end=None, *, local=False):
+
+def visual_plan_text(value):
+    """Project legacy prose clauses. New designs supply observable acting in these fields."""
+    from ..scenario.sections import mask_dialogue
+
+    text = mask_dialogue(value).strip()
+    if not _PLAN_SPEECH.search(text):
+        return text
+    visual = []
+    for sentence in re.split(r'(?<=[.!?。])\s+(?=\D)', text):
+        if not _PLAN_SPEECH.search(sentence):
+            visual.append(sentence)
+            continue
+        actor = ''
+        for clause in _PLAN_CLAUSE.split(sentence):
+            if speech := _PLAN_SPEECH.search(clause):
+                if not _PLAN_NONVERBAL.search(clause):
+                    actor = clause[:speech.start()].strip() if speech.start() else ''
+                    continue
+            if clause.strip():
+                # A leading participle can inherit the actor from a removed clause.
+                if actor and re.match(r'^[a-z]+(?:ing|s)\b', clause):
+                    clause = f'{actor}: {clause}'
+                visual.append(clause.strip())
+    return '; '.join(visual)
+
+
+def shared_scene_direction(contract, duration, start=0, end=None, *, local=False, visual_speech=False):
     """Render the pinned design in scene order. Measurements never gate authored intent."""
     if not contract or not contract.get('duration'):
         return ''
@@ -751,12 +792,15 @@ def shared_scene_direction(contract, duration, start=0, end=None, *, local=False
                         'azimuth', 'end_azimuth', 'elevation', 'directionPolicy'))
         prefix = f'Scene plan {card+1}, {interval(left, right)}'
         if left == shot['start'] * scale:
-            intent = mask_dialogue(beat.get('intent') or shot.get('description') or '').strip()
+            value = beat.get('intent') or shot.get('description') or ''
+            intent = visual_plan_text(value) if visual_speech else mask_dialogue(value).strip()
             if intent:
                 lines.append(f'{prefix} intent {intent}')
         if camera and card not in authored_pan_cards:
             lines.append(f'{prefix} camera {camera}')
         continuity = (beat.get('continuity') or shot.get('continuity') or {})
+        if visual_speech and _PLAN_SPEECH.search(continuity.get('outcome') or ''):
+            continuity = {**continuity, 'outcome': visual_plan_text(continuity['outcome'])}
         if state := fields(continuity, ('mode', 'endStates', 'outcome')):
             lines.append(f'{prefix} continuity {state}')
         for track in design.get('tracks', ()):

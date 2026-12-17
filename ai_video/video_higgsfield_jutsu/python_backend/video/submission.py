@@ -23,7 +23,8 @@ from .segments import prepare_segments
 from .prompt_sections import compress_hailuo_submission, finalize_submission_prompt
 from .seedance_assembly import uses_seedance_user_template
 from .submission_diagnostics import log_object_delivery
-from .event_delivery import build_event_delivery, is_event_job, verify_event_delivery
+from .event_delivery import (build_event_delivery, check_event_speech, dialogue_gap_rule,
+                             dialogue_gaps, is_event_job, verify_event_delivery)
 
 @dataclass(frozen=True)
 class SubmissionInputs:
@@ -162,9 +163,14 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         or (camera_fallback and options["duration"] > REFERENCE_CLIP_SECONDS)
     ))
     assembly_limit = capabilities.assembly_prompt_limit
-    if not prepared["prompt"].strip() or (not (segmented and event_mode) and len(prepared["prompt"]) > assembly_limit):
+    budget_prompt = prepared["prompt"]
+    if event_mode and capabilities.provider == 'wan' and not segmented:
+        from .wan_scene_plan import compact_wan_scene_plan
+
+        budget_prompt = compact_wan_scene_plan(budget_prompt)
+    if not budget_prompt.strip() or (not (segmented and event_mode) and len(budget_prompt) > assembly_limit):
         raise PromptLengthError(f"통합 프롬프트는 선택 모델 기준 {assembly_limit}자 이하여야 합니다.")
-    if metadata.get('spatialGuides') and options.get('usageLogEnabled') is True:
+    if self.service.config.get('PREVIS_STORAGE_MODE') == 'server':
         from ..usage.video_create_log_images import publish_video_log_guide
 
         await asyncio.to_thread(
@@ -297,11 +303,29 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         wan_single=capabilities.direction_provider == 'wan' and bool(direction),
         preserve_context=bool((metadata.get('vocalOverlap') or {}).get('unresolved')),
     )
+    if options.get('audioMode') == 'voice_reference' and reference_audio:
+        from .audio_controls import VOICE_TIMBRE_REFERENCE
+
+        submitted_prompt += '\n\n' + VOICE_TIMBRE_REFERENCE
+        delivery['voiceReference'] = {'purpose': 'timbre', 'audioIndex': 1}
+    elif event_mode and reference_audio and options.get('audioAssets') and not (
+            options.get('musicEnabled') or options.get('voiceClips') or options.get('audioMode') == 'bgm'):
+        submitted_prompt += '\n\nUse the supplied voice audio as timbre guidance. Keep the assigned cue speakers.'
     if capabilities.prompt_profile == 'hailuo-03':
+        silence = ''
+        if event_mode and direction.get('diagnostics', {}).get('scenePlanSpeech') == 'cues_only':
+            rule = dialogue_gap_rule(dialogue_gaps(direction.get('dialogueAudioWindows'), 0, options['duration']))
+            if rule and rule not in submitted_prompt:
+                silence = '\n' + rule
         before = len(submitted_prompt)
         submitted_prompt, lengths = compress_hailuo_submission(
-            submitted_prompt, limit=capabilities.prompt_limit, verified_sections=direction.get('sections'),
+            submitted_prompt, limit=capabilities.prompt_limit-len(silence), verified_sections=direction.get('sections'),
+            authored_prompt='\n'.join(filter(None, (options.get('prompt'), options.get('scenePrompt')))),
+            has_spoken_cues=any(cue.get('text') and cue.get('mode', 'speech') == 'speech'
+                                for cue in direction.get('vocalCueContract', ())),
         )
+        submitted_prompt += silence
+        lengths = [length + len(silence) for length in lengths]
         attempts, after = len(lengths), len(submitted_prompt)
         metadata['hailuoPromptCompression'] = {
             'attempts': attempts, 'beforeCharacters': before, 'afterCharacters': after,
@@ -311,6 +335,11 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
             logging.getLogger('uvicorn.error').info(
                 '[hailuo-prompt] 작업 %s · 압축 %d회 · %s자 · 한도 %d자',
                 job_id, attempts, ' → '.join(map(str, (before, *lengths))), capabilities.prompt_limit,
+            )
+        elif after < before:
+            logging.getLogger('uvicorn.error').info(
+                '[hailuo-prompt] 작업 %s · 제출문 정리 · %d → %d자 · 한도 %d자',
+                job_id, before, after, capabilities.prompt_limit,
             )
         if after > capabilities.prompt_limit:
             update(metadata=metadata)
@@ -325,6 +354,21 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
             guides=[guide_directory / guide['name'] for guide in (bundle or {}).get('guides', [])]
                    if guide_frames and spatial_input == 'references' else [],
             checkpoint=lambda: update(metadata=metadata))
+        if event_mode and 'promptBudget' in metadata:
+            metadata['promptBudget']['final'] = len(submitted_prompt)
+    elif event_mode:
+        try:
+            check_event_speech(direction['prompt'], submitted_prompt)
+        except ValueError as error:
+            raise VideoError(f'최종 제출 발화 검증 실패 · {error}') from error
+    if event_mode:
+        delivery['voiceSource'] = ('audio_reference' if reference_audio and (
+                                   voice_master or options.get('audioMode') == 'voice_reference'
+                                   or options.get('audioAssets') and not options.get('musicEnabled'))
+                                   else 'text_profile' if any(row.get('voice', {}).get('description')
+                                                               or row.get('voice', {}).get('voice_description')
+                                                               for row in direction.get('eventVoiceCast', ()))
+                                   else 'no_voice_profile')
     if not user_template:
         from ..audio.voice_diagnostics import record_voice_trace
         record_voice_trace(job_id,options,metadata,submitted_prompt,stage='submission_boundary',media_types=media_types)

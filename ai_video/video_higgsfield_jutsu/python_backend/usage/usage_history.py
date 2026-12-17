@@ -225,7 +225,9 @@ class UsageHistory:
         asset = service.archive.record('wan-' + video['id'])
         expires = asset['expiresAt'] if asset else None
         available = video['state']=='completed' and path.is_file() and not path.is_symlink() and not is_expired(expires)
+        options = video.get('options') or {}
         return {'id':video['id'],'state':video['state'],'createdAt':video['created'],
+                'job_id':options.get('productionJobId') or options.get('usageJobId') or self.source_id(video) or video['id'],
                 'videoUrl':'/api/video/jobs/'+video['id']+'/video' if available else None,
                 'expiresAt':expires}
 

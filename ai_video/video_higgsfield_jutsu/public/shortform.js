@@ -312,7 +312,8 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
       scenes.replaceChildren();
       scenarioSessionId = result.sessionId;
       [firstGeneratedRow] = scenarioEditorCards(generated,{title,summary}).map(scene => addScene(scene));
-      find('status').textContent = '시나리오 카드 ' + generated.length + '개를 생성했습니다.';
+      find('status').textContent = '시나리오 카드 ' + generated.length + '개를 생성했습니다.' +
+        (result.job_id ? ' · 작업 ' + result.job_id.slice(0, 8) : '');
     } catch (error) {
       trace(0, 'response', {error: error.message});
       find('status').textContent = error.message;

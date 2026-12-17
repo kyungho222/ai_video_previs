@@ -228,9 +228,12 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         cards = []
     group_cards = bool(job.get('regenerateIncomplete') and cards and not repairing)
     if job.get('scenarioDirection'):
-        payload['directionUse'] = ('Execute the approved scene directions in order. Preserve story, speakers, exact dialogue '
-                                   'and explicit user timing. Choose internal animation timing where unspecified; '
-                                   'these estimates are for previs only. Carry state between scenes and shots.')
+        payload['directionUse'] = ('Preserve the approved story and explicit timing. A speak action is only a preview '
+                                   'marker for an existing utterance. Link dialogue requirements to the exact source '
+                                   'quote, its speaker and its own card. Keep each occurrence once. Put observable acting, '
+                                   'including breath and reactions, in intent and continuity outcome. Do not write '
+                                   'dialogue or paraphrase speech in those fields. Carry state between scenes and shots. '
+                                   'Internal animation timing estimates apply to previs only.')
     if cards:
         payload['sourceCards'] = [
             {'card': i, 'heading': section['heading'], 'range': section.get('range'),

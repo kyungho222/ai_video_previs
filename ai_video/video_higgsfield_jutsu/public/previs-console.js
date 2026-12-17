@@ -61,12 +61,16 @@ export function videoModelTarget(choice) {
   };
 }
 
+function shortJobId(job, fallback = job.jobId ?? job.id) {
+  return (job.job_id || fallback || '').slice(0, 8);
+}
+
 export function videoJobTitle(job) {
   const executed = job.ai_usage?.find(row => row.job_type === 'video_generation' && row.model
     && ['succeeded', 'completed'].includes(row.call_status));
   const model = executed?.model || job.options.model;
   const modelLabel = model ? '모델 ' + model : '모델 기록 없음';
-  return ['영상 작업 ' + job.id.slice(0, 8), modelLabel, job.options.duration + '초', job.options.resolution].join(' · ');
+  return ['영상 작업 ' + shortJobId(job), modelLabel, job.options.duration + '초', job.options.resolution].join(' · ');
 }
 
 export function scenarioOnlyRequirements(requirements, scenario) {
@@ -612,7 +616,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
               mode: job.previsMode || (entry.value.blenderScript ? 'direct_blender' : 'declarative')};
             $('input').placeholder = '방금 생성한 프리비즈를 보정할 내용을 입력하세요.';
           }
-          renderOutput({...entry.value, initialVideoDuration:job.initialVideoDuration});
+          renderOutput({...entry.value, job_id:data.job_id || job.job_id, initialVideoDuration:job.initialVideoDuration});
         }
         tracker.cursor = entry.sequence;
       }
@@ -651,7 +655,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     const saved = previsTasks.saved();
     if (!activePrevis && !scenarioPrompt && !$('input').value.trim()) activePrevis = saved.at(-1);
     for (const job of saved) {
-      void showPrevis(job, pendingPrevis('프리비즈 ' + job.jobId.slice(0,8) + ' · 작업을 불러오고 있습니다.'));
+      void showPrevis(job, pendingPrevis('프리비즈 ' + shortJobId(job) + ' · 작업을 불러오고 있습니다.'));
     }
   }
 
@@ -784,7 +788,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         $('input').value = '';
         previsTasks.dismissRetry();
         saveActivePrevis({...job, retryDraft});
-        pending.append(document.createTextNode(' · 작업 ' + job.jobId.slice(0,8)));
+        pending.append(document.createTextNode(' · 작업 ' + shortJobId(job)));
         void refreshJobPicker();
         setBusy(false);
         updateBusy();
@@ -852,7 +856,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     if (firstSource) {
       result.dataset.previsJob = firstSource.jobId ?? firstSource.recoveredId ?? firstSource.uploadedId;
       const label = document.createElement('strong');
-      label.textContent = '프리비즈 작업 ' + result.dataset.previsJob.slice(0,8) + ' · ';
+      label.textContent = '프리비즈 작업 ' + shortJobId(output, result.dataset.previsJob) + ' · ';
       result.prepend(label);
     }
     const quality = output.intentQuality || (output.requestCompliance?.issues?.length ? {issues: []} : null);
@@ -933,7 +937,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
               applyPrevisDuration(context.duration);
               if (context.aspect) $('aspect').value = context.aspect;
               $('input').placeholder = '선택한 프리비즈의 수정 요청사항을 입력하세요.';
-              message('수정 기준 프리비즈 선택 · ' + source.jobId.slice(0, 8));
+              message('수정 기준 프리비즈 선택 · ' + shortJobId(context, source.jobId));
               $('input').focus();
             } catch (error) { message(error.message, 'error'); }
           };
@@ -1025,7 +1029,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         const completion = kind === 'previs' && item.state === 'completed' ?
           ({incomplete:'미완성 · 파일 저장됨',unverified:'파일 저장됨 · 연출 미검증'}[item.completionStatus]) : null;
         group.append(new Option(label + ' · ' + (completion ?? labels[item.state] ?? item.state) +
-          ' · ' + id.slice(0,8) + (title ? ' · ' + title : ''), key));
+          ' · ' + shortJobId(item, id) + (title ? ' · ' + title : ''), key));
       }
       jobPicker.append(group);
     }
@@ -1041,7 +1045,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     $('console-chat-tab').click();
     applyPrevisDuration(15);
     if (['running','queued'].includes(item.state)) {
-      const job = {jobId:item.jobId,sessionId:item.sessionId,version:item.version,
+      const job = {jobId:item.jobId,job_id:item.job_id,sessionId:item.sessionId,version:item.version,
         duration:item.duration,aspect:item.aspect,previsMode:item.previsMode,initialVideoDuration:15};
       saveActivePrevis(job);
       sessionId = item.sessionId;
@@ -1051,18 +1055,18 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       scenarioPrompt = item.scenePrompt || item.request || '';
       revisionSourceJobId = null;
       revisionSettings = null;
-      void showPrevis(job,pendingPrevis('프리비즈 ' + item.jobId.slice(0,8) + ' · 작업 상태를 불러옵니다.'));
+      void showPrevis(job,pendingPrevis('프리비즈 ' + shortJobId(item) + ' · 작업 상태를 불러옵니다.'));
     } else {
       activePrevis = null;
       const media = (item.previs ?? []).map(value => ({...value, name:'previs.mp4',mediaType:'video/mp4',
         videoSource:{[item.kind === 'uploaded' ? 'uploadedId' : item.kind === 'recovered' ? 'recoveredId' : 'jobId']:item.jobId,
                      mediaIndex:value.index ?? 0},
         scenePrompt:item.scenePrompt || item.request || '',workSettings:item.workSettings}));
-      if (media.length) renderOutput({message:'불러온 프리비즈 · ' + item.jobId,media,version:item.version,initialVideoDuration:15,
+      if (media.length) renderOutput({message:'불러온 프리비즈',job_id:item.job_id,media,version:item.version,initialVideoDuration:15,
         completionStatus:item.previsFallback?.mode === 'minimal' ? 'incomplete' : item.completionStatus,
         requestCompliance:item.requestCompliance, previsFallbackMode:item.previsFallback?.mode,
         previsModelHandoff:item.previsModelHandoff});
-      else message('작업 ' + item.jobId + ' · ' + (item.state === 'failed' ? '생성 실패 · History의 응답 JSON을 확인하세요.' : '보관된 프리비즈 파일이 없습니다.'));
+      else message('작업 ' + shortJobId(item) + ' · ' + (item.state === 'failed' ? '생성 실패 · History의 응답 JSON을 확인하세요.' : '보관된 프리비즈 파일이 없습니다.'));
       if (item.kind === 'job' && media.length) {
         revisionSourceJobId = item.jobId;
         revisionSettings = item.duration ? {duration: item.duration, aspect: item.aspect, mode: item.previsMode} : null;
@@ -1171,7 +1175,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     providerSelect.value = modelKey(config.model ? config : DEFAULT_VIDEO_MODEL);
     let loadedModelChoice = providerSelect.value;
     const referenceMode = select([
-      ['auto', '자동 · MP4 + 에셋 + 시작 구도 참조'],
+      ['auto', '자동 · 모델별 참조 방식'],
       ['text_endpoints', '시작 이미지 고정 + 카메라·마무리 텍스트'],
       ['text_continuity', '첫 씬 기준 · 후속 씬 연속 연결 (테스트)'],
       ['camera_mp4', '카메라·배치 MP4 + 시작 구도 참조'],
@@ -1445,6 +1449,13 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     function updatePanel() {
       const locked = panelLocked(),
         mode = effectiveMode();
+      const autoUsesOpeningGuide = (config.directionProvider ?? config.provider) === 'wan'
+        && config.referenceModes?.includes('spatial_motion')
+        && config.spatialInputFormats?.includes('references');
+      const autoOption = [...referenceMode.options].find(option => option.value === 'auto');
+      autoOption.textContent = autoUsesOpeningGuide
+        ? '자동 · MP4 + 에셋 + 시작 구도 참조'
+        : '자동 · 모델별 참조 방식';
       const opening = mode === 'compare_first_frame',
         comparing = mode.startsWith('compare_');
       const endpoints = mode === 'text_endpoints';
@@ -1492,10 +1503,11 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         guideCount.value = '1';
         if (available) note.textContent = '카메라·배치 MP4와 합성 시작 구도 한 장을 참조합니다. 캐릭터의 세부 동작은 영상모델이 구성합니다.';
       }
-      if (mode === 'auto' && (config.directionProvider ?? config.provider) === 'wan' && config.configured) {
-        note.textContent = '시작 구도 참조를 만들 수 있는 작업에는 카메라·배치 MP4, 에셋, 시작 구도 이미지 한 장을 함께 전달합니다.';
+      if (mode === 'auto' && autoUsesOpeningGuide && config.configured) {
+        note.textContent = '카메라·배치 MP4와 에셋을 전달합니다. 에셋과 공간 가이드 생성 조건을 충족하면 시작 구도 한 장을 참조 이미지로 추가합니다.';
       }
-      if (fullPrevis && config.configured) {
+      if (fullPrevis && config.configured && (mode !== 'auto' || config.provider !== 'wan'
+          || Number(duration.value) > (config.maxDuration ?? 30))) {
         note.textContent = '원본 프리비즈를 ' + config.referenceClipSeconds
           + '초씩 전달하고 생성된 영상은 순서대로 연결합니다.';
       }
@@ -1747,7 +1759,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       const container = message('', 'wan-result');
       if (outputTarget?.isConnected) outputTarget.append(container);
       const label = document.createElement('small');
-      label.textContent = '참고 프리비즈: ' + (job.source.jobId ?? job.source.recoveredId ?? job.source.uploadedId).slice(0, 8);
+      label.textContent = '참고 프리비즈: ' + shortJobId(job, job.source.jobId ?? job.source.recoveredId ?? job.source.uploadedId);
       if (job.options.assets?.length) label.textContent += ' · 참고 에셋 ' + job.options.assets.length + '개';
       if (job.options.audioAssets?.length) label.textContent += (job.options.audioMode === 'bgm' ? ' · 배경음악 ' : ' · 참고 음원 ') + job.options.audioAssets.length + '개';
       const comparisonLabel = (job.options.referenceVideo ? {
@@ -1929,7 +1941,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       for (const version of data.versions) {
         const row = document.createElement('div');
         const label = document.createElement('p');
-        label.textContent = '장면 ' + version.sceneId.slice(0, 8) + ' · v' + version.version + ' · ' + version.state + (version.baseVersion ? ' · 기준 v' + version.baseVersion : '') + ' · ' + version.request;
+        label.textContent = '프리비즈 ' + shortJobId(version) + ' · v' + version.version + ' · ' + version.state + (version.baseVersion ? ' · 기준 v' + version.baseVersion : '') + ' · ' + version.request;
         const details = document.createElement('details'),
           summary = document.createElement('summary');
         summary.textContent = '계획 및 코드 보기';

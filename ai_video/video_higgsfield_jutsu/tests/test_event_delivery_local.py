@@ -1,5 +1,61 @@
 import pytest
 
+
+def test_proxy_speech_is_diagnostic_only_and_keeps_mixed_visual_actions():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import (
+        build_event_delivery, dialogue_gaps, verify_event_delivery,
+    )
+    opts = options()
+    opts.update(prompt='', duration=12)
+    opts['scenarioDirection']['scenes'] = [
+        {'title': 'Exchange', 'prompt': 'A (1–4s): "Ready?"\nB (2–4s): "Yes."'},
+        {'title': 'Pause', 'prompt': 'B breathes out. A looks down.'},
+    ]
+    contract = {'duration': 12, 'execution': {
+        'scenes': [{'sourceCard': 0, 'sourceBeat': 0, 'start': 0, 'end': 6},
+                   {'sourceCard': 1, 'sourceBeat': 1, 'start': 6, 'end': 12}],
+        'tracks': [{'subject': 'actor_b', 'action': 'speak', 'sourceCard': 1, 'start': 7, 'end': 9}],
+    }, 'sceneDirection': {'beats': [
+        {'intent': 'B replies to A while closing the book. A lifts her hand.'},
+        {'intent': 'B speaks about the plan; A averts her gaze.',
+         'continuity': {'mode': 'continue', 'outcome': 'Conversation continues. B sighs.'},
+         'actions': [{'subject': 'actor_b', 'action': 'speak'}]},
+    ], 'requirements': [{'id': 'line_a', 'kind': 'dialogue', 'beats': [1], 'subjects': ['actor_a']}]}}
+    cast = [
+        {'character_id': 'cast_a', 'source_object_ids': ['actor_a'], 'label': 'A'},
+        {'character_id': 'cast_b', 'source_object_ids': ['actor_b'], 'label': 'B'},
+    ]
+    delivery = build_event_delivery(opts, contract, provider='wan', mode='video', cast=cast)
+    prompt = delivery['prompt']
+    verify_event_delivery(contract, delivery, prompt)
+    assert dialogue_gaps(delivery['dialogueAudioWindows'], 0, 12) == [[0, 1], [4, 12]]
+    assert 'actor_a (1–4s): "Ready?"' in prompt and 'actor_b (2–4s): "Yes."' in prompt
+    assert 'B: closing the book.' in prompt and 'A lifts her hand.' in prompt
+    assert 'A averts her gaze.' in prompt and 'B sighs.' in prompt and 'B breathes out.' in prompt
+    assert 'speaks about the plan' not in prompt and 'Conversation continues.' not in prompt
+    assert [i['kind'] for i in delivery['diagnostics']['previsSpeechConflicts']] == [
+        'speaker_mismatch', 'unlinked_proxy_speech',
+    ]
+
+
+def test_scene_membership_cannot_move_a_different_speakers_beat():
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_intent import resolve_scene_membership
+
+    request = '## 씬 1. 기다림\nB가 기다린다.\n\n## 씬 2. 응답\nA: "Ready."'
+    direction = {
+        'subjects': [{'id': 'actor_a', 'label': 'A', 'kind': 'human'},
+                     {'id': 'actor_b', 'label': 'B', 'kind': 'human'}],
+        'beats': [{'card': 0, 'actions': [{'action': 'speak', 'subject': 'actor_b'}]}],
+        'requirements': [{'kind': 'dialogue', 'id': 'line_a', 'sourceQuote': 'Ready.',
+                          'value': 'Ready.', 'beats': [0], 'subjects': ['actor_a']}],
+    }
+    resolved, changes = resolve_scene_membership(direction, request)
+    assert resolved['beats'][0]['card'] == 0
+    assert changes[0]['reason'] == 'dialogue_requirement_speaker_mismatch'
+    direction['beats'][0]['actions'][0]['subject'] = 'actor_a'
+    resolved, _ = resolve_scene_membership(direction, request)
+    assert resolved['beats'][0]['card'] == 1
+
 from ai_video.video_higgsfield_jutsu.python_backend.scenario.sessions import scenario_prompt
 from ai_video.video_higgsfield_jutsu.python_backend.video import prompts, segments
 from ai_video.video_higgsfield_jutsu.python_backend.previs.previs_reference import build_execution_contract
@@ -10,6 +66,23 @@ def contract_fixture():
     design, _ = execution_scene(None, 4)
     return build_execution_contract({'id': 'test', 'duration': 4, 'sceneDesign': design},
                                     {'source': {'jobId': 'test'}})
+
+
+def test_execution_contract_uses_only_scene_membership_changes(monkeypatch):
+    from ai_video.video_higgsfield_jutsu.python_backend.scene import scene_intent
+
+    design, _ = execution_scene(None, 4)
+    design['scenes'][0].update(sourceBeat=0, sourceCard=0)
+    changes = [
+        {'beat': 0, 'reason': 'dialogue_requirement_speaker_mismatch', 'requirement': 'spoken_line'},
+        {'reason': 'source_camera_requirement_beat', 'before': 1, 'after': 2},
+        {'beat': 0, 'reason': 'source_section_membership', 'before': 0, 'after': 1},
+    ]
+    monkeypatch.setattr(scene_intent, 'resolve_scene_membership', lambda direction, request: (direction, changes))
+    result = build_execution_contract({'id': 'test', 'duration': 4, 'sceneDesign': design},
+                                      {'source': {'jobId': 'test'}})
+    assert result['execution']['scenes'][0]['sourceCard'] == 1
+    assert design['scenes'][0]['sourceCard'] == 0
 
 
 def options():
@@ -694,7 +767,7 @@ def test_spatial_builder_validates_mapped_cast_before_requesting_any_image(monke
         return bundle, {}, tmp_path / 'manifest.json'
 
     async def frames_ready(*args, **kwargs):
-        return [], []
+        return []
 
     async def mapping_ready(self, *, assets, **kwargs):
         calls.append('mapped')
@@ -869,3 +942,93 @@ def test_location_background_without_clean_input_skips_generation(monkeypatch, t
         SimpleNamespace(config={}), None, tmp_path, contract, [], output_duration=10,
         image_capacity=3, presentation='', check_owner=None,
     )) == []
+
+
+def test_wan_continuous_sequence_keeps_beats_and_projects_only_scoped_timed_dialogue():
+    import asyncio
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import (
+        build_event_delivery, verify_event_delivery,
+    )
+    from ai_video.video_higgsfield_jutsu.python_backend.video.wan_boundary import review_boundary
+
+    opts = options()
+    opts.update(prompt='', duration=15)
+    opts['scenarioDirection']['scenes'] = [
+        {'title': 'Bow', 'prompt': 'A kneels and bows.'},
+        {'title': 'Nod', 'prompt': 'A straightens and gives a slight nod.'},
+        {'title': 'Greeting', 'prompt': 'A smiles and waves.\nA (9–11s): "Happy New Year!"\nA (12–14s): "Stay healthy!"'},
+    ]
+    shots = [{'sourceCard': i, 'start': start, 'end': end,
+              'camera': {'movement': move, 'transition': transition}}
+             for i, (start, end, move, transition) in enumerate([
+                 (0, 4, 'down', 'continuous'), (4, 7, 'locked', 'continuous'), (7, 15, 'locked', 'cut')])]
+    contract = {'duration': 15, 'execution': {'scenes': shots}}
+    cast = [{'character_id': 'cast-a', 'source_object_ids': ['actor'], 'label': 'A'}]
+    record = build_event_delivery(opts, contract, provider='wan', mode='video', cast=cast,
+                                  continuous_sequence=True)
+    prompt = record['prompt']
+    assert prompt.count('## One continuous sequence of action beats') == 1
+    assert prompt.index('A kneels and bows.') < prompt.index('A straightens') < prompt.index('A smiles')
+    assert prompt.index('### Camera, movement and continuity for the same beats') < prompt.index('### Speech across the sequence')
+    assert 'transition="cut"' in prompt
+    assert 'Happy New Year!' not in prompt.split('### Speech across the sequence')[0]
+    assert prompt.count('actor (9–11s): "Happy New Year!"') == 1
+    assert prompt.count('actor (12–14s): "Stay healthy!"') == 1
+    assert record['dialogueAudioWindows'] == [[9, 11], [12, 14]]
+    assert verify_event_delivery(contract, record, prompt)['status'] == 'passed'
+    final, report = asyncio.run(review_boundary(None, {'id': 'job', 'options': opts},
+        {'deliveryDirection': record, 'executionContract': contract}, prompt, [], [], 20000,
+        checkpoint=lambda: None))
+    assert final.count('actor (9–11s): "Happy New Year!"') == 1
+    assert report['speechControl']['silentWindows'] == [[0, 9], [11, 12], [14, 15]]
+
+    windows = [(0, 7), (7, 15)]
+    opening, ending = [segments.segment_prompt(record, prompt, *window, 15, execution=contract,
+                                                windows=windows) for window in windows]
+    assert 'Beat 1' in opening and 'Beat 3' not in opening
+    assert 'No spoken dialogue in this clip' in opening and 'Happy New Year!' not in opening
+    assert 'Beat 3' in ending and 'A kneels and bows.' not in ending
+    assert ending.count('actor (9–11s): "Happy New Year!"') == 1
+
+    original = build_event_delivery(opts, contract, provider='wan', mode='video', cast=cast)
+    assert 'One continuous sequence of action beats' not in original['prompt']
+    assert original['vocalCueContract'] == record['vocalCueContract']
+
+
+
+def test_wan_continuous_delivery_keeps_readable_lines_and_protects_anchored_performance():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import (
+        build_event_delivery, check_event_speech, verify_event_delivery,
+    )
+
+    opts = options()
+    opts.update(prompt='', duration=15)
+    opts['scenarioDirection']['scenes'] = [
+        {'title': 'Opening', 'prompt': 'A looks away.'},
+        {'title': 'Reply', 'prompt': 'A takes a breath.\nA (5.5–7s): "Enough." [Low, with a pause]\n'
+                                   'A (8–9s): "Listen." [Breathy, stress the first syllable]'},
+        {'title': 'Ending', 'prompt': 'A steps back.'},
+    ]
+    contract = {'duration': 15, 'execution': {'scenes': [
+        {'sourceCard': i, 'start': i * 5, 'end': (i + 1) * 5} for i in range(3)
+    ]}}
+    cast = [{'character_id': 'cast-a', 'source_object_ids': ['actor'], 'label': 'A'}]
+    common = dict(provider='wan', mode='video', cast=cast)
+    record = build_event_delivery(opts, contract, continuous_sequence=True, **common)
+    prompt = record['prompt']
+    spoken = 'actor (5.5–7s): "Enough."'
+    note = 'Non-spoken delivery for the preceding cue: Low, with a pause'
+    assert f'{spoken}\n{note}' in prompt
+    assert prompt.count('"Enough."') == 1 and '[Low, with a pause]' not in prompt
+    assert 'actor (8–9s): "Listen."\nNon-spoken delivery for the preceding cue: Breathy, stress' in prompt
+    assert record['dialogueAudioWindows'] == [[5.5, 7], [8, 9]]
+    assert verify_event_delivery(contract, record, prompt, submission=True)['status'] == 'passed'
+    with pytest.raises(ValueError):
+        check_event_speech(prompt, prompt.replace(f'{spoken}\n{note}', f'{spoken}\nA pauses.\n{note}'))
+    windows = [(0, 5), (5, 15)]
+    opening, ending = [segments.segment_prompt(record, prompt, *window, 15, execution=contract,
+                                                windows=windows) for window in windows]
+    assert note not in opening and f'{spoken}\n{note}' in ending
+    legacy = build_event_delivery(opts, contract, **common)
+    assert f'{spoken} [Low, with a pause]' in legacy['prompt']
+    assert legacy['vocalCueContract'] == record['vocalCueContract']

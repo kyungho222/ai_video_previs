@@ -1,6 +1,7 @@
 """OpenAI request retry, error normalization and usage recording."""
 
 import asyncio
+import logging
 import re
 import time
 import math
@@ -14,12 +15,18 @@ from ..policy.prompt_filter import guard_model_request
 from .openai_accounts import openai_routing_options
 
 
+class MappingRequestInterrupted(RuntimeError):
+    def __init__(self, message, retry_delay):
+        super().__init__(message)
+        self.retry_delay = retry_delay
 
 
 async def request_openai(http, api_key, path, body, emit, *, stage_label=None, sleep=asyncio.sleep,
-                         usage_sink=None, job_id=None, session_id=None, allow_fallback=True):
-    if path == 'responses' and 'max_output_tokens' not in body:
-        stage = body.get('text',{}).get('format',{}).get('name','')
+                         usage_sink=None, job_id=None, session_id=None, allow_fallback=True,
+                         gemma_fallback_read_timeout=None):
+    stage = body.get('text',{}).get('format',{}).get('name','')
+    mapping_request = path == 'responses' and stage == 'spatial_asset_mapping'
+    if path == 'responses' and not mapping_request and 'max_output_tokens' not in body:
         limits = {'shortform_scenario':1600, 'previs_scene_design':20000,
                   'character_direction':2200, 'video_input_review':900,
                   'video_output_review':2400, 'spatial_guide_verification':1000}
@@ -42,9 +49,13 @@ async def request_openai(http, api_key, path, body, emit, *, stage_label=None, s
     try:
         for attempt in range(2):
             delay = float(2**attempt)
+            may_retry_design = attempt == 0 and stage == 'previs_scene_design'
             try:
                 response = await routed_post(http, api_key, path, body, allow_fallback=allow_fallback,
-                                             on_attempt=meter, **openai_routing_options())
+                                             on_attempt=meter,
+                                             gemma_fallback_read_timeout=gemma_fallback_read_timeout,
+                                             failure_log_level=logging.DEBUG if may_retry_design else logging.WARNING,
+                                             **openai_routing_options())
                 route_metadata = response.extensions.get('model_route', route_metadata)
                 if response.status_code in (401, 403):
                     emit('log', '[api-auth] provider=' + str(route_metadata['provider'])
@@ -78,6 +89,11 @@ async def request_openai(http, api_key, path, body, emit, *, stage_label=None, s
                     retry = True
                     reason = "INVALID_JSON_RESPONSE"
                 if not retry or attempt == 1:
+                    if may_retry_design:
+                        logging.getLogger('uvicorn.error').warning(
+                            '[model-routing] 호출 실패 · stage=%s · provider=%s · model=%s · %s',
+                            stage, route_metadata['provider'], route_metadata['model'], reason,
+                        )
                     raise RuntimeError(f"AI {label} 요청 실패 ({reason}).")
                 retry_after = response.headers.get("Retry-After")
                 if retry_after:
@@ -92,7 +108,11 @@ async def request_openai(http, api_key, path, body, emit, *, stage_label=None, s
                             wait = delay
                     if math.isfinite(wait):
                         delay = max(delay, wait)
+                if mapping_request:
+                    raise MappingRequestInterrupted(f"AI {label} 요청 실패 ({reason}).", delay)
             except httpx.TransportError as error:
+                if mapping_request:
+                    raise
                 fallback_route = getattr(error, 'model_fallback', None)
                 if fallback_route:
                     fallback_used = True

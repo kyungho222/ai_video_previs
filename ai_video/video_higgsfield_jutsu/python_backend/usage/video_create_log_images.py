@@ -55,26 +55,39 @@ def _create_upload_directory(destination):
 
 
 def _write_upload(target, write):
-    if not target.exists():
-        temp_path = None
+    if target.exists():
+        return False
+    temp_path = None
+    try:
+        with NamedTemporaryFile(dir=target.parent, suffix='.tmp', delete=False) as temp:
+            temp_path = Path(temp.name)
+            write(temp)
+        temp_path.chmod(0o644)
         try:
-            with NamedTemporaryFile(dir=target.parent, suffix='.tmp', delete=False) as temp:
-                temp_path = Path(temp.name)
-                write(temp)
-            temp_path.chmod(0o644)
-            try:
-                os.link(temp_path, target)
-            except FileExistsError:
-                pass
-        finally:
-            if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
+            os.link(temp_path, target)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def _store_png(target, content):
-    _write_upload(target, lambda file: file.write(content))
+    written = _write_upload(target, lambda file: file.write(content))
     if target.is_symlink() or not target.is_file() or target.read_bytes() != content:
         raise ValueError('저장 파일이 원본 이미지와 일치하지 않습니다.')
+    return written
+
+
+def log_upload_skipped(job_id, label, reason):
+    logger.info('[FileUpload] %s 저장 생략 · job=%s · 사유=%s', label, job_id, reason)
+
+
+def _log_upload_saved(job_id, label, target, written, *, log_existing=True):
+    if written or log_existing:
+        logger.info('[FileUpload] %s %s · job=%s · 파일=%s',
+                    label, '저장 완료' if written else '기존 파일 확인', job_id, target)
 
 
 def save_guide_image_sample(config, db_name, chatbot_id):
@@ -97,14 +110,17 @@ def save_guide_image_sample(config, db_name, chatbot_id):
     return {'created': created, 'path': path, 'samplePath': f'{path}/{target.name}'}
 
 
-def _publish_guide(archive, config, db_name, chatbot_id, job_id, guide):
-    if archive is None or config.get('PREVIS_STORAGE_MODE') != 'server':
+def _publish_guide(archive, config, db_name, chatbot_id, job_id, guide, *, log_existing=True):
+    if config.get('PREVIS_STORAGE_MODE') != 'server':
+        return ''
+    if archive is None:
+        log_upload_skipped(job_id, '공간 가이드', '저장소 미설정')
         return ''
     stage = '저장 폴더 확인'
     destination_dir = Path(config.get('VIDEO_LOG_IMAGE_WEB_ROOT') or '/FileUpload')
     try:
         if str(UUID(job_id)) != job_id:
-            return ''
+            raise ValueError('작업 ID가 올바른 UUID 형식이 아닙니다.')
         relative_dir = _chatbot_upload_dir(db_name, chatbot_id) / 'guide-images'
         destination_dir = _upload_path(config, relative_dir)
         if not destination_dir.parent.is_dir():
@@ -121,43 +137,55 @@ def _publish_guide(archive, config, db_name, chatbot_id, job_id, guide):
         _create_upload_directory(destination_dir)
         stage = '이미지 파일 쓰기'
         target = destination_dir / f'guide-{job_id}-{guide["index"]}.png'
-        _store_png(target, content)
+        written = _store_png(target, content)
+        _log_upload_saved(job_id, '공간 가이드', target, written, log_existing=log_existing)
         return _upload_public_url(relative_dir / target.name)
     except (OSError, ValueError, ArchiveError) as error:
         logger.warning(
-            '[영상 완료 로그] 웹 공간 가이드 저장 실패 · job=%s · 단계=%s · 폴더=%s · %s · %s',
+            '[FileUpload] 공간 가이드 저장 실패 · job=%s · 단계=%s · 폴더=%s · %s · %s',
             job_id, stage, destination_dir, type(error).__name__, getattr(error, 'strerror', None) or str(error),
         )
         return ''
 
 
 def completed_video_url(archive, config, db_name, chatbot_id, job_id):
-    fallback = f'/api/video/jobs/{job_id}/video'
-    if archive is None or config.get('PREVIS_STORAGE_MODE') != 'server':
-        return fallback
+    if config.get('PREVIS_STORAGE_MODE') != 'server':
+        return ''
+    if archive is None:
+        log_upload_skipped(job_id, '최종 영상', '저장소 미설정')
+        return ''
+    stage = '원본 MP4 확인'
+    destination = Path(config.get('VIDEO_LOG_IMAGE_WEB_ROOT') or '/FileUpload')
     try:
         if str(UUID(job_id)) != job_id:
-            return fallback
+            raise ValueError('작업 ID가 올바른 UUID 형식이 아닙니다.')
         source = archive.safe_path(Path('runtime/wan') / job_id / 'wan.mp4')
         if not source.is_file() or source.stat().st_size == 0:
-            return fallback
+            raise FileNotFoundError('완료된 원본 MP4가 없거나 비어 있습니다.')
+        stage = '저장 폴더 확인'
         relative_dir = _chatbot_upload_dir(db_name, chatbot_id) / 'previs-video'
         destination = _upload_path(config, relative_dir)
+        if not destination.parent.is_dir():
+            raise FileNotFoundError('chatbotid의 상위 폴더 또는 운영 컨테이너 마운트를 확인하세요.')
         _create_upload_directory(destination)
+        stage = '영상 파일 쓰기 및 무결성 확인'
         target = destination / f'video-{job_id}.mp4'
         with source.open('rb') as stream:
-            _write_upload(target, lambda file: copyfileobj(stream, file, length=1024 * 1024))
+            written = _write_upload(target, lambda file: copyfileobj(stream, file, length=1024 * 1024))
             if target.is_symlink() or not target.is_file() or target.stat().st_size != source.stat().st_size:
                 raise ValueError('저장 파일이 원본 영상과 일치하지 않습니다.')
             stream.seek(0)
             with target.open('rb') as saved:
                 if file_digest(saved, 'sha256').digest() != file_digest(stream, 'sha256').digest():
                     raise ValueError('저장 파일이 원본 영상과 일치하지 않습니다.')
+        _log_upload_saved(job_id, '최종 영상', target, written)
         return _upload_public_url(relative_dir / target.name)
     except (OSError, ValueError, ArchiveError) as error:
-        logger.warning('[영상 완료 로그] 웹 영상 저장 실패 · job=%s · %s · %s',
-                       job_id, type(error).__name__, error)
-        return fallback
+        logger.warning(
+            '[FileUpload] 최종 영상 저장 실패 · job=%s · 단계=%s · 폴더=%s · %s · %s',
+            job_id, stage, destination, type(error).__name__, getattr(error, 'strerror', None) or str(error),
+        )
+        return ''
 
 
 def _log_guide(guide_bundle):
@@ -173,12 +201,16 @@ def publish_video_log_guide(job, metadata, *, config, archive):
     db_name = options.get('usageDbName')
     if config.get('PREVIS_STORAGE_MODE') != 'server':
         return
+    job_id = job['id']
     if not video_create_log_enabled(db_name, options.get('usageLogEnabled'), options.get('usageLogOverride')):
+        log_upload_skipped(job_id, '공간 가이드', 'DB 기록 꺼짐 또는 등록 대상 아님')
         return
     guide = _log_guide(metadata.get('spatialGuides') or {})
-    if guide:
-        chatbot_id = (options.get('workSettings') or {}).get('chatbotid')
-        _publish_guide(archive, config, db_name, chatbot_id, job['id'], guide)
+    if not guide:
+        log_upload_skipped(job_id, '공간 가이드', '저장할 대표 이미지 없음')
+        return
+    chatbot_id = (options.get('workSettings') or {}).get('chatbotid')
+    _publish_guide(archive, config, db_name, chatbot_id, job_id, guide)
 
 
 def image_log_fields(metadata, options, metering, *, job_id, db_name, chatbot_id, config, archive):
@@ -193,7 +225,7 @@ def image_log_fields(metadata, options, metering, *, job_id, db_name, chatbot_id
             image_model = image_models.pop()
     target_image = ''
     if guide:
-        target_image = _publish_guide(archive, config, db_name, chatbot_id, job_id, guide)
+        target_image = _publish_guide(archive, config, db_name, chatbot_id, job_id, guide, log_existing=False)
         if not target_image:
             target_image = f"/api/video/jobs/{job_id}/guides/{guide['index']}"
     return {
