@@ -46,6 +46,58 @@ class SubmissionInputs:
     metadata: dict
 
 
+def _audio_reference_prompt_suffix(options, event_mode, has_audio):
+    if not has_audio:
+        return ''
+    if options.get('audioMode') == 'voice_reference':
+        from .audio_controls import VOICE_TIMBRE_REFERENCE
+
+        return '\n\n' + VOICE_TIMBRE_REFERENCE
+    if event_mode and options.get('audioAssets') and not (
+            options.get('musicEnabled') or options.get('voiceClips') or options.get('audioMode') == 'bgm'):
+        return '\n\nUse the supplied voice audio as timbre guidance. Keep the assigned cue speakers.'
+    return ''
+
+
+def _fit_hailuo_prompt(prompt, audio_suffix, options, capabilities, event_mode,
+                       direction, metadata, job_id, update):
+    silence = ''
+    if event_mode and direction.get('diagnostics', {}).get('scenePlanSpeech') == 'cues_only':
+        rule = dialogue_gap_rule(dialogue_gaps(direction.get('dialogueAudioWindows'), 0, options['duration']))
+        if rule and rule not in prompt:
+            silence = '\n' + rule
+    reserved = len(silence) + len(audio_suffix)
+    before = len(prompt) + len(audio_suffix)
+    submitted_prompt, lengths = compress_hailuo_submission(
+        prompt, limit=capabilities.prompt_limit-reserved, verified_sections=direction.get('sections'),
+        authored_prompt='\n'.join(filter(None, (options.get('prompt'), options.get('scenePrompt')))),
+        has_spoken_cues=any(cue.get('text') and cue.get('mode', 'speech') == 'speech'
+                            for cue in direction.get('vocalCueContract', ())),
+    )
+    lengths = [length + reserved for length in lengths]
+    attempts, after = len(lengths), len(submitted_prompt) + reserved
+    metadata['hailuoPromptCompression'] = {
+        'attempts': attempts, 'beforeCharacters': before, 'afterCharacters': after,
+        'charactersByAttempt': lengths, 'limit': capabilities.prompt_limit,
+    }
+    if attempts:
+        logging.getLogger('uvicorn.error').info(
+            '[hailuo-prompt] 작업 %s · 압축 %d회 · %s자 · 한도 %d자',
+            job_id, attempts, ' → '.join(map(str, (before, *lengths))), capabilities.prompt_limit,
+        )
+    elif after < before:
+        logging.getLogger('uvicorn.error').info(
+            '[hailuo-prompt] 작업 %s · 제출문 정리 · %d → %d자 · 한도 %d자',
+            job_id, before, after, capabilities.prompt_limit,
+        )
+    if after > capabilities.prompt_limit:
+        update(metadata=metadata)
+        raise VideoGenerationRejected(
+            f'Hailuo 03 프롬프트 {attempts}회 압축 후 {after}자 · 한도 {capabilities.prompt_limit}자'
+        )
+    return submitted_prompt, silence
+
+
 async def submit_prepared(self, job, owner, reference, update, inputs):
     job_id, options, metadata = job["id"], job["options"], inputs.metadata
     client = self.adapter_for(options)
@@ -167,14 +219,31 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
          and max(options["duration"], metadata.get("duration") or 0) > REFERENCE_CLIP_SECONDS)
         or (camera_fallback and options["duration"] > REFERENCE_CLIP_SECONDS)
     ))
+    if capabilities.max_sequence_duration and options["duration"] > capabilities.max_duration:
+        if spatial:
+            raise VideoError("15초를 넘는 Hailuo 영상에는 MP4 참조 또는 이미지·텍스트 참조를 사용하세요.")
+        segmented = True
     assembly_limit = capabilities.assembly_prompt_limit
     budget_prompt = prepared["prompt"]
     if event_mode and capabilities.provider == 'wan' and not segmented:
         from .wan_scene_plan import compact_wan_scene_plan
 
         budget_prompt = compact_wan_scene_plan(budget_prompt)
-    if not budget_prompt.strip() or (not (segmented and event_mode) and len(budget_prompt) > assembly_limit):
+    hailuo_budget = capabilities.prompt_profile == 'hailuo-03'
+    check_assembly_length = not hailuo_budget and not (segmented and event_mode)
+    if not budget_prompt.strip() or (check_assembly_length and len(budget_prompt) > assembly_limit):
         raise PromptLengthError(f"통합 프롬프트는 선택 모델 기준 {assembly_limit}자 이하여야 합니다.")
+    hailuo_prompt = None
+    if hailuo_budget and not segmented:
+        prompt, metadata['promptCleanup'] = finalize_submission_prompt(
+            prepared['prompt'], direction.get('vocalCueContract', ()), user_template=user_template or event_mode,
+            wan_single=capabilities.direction_provider == 'wan' and bool(direction),
+            preserve_context=bool((metadata.get('vocalOverlap') or {}).get('unresolved')),
+        )
+        audio_expected = bool(options.get('voiceClips') or options.get('audioAssets'))
+        audio_suffix = _audio_reference_prompt_suffix(options, event_mode, audio_expected)
+        hailuo_prompt = _fit_hailuo_prompt(
+            prompt, audio_suffix, options, capabilities, event_mode, direction, metadata, job_id, update)
     if self.service.config.get('PREVIS_STORAGE_MODE') == 'server':
         from ..usage.video_create_log_images import publish_video_log_guide
 
@@ -303,54 +372,20 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         delivery['modelReferenceSha256'] = (metadata['sourceIdentity'].get('sha256') if model_reference == reference else
             (await asyncio.to_thread(bind_source_identity, job['source'], model_reference))['sha256'])
     metadata['referenceDelivery'] = delivery
-    submitted_prompt, metadata['promptCleanup'] = finalize_submission_prompt(
-        prepared['prompt'], direction.get('vocalCueContract', ()), user_template=user_template or event_mode,
-        wan_single=capabilities.direction_provider == 'wan' and bool(direction),
-        preserve_context=bool((metadata.get('vocalOverlap') or {}).get('unresolved')),
-    )
-    if options.get('audioMode') == 'voice_reference' and reference_audio:
-        from .audio_controls import VOICE_TIMBRE_REFERENCE
-
-        submitted_prompt += '\n\n' + VOICE_TIMBRE_REFERENCE
-        delivery['voiceReference'] = {'purpose': 'timbre', 'audioIndex': 1}
-    elif event_mode and reference_audio and options.get('audioAssets') and not (
-            options.get('musicEnabled') or options.get('voiceClips') or options.get('audioMode') == 'bgm'):
-        submitted_prompt += '\n\nUse the supplied voice audio as timbre guidance. Keep the assigned cue speakers.'
-    if capabilities.prompt_profile == 'hailuo-03':
-        silence = ''
-        if event_mode and direction.get('diagnostics', {}).get('scenePlanSpeech') == 'cues_only':
-            rule = dialogue_gap_rule(dialogue_gaps(direction.get('dialogueAudioWindows'), 0, options['duration']))
-            if rule and rule not in submitted_prompt:
-                silence = '\n' + rule
-        before = len(submitted_prompt)
-        submitted_prompt, lengths = compress_hailuo_submission(
-            submitted_prompt, limit=capabilities.prompt_limit-len(silence), verified_sections=direction.get('sections'),
-            authored_prompt='\n'.join(filter(None, (options.get('prompt'), options.get('scenePrompt')))),
-            has_spoken_cues=any(cue.get('text') and cue.get('mode', 'speech') == 'speech'
-                                for cue in direction.get('vocalCueContract', ())),
+    audio_suffix = _audio_reference_prompt_suffix(options, event_mode, bool(reference_audio))
+    if hailuo_prompt is None:
+        submitted_prompt, metadata['promptCleanup'] = finalize_submission_prompt(
+            prepared['prompt'], direction.get('vocalCueContract', ()), user_template=user_template or event_mode,
+            wan_single=capabilities.direction_provider == 'wan' and bool(direction),
+            preserve_context=bool((metadata.get('vocalOverlap') or {}).get('unresolved')),
         )
-        submitted_prompt += silence
-        lengths = [length + len(silence) for length in lengths]
-        attempts, after = len(lengths), len(submitted_prompt)
-        metadata['hailuoPromptCompression'] = {
-            'attempts': attempts, 'beforeCharacters': before, 'afterCharacters': after,
-            'charactersByAttempt': lengths, 'limit': capabilities.prompt_limit,
-        }
-        if attempts:
-            logging.getLogger('uvicorn.error').info(
-                '[hailuo-prompt] 작업 %s · 압축 %d회 · %s자 · 한도 %d자',
-                job_id, attempts, ' → '.join(map(str, (before, *lengths))), capabilities.prompt_limit,
-            )
-        elif after < before:
-            logging.getLogger('uvicorn.error').info(
-                '[hailuo-prompt] 작업 %s · 제출문 정리 · %d → %d자 · 한도 %d자',
-                job_id, before, after, capabilities.prompt_limit,
-            )
-        if after > capabilities.prompt_limit:
-            update(metadata=metadata)
-            raise VideoGenerationRejected(
-                f'Hailuo 03 프롬프트 {attempts}회 압축 후 {after}자 · 한도 {capabilities.prompt_limit}자'
-            )
+        submitted_prompt += audio_suffix
+    else:
+        submitted_prompt, silence = hailuo_prompt
+        submitted_prompt += audio_suffix + silence
+        metadata['hailuoPromptCompression']['afterCharacters'] = len(submitted_prompt)
+    if options.get('audioMode') == 'voice_reference' and reference_audio:
+        delivery['voiceReference'] = {'purpose': 'timbre', 'audioIndex': 1}
     if capabilities.provider == 'wan':
         from .wan_boundary import review_boundary
         submitted_prompt, metadata['wanBoundaryReview'] = await review_boundary(

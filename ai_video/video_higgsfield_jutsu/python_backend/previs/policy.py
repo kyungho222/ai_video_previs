@@ -58,7 +58,14 @@ and performers in their requested order; later performers may wait for their own
 When a baseline is provided, the latest request is a revision: interpret questions about
 missing behavior as a request to correct it. Change the requested beats while
 preserving unrelated baseline details, and prioritize this revision over earlier text.
-Return relations separately from subjects for explicit or essential spatial relationships.
+Plan initial spatial relations before numeric positions, actions or camera. Use registered IDs.
+For every person already sitting around a table, emit a separate seated_around relation to that table.
+For people sharing a sofa or bench, emit seated_along for each occupant. These are object-local
+initial relations; cite the opening phrase and use position=null to delegate the seat coordinates.
+Give explicitly requested coordinates and preserve separately assigned chair supports, facing and
+adjacency constraints. The table anchors the layout; use supported_by for the actual seat or prop
+support. For an authored group shot, include all the intended people in camera.focus; retain
+intentional singles and close-ups. Return relations separately from subject geometry.
 Use kind=supported_by for standing/performing ON a floor, stage or platform.
 Being on a stage is a support relationship, not in_front_of. Root positions are feet/base
 anchors; human height belongs to size, never root altitude. Grounded actions inherit their

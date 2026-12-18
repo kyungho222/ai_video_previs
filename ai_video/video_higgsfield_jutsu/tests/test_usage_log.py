@@ -41,6 +41,58 @@ def test_usage_log_outbox_preserves_billing_and_ignores_duplicate_receipt(tmp_pa
 
 
 
+def test_video_usage_waits_for_committed_completion_id(tmp_path, monkeypatch):
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    import pymysql
+    import pytest
+
+    outbox = UsageDatabase(
+        {'MARIA_DB_HOST': 'test', 'MARIA_DB_PORT': '3306', 'MARIA_DB_USER': 'test',
+         'MARIA_DB_PASSWORD': 'test'},
+        tmp_path / 'outbox.sqlite3',
+    )
+    context = {'db_name': 'aniestkh', 'usageLogEnabled': True, 'chatbotid': 'bot',
+               'job_id': 'production', 'execution_job_id': 'video-execution', 'job_type': 'shortform_video'}
+    row = {'id': 'video-usage', 'modality': 'video', 'duration_seconds': 15, 'call_status': 'completed'}
+    outbox.submit(row, context)
+    outbox.enqueue('video-create:video-execution', 'aniestkh', 'chatbot_video_create_log',
+                   {'chatbot_id': 'bot'}, False)
+    usage, _ = outbox.pending()
+    cursor = Mock()
+    cursor.__enter__ = Mock(return_value=cursor)
+    cursor.__exit__ = Mock(return_value=False)
+    connection = SimpleNamespace(cursor=lambda: cursor, commit=Mock(), close=Mock())
+    connect = Mock(return_value=connection)
+    monkeypatch.setattr(pymysql, 'connect', connect)
+
+    with closing(outbox._db()) as db, db:
+        db.execute("UPDATE deliveries SET data=json_set(data,'$.videoLogId',17) "
+                   "WHERE id='video-create:video-execution'")
+    with pytest.raises(RuntimeError, match='video creation log is pending'):
+        outbox._insert(usage)
+    connect.assert_not_called()
+
+    with closing(outbox._db()) as db, db:
+        db.execute("UPDATE deliveries SET delivered=1 WHERE id='video-create:video-execution'")
+    cursor.fetchone.side_effect = [(1,), None]
+    outbox._insert(usage)
+    args = next(call.args for call in cursor.execute.call_args_list if call.args[0].startswith('INSERT INTO'))
+    values = dict(zip(usage['data'], args[1]))
+    assert values['job_id'] == '17'
+    assert values['duration_seconds'] == 15
+    assert json.loads(values['raw_usage'])['_tracking'] == {
+        'usage_id': 'video-usage', 'job_id': 'production', 'execution_job_id': 'video-execution',
+    }
+    connection.commit.assert_called_once()
+    assert outbox._link_video_usage({**usage, 'database': 'other'})['data']['job_id'] == 'production'
+    failed = {**usage, 'data': {**usage['data'], 'raw_usage': json.dumps({
+        '_tracking': {'execution_job_id': 'failed-video'},
+    })}}
+    assert outbox._link_video_usage(failed)['data']['job_id'] == 'production'
+
+
 def test_gateway_metering_records_each_routed_attempt(monkeypatch):
     import asyncio
     from types import SimpleNamespace

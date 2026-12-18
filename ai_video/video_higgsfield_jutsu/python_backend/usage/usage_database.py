@@ -139,6 +139,31 @@ class UsageDatabase:
         finally:
             db.close()
 
+    def _link_video_usage(self, item):
+        data = item['data']
+        if data.get('job_type') != 'shortform_video' or not data.get('raw_usage'):
+            return item
+        raw = json.loads(data['raw_usage'])
+        tracking = raw.get('_tracking') if isinstance(raw, dict) else None
+        if not tracking or not tracking.get('execution_job_id'):
+            return item
+        with closing(self._db()) as db:
+            receipt = db.execute(
+                "SELECT delivered, json_extract(data,'$.videoLogId') AS log_id FROM deliveries "
+                "WHERE id=? AND json_extract(data,'$.database')=? "
+                "AND json_extract(data,'$.data.chatbot_id')=?",
+                ('video-create:' + tracking['execution_job_id'], item['database'], data['chatbot_id']),
+            ).fetchone()
+        # Failed videos and historical usage without a completion row retain their production ID.
+        if receipt is None:
+            return item
+        if not receipt['delivered'] or receipt['log_id'] is None:
+            raise RuntimeError('video creation log is pending')
+        if data.get('job_id') is not None:
+            tracking['job_id'] = data['job_id']
+        return {**item, 'data': {**data, 'job_id': str(receipt['log_id']),
+                'raw_usage': json.dumps(raw, ensure_ascii=False, allow_nan=False, separators=(',', ':'))}}
+
     def _insert(self, item):
         from .usage_log import insert_usage_log
         from .video_create_log_delivery import VIDEO_CREATE_LOG_TABLE, insert_video_creation
@@ -146,6 +171,8 @@ class UsageDatabase:
         if not usage_database_allowed(item.get('database'), override=item.get('overrideExcludedDatabase')):
             raise ValueError('unapproved database')
         video_creation = item.get('table') == VIDEO_CREATE_LOG_TABLE
+        if not video_creation:
+            item = self._link_video_usage(item)
         import pymysql
         conn = pymysql.connect(host=self.config['MARIA_DB_HOST'],
                                port=int(self.config['MARIA_DB_PORT']),

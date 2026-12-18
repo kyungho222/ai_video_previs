@@ -18,7 +18,7 @@ from ai_video.video_higgsfield_jutsu.python_backend.usage.usage_registration imp
 )
 from ai_video.video_higgsfield_jutsu.python_backend.usage.video_create_log_delivery import submit_video_creation
 from ai_video.video_higgsfield_jutsu.python_backend.usage.video_create_log_images import (
-    completed_video_url, image_log_fields, publish_video_log_guide, save_guide_image_sample,
+    completed_video_url, completed_guide_url, publish_video_log_guide, save_guide_image_sample,
 )
 from ai_video.video_higgsfield_jutsu.python_backend.usage.video_create_log import _video_model_fields
 
@@ -101,12 +101,10 @@ def test_completed_video_log_uses_same_database_and_checkbox_as_usage(tmp_path, 
         assert item["database"] == database
         assert item["data"]["chatbot_id"] == "bot"
         assert item["data"]["mb_id"] == "member"
-        assert item["data"]["mb_name"] == "요청 회원"
-        assert item["data"]["img_prompt"] == "시나리오 원본 요청"
+        assert item["data"]["mb_name"] == ""
+        assert not {"img_prompt", "img_style", "img_model", "target_image"} & item["data"].keys()
         assert item["data"]["device"] == "p"
         assert item["data"]["img_input_type"] == "shortform"
-        assert item["data"]["img_style"] == "photo"
-        assert item["data"]["img_model"] == "gpt-image-2"
         assert item["data"]["token"] == "230"
         assert item["data"]["video_model"] == "wan-3.0"
         assert item["data"]["resolution"] == "720P"
@@ -127,16 +125,16 @@ def test_completed_video_log_uses_same_database_and_checkbox_as_usage(tmp_path, 
         assert repeated[0]['created_at'] != item['data']['created_at']
         assert {k: v for k, v in repeated[0].items() if k != 'created_at'} == {
             **{k: v for k, v in item['data'].items() if k != 'created_at'},
-            'video_title': None, 'video_prompt': 'repeat', 'target_image': f'/api/video/jobs/{repeat_id}/guides/0',
+            'video_title': None, 'video_prompt': 'repeat',
             'create_video': '',
         }
 
 
 
 @pytest.mark.parametrize('members, expected_name', [
-    ([('member', '회원 이름')], '회원 이름'),
+    ([('회원 이름',)], '회원 이름'),
     ([], ''),
-    ([('member', '이름 A'), ('member', '이름 B')], ''),
+    ([('이름 A',), ('이름 B',)], ''),
 ])
 def test_video_create_log_reuses_committed_row_on_delivery_retry(tmp_path, monkeypatch, caplog, members, expected_name):
     inserted = []
@@ -156,13 +154,14 @@ def test_video_create_log_reuses_committed_row_on_delivery_retry(tmp_path, monke
                                   '/api/video/jobs/test/video', '/api/video/jobs/test/video',
                                   '/previs-video/video-test.mp4', '/previs-video/video-test.mp4',
                                   '/previs-video/test.mp4', '/previs-video/test.mp4')
-                self.rows = [(1, '', 'member', expected_name, None, None, None)] if inserted else []
-            if query.startswith('SELECT user_id, name'):
+                self.rows = [(1, '', 'member', expected_name, None, None)] if inserted else []
+            if query.startswith('SELECT name'):
                 assert 'FROM chatty.chatty_apply_list' in query
                 assert params == ('member', 'member')
                 self.rows = members
             if query.startswith('INSERT INTO'):
                 assert query.startswith('INSERT INTO `chatbot_video_create_log`')
+                assert not any(column in query for column in ('img_prompt', 'img_style', 'img_model', 'target_image'))
                 inserted.append(params)
                 self.lastrowid = 1
 
@@ -187,7 +186,10 @@ def test_video_create_log_reuses_committed_row_on_delivery_retry(tmp_path, monke
     submit_video_creation(delivery, 'test', item['data'], {
         'db_name': 'aniestkh', 'usageLogEnabled': True, 'usageLogOverride': True,
     })
-    delivery._insert(delivery.pending()[0])
+    legacy = delivery.pending()[0]
+    legacy['data'].update(img_prompt='prompt', img_style='photo', img_model='gpt-image-2',
+                          target_image='guide', mb_name='frontend name')
+    delivery._insert(legacy)
     assert delivery.pending()[0]['videoLogId'] == 1
     with caplog.at_level('INFO', logger='uvicorn.error'):
         asyncio.run(delivery.flush())
@@ -209,15 +211,15 @@ def test_completion_enriches_existing_upload_with_legacy_fields(tmp_path, caplog
     statements = []
     cursor = SimpleNamespace(
         execute=lambda sql, params: statements.append((sql, params)),
-        fetchall=lambda: [
-            (520, url, 'same-member', '', None, None, 'hailuo-03'),
-            (521, 'https://example.test/api/video/jobs/job/video', 'same-member', '회원', '원본 요청', '', 'wan-3.0'),
+        fetchall=lambda: [('회원 DB 이름',)] if statements[-1][0].startswith('SELECT name') else [
+            (520, url, 'same-member', '', None, 'hailuo-03'),
+            (521, 'https://example.test/api/video/jobs/job/video', 'same-member', '기존 이름', '', 'wan-3.0'),
         ],
     )
     assert insert_video_creation(cursor, delivery.pending()[0], delivery._db)
     assert statements[-1] == (
-        'UPDATE `chatbot_video_create_log` SET `mb_name`=%s,`img_prompt`=%s WHERE log_id=%s',
-        ('회원', '원본 요청', 520),
+        'UPDATE `chatbot_video_create_log` SET `mb_name`=%s WHERE log_id=%s',
+        ('회원 DB 이름', 520),
     )
     assert delivery.video_creation_receipts(['job'])['job']['logId'] == 520
     assert '기존 행 충돌 · job=job · DB=aniestkh · 선택 행=520 · 실제 모델=hailuo-03' in caplog.text
@@ -234,7 +236,7 @@ def test_completion_credits_exclude_usd_price_estimates():
     assert _provider_credits([{'raw_usage': {'calls': [estimate, metered]}}]) == '12.5'
 
 
-def test_video_log_image_model_is_snapshotted():
+def test_video_log_image_model_is_not_snapshotted():
     body = {'db_name': 'aniestkh', 'usageLogEnabled': True, 'img_model': 'source-image-model'}
     context = {
         'source': {'usageMemberId': 'member'},
@@ -246,13 +248,13 @@ def test_video_log_image_model_is_snapshotted():
     asyncio.run(prepare_video_usage(
         None, options, body, previous_job=None, **context,
     ))
-    assert options['videoLogImageModel'] == 'source-image-model'
+    assert 'videoLogImageModel' not in options
 
     retried = {}
     asyncio.run(prepare_video_usage(
         None, retried, {**body, 'img_model': 'other-model'}, previous_job={'options': options}, **context,
     ))
-    assert retried['videoLogImageModel'] == 'source-image-model'
+    assert 'videoLogImageModel' not in retried
 
 
 def test_video_log_title_is_snapshotted_before_execution():
@@ -340,12 +342,12 @@ def test_aniestkh_guide_is_published_to_web_directory(tmp_path, caplog):
     config = {'PREVIS_STORAGE_MODE': 'server', 'VIDEO_LOG_IMAGE_WEB_ROOT': str(root)}
     context = {'job_id': job_id, 'db_name': 'aniestkh', 'chatbot_id': chatbot_id, 'config': config, 'archive': archive}
     internal = f'/api/video/jobs/{job_id}/guides/0'
-    assert image_log_fields(metadata, {}, [], **{**context, 'db_name': 'other'})['target_image'] == internal
+    assert completed_guide_url(metadata, **{**context, 'db_name': 'other'}) == internal
     local = {**context, 'config': {**config, 'PREVIS_STORAGE_MODE': 'local-files'}}
-    assert image_log_fields(metadata, {}, [], **local)['target_image'] == internal
+    assert completed_guide_url(metadata, **local) == internal
     assert not target.exists()
     missing_root = {**context, 'config': {**config, 'VIDEO_LOG_IMAGE_WEB_ROOT': str(tmp_path / 'missing')}}
-    assert image_log_fields(metadata, {}, [], **missing_root)['target_image'] == internal
+    assert completed_guide_url(metadata, **missing_root) == internal
     assert '단계=저장 폴더 확인' in caplog.text
     assert 'chatbotid의 상위 폴더 또는 운영 컨테이너 마운트를 확인하세요.' in caplog.text
     job = {'id': job_id, 'options': {
@@ -360,17 +362,17 @@ def test_aniestkh_guide_is_published_to_web_directory(tmp_path, caplog):
     assert not target.exists()
     publish_video_log_guide(job, metadata, config=config, archive=archive)
     assert target.read_bytes() == source.read_bytes()
-    fields = image_log_fields(metadata, {}, [], **context)
-    assert fields['target_image'] == (
+    fields = completed_guide_url(metadata, **context)
+    assert fields == (
         f'https://aniestkh.han.kr/study/uploaded_files/67484c292eb9/guide-images/guide-{job_id}-0.png'
     )
     assert target.read_bytes() == source.read_bytes()
-    assert image_log_fields(metadata, {}, [], **context) == fields
+    assert completed_guide_url(metadata, **context) == fields
     assert caplog.text.count('[FileUpload] 공간 가이드 저장 완료') == 1
     assert str(target) in caplog.text
 
     target.write_bytes(b'existing file')
-    assert image_log_fields(metadata, {}, [], **context)['target_image'] == internal
+    assert completed_guide_url(metadata, **context) == internal
     assert target.read_bytes() == b'existing file'
 
 
@@ -420,7 +422,11 @@ def test_completed_media_filenames_match_in_both_log_tables(tmp_path, caplog):
         f'https://aniestkh.han.kr/study/uploaded_files/67484c292eb9/previs-video/video-{job_id}.mp4'
     )
     files = json.loads(rows['AIPRO_API_USAGE_LOG']['raw_usage'])['output_files']
-    assert files['image'] == {'file_name': target_guide.name, 'url': completion['target_image']}
+    assert 'target_image' not in completion
+    assert files['image'] == {
+        'file_name': target_guide.name,
+        'url': f'https://aniestkh.han.kr/study/uploaded_files/67484c292eb9/guide-images/{target_guide.name}',
+    }
     assert files['video'] == {'file_name': target.name, 'url': completion['create_video']}
     assert files['gif'] == {'file_name': f'preview-{job_id}.gif',
                             'url': f'/api/video/jobs/{job_id}/gif', 'on_demand': True}
@@ -446,7 +452,8 @@ def test_console_video_recovers_member_and_scope_from_linked_scenario(tmp_path):
                               usage_history={'previs': {'usageMemberId': None, 'workSettings': {
                                   'db_name': 'aniestkh', 'chatbotid': 'scenario-bot',
                               }}})
-    settings = {'db_name': 'aniestkh', 'chatbotid': 'scenario-bot', 'mb_id': '  registered-member  '}
+    settings = {'db_name': 'aniestkh', 'chatbotid': 'scenario-bot', 'mb_id': '  registered-member  ',
+                'mb_name': 'frontend scenario name'}
     scenario_usage = asyncio.run(begin_scenario_usage(
         service, settings, job_id='scenario-job', session_id='test-session', request_id='scenario-request',
     ))
@@ -475,9 +482,11 @@ def test_console_video_recovers_member_and_scope_from_linked_scenario(tmp_path):
     options = {}
     asyncio.run(prepare_video_usage(
         service, options, {'usageLogEnabled': True}, source=source, previous_job=None,
-        settings=source['workSettings'], metadata={}, request_id='video-request',
+        settings=source['workSettings'], metadata={'mb_id': 'different-video-member'}, request_id='video-request',
     ))
     assert options['usageMemberId'] == 'registered-member'
+    assert 'usageMemberName' not in scenario
+    assert 'videoLogMemberName' not in options
     assert options['usageDbName'] == 'aniestkh'
 
     different_bot = video_source_usage(service, {'jobId': 'previs'}, {

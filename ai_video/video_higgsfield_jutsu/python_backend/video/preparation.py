@@ -431,6 +431,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         options["resolution"],
         options["region"],
         len(asset_files) if spatial_input == "references" or not spatial else 0,
+        sequence=True,
     )
     parts = metadata.get("characterAssetParts")
     if not user_template and bundle is None and (parts is None or metadata.get('characterAssetLayout')!='single') and any(asset["role"] == "character" for asset in asset_files):
@@ -605,8 +606,10 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
             except BaseException:
                 model_reference.unlink(missing_ok=True)
                 raise
-    if separated and sends_video and (options.get("cameraMp4Reference") or (
-        capabilities.direction_provider == "wan" and max(options["duration"], metadata.get("duration") or 0) <= REFERENCE_CLIP_SECONDS
+    reference_duration = max(options["duration"], metadata.get("duration") or 0)
+    split_sequence = capabilities.max_sequence_duration and options["duration"] > capabilities.max_duration
+    if separated and sends_video and not split_sequence and (options.get("cameraMp4Reference") or (
+        capabilities.direction_provider == "wan" and reference_duration <= REFERENCE_CLIP_SECONDS
     )):
         metadata["cameraMp4Input"] = await asyncio.to_thread(inspect_camera_mp4, model_reference, capabilities.provider)
     if (confirmed or event_mode) and not comparison:
@@ -890,7 +893,7 @@ def _assemble_fixed_delivery(job, update, *, metadata, contract, direction, asse
             wan_dialogue=client.capabilities.direction_provider == 'wan',
             scoped_wan_mp4=client.capabilities.direction_provider == 'wan',
             excluded_camera_objects=metadata.get('excludedCameraReferenceObjects', ()),
-            max_length=video_prompt_target(client.capabilities.assembly_prompt_limit, client.capabilities.prompt_target),
+            max_length=video_prompt_target(client.capabilities.prompt_limit, client.capabilities.prompt_target),
             compact_profile=client.capabilities.prompt_profile,
             job_id=job['id'],
             execution_speakers=[actor for actor in speakers if actor['character_id'] in active_speakers],
@@ -979,7 +982,9 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
             cast=direction['cast'], presentation=presentation, asset_bindings=metadata.get('executionAssetBindings', ()),
             job_id=job['id'],
             text_requirements=scene_text_requirements(source_scene),
-            continuous_sequence=client.capabilities.provider == 'wan')
+            continuous_sequence=(client.capabilities.provider == 'wan' or bool(
+                client.capabilities.max_sequence_duration and options['duration'] > client.capabilities.max_duration
+            )))
         diagnostics = delivery['diagnostics']
         asset_files = [asset_files[index-1] for index in delivery['referenceAssetIndices']]
         if mode == 'images' and not asset_files and not (bundle or {}).get('guides'):
@@ -1152,6 +1157,8 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
             bundle=bundle, guide_directory=guide_directory, capabilities=client.capabilities,
             generation_prompt=generation_prompt, scene_prompt=scene_prompt, metadata=metadata))
     correction_calls=0;correction_usage=[]
+    submission_limit = client.capabilities.prompt_limit
+    hailuo_budget = client.capabilities.prompt_profile == 'hailuo-03'
     def save(record):
         metadata['promptConsolidation']=record
         metadata['deliveryDiagnostics']={**diagnostics,'lengthCorrectionAICalls':correction_calls,
@@ -1174,14 +1181,16 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
                                (('userRequest', generation_prompt), ('scenePrompt', scene_prompt))},
             'boundAssetCount': len(metadata.get('executionAssetBindings') or ()),
         }
-    if len(prompt)>client.capabilities.assembly_prompt_limit:
+    if not hailuo_budget and len(prompt)>client.capabilities.assembly_prompt_limit:
         save({'status':'selected_delivery_exceeds_limit','promptCharacters':len(prompt),
             'limit':client.capabilities.assembly_prompt_limit,'excessCharacters':len(prompt)-client.capabilities.assembly_prompt_limit,
             'attempts':[],'sectionCharacters':diagnostics['sectionCharacters']})
         raise PromptLengthError(f"최종 전달 프롬프트 {len(prompt)}자, 한도 {client.capabilities.assembly_prompt_limit}자, "
             f"초과 {len(prompt)-client.capabilities.assembly_prompt_limit}자. 필수 연출은 삭제하지 않았습니다. promptBudget을 확인하세요.")
+    verified_limit = (max(client.capabilities.assembly_prompt_limit, len(prompt)) if hailuo_budget
+                      else client.capabilities.assembly_prompt_limit)
     fitted=await fit_video_prompt(prompt,request=None,model=review_model,
-        max_length=client.capabilities.assembly_prompt_limit,required_texts=delivery['requiredLiterals'],
+        max_length=verified_limit,required_texts=delivery['requiredLiterals'],
         protected_sections=protected,minimal_context=True,cached=metadata.get('promptConsolidation'),
         save=save,check_owner=check_owner,progress=lambda message:update(message=message))
     verify_delivery_prompt(contract,delivery,fitted['prompt'])
@@ -1192,11 +1201,11 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
     metadata['deliveryDiagnostics']={**diagnostics,'finalCharacters':len(prepared['prompt']),
         'lengthCorrectionAICalls':correction_calls,'lengthCorrectionUsage':correction_usage,
         'inputConsistencyIssues':input_report.get('issues',[]),'fullInputPrompt':prepared['prompt']}
-    metadata['promptBudget']={'limit':client.capabilities.assembly_prompt_limit,'target':video_prompt_target(client.capabilities.assembly_prompt_limit, client.capabilities.prompt_target),
+    metadata['promptBudget']={'limit':submission_limit,'target':video_prompt_target(submission_limit, client.capabilities.prompt_target),
         'scope':'selected_delivery',
         'sections':diagnostics['sectionCharacters'],'final':len(prepared['prompt']),
         'validation': 'local',
-        'excessCharacters':max(0,len(prepared['prompt'])-client.capabilities.assembly_prompt_limit),
+        'excessCharacters':max(0,len(prepared['prompt'])-submission_limit),
         'beforeCompression':metadata['promptBudget']['beforeCompression']}
     try:
         metadata['voiceDiagnostics']=build_voice_diagnostics(job['id'],options,direction,prepared['prompt'])
@@ -1208,7 +1217,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
     logging.getLogger('uvicorn.error').debug('[video-delivery] job=%s details=%s',job['id'],json.dumps(redact(metadata['deliveryDiagnostics']),ensure_ascii=False))
     logging.getLogger('uvicorn.error').info('[작업 %s] 전달 정보 선별 · 표본 %s/%s · 상태 변경 %s · %s/%s자 · 길이 보정 AI %s회',
         job['id'],diagnostics['selectedSamples'],diagnostics['totalSamples'],diagnostics['stateChanges'],
-        len(prepared['prompt']),client.capabilities.assembly_prompt_limit,correction_calls)
+        len(prepared['prompt']),submission_limit,correction_calls)
     update(metadata=metadata,message='선별된 연출과 참조 미디어로 영상 생성을 준비합니다.')
     return await submit_prepared(self,job,owner,reference,update,SubmissionInputs(prepared=prepared,
         model_reference=model_reference,sends_video=sends_video,comparison=None,mode=mode,spatial=spatial,

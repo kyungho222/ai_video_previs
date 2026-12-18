@@ -112,6 +112,10 @@ def recover_scene(raw, *, source, duration, titles=(), skip_overlapping_actions=
             for beat_index, action_index in paths:
                 beat = candidate['beats'][beat_index]
                 action = beat['actions'].pop(action_index)
+                if action.get('action') == 'hold' and action in beat['actions'][:action_index]:
+                    changes.append({'path': f'beats[{beat_index}].actions[{action_index}]',
+                                    'reason': 'duplicate_hold_removed'})
+                    continue
                 changes.append({'path': f'beats[{beat_index}].actions[{action_index}]',
                                 'reason': 'overlapping_action_skipped', 'status': 'deferred',
                                 'sourceCards': [beat['card']], 'originalAction': action})
@@ -213,7 +217,8 @@ def fallback_previs_scene(job, *, prefer_existing=True):
         rows=raw.get('subjects',[]) if isinstance(raw,dict) else []
         rows=[row for row in rows if isinstance(row,dict)] if isinstance(rows,list) else []
         registered=[row for row in registry.get('objects',[]) if isinstance(row,dict) and row.get('required',True)]
-        entries=registered or rows
+        subject_handoff = any(w.get('stage') == 'subject_handoff' for w in job.get('pythonValidationWarnings', []))
+        entries = registered if subject_handoff else registered or rows
         def vector(value,default,low,high):
             return [min(high,max(low,v)) if type(v) in (int,float) and math.isfinite(v) else default[i]
                     for i,v in enumerate(value if isinstance(value,list) and len(value)==3 else default)]

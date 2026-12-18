@@ -223,6 +223,35 @@ def normalize_scene(value, *, request=''):
     subjects = result.get('subjects', [])
     if not isinstance(subjects, list):
         raise CanonicalSceneError('subjects는 배열이어야 합니다.')
+    from ..layout.initial_seating import SEATING_RELATIONS
+    from ..resources.scene_props import scene_prop_key
+    from .scene_intent import source_scene_sections
+    if any(isinstance(row, dict) and row.get('position') is None for row in subjects):
+        sections = source_scene_sections(request)
+        opening = sections[0]['text'] if sections else request or ''
+        objects = {row['id']: row for row in subjects
+                   if isinstance(row, dict) and isinstance(row.get('id'), str)}
+        # Seed relation-owned roots before numeric normalization. Shared layout assigns
+        # distinct seat positions before any scene state or camera is evaluated.
+        for relation in result.get('relations') or ():
+            if not isinstance(relation, dict):
+                continue
+            kind = relation.get('kind')
+            subject, target = (relation.get(key) for key in ('subject', 'target'))
+            if (not isinstance(kind, str) or kind not in SEATING_RELATIONS
+                    or not isinstance(subject, str) or not isinstance(target, str)):
+                continue
+            actor, anchor = objects.get(subject, {}), objects.get(target, {})
+            if (actor.get('kind') == 'human' and actor.get('position') is None
+                    and anchor.get('kind') == 'prop' and scene_prop_key(anchor.get('label')) in SEATING_RELATIONS[kind]
+                    and relation.get('scope') == 'initial' and relation.get('referenceFrame') == 'object'
+                    and isinstance(relation.get('evidence'), str) and relation['evidence'].strip()
+                    and relation['evidence'] in opening and isinstance(anchor.get('position'), list)
+                    and len(anchor['position']) == 3
+                    and all(type(n) in (int, float) and math.isfinite(n) for n in anchor['position'])):
+                actor['position'] = anchor['position'][:]
+                changes.append({'subject': subject, 'target': target, 'field': 'position',
+                                'reason': 'initial_seating_anchor_seed'})
     for index, item in enumerate(subjects):
         if not isinstance(item, dict):
             raise CanonicalSceneError('객체 항목은 JSON 객체여야 합니다.')

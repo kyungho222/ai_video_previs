@@ -1839,6 +1839,15 @@ def _wan_visual_completion(direction):
         instruction = _WAN_VISUAL_COMPLETION_BY_KIND.get(finding.get('kind'))
         if instruction is None or finding.get('implementation') in ('matched', 'implemented'):
             continue
+        if finding.get('reason') == 'subject_delegated' and isinstance(finding.get('detail'), str):
+            instruction = 'Follow the user request for this unverified subject and its actions only if requested: ' + finding['detail']
+        if finding.get('reason') == 'subject_action_delegated' and isinstance(finding.get('detail'), dict):
+            detail = finding['detail']
+            def actor(key):
+                value = detail.get(key)
+                return detail.get('unverifiedSubject') if value == detail.get('unverifiedId') else value
+            parts = [actor('subject'), detail.get('action'), actor('target'), actor('interactionTarget'), actor('releaseTarget')]
+            instruction = 'If supported by the user request, stage: ' + ' / '.join(str(v) for v in parts if v)
         task = {'instruction': instruction}
         subjects = finding.get('subjects') or [finding.get('object')]
         if subjects := sorted({subject for subject in subjects if isinstance(subject, str) and subject}):
@@ -1967,6 +1976,8 @@ def compact_delivery_for_budget(delivery, target, *, profile="", mp4_samples=(),
     from ..previs.previs_reference import _contract_json
 
     revision = WAN_OPENING_TEXT_REVISION if opening_text else 5
+    if profile == 'hailuo-03':
+        revision = 8
     sections = compact_delivery_sections(delivery['sections'], profile=profile, revision=revision, mp4_samples=mp4_samples)
     prompt = '\n\n'.join(row['text'] for row in sections)
     if replicate_prompt_limit is not None and mp4_samples and len(prompt) > replicate_prompt_limit:

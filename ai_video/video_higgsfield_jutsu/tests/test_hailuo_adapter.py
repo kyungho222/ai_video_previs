@@ -20,7 +20,9 @@ from ai_video.video_higgsfield_jutsu.python_backend.video.seedance_assembly impo
     [
         (True, None, None, "minimax/h3"),
         (True, 15, "768P", "minimax/h3"),
-        (True, 30, None, "wan3.0-video"),
+        (True, 30, None, "minimax/h3"),
+        (True, 30, "768P", "minimax/h3"),
+        (True, 45, None, "wan3.0-video"),
         (True, 3, None, "wan3.0-video"),
         (True, 15, "480P", "wan3.0-video"),
         (False, 15, None, "wan3.0-video"),
@@ -35,6 +37,16 @@ def test_default_video_model_prefers_hailuo_for_supported_requests(replicate, du
 
     selected = default_video_adapter(adapters, models, duration=duration, resolution=resolution)
     assert selected.capabilities.model == expected
+
+
+def test_hailuo_accepts_long_jobs_but_rejects_oversized_provider_clips():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.errors import VideoError
+    from ai_video.video_higgsfield_jutsu.python_backend.video.models import validate_video_input
+
+    adapter = HailuoAdapter("token")
+    validate_video_input(adapter, "video", "references", 30, "768P", "global", 0, sequence=True)
+    with pytest.raises(VideoError, match="15초"):
+        validate_video_input(adapter, "video", "references", 30, "768P", "global", 0)
 
 
 def test_configured_hailuo_requests_select_hailuo_first():
@@ -206,6 +218,78 @@ def test_video_failure_retry_and_fallback(tmp_path, model, outcome):
             assert row["metadata"]["videoGenerationRetry"]["failedTaskId"] == "provider-task-1"
             failed_ids = {entry["provider_request_id"] for entry in row["metadata"]["ai_usage"]}
             assert failed_ids == set(provider_submissions)
+
+
+def test_hailuo_30_second_job_submits_two_hailuo_clips(tmp_path, monkeypatch):
+    calls = []
+
+    def respond(request):
+        payload = json.loads(request.content)["input"]
+        calls.append(payload)
+        return httpx.Response(201, json={"id": f"h3-{len(calls)}"})
+
+    client = HailuoAdapter("token", transport=httpx.MockTransport(respond))
+
+    async def upload(path, region, **kwargs):
+        return f"https://replicate.delivery/{path.name}"
+
+    async def poll(task_id, region):
+        return {"task_status": "SUCCEEDED", "video_url": f"https://replicate.delivery/{task_id}.mp4"}
+
+    async def download(client, url, path, **kwargs):
+        path.touch()
+
+    async def no_audio(*args, **kwargs):
+        return []
+
+    async def review(*args):
+        pass
+
+    def bind_previous(previous, length, output):
+        assert previous.name == "result-001.mp4"
+        output.touch()
+
+    source = tmp_path / "previs.mp4"
+    source.write_bytes(b"offline source")
+    options = {"provider": "replicate_video", "model": "minimax/h3", "duration": 30,
+               "resolution": "768P", "region": "global", "voiceEnabled": True}
+    metadata = {"referenceDelivery": {}, "executionContract": {
+        "duration": 30, "execution": {"scenes": [{"start": 0}, {"start": 15}]}
+    }}
+    row = {"id": "video", "options": options, "metadata": metadata, "provider_id": None}
+    store = SimpleNamespace(get=lambda _: deepcopy(row), heartbeat=lambda *args, **kwargs: True,
+                            publish_result=lambda *args: True)
+    manager = SimpleNamespace(root=tmp_path, adapter_for=lambda _: client, store=store, assets=None,
+                              _review_completed_video=review, result_asset=lambda _: None)
+    monkeypatch.setattr(client, "upload", upload)
+    monkeypatch.setattr(client, "poll", poll)
+    monkeypatch.setattr(segments, "segment_prompt", lambda *_args, **_kwargs: "Walk through the park.")
+    monkeypatch.setattr(segments, "split_reference_mp4", lambda path, folder, duration, windows: [
+        SimpleNamespace(start=start, end=end, path=path) for start, end in windows
+    ])
+    monkeypatch.setattr(segments, "download_provider_result", download)
+    monkeypatch.setattr(segments, "upload_reference_audio", no_audio)
+    monkeypatch.setattr(segments, "finish_video_audio", no_audio)
+    monkeypatch.setattr(segments, "extract_boundary_frame", bind_previous)
+    monkeypatch.setattr(segments, "join_segments", lambda paths, parts, output: output.touch())
+    # The mocked splitter uses one source file; put it where the real splitter writes its clips.
+    (tmp_path / "segments").mkdir()
+    (tmp_path / "segments" / source.name).write_bytes(source.read_bytes())
+    inputs = SimpleNamespace(metadata=metadata, model_reference=source, sends_video=True, mode="video",
+                             prepared={"prompt": "Walk through the park."}, asset_files=[],
+                             capabilities=client.capabilities)
+
+    async def run():
+        job = await segments.prepare_segments(manager, row, row.update, inputs, "16:9")
+        await segments.run_segments(manager, job, "owner", source, tmp_path / "out.mp4", tmp_path, row.update)
+
+    asyncio.run(run())
+
+    assert [call["duration"] for call in calls] == [15, 15]
+    assert all(call["reference_video_urls"] for call in calls)
+    assert "reference_image_urls" not in calls[0]
+    assert calls[1]["reference_image_urls"] == ["https://replicate.delivery/continuity-002.jpg"]
+    assert {entry["model"] for entry in row["metadata"]["ai_usage"]} == {"minimax/h3"}
 
 
 def test_segment_retry_preserves_prompt_and_prior_result(tmp_path, monkeypatch):
@@ -697,3 +781,46 @@ def test_hailuo_submits_in_budget_prompt_unchanged_without_compression(monkeypat
 
     assert result == authored
     assert lengths == []
+
+
+def test_hailuo_rejects_over_budget_before_media_upload(tmp_path):
+    from ai_video.video_higgsfield_jutsu.python_backend.video.errors import VideoGenerationRejected
+    from ai_video.video_higgsfield_jutsu.python_backend.video.submission import SubmissionInputs, submit_prepared
+
+    class NoUploadHailuo(HailuoAdapter):
+        async def upload(self, *args, **kwargs):
+            pytest.fail("Oversized H3 prompts must be rejected before uploading media")
+
+    client = NoUploadHailuo("test")
+    service = SimpleNamespace(adapter_for=lambda _: client)
+    options = {'duration': 15, 'provider': 'replicate_video', 'prompt': 'Style: warm natural light.'}
+    path = tmp_path / "previs.mp4"
+    inputs = SubmissionInputs(
+        prepared={'prompt': options['prompt'] + '\n' + 'x' * 7500}, model_reference=path,
+        sends_video=False, comparison=None, mode='images', spatial=False, spatial_input='references',
+        separated=False, asset_files=[{'path': tmp_path / 'asset.png', 'role': 'character'}],
+        bundle=None, guide_directory=tmp_path, capabilities=client.capabilities,
+        generation_prompt=options['prompt'], scene_prompt='', metadata={},
+    )
+    saved = {}
+    with pytest.raises(VideoGenerationRejected):
+        asyncio.run(submit_prepared(service, {'id': 'test', 'options': options}, 'owner', path, saved.update, inputs))
+
+    compression = saved['metadata']['hailuoPromptCompression']
+    assert compression['limit'] == 7000
+    assert compression['attempts'] == 3
+    assert compression['afterCharacters'] > compression['limit']
+
+
+def test_h3_verified_context_preserves_scene_timing_and_authored_repeats():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.prompt_sections import _hailuo_spec_prompt
+
+    line = '화자: "같은 대사"'
+    story = f'## 씬 1. 도입\n0~1초 {line}\n\n## 씬 2. 반복\n2~3초 {line}'
+    context = 'USER CONTEXT\n' + story + '\n\n' + story
+    sections = [{'name': 'user_context', 'text': context}]
+    tail = '\n\nAudio 1 = 목소리'
+    packed = _hailuo_spec_prompt(context + tail, sections, story)
+    assert packed == 'USER CONTEXT\n' + story + tail
+    assert _hailuo_spec_prompt(context, sections, context) == context
+    assert _hailuo_spec_prompt(context, [], story) == context

@@ -385,9 +385,14 @@ def _group_hailuo_completion(body):
 
 
 def _compact_hailuo_voice_rules(body):
+    from ..audio.audio_policy import CONVERSATIONAL_VOICE_RULES, SPEECH_PROSODY_RULES
     from .policy import WAN_ASSIGNED_WORD_RULE, WAN_AUDIO_SCOPE
 
     rules = {
+        CONVERSATIONAL_VOICE_RULES: (
+            'React to other speakers; carry emotion across cuts. Use natural connected Korean for Korean lines. '
+            + SPEECH_PROSODY_RULES + ' Keep the assigned voice, words and timing.'
+        ),
         WAN_ASSIGNED_WORD_RULE: ('Use assigned words and performances only. Keep exact words, speaker, language, '
                                  'timing, order and repeats. Labels and directions stay silent.'),
         WAN_AUDIO_SCOPE: ('Keep requested or supplied audio, silence and levels. Use quiet setting ambience; '
@@ -395,6 +400,21 @@ def _compact_hailuo_voice_rules(body):
     }
     guidance, cues, remainder = body.partition('ASSIGNED CUES\n')
     return '\n'.join(rules.get(line, line) for line in guidance.split('\n')) + cues + remainder
+
+
+def _pack_hailuo_visual_records(body, columns, instructions):
+    try:
+        records = json.loads(body)
+    except ValueError:
+        return body
+    if not isinstance(records, list) or not records or any(
+            not isinstance(record, dict) or record.keys() - columns.keys() for record in records
+    ):
+        return body
+    rows = [[record.get(name) for name in columns] for record in records]
+    table = '\n'.join((instructions, ' / '.join(columns.values()), *(
+        json.dumps(row, ensure_ascii=False, separators=(',', ':')) for row in rows)))
+    return table if len(table) < len(body) else body
 
 
 def _compact_hailuo_repeated_sections(prompt, verified_sections):
@@ -440,8 +460,19 @@ def _compact_hailuo_repeated_sections(prompt, verified_sections):
         heading, separator, body = block.partition('\n')
         if not separator or (approved is not None and block not in approved):
             continue
-        if heading in transforms:
+        if heading.startswith('PREVIS CORRECTIONS — '):
+            new_body = _pack_hailuo_visual_records(
+                body, {'time': 'seconds', 'subjects': 'subjects', 'target': 'target', 'instruction': 'fix'},
+                'Apply each fix only to its time and targets; null means unspecified.')
+        elif heading in transforms:
             new_body = transforms[heading](body)
+            if heading == 'VISUAL COMPLETION FROM THE USER REQUEST':
+                candidate = _pack_hailuo_visual_records(
+                    body, {'time': 'seconds', 'subjects': 'subjects', 'sourceCards': 'source scenes',
+                           'instruction': 'direction'},
+                    'Each row applies to its own scope; null means unspecified.')
+                if len(candidate) < len(new_body):
+                    new_body = candidate
         elif heading in replacements:
             rules = replacements[heading]
             new_body = '\n'.join(rules.get(line, line) for line in body.split('\n'))
@@ -546,6 +577,134 @@ def _compact_hailuo_native_references(body):
     return '\n'.join(rules.get(line, line) for line in lines)
 
 
+def _hailuo_source_context(body, authored):
+    # Preserve deliberate repetitions inside a scene and across different scene IDs.
+    # Only collapse adjacent copies of an entire sequence of numbered scene blocks.
+    parts = re.split(r'(?m)(?=^(?:추가 요청사항:\n# |## (?:씬|장면|Scene)\s*\d+[.:]))', body)
+    output = []
+    for part in parts:
+        output.append(part)
+        for size in range(1, len(output) // 2 + 1):
+            first, second = output[-2*size:-size], output[-size:]
+            if (''.join(first + second).strip() not in authored and all(re.match(r'^(?:## |추가 요청사항:\n# )', block) for block in first)
+                    and [b.rstrip() for b in first] == [b.rstrip() for b in second]):
+                del output[-size:]
+                output[-1] = second[-1]
+                break
+    return ''.join(output)
+
+
+def _hailuo_spec_section(name, text, authored):
+    from .policy import (WAN_MP4_STAGING_RULE, WAN_CAMERA_STAGING_CAST_RULE, WAN_SHOT_BOUNDARY_RULE,
+                         WAN_ASSET_RULE, WAN_UNLINKED_OBJECT_RULE)
+    from .segment_direction import SCREEN_FOCUS_CONTINUITY, SCREEN_FOCUS_REFERENCE
+
+    heading, sep, body = text.partition('\n')
+    if not sep:
+        return text
+    if name == 'user_context':
+        return heading + sep + _hailuo_source_context(body, authored)
+    if name == 'shared_scene_direction':
+        return heading + sep + _compact_hailuo_execution_plan(body)
+    if name == 'common_policies':
+        from . import policy
+        from ..policy.creative_policy import KOREAN_ATMOSPHERE_RULE
+        brief = {
+            policy._WAN_SCENE_SCOPE: '최신 원문·순서·시간 우선. 임의 인물·사건·자막 금지. 지정 글자·간판 유지.',
+            policy._WAN_ACTION_CONTINUITY: '자세·접촉·지지·소유·외형 연속. 자연스러운 무게, 지정 정지·컷·시간 전환.',
+            policy._WAN_BACKGROUND_CAST: '배경 인물은 옷과 머리를 다양하게, 지정 유니폼은 유지.',
+            policy._WAN_ANATOMY: '회전·가림 중 체형과 관절 유지.',
+            policy.INDEPENDENT_REACTION_RULES: '인물별 인과 반응, 지정 동시성·횟수 유지.',
+            policy.NON_CHARACTER_ASSET_PRIORITY_RULES: '소품 재질·형태는 에셋 우선. 배경을 고정된 동일 공간으로 확장. 지정 시점·시차·장소 전환 유지. 요청 시에만 참조 구도 복제.',
+            KOREAN_ATMOSPHERE_RULE: '미지정 배경은 자연스러운 한국 분위기. 지정 장소·시대·문화 우선.',
+            policy.WAN_ASSIGNED_VOICE_AUDIO: '지정 음성·효과와 조용한 환경음. 무음·음량 준수. 미요청 음악·효과 금지.',
+        }
+        replacements = {policy.compact_hailuo_common_policy(line): short for line, short in brief.items()}
+        replacements.update(brief)
+        return heading + sep + '\n'.join(replacements.get(line, line) for line in body.splitlines())
+    if name == 'visual_completion':
+        try:
+            rows = json.loads(body)
+        except ValueError:
+            return text
+        brief = {'Compose the shot using the requested camera direction.': '요청 구도',
+                 'Show the requested object, contact or transfer as part of the action.': '지정 소품·접촉·전달',
+                 'Restore the requested setting, placement and continuity.': '설정·배치 연속성',
+                 'Stage the requested action and movement naturally.': '자연스러운 지정 동작'}
+        if not isinstance(rows, list) or not all(isinstance(row, dict) and isinstance(row.get('instruction'), str) for row in rows):
+            return text
+        for row in rows:
+            row['instruction'] = brief.get(row['instruction'], row['instruction'])
+        return heading + sep + _pack_hailuo_visual_records(json.dumps(rows, ensure_ascii=False, separators=(',', ':')),
+            {'time':'seconds','subjects':'subjects','sourceCards':'scenes (0-based)','instruction':'direction'}, 'null = unspecified')
+    if name == 'previs_corrections':
+        packed = _pack_hailuo_visual_records(body, {'time': '초', 'subjects': '주체', 'target': '대상',
+                                                'instruction': '연출'}, 'null=미지정')
+        if packed == body:
+            return text
+        return '프리비즈 보완 (지정 시간·대상만, 무발화, 원문 우선)\n' + packed
+    if name == 'cast_assets':
+        try:
+            rows = json.loads(body)
+        except ValueError:
+            return text
+        if isinstance(rows, list):
+            for row in rows:
+                if (isinstance(row, dict) and row.get('images') and isinstance(row.get('label'), str)
+                        and re.fullmatch(r'img_[a-zA-Z0-9._-]+\.(?:png|jpe?g|webp)', row['label'], re.I)):
+                    del row['label']
+            return heading + sep + json.dumps(rows, ensure_ascii=False, separators=(',', ':'))
+    rules = {
+        WAN_MP4_STAGING_RULE: '영상1은 구도·카메라·배치·동선·접촉 참고. 원문 사건 순서와 동시 반응 유지. 외형은 에셋 우선, 대역 표시 제외.',
+        WAN_CAMERA_STAGING_CAST_RULE: '영상1에 빠진 인물도 지정 시점과 위치에 배치.',
+        WAN_SHOT_BOUNDARY_RULE: '지정 인원만 등장. 명시한 컷 유지, 연속 샷 구도는 부드럽게 전환.',
+        WAN_ASSET_RULE: '인물 이미지 한 장은 한 배역의 얼굴·나이·체형 참조. 지정 의상 우선, 변경 시점까지 유지. 참조 시트·분할·대역 노출 금지.',
+        WAN_UNLINKED_OBJECT_RULE: '전용 에셋 없는 소품은 배경 내 일치 물체를 재사용하고 부족분만 생성. 수량·위치·등장 시간 유지.',
+        SCREEN_FOCUS_REFERENCE: '원문과 일치하는 구도로 촬영.',
+        SCREEN_FOCUS_CONTINUITY: '초점 이동 중 공간 유지. 등장·퇴장·컷·페이드는 원문에 따름.',
+    }
+    if name not in ('references', 'screen_presence', 'unreferenced_objects'):
+        return text
+    lines = []
+    for line in body.splitlines():
+        ids = re.search(r'Create a distinct cast identity for each: ([\w, ]+)\.', line)
+        if ids:
+            cast = ids[1].split(', ')
+            generated = generated_character_direction(cast)
+            if line in (generated, 'Use linked assets for their assigned roles. ' + generated):
+                line = '미지정 외형은 배역별 생성: ' + ids[1] + '. 이미지 연결 배역은 고유 얼굴 유지. 외형·복장·위치·등퇴장 지속.'
+        lines.append(rules.get(line, line))
+    if name == 'screen_presence':
+        presence = '\n'.join(lines)
+        aliases = {}
+        for ident, count in Counter(_HAILUO_PLAN_OBJECT.findall(presence)).items():
+            alias = f'#{len(aliases)+1}'
+            if alias not in presence and (count-1)*(len(ident)-len(alias)) > len(alias)+5:
+                aliases[ident] = alias
+        if aliases:
+            legend = ', '.join(alias+'='+ident for ident, alias in aliases.items())
+            presence = _HAILUO_PLAN_OBJECT.sub(lambda m: aliases.get(m[0], m[0]), presence)
+            return heading + sep + legend + '\n' + presence
+    return heading + sep + '\n'.join(lines)
+
+
+def _hailuo_spec_prompt(prompt, sections, authored):
+    # Replace only complete verified sections in order. Keep suffixes and all unmatched input.
+    parts, offset = [], 0
+    for section in sections or ():
+        text = section['text']
+        pos = prompt.find(text, offset)
+        if pos < 0 or (pos and prompt[pos-2:pos] != '\n\n'):
+            continue
+        end = pos + len(text)
+        if end < len(prompt) and not prompt[end:].startswith('\n'):
+            continue
+        projected = _hailuo_spec_section(section.get('name'), text, authored)
+        parts.extend((prompt[offset:pos], projected if len(projected) < len(text) else text))
+        offset = end
+    return ''.join(parts) + prompt[offset:]
+
+
 def compress_hailuo_submission(prompt, *, limit, verified_sections=None, has_spoken_cues=False,
                                authored_prompt=None):
     """Apply H3 defaults and compact over-limit prompts without editing authored sections."""
@@ -556,6 +715,8 @@ def compress_hailuo_submission(prompt, *, limit, verified_sections=None, has_spo
     camera_plan = next((row['text'] for row in verified_sections or ()
                         if row.get('name') == 'shared_scene_direction' and row['text'] in blocks), '')
     compact_plan = _compact_hailuo_execution_plan(camera_plan) if camera_plan else ''
+    if camera_plan.startswith('SHARED SCENE DIRECTION\n'):
+        compact_plan = 'SHARED SCENE DIRECTION\n' + _compact_hailuo_execution_plan(camera_plan.split('\n', 1)[1])
     sections = []
     for section in verified_sections or ():
         name, body = section.get('name'), section['text']
@@ -613,6 +774,12 @@ def compress_hailuo_submission(prompt, *, limit, verified_sections=None, has_spo
         if len(candidate) < len(submitted):
             submitted = candidate
         lengths.append(len(submitted))
+    if lengths[-1] > limit and verified_sections:
+        spec = _hailuo_spec_prompt(prompt, verified_sections, authored_prompt or '')
+        candidate = with_style(compact_hailuo_prompt(spec, verified_sections=verified_sections))
+        if len(candidate) < len(submitted):
+            submitted = candidate
+            lengths[-1] = len(candidate)
     return submitted, lengths
 
 
@@ -678,7 +845,8 @@ def generated_character_direction(object_ids):
     return (f"Create a distinct cast identity for each: {', '.join(sorted(object_ids))}. "
             'Use the scene and resolved styling. Reserve each referenced face for its assigned role. '
             'Keep the same face, hair and build throughout, '
-            'and keep wardrobe until a directed change. Follow each role’s entrance and visibility.')
+            'and keep wardrobe until a directed change. Keep each role’s position across viewpoints; '
+            'follow its directed movement, entrance and visibility.')
 
 
 def cast_reference_summary(subjects, cast, bindings):
@@ -907,6 +1075,11 @@ def compact_delivery_sections(sections, *, profile="", revision=2, mp4_samples=(
             policy = compact_delivery_policy(name, body, concise=revision >= 5)
             if profile in SEEDANCE_PROFILES:
                 policy = compact_seedance_policy(name, body, policy).strip()
+            elif profile == 'hailuo-03' and revision >= 8:
+                from .policy import compact_hailuo_common_policy
+
+                policy = (compact_hailuo_common_policy(body) if name == 'common_policies'
+                          else _compact_hailuo_voice_rules(policy))
             row['text'] = header + '\n' + policy
 
     def project(value):

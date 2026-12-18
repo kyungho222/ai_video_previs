@@ -216,8 +216,9 @@ def create_video_router(service):
             "regions": list(capabilities.regions),
             "resolutions": list(capabilities.resolutions),
             "minDuration": capabilities.min_duration,
-            "maxDuration": capabilities.max_duration,
-            "referenceClipSeconds": REFERENCE_CLIP_SECONDS if capabilities.provider == "wan" else None,
+            "maxDuration": capabilities.request_max_duration,
+            "referenceClipSeconds": (REFERENCE_CLIP_SECONDS if capabilities.provider == "wan"
+                                     else capabilities.max_duration if capabilities.max_sequence_duration else None),
             "referenceModes": list(capabilities.reference_modes),
             "spatialGuidesConfigured": bool(service.config.get("OPENAI_API_KEY")),
             "identityComparisonModes": (
@@ -753,6 +754,11 @@ def create_video_router(service):
                     previous["options"]["spatialGuideSelection"] if previous else
                     "uniform" if requested_mode == "text_continuity" else "key_scenes_v1"
                 )
+        if (capabilities.max_sequence_duration and duration > capabilities.max_duration
+                and mode in ("spatial", "spatial_motion")):
+            raise HTTPException(
+                400, detail="15초를 넘는 Hailuo 영상에는 MP4 참조 또는 이미지·텍스트 참조를 사용하세요."
+            )
         try:
             validate_video_input(
                 adapter,
@@ -767,6 +773,7 @@ def create_video_router(service):
                     or options.get("spatialInput", "references") == "references"
                     else 0
                 ),
+                sequence=True,
             )
         except VideoError as error:
             invalid_options = []

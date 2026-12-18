@@ -453,6 +453,18 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
                 'completionTarget':('Use the user request to place and handle repeated props; inferred initial ownership is unconfirmed.'
                     if ambiguous else 'Preserve the requested prop ownership; realize the grip naturally in the final video.')})
         for issue in warning.get('issues',[]):
+            if issue.get('reason') == 'subject_delegated':
+                deferred.append({'kind': 'unresolved_execution_input', 'stage': 'previs', 'purpose': 'structure',
+                                 'validationStatus': 'unverified', 'reason': 'subject_delegated',
+                                 'detail': issue['label'], 'completionTarget': 'final_video_model',
+                                 'implementation': 'Use the user request to resolve this subject and its actions.'})
+                for action in issue.get('relatedActions', []):
+                    deferred.append({'kind': 'action', 'stage': 'previs', 'purpose': 'structure',
+                                     'validationStatus': 'unverified', 'reason': 'subject_action_delegated',
+                                     'detail': {**action, 'unverifiedSubject': issue['label'], 'unverifiedId': issue['objectId']},
+                                     'sourceCards': [action['card']] if type(action.get('card')) is int else [],
+                                     'completionTarget': 'final_video_model'})
+                continue
             if issue.get('reason') in ('unverified_movement_destination', 'unverified_track_reference',
                                        'unverified_throw_trajectory', 'unverified_track_physics',
                                        'occupied_hand_action_deferred', 'overlapping_action_skipped'):

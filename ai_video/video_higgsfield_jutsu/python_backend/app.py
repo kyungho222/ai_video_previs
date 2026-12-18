@@ -90,7 +90,7 @@ class Service:
         }
         self.config = config
         try:
-            self.max_concurrent_jobs = int(config.get("CONSOLE_MAX_CONCURRENT_JOBS", "2"))
+            self.max_concurrent_jobs = int(config.get("CONSOLE_MAX_CONCURRENT_JOBS", "10"))
         except (TypeError, ValueError):
             raise ValueError(
                 "CONSOLE_MAX_CONCURRENT_JOBS must be an integer from 1 to 64."

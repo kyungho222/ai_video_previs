@@ -55,7 +55,7 @@ def wan_unlinked_object_directions(subjects, linked, assets, bindings, *, compac
     for asset in visuals:
         linked.add(asset.get('sourceObjectId'))
         linked.update(asset.get('sourceObjectIds') or ())
-    missing = [s for s in subjects if s.get('id') and s['id'] not in linked]
+    missing = [s for s in subjects if s.get('id') and s['id'] not in linked and s.get('kind') != 'human']
     if not missing:
         return []
     policy = WAN_UNLINKED_OBJECT_COMPACT_RULE if compact else WAN_UNLINKED_OBJECT_RULE

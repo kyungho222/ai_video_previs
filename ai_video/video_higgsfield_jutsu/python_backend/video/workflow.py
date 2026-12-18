@@ -130,7 +130,8 @@ async def run(self, job_id, owner):
                     break
                 except VideoGenerationRejected as error:
                     current = self.store.get(job_id)
-                    if retry_failed_generation(current, error, update):
+                    if (not current["metadata"].get("segmentedDelivery")
+                            and retry_failed_generation(current, error, update)):
                         continue
                     if not wan_fallback(self, current, error, update):
                         update(state="failed", message=str(error), lease=0)

@@ -213,27 +213,12 @@ def publish_video_log_guide(job, metadata, *, config, archive):
     _publish_guide(archive, config, db_name, chatbot_id, job_id, guide)
 
 
-def image_log_fields(metadata, options, metering, *, job_id, db_name, chatbot_id, config, archive):
+def completed_guide_url(metadata, config, db_name, chatbot_id, job_id, archive):
     guide_bundle = metadata.get('spatialGuides') or {}
     guide = _log_guide(guide_bundle)
-    image_model = guide_bundle.get('imageModel') if guide else options.get('videoLogImageModel')
-    if guide and not image_model:
-        image_models = {row['model'] for row in metering
-                        if row['modality'] == 'image' and row['call_status'] == 'completed'
-                        and row['model'] != 'unknown'}
-        if len(image_models) == 1:
-            image_model = image_models.pop()
     target_image = ''
     if guide:
         target_image = _publish_guide(archive, config, db_name, chatbot_id, job_id, guide, log_existing=False)
         if not target_image:
             target_image = f"/api/video/jobs/{job_id}/guides/{guide['index']}"
-    return {
-        'img_input_type': 'shortform',
-        'img_style': 'photo',
-        'img_model': image_model if isinstance(image_model, str) and len(image_model) <= 50 else None,
-        'target_image': target_image,
-        'count': 1,
-        'ratio': metadata.get('outputRatio') or options.get('aspect'),
-        'resolution': options.get('resolution'),
-    }
+    return target_image

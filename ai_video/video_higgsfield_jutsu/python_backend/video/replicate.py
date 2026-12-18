@@ -440,6 +440,7 @@ class HailuoAdapter(ReplicateVideoAdapter):
         audio_reference_control="general_reference_not_speaker_bound",
         min_duration=4,
         max_duration=15,
+        max_sequence_duration=30,
         use_wan_direction=True,
         require_concrete_ratio=True,
     )

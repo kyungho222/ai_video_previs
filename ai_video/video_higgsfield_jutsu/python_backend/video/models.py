@@ -34,10 +34,15 @@ class VideoCapabilities:
     catalog_aliases: tuple[tuple[str, str], ...] = ()
     min_duration: int = 1
     max_duration: int | None = None
+    max_sequence_duration: int | None = None
     prompt_target: int | None = None
     prompt_profile: str = ""
     use_wan_direction: bool = False
     require_concrete_ratio: bool = False
+
+    @property
+    def request_max_duration(self):
+        return self.max_sequence_duration or self.max_duration
 
     @property
     def assembly_prompt_limit(self):
@@ -133,7 +138,7 @@ def video_model_adapters(adapters):
 def supports_video_output(capabilities, *, duration=None, resolution=None):
     return ((resolution is None or resolution in capabilities.resolutions)
             and (duration is None or (duration >= capabilities.min_duration
-                 and (capabilities.max_duration is None or duration <= capabilities.max_duration))))
+                 and (capabilities.request_max_duration is None or duration <= capabilities.request_max_duration))))
 
 
 def default_video_adapter(adapters, model_adapters, *, provider=None, duration=None, resolution=None):
@@ -204,7 +209,7 @@ def registered_video_models(model_adapters):
     ]
 
 
-def validate_video_input(adapter, mode, spatial_input, duration, resolution, region, image_count):
+def validate_video_input(adapter, mode, spatial_input, duration, resolution, region, image_count, *, sequence=False):
     capabilities = adapter.capabilities
     if mode not in capabilities.reference_modes:
         raise VideoError("선택한 영상모델이 해당 참조 입력 방식을 지원하지 않습니다.")
@@ -214,8 +219,9 @@ def validate_video_input(adapter, mode, spatial_input, duration, resolution, reg
         raise VideoError("선택한 영상모델의 해상도·리전 설정을 확인하세요.")
     if type(duration) is not int or duration < capabilities.min_duration:
         raise VideoError(f"선택한 영상모델의 영상 길이는 {capabilities.min_duration}초 이상이어야 합니다.")
-    if capabilities.max_duration is not None and duration > capabilities.max_duration:
-        raise VideoError(f"선택한 영상모델의 영상 길이는 최대 {capabilities.max_duration}초입니다.")
+    limit = capabilities.request_max_duration if sequence else capabilities.max_duration
+    if limit is not None and duration > limit:
+        raise VideoError(f"선택한 영상모델의 영상 길이는 최대 {limit}초입니다.")
     if image_count > capabilities.reference_image_limit:
         raise VideoError(
             f"선택한 영상모델의 참조 이미지 한도는 {capabilities.reference_image_limit}장입니다."

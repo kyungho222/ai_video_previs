@@ -228,7 +228,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     chatSubmitting = false,
     shortformBusy = false,
     runningServerJobs = null,
-    maxConcurrentJobs = 2,
+    maxConcurrentJobs = 10,
     maxQueuedVideoJobs = null;
   const sourceCards = new Set(),
     wanCards = new Map(),
@@ -1457,8 +1457,10 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       const spatial = endpoints || continuous || opening || cameraMp4 || mode.startsWith('spatial');
       const fullPrevis = (mode === 'video' || mode === 'auto') && config.referenceClipSeconds
         && Number.isFinite(sourceDuration) && sourceDuration > config.referenceClipSeconds;
-      duration.max = String(fullPrevis ? Math.round(sourceDuration) : config.maxDuration ?? 30);
-      if (fullPrevis && initialVideoDuration === undefined) duration.value = String(Math.round(sourceDuration));
+      duration.max = String(fullPrevis
+        ? Math.min(Math.round(sourceDuration), config.maxDuration ?? Infinity)
+        : config.maxDuration ?? 30);
+      if (fullPrevis && initialVideoDuration === undefined) duration.value = duration.max;
       else if (Number(duration.value) > Number(duration.max)) duration.value = duration.max;
       const audioCount = countAssets(true);
       for (const option of referenceMode.options) {

@@ -106,7 +106,7 @@ async def _build_with_regeneration(request, client, job, history, emit, *, warni
 
 
 async def build_scene(request, client, job, history, emit):
-    if job.get('regenerateIncomplete'):
+    if job.get('regenerateIncomplete') and not job.get('validationWarningsOnly'):
         return await _build_with_regeneration(request, client, job, history, emit,
                                               warnings_only=bool(job.get('validationWarningsOnly')))
     return await _build_scene_attempt(request, client, job, history, emit)
@@ -122,8 +122,10 @@ async def _build_scene_attempt(request, client, job, history, emit):
         emit('checkpoint',None)
     try:
         design = await plan_scene(request, job, history, emit)
-    except SceneObjectLinkError:
-        raise
+    except SceneObjectLinkError as error:
+        _record_validation_warning(job, {'issues': error.issues}, 'subject_handoff')
+        design = fallback_previs_scene(job, prefer_existing=False)
+        emit('log', '[previs-validation] 객체 검증 미확정 · 최소 장면으로 렌더링 · 원문 연출은 영상에 위임')
     except recoverable as error:
         # A provider refusal is not a faulty execution contract to work around.
         response=job.get('rawSceneModelResponse') or {}

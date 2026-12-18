@@ -14,7 +14,7 @@ CAMERA_REFERENCE_VERSION = 7
 
 
 def unbound_camera_reference_ids(subjects, assets, character_bindings, object_links=None, *, mapped_object_ids=()):
-    """Keep scene props eligible as camera landmarks even without a linked asset."""
+    """Keep people and props eligible as staging landmarks independently of visual assets."""
     object_links = object_links or {}
     character_assets = {asset["id"] for asset in assets if asset["role"] == "character"}
     bound = {
@@ -26,7 +26,7 @@ def unbound_camera_reference_ids(subjects, assets, character_bindings, object_li
     bound.update(object_links.get(source_id, source_id) for asset in assets
                  if (source_id := asset.get("sourceObjectId")))
     return sorted(subject["id"] for subject in subjects
-                  if subject.get("kind") != "prop" and subject["id"] not in bound)
+                  if subject.get("kind") not in {"prop", "human"} and subject["id"] not in bound)
 
 
 def source_scene_reference(service, descriptor):

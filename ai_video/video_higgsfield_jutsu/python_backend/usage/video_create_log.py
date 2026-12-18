@@ -11,25 +11,21 @@ from ..scenario.sections import SCENE_HEADING, mask_dialogue
 from ..video.gif_export import preview_gif_name
 from .usage_database import resolve_member_id, token_count
 from .video_create_log_delivery import submit_video_creation, video_create_log_enabled
-from .video_create_log_images import completed_video_url, image_log_fields
+from .video_create_log_images import completed_video_url, completed_guide_url
 
 logger = logging.getLogger('uvicorn.error')
 
 
-def prepare_video_log_options(options, body, previous_job):
+def prepare_video_log_options(options, previous_job):
     if video_create_log_enabled(options['usageDbName'], options['usageLogEnabled'], options['usageLogOverride']):
         if previous_job is not None:
-            for key in ('videoLogImageModel', 'videoLogBaseUrl', 'videoLogTitle',
-                        'videoLogMemberName', 'videoLogImagePrompt'):
+            for key in ('videoLogBaseUrl', 'videoLogTitle'):
                 if key in previous_job['options']:
                     options[key] = previous_job['options'][key]
         else:
             title = video_log_title(options)
             if title:
                 options['videoLogTitle'] = title
-            image_model = body.get('img_model')
-            if isinstance(image_model, str) and 0 < len(image_model.strip()) <= 50:
-                options['videoLogImageModel'] = image_model.strip()
 
 
 def _video_model_fields(options):
@@ -83,7 +79,7 @@ def _provider_credits(metering):
     return None
 
 
-def record_video_creation(database, current, options, context, metering, *, source=None, archive=None):
+def record_video_creation(database, current, options, context, metering, *, archive=None):
     if current['state'] != 'completed' or not video_create_log_enabled(
         context.get('db_name'), context.get('usageLogEnabled'), context.get('usageLogOverride')
     ):
@@ -96,17 +92,15 @@ def record_video_creation(database, current, options, context, metering, *, sour
     token_totals = [row['total_tokens'] for row in metering if row.get('total_tokens') is not None]
     token_total = str(sum(token_count(value) for value in token_totals)) if token_totals else None
 
-    source = source or {}
     member_id = resolve_member_id(context, database.config, allow_lookup=False) or ''
-    member_name = options.get('videoLogMemberName')
-    if not member_name and member_id and member_id == source.get('usageMemberId'):
-        member_name = source.get('usageMemberName')
-    image_prompt = options.get('videoLogImagePrompt') or source.get('videoLogScenarioSummary')
     data = {
         'chatbot_id': str(context.get('chatbotid') or ''),
         'mb_id': member_id,
-        'mb_name': member_name or '',
-        'img_prompt': image_prompt,
+        'mb_name': '',
+        'img_input_type': 'shortform',
+        'count': 1,
+        'ratio': metadata.get('outputRatio') or options.get('aspect'),
+        'resolution': options.get('resolution'),
         'video_title': video_log_title(options),
         'video_prompt': options.get('prompt'),
         **_video_model_fields(options),
@@ -116,8 +110,9 @@ def record_video_creation(database, current, options, context, metering, *, sour
         'created_at': datetime.fromtimestamp(completed_at, timezone.utc).replace(
             tzinfo=None).isoformat(sep=' '),
     }
-    data.update(image_log_fields(metadata, options, metering, job_id=job_id, db_name=context['db_name'],
-                                 chatbot_id=context.get('chatbotid'), config=database.config, archive=archive))
+    guide_url = completed_guide_url(
+        metadata, database.config, context['db_name'], context.get('chatbotid'), job_id, archive,
+    )
     data['create_video'] = completed_video_url(
         archive, database.config, context['db_name'], context.get('chatbotid'), job_id,
     )
@@ -126,8 +121,7 @@ def record_video_creation(database, current, options, context, metering, *, sour
     except Exception as error:
         logger.warning('[영상 완료 로그] 등록 대기 기록 실패 · job=%s · %s', job_id, type(error).__name__)
     files = {}
-    for kind, column, extension in (('image', 'target_image', '.png'), ('video', 'create_video', '.mp4')):
-        url = data[column]
+    for kind, url, extension in (('image', guide_url, '.png'), ('video', data['create_video'], '.mp4')):
         path = urlsplit(url).path
         filename = path.rsplit('/', 1)[-1]
         if path == f'/api/video/jobs/{job_id}/guides/{filename}' and filename.isascii() and filename.isdecimal():

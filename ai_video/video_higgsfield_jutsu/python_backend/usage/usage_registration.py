@@ -76,10 +76,7 @@ class ScenarioUsage:
     def snapshot_fields(self):
         if not self.context['usageLogEnabled'] and not self.context.get('mb_id'):
             return {}
-        fields = {'usageMemberId': self.context['usageMemberId'], 'usageJobId': self.context['job_id']}
-        if self.context.get('mb_id') == self.context['usageMemberId'] and self.context.get('mb_name'):
-            fields['usageMemberName'] = self.context['mb_name']
-        return fields
+        return {'usageMemberId': self.context['usageMemberId'], 'usageJobId': self.context['job_id']}
 
     def annotate_result(self, result):
         # Some providers only expose metering in the returned response.
@@ -108,9 +105,6 @@ class ScenarioUsage:
 async def begin_scenario_usage(service, body, *, job_id, session_id, request_id, execution_id=None):
     context = {**request_work_metadata(body), **registration_options(body),
                'job_id': job_id, 'session_id': session_id, 'request_id': request_id, 'job_type': SCENARIO}
-    name = body.get('mb_name')
-    if context.get('mb_id') and isinstance(name, str) and name.strip():
-        context['mb_name'] = name.strip()[:100]
     if execution_id:
         context['execution_job_id'] = execution_id
     context['usageMemberId'] = (await asyncio.to_thread(resolve_member_id, context, service.config)
@@ -200,10 +194,6 @@ def video_source_usage(service, descriptor, reference=None):
               or history.get('usageMemberId') or settings.get('mb_id'))
     if member:
         source['usageMemberId'] = member
-        if member == scenario.get('usageMemberId') and scenario.get('usageMemberName'):
-            source['usageMemberName'] = scenario['usageMemberName']
-    if scenario.get('summary'):
-        source['videoLogScenarioSummary'] = scenario['summary']
     if not source.get('usageJobId'):
         source['usageJobId'] = history.get('usageJobId') or scenario.get('usageJobId') or scenario.get('job_id')
     return source
@@ -234,7 +224,7 @@ async def prepare_video_usage(service, options, body, *, source, previous_job, s
             options['productionJobId'] = root_id or body['requestId']
     elif 'productionJobId' in saved:
         options['productionJobId'] = saved['productionJobId']
-    prepare_video_log_options(options, body, previous_job)
+    prepare_video_log_options(options, previous_job)
     if previous_job and 'usageMemberId' in previous_job['options']:
         options['usageMemberId'] = previous_job['options']['usageMemberId']
     elif inherited.get('usageMemberId'):
@@ -246,16 +236,6 @@ async def prepare_video_usage(service, options, body, *, source, previous_job, s
     elif previous_job is None and registration['usageLogEnabled']:
         options['usageMemberId'] = await asyncio.to_thread(
             resolve_member_id, {**identity, **registration}, service.config)
-    if previous_job is None and registration['usageLogEnabled']:
-        member = options.get('usageMemberId')
-        name = body.get('mb_name')
-        if member and member == metadata.get('mb_id') and isinstance(name, str) and name.strip():
-            options['videoLogMemberName'] = name.strip()[:100]
-        elif member and member == inherited.get('usageMemberId') and inherited.get('usageMemberName'):
-            options['videoLogMemberName'] = inherited['usageMemberName']
-        image_prompt = body.get('img_prompt') or inherited.get('videoLogScenarioSummary')
-        if isinstance(image_prompt, str) and image_prompt.strip():
-            options['videoLogImagePrompt'] = image_prompt.strip()
 
 
 def record_video_usage(manager, job_id):
@@ -318,7 +298,6 @@ def record_video_usage(manager, job_id):
         def record_completion(metering):
             try:
                 files = record_video_creation(database, current, options, context, metering,
-                                              source=source,
                                               archive=getattr(manager.service, 'archive', None))
                 return {'output_files': files} if files else {}
             except Exception as error:

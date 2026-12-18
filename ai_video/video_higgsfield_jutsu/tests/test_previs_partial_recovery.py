@@ -78,76 +78,29 @@ def test_failed_ownership_repair_preserves_valid_actions_and_each_camera():
 
 
 
-def test_object_link_error_restarts_the_design_and_never_renders_rejected_candidate(monkeypatch):
+def test_object_link_warnings_continue_without_regeneration(monkeypatch):
     import asyncio
-
-    from ai_video.video_higgsfield_jutsu.python_backend.previs import planning, workflow
-    from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_contract import SceneValidationError
-
-    job = {'id': 'job', 'request': 'original', 'regenerateIncomplete': True, 'validationWarningsOnly': True}
-    calls = []
-    issue = {'path': 'tracks[0].interactionTarget', 'message': 'requires a distinct destination prop'}
-
-    async def plan(request, current, history, emit):
-        attempt = current['previsRegeneration']['attempt']
-        assert current['request'] == 'original'
-        assert 'sceneDesign' not in current
-        calls.append(('design', attempt))
-        current['sceneDesign'] = {'attempt': attempt}
-        return current['sceneDesign']
-
-    async def run(client, current, design, history, emit, **kwargs):
-        attempt = design['attempt']
-        if attempt == 1:
-            raise SceneValidationError([issue])
-        calls.append(('render', attempt))
-        return {'completionStatus': 'complete'}
-
-    monkeypatch.setattr(workflow, 'plan_scene', plan)
-    monkeypatch.setattr(workflow, 'run_scene', run)
-    result = asyncio.run(workflow.build_scene(None, None, job, [], lambda *_: None))
-    assert result['completionStatus'] == 'complete'
-    assert calls == [('design', 1), ('design', 2), ('render', 2)]
-    assert job['previsRegeneration']['rejectedAttempts'][0]['issues'] == [issue]
-
-    registry = build_object_registry('A man sits.')
-    candidate = {'subjects': [
-        {'id': 'candidate_1', 'label': 'unmentioned guest', 'kind': 'human'},
-    ]}
-    import pytest
-    with pytest.raises(planning.SceneObjectLinkError):
-        planning._registered_direction(candidate, {**job, 'objectRegistry': registry},
-                                       'A man sits.', stage='raw_registry', warning_only=True)
-    planning.reject_invalid_object_links(job, [
-        {'path': 'beats[0].actions[0].subject', 'objectId': 'camera'},
-        {'path': 'camera.framing'},
-    ], 'raw_registry')
-
-
-def test_repeated_object_link_failure_stops_without_minimal_render(monkeypatch):
-    import asyncio
-    import pytest
-
     from ai_video.video_higgsfield_jutsu.python_backend.previs import workflow
 
-    job = {'id': 'job', 'regenerateIncomplete': True, 'validationWarningsOnly': True}
+    issue = {'path': 'initialOwnership[0].prop', 'message': 'invalid owner or prop'}
+    job = {'regenerateIncomplete': True, 'validationWarningsOnly': True}
+    calls = []
 
     async def plan(request, current, history, emit):
-        workflow.reject_invalid_object_links(current, [
-            {'path': 'initialOwnership[0].prop', 'message': 'invalid owner or prop'}
-        ], 'raw_registry')
+        calls.append('plan')
+        workflow.reject_invalid_object_links(current, [issue], 'raw_registry')
+        return {'tracks': []}
 
-    async def run(*args, **kwargs):
-        pytest.fail('Rejected candidate entered execution')
+    async def execute(client, current, design, history, emit, **kwargs):
+        calls.append('render')
+        return {'completionStatus': 'incomplete', 'media': [{'mediaType': 'video/mp4'}]}
 
     monkeypatch.setattr(workflow, 'plan_scene', plan)
-    monkeypatch.setattr(workflow, 'run_scene', run)
-    with pytest.raises(RuntimeError, match='initialOwnership'):
-        asyncio.run(workflow.build_scene(None, None, job, [], lambda *_: None))
-    assert job['previsRegeneration']['attempt'] == 2
-    assert len(job['previsRegeneration']['rejectedAttempts']) == 2
-    assert 'previsFallback' not in job
-
+    monkeypatch.setattr(workflow, 'run_scene', execute)
+    result = asyncio.run(workflow.build_scene(None, None, job, [], lambda *_: None))
+    assert result['media'] and calls == ['plan', 'render']
+    assert job['pythonValidationWarnings'][0]['issues'] == [issue]
+    assert 'previsRegeneration' not in job
 
 
 @pytest.mark.parametrize('cast_description', [
@@ -424,3 +377,44 @@ def test_previs_rejects_model_reply_that_exceeds_cast_capacity():
     extra = {'id': registry['candidateIds'][0], 'kind': 'human', 'label': '선수 16'}
     _, report = bind_object_registry({'subjects': [*registry['objects'], extra]}, registry, source, warning_only=True)
     assert any(issue.get('kind') == 'cast_capacity' and issue['limit'] == 15 for issue in report['issues'])
+
+
+def test_gesture_overlap_reaches_recovery_but_unknown_actor_still_blocks():
+    from ai_video.video_higgsfield_jutsu.python_backend.previs.planning import (
+        SceneObjectLinkError, reject_invalid_object_links,
+    )
+
+    issue = {'path': 'beats[1].actions[1].subject', 'kind': 'action_channel_overlap',
+             'objectId': 'actor', 'actions': ['hold', 'hold']}
+    job = {'regenerateIncomplete': True}
+    reject_invalid_object_links(job, [issue], 'scene_design')
+    unknown = {'path': issue['path'], 'message': 'unknown subject: actor'}
+    with pytest.raises(SceneObjectLinkError) as exc:
+        reject_invalid_object_links(job, [issue, unknown], 'scene_design')
+    assert exc.value.issues == [unknown]
+
+
+@pytest.mark.parametrize('second_target', ['cup', 'book'])
+def test_same_hand_overlap_renders_one_hold_and_delegates_only_distinct_action(second_target):
+    hold = {'subject': 'actor', 'action': 'hold', 'hand': 'right', 'target': 'cup'}
+    raw = {'subjects': [
+        {'id': key, 'label': key, 'kind': kind, 'position': [i, 0, 0], 'size': [1, 1, 1], 'yaw': 0}
+        for i, (key, kind) in enumerate([('actor', 'human'), ('cup', 'prop'), ('book', 'prop')])],
+        'beats': [{'card': 0, 'intent': 'Hold.', 'seconds': 5,
+                   'actions': [hold, {**hold, 'target': second_target}],
+                   'camera': {'framing': 'medium', 'movement': 'locked', 'focus': ['actor']}}]}
+    recovered = recover_scene(raw, source='Hold.', duration=5, skip_overlapping_actions=True)
+    assert [row['target'] for row in recovered['execution']['tracks'] if row['action'] == 'hold'] == ['cup']
+    skipped = [c['originalAction']['target'] for c in recovered['changes']
+               if c.get('reason') == 'overlapping_action_skipped']
+    assert skipped == ([] if second_target == 'cup' else ['book'])
+
+
+def test_unverified_movement_and_other_link_findings_remain_warnings():
+    from ai_video.video_higgsfield_jutsu.python_backend.previs.planning import reject_invalid_object_links
+
+    job = {'regenerateIncomplete': True, 'validationWarningsOnly': True}
+    issues = [{'path': 'beats[3].actions[1].interactionTarget', 'reason': 'unverified_locomotion_prop'},
+              {'path': 'tracks[0].subject', 'message': 'unknown subject'}]
+    reject_invalid_object_links(job, issues, 'execution_preparation')
+    assert job['pythonValidationWarnings'][0]['issues'] == issues

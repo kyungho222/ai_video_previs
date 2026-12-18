@@ -19,13 +19,14 @@ from ..audio.character_voice import (authored_performance_notes, render_wan_time
 from ..audio.reference_audio import upload_reference_audio
 from .camera_mp4 import (REFERENCE_CLIP_FPS, REFERENCE_CLIP_SECONDS, reference_windows,
                          scene_reference_windows, split_reference_mp4, wan_reference_trace)
-from .errors import PromptLengthError, VideoError
+from .errors import PromptLengthError, VideoError, VideoGenerationRejected
 from .media import inspect_video
 from .policy import (WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CONTEXTUAL_MP4_USE,
                      WAN_MP4_STAGING_USE, wan_mp4_reference_rule, wan_silent_audio, wan_voice_rules)
 from .results import LostLease, download_provider_result, finish_video_audio
 from .segment_direction import segment_visual_sections
-from .prompt_sections import finalize_submission_prompt
+from .prompt_sections import compress_hailuo_submission, finalize_submission_prompt
+from .replicate import HAILUO_MODEL, hailuo_billing_usage
 from .submission_diagnostics import log_object_delivery
 
 
@@ -233,6 +234,13 @@ async def prepare_segments(self, job, update, inputs, ratio):
     if direction.get('timingMode') == 'event':
         cues = [cue for cue in cues if 'start' in cue and 'end' in cue]
     windows = scene_reference_windows(duration, execution, cues)
+    if inputs.capabilities.max_sequence_duration and any(
+            end - start < inputs.capabilities.min_duration for start, end in windows):
+        # H3 requires at least four seconds, including the final segment.
+        limit = inputs.capabilities.max_duration
+        count = (duration + limit - 1) // limit
+        bounds = [duration * index // count for index in range(count + 1)]
+        windows = list(zip(bounds, bounds[1:]))
     clips = (await asyncio.to_thread(split_reference_mp4, inputs.model_reference, directory,
                                     duration=duration, windows=windows)
              if inputs.sends_video else [])
@@ -246,8 +254,18 @@ async def prepare_segments(self, job, update, inputs, ratio):
             prompt, direction.get('vocalCueContract', ()), segmented=True,
             preserve_context=bool((metadata.get('vocalOverlap') or {}).get('unresolved')),
         )
+        if inputs.capabilities.model == HAILUO_MODEL:
+            prompt, _ = compress_hailuo_submission(
+                prompt, limit=inputs.capabilities.prompt_limit,
+                authored_prompt="\n".join(filter(None, (options.get("prompt"), options.get("scenePrompt")))),
+                has_spoken_cues=any(cue.get("text") and cue.get("mode", "speech") == "speech"
+                                    for cue in clip_cues(direction, start, end, windows)),
+            )
         if len(prompt) > inputs.capabilities.prompt_limit:
-            raise PromptLengthError(f"{start}–{end}초 구간의 영상 프롬프트가 한도를 초과합니다.")
+            message = f"{start}–{end}초 구간의 영상 프롬프트가 한도를 초과합니다."
+            if inputs.capabilities.model == HAILUO_MODEL:
+                raise VideoGenerationRejected(message)
+            raise PromptLengthError(message)
         part = {"start": start, "end": end, "prompt": prompt, "promptCleanup": cleanup}
         if path is not None:
             part.update(file=path.name, sha256=await asyncio.to_thread(file_sha256, path))
@@ -427,7 +445,7 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
             if client.capabilities.provider == "wan":
                 audio_args["generate_audio"] = wan_generates_audio(
                     audio_control, dialogue_windows, start=part["start"], end=part["end"])
-            elif "voiceEnabled" in options:
+            elif client.capabilities.model != HAILUO_MODEL and "voiceEnabled" in options:
                 audio_args["generate_audio"] = options["voiceEnabled"]
             segment_audio = audio
             if music_drives_lip_sync(options):
@@ -491,7 +509,7 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                                        options["resolution"], options["region"],
                                        reference_images=segment_images, reference_audio=segment_audio, reference_mode=mode,
                                        ratio=metadata["outputRatio"], final_prompt=part["prompt"], **audio_args)
-            part.update(taskId=task, state="accepted")
+            part.update(taskId=task, state="accepted", providerSeconds=provider_seconds)
             current = self.store.get(job_id)["metadata"]
             status = "accepted" if all(row.get("taskId") for row in parts) else "partially_accepted"
             update(provider_id=task, state="running", message=f"영상 구간 {index}/{len(parts)} 접수 완료",
@@ -499,7 +517,8 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                              "referenceDelivery": {**current["referenceDelivery"],
                                                    "payloadStatus": status, "referenceVideoSent": has_video}})
             logging.getLogger("uvicorn.error").info(
-                "[wan-reference] 작업 %s · 구간 %d 접수 완료\n  WAN 작업 %s", job_id, index, task,
+                "[video-model] 작업 %s · %s 구간 %d 접수 완료 · 공급사 작업 %s",
+                job_id, client.capabilities.model, index, task,
             )
 
         if part.get("state") == "downloaded" and result_path.is_file():
@@ -517,10 +536,20 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                         part["usageRecorded"] = True
                         update(metadata={**current, "segmentedDelivery": delivery,
                                          "ai_usage": [*current.get("ai_usage", []), row]})
+                provider = client.capabilities.provider
+                model = client.capabilities.model
+                metering = result.get("_usage")
+                if model == HAILUO_MODEL and state == "SUCCEEDED":
+                    metering = hailuo_billing_usage(
+                        metering, duration=part["providerSeconds"], resolution=options["resolution"],
+                        reference_seconds=part["end"] - part["start"] if part.get("file") else 0,
+                    )
                 report_usage(save_usage, usage_row(
-                    "dashscope", client.capabilities.model, {"usage": result.get("_usage")},
-                    job_id=job_id, video_task_id=part["taskId"], provider_request_id=part["taskId"],
-                    status=state.lower(), error_code=result.get("code"),
+                    "dashscope" if provider == "wan" else provider, model,
+                    {"usage": metering}, video=model == HAILUO_MODEL,
+                    job_id=job_id, video_task_id=part["taskId"],
+                    provider_request_id=result.get("_request_id") or part["taskId"],
+                    status=state.lower(), error_code=result.get("code"), latency_ms=result.get("_latency_ms"),
                 ))
                 if (state == "FAILED" and not retry and not metadata.get("videoModelFallback")
                         and (result.get("provider_failure") or {}).get("retryable") is not False):
@@ -534,6 +563,8 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                         job_id, index, failed_task,
                     )
                     break
+                if state == "FAILED" and model == HAILUO_MODEL:
+                    raise VideoGenerationRejected(client.failure_message(result))
                 if state != "SUCCEEDED":
                     part["state"] = state.lower()
                     checkpoint(state="failed", message=client.failure_message(result), lease=0)

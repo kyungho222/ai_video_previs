@@ -101,7 +101,6 @@ def complete_authored_execution_values(direction, *, source='', recover_invalid=
     if not isinstance(subjects, list) or not isinstance(beats, list):
         return changes
     from ..resources.scene_motion import EXPRESSION_ACTIONS, face_camera_yaw
-    from ..resources.scene_props import scene_prop_key
     from .scene_relations import object_reference_candidates
     from .scene_intent import source_quote_match
 
@@ -538,6 +537,8 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     initial=sections[0]['text'] if sections else effective_request
     people=[s for s in execution['subjects'] if s['kind']=='human']
     relations,reference_report=normalize_relation_references(execution,relations)
+    from ..layout.initial_seating import SEATING_RELATIONS, resolve_initial_seating
+    execution, relations, initial_seating = resolve_initial_seating(execution, relations, initial, effective_request)
     office_layout = meeting_layout = cafe_layout = kitchen_layout = store_layout = {'issues': []}
     park_layout = intersection_layout = event_layout = subway_layout = space_layout = {'issues': []}
     backpack_motion = None
@@ -607,6 +608,7 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     correction={}
     correction['relationReferences']=reference_report
     correction['officeLayout']=office_layout
+    correction['initialSeating']=initial_seating
     correction['meetingLayout']=meeting_layout
     correction['cafeLayout']=cafe_layout
     correction['kitchenLayout']=kitchen_layout
@@ -627,7 +629,8 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     attached={a['subject'] for a in execution.get('executionLinks',{}).get('attachments',[])
               if a['start']<=0 and a['end']>=duration}
     supports=[s for s in supports if s['subject'] not in attached]
-    spatial=[s for s in spatial if s.get('kind') not in ('inside','attached_to','moves_with','rides_with')]
+    spatial=[s for s in spatial if s.get('kind') not in
+             ('inside','attached_to','moves_with','rides_with', *SEATING_RELATIONS)]
     execution['spatialContext']['relations']=[s for s in execution['spatialContext']['relations'] if not(s['subject'] in attached and s['kind']=='supported_by')]
     correction['executionLinks']=link_report
     from .scene_state import validated_support_relations
@@ -695,6 +698,7 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     state['warnings'].extend(terrain['warnings'])
     correction['backgroundPlacementAfterMotion']=late_background
     state['warnings'].extend(late_background['warnings'])
+    state['warnings'].extend(initial_seating['issues'])
     state['warnings'].extend(meeting_layout['issues'])
     state['warnings'].extend(cafe_layout['issues'])
     state['warnings'].extend(kitchen_layout['issues'])

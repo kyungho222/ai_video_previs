@@ -71,7 +71,8 @@ DIRECTION_SCHEMA['properties']['subjects']['items']['properties'].pop('floorCont
 DIRECTION_SCHEMA['properties']['subjects']['items']['properties'].pop('floorContactUntil',None)
 DIRECTION_SCHEMA['properties']['subjects']['items']['properties']['sizeMode']={'type':['string','null'],'enum':[None,'scale','dimensions']}
 DIRECTION_SCHEMA['properties']['relations']['items']['properties']['distance']={'type':['number','null'],'minimum':0}
-DIRECTION_SCHEMA['properties']['relations']['items']['properties']['kind']['enum'].append('distance')
+DIRECTION_SCHEMA['properties']['relations']['items']['properties']['kind']['enum'].extend(
+    ('distance', 'seated_around', 'seated_along'))
 DIRECTION_SCHEMA['properties']['appearanceDefaults'] = deepcopy(SCENE_SCHEMA['properties']['appearanceDefaults'])
 for _key in ('appearanceDefaults', 'appearanceChanges'):
     DIRECTION_SCHEMA['properties']['beats']['items']['properties'][_key] = deepcopy(
@@ -113,6 +114,7 @@ def direction_wire_schema(*,source=None,object_registry=None,sections=None,asset
     # Null delegates execution values to Python while keeping strict wire shape.
     subjects = result['properties']['subjects']['items']['properties']
     actions = result['properties']['beats']['items']['properties']['actions']['items']['properties']
+    subjects['position']['type'] = ['array', 'null']
     subjects['yaw']['type'] = ['number', 'null']
     actions['yaw']['type'] = ['number', 'null']
     actions['position']['type'] = ['array', 'null']

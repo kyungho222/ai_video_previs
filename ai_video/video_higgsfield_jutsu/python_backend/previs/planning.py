@@ -28,7 +28,7 @@ def reject_invalid_object_links(job, issues, stage):
     for issue in issues:
         path = issue.get('path', '')
         field = path.rsplit('.', 1)[-1]
-        if issue.get('objectId') == 'camera':
+        if issue.get('objectId') == 'camera' or issue.get('kind') == 'action_channel_overlap':
             continue
         if (path == 'subjects' or path.startswith(('subjects[', 'initialOwnership', 'executionLinks.attachments',
                                                    'executionLinks.contacts'))
@@ -36,6 +36,11 @@ def reject_invalid_object_links(job, issues, stage):
                 or (path.startswith(('beats[', 'tracks[')) and
                     field in ('subject', 'target', 'interactionTarget', 'releaseTarget', 'ownership', 'handPosition'))):
             blocking.append(issue)
+    if blocking and job.get('validationWarningsOnly'):
+        if not any(w.get('stage') == stage and all(item in w.get('issues', []) for item in blocking)
+                   for w in job.get('pythonValidationWarnings', [])):
+            _record_validation_warning(job, {'issues': blocking}, stage)
+        return
     if blocking:
         raise SceneObjectLinkError('인물·소품 연결 검증 실패', blocking, stage=stage)
 
@@ -85,6 +90,55 @@ def _verify_execution(execution, job, emit):
         _emit_validation_summary(emit,report,'실행 객체 검증')
 
 
+def _delegate_unregistered_subjects(direction, report, job, emit):
+    rejected = {row['id']: row['label'] for row in report['candidates']
+                if row['status'] == 'unresolved' and isinstance(row.get('id'), str)}
+    if not rejected:
+        return
+    # A duplicate ID cannot be removed by identity without removing another actor.
+    ids = [row.get('id') for row in direction['subjects']]
+    rejected = {key: label for key, label in rejected.items() if ids.count(key) == 1}
+    if not rejected:
+        return
+    records = []
+    for key, label in rejected.items():
+        entry = {'id': key, 'label': label}
+        records.append({'reason': 'subject_delegated', 'objectId': key, 'label': label,
+                        'status': 'unverified', 'completionTarget': 'final_video_model'})
+    direction['subjects'] = [row for row in direction['subjects'] if row['id'] not in rejected]
+    for row in direction['subjects']:
+        state = row.get('initialState') or {}
+        if state.get('facingTarget') in rejected:
+            state.update(facingTarget=None, facingPart=None)
+    for field, keys in [('relations', ('subject', 'target')), ('initialOwnership', ('owner', 'prop'))]:
+        if field in direction:
+            direction[field] = [row for row in direction[field] if all(row.get(k) not in rejected for k in keys)]
+    for requirement in direction.get('requirements', []):
+        if 'subjects' in requirement:
+            requirement['subjects'] = [key for key in requirement['subjects'] if key not in rejected]
+    for beat in direction.get('beats', []):
+        kept = []
+        for action in beat.get('actions', []):
+            fields = ('subject', 'target', 'interactionTarget', 'releaseTarget')
+            affected = {action.get(field) for field in fields}.intersection(rejected)
+            if not affected:
+                kept.append(action)
+                continue
+            for record in records:
+                if record['objectId'] in affected:
+                    record.setdefault('relatedActions', []).append({
+                        'card': beat.get('card'), 'action': action.get('action'),
+                        **{key: action[key] for key in fields if action.get(key)}})
+        beat['actions'] = kept
+        for shot in [beat, *beat.get('cameraShots', [])]:
+            camera = shot.get('camera') or {}
+            if camera.get('focus'):
+                camera['focus'] = [key for key in camera['focus'] if key not in rejected] or None
+    _record_validation_warning(job, {'issues': records}, 'subject_handoff')
+    if emit:
+        emit('log', '[previs-validation] 미등록 객체와 관련 동작 영상 위임 · ' + ', '.join(rejected.values()))
+
+
 def _registered_direction(value, job, source, *, stage='registry',emit=None, warning_only=False):
     registry = job['objectRegistry']
     def record(report):
@@ -111,6 +165,12 @@ def _registered_direction(value, job, source, *, stage='registry',emit=None, war
             record(error.object_registry_report)
         raise
     record(report)
+    if warning_only and any(row['status'] == 'unresolved' for row in report['candidates']):
+        _delegate_unregistered_subjects(result, report, job, emit)
+        if not result.get('subjects'):
+            raise SceneObjectLinkError('프리비즈 실행 객체 없음', [{'path': 'subjects',
+                                       'message': 'no validated proxy subjects'}], stage=stage)
+        result, report = bind_object_registry(result, registry, source, warning_only=True)
     _record_validation_warning(job,report,stage)
     reject_invalid_object_links(job, report['issues'], stage)
     if report.get('normalizationChanges'):
@@ -521,7 +581,6 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                 'unverified_movement_destination': '이동 목적지를 확정할 수 없어 프리비즈에서는 제자리를 유지하고 원래 동작을 최종 영상에 위임합니다.',
             }.get(change.get('reason')))
         ]
-        reject_invalid_object_links(job, recovery_issues, 'partial_direction_recovery')
         _record_validation_warning(job, {'issues': recovery_issues}, 'partial_direction_recovery')
         if recovery_issues:
             emit('log', f'[previs-validation] 부분 보정 · 미확정 동작·조건 {len(recovery_issues)}건 위임 · 실행 계속')
