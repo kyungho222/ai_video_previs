@@ -11,9 +11,33 @@ from ..scene.scene_direction import direction_wire_schema, flatten_card_beats
 from ..scene.scene_intent import request_sources
 from .policy import DEFAULT_REPAIR_MODEL, DESIGN_ATTEMPT_LIMIT, DESIGN_REPAIR_STAGE, PLAN_INSTRUCTIONS, REPAIR_INSTRUCTIONS, INITIAL_DESIGN_STAGE, RUNTIME_CORRECTION_LIMIT
 from .adaptation import adapt_with_completion
+from .execution import SceneDesignError
 from copy import deepcopy
 from .previs_diagnostics import validation_issue_details
 from ..service.pipeline_log import log_message, logger
+
+
+class SceneObjectLinkError(SceneDesignError):
+    """A confirmed object identity or action binding invalidates the design."""
+
+
+def reject_invalid_object_links(job, issues, stage):
+    if not job.get('regenerateIncomplete'):
+        return
+    blocking = []
+    for issue in issues:
+        path = issue.get('path', '')
+        field = path.rsplit('.', 1)[-1]
+        if issue.get('objectId') == 'camera':
+            continue
+        if (path == 'subjects' or path.startswith(('subjects[', 'initialOwnership', 'executionLinks.attachments',
+                                                   'executionLinks.contacts'))
+                or issue.get('kind') == 'occupied_hand'
+                or (path.startswith(('beats[', 'tracks[')) and
+                    field in ('subject', 'target', 'interactionTarget', 'releaseTarget', 'ownership', 'handPosition'))):
+            blocking.append(issue)
+    if blocking:
+        raise SceneObjectLinkError('인물·소품 연결 검증 실패', blocking, stage=stage)
 
 
 def _emit_validation_summary(emit, report, stage):
@@ -53,6 +77,7 @@ def _verify_execution(execution, job, emit):
     report=verify_execution_registry(execution,job['objectRegistry'],warning_only=True)
     previous = job.get('executionRegistryLogSummary')
     _record_validation_warning(job,report,'execution_registry')
+    reject_invalid_object_links(job, report['issues'], 'execution_registry')
     signature = deepcopy({key: report.get(key, []) for key in
                           ('issues', 'normalizationChanges', 'deferredActions', 'deferredOwnership', 'candidates')})
     if signature != previous:
@@ -87,6 +112,7 @@ def _registered_direction(value, job, source, *, stage='registry',emit=None, war
         raise
     record(report)
     _record_validation_warning(job,report,stage)
+    reject_invalid_object_links(job, report['issues'], stage)
     if report.get('normalizationChanges'):
         job.setdefault('directionAdjustments', []).extend(deepcopy(report['normalizationChanges']))
     for proposal in report['candidates']:
@@ -121,7 +147,8 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         semantic_issue = any(row.get('kind') == 'ai_execution_preflight' and row.get('status') == 'mismatch'
                              and row.get('sourceQuote') for row in issues)
         gemma_regeneration = model in ('gemma4-26b-a4b-it', 'google/gemma-4-26B-A4B-it')
-        if card_issue or gemma_regeneration:
+        link_regeneration = rejected[-1].get('reason') == 'object_link_validation'
+        if card_issue or (gemma_regeneration and not link_regeneration):
             model = job.get('repairModel') or DEFAULT_REPAIR_MODEL
         if card_issue:
             instruction += (' Provide at least one beat for each expected source card. '
@@ -137,7 +164,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                             'one requested motion. Place distinct successive actions in separate beats on the same card, '
                             'preserving its timing and camera continuity.')
             emit('log', f'[previs-regeneration] 같은 인물의 동작 채널 충돌 · 새 설계 모델 {model}')
-        elif gemma_regeneration and not (card_issue or semantic_issue):
+        elif gemma_regeneration and not (card_issue or semantic_issue or link_regeneration):
             emit('log', f'[previs-regeneration] Gemma 설계 검증 오류 · 새 설계 모델 {model}')
         payload['regeneration'] = {
             'instruction': instruction,
@@ -382,6 +409,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                     or validation_issue_details((trace or {}).get('direction') or value,issues,job['objectRegistry'])})
             emit('checkpoint', None)
             emit('log', '[previs-design] 검증 오류: ' + json.dumps(issues, ensure_ascii=False))
+            reject_invalid_object_links(job, issues, 'scene_design')
             warnings_only = job.get('validationWarningsOnly')
             if job.get('regenerateIncomplete') and not warnings_only:
                 from .execution import SceneDesignError
@@ -425,6 +453,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                         or validation_issue_details(recovery_input,getattr(recovery_error,'issues',[]),job['objectRegistry'])})
                 emit('log', '[previs-design] 실행 가능한 장면 복구 실패: ' + str(recovery_error))
                 conflicts = getattr(recovery_error, 'issues', [])
+                reject_invalid_object_links(job, conflicts, 'local_recovery')
                 if (repairing or len(conflicts) != 1 or conflicts[0].get('kind') != 'occupied_hand'
                         or job.get('ownershipDesignRepair')):
                     continue
@@ -485,6 +514,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                 'unverified_movement_destination': '이동 목적지를 확정할 수 없어 프리비즈에서는 제자리를 유지하고 원래 동작을 최종 영상에 위임합니다.',
             }.get(change.get('reason')))
         ]
+        reject_invalid_object_links(job, recovery_issues, 'partial_direction_recovery')
         _record_validation_warning(job, {'issues': recovery_issues}, 'partial_direction_recovery')
         if recovery_issues:
             emit('log', f'[previs-validation] 부분 보정 · 미확정 동작·조건 {len(recovery_issues)}건 위임 · 실행 계속')

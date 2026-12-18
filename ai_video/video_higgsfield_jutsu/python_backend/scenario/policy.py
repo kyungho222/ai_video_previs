@@ -31,6 +31,12 @@ titles, sound effects, and discussion of dialogue are insufficient on their own.
 Return scope=none when no spoken dialogue is authorized, all only when every scene is
 explicitly requested to contain dialogue, and some for a general request, specific scenes,
 or a mix of dialogue and explicitly silent scenes. Honor explicit silence and exclusions.
+For some or all, copy the exact continuous passage from the supplied title or summary that
+explicitly authorizes speech or contains words assigned to a speaker. Put it in
+spokenRequestEvidence. The passage must include the speech request or speaker context.
+A greeting, reaction, interaction, or facial movement alone does not establish speech.
+Do not infer a request from the genre or write evidence yourself. If speech is ambiguous
+or the brief supplies no such passage, return scope=none and spokenRequestEvidence="".
 Set allowRepeatedDialogue=true only if the brief authorizes the same speaker to say the
 same words more than once. A quoted line mentioned once, several visual beats, multiple
 scenes with dialogue, and different speakers saying the same words do not authorize replay.

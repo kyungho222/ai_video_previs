@@ -9,7 +9,7 @@ from ..policy.prompt_filter import PROMPT_FILTER_FORMATS, apply_presentation_rul
 from .policy import DEFAULT_REPAIR_MODEL, DESIGN_ATTEMPT_LIMIT, DESIGN_REPAIR_STAGE, PARTIAL_REPAIR_STAGE, PLAN_INSTRUCTIONS, DEFAULT_INITIAL_DESIGN_MODEL, INITIAL_DESIGN_STAGE, PREFLIGHT_REPAIR_STAGE, RUNTIME_CORRECTION_LIMIT
 from .code_proposal import STAGE as SHARED_FIX_STAGE, propose_shared_fix
 from .hybrid_motion import STAGE as HYBRID_MOTION_STAGE
-from .planning import plan_scene, _record_validation_warning
+from .planning import plan_scene, _record_validation_warning, reject_invalid_object_links, SceneObjectLinkError
 from .rendering import RENDERABLE_SCENE_GATE_STATES, finalize_current_previs
 from ..scene.scene_recovery import fallback_previs_scene
 from ..integrations.remote_tools import operation_recovery_needed
@@ -21,7 +21,7 @@ from ..blender_previs.generation import (
     MODEL as DIRECT_BLENDER_MODEL, STAGE as BLENDER_SCRIPT_STAGE,
 )
 from ..blender_previs.execution import execute_direct_previs
-from .policy import DESIGN_REGENERATION_LIMIT, GEMMA_JSON_MODE
+from .policy import DESIGN_REGENERATION_LIMIT, OBJECT_LINK_REGENERATION_LIMIT, GEMMA_JSON_MODE
 from ..scene.scene_contract import SceneValidationError
 
 
@@ -45,13 +45,17 @@ def _rejected_candidate_summary(error):
     return ' | '.join(reasons) or log_message(error)
 
 
-async def _build_with_regeneration(request, client, job, history, emit):
+async def _build_with_regeneration(request, client, job, history, emit, *, warnings_only=False):
     original = deepcopy(job)
     attempts = []
-    for attempt in range(1, DESIGN_REGENERATION_LIMIT + 2):
-        job['previsRegeneration'] = {'attempt': attempt, 'maxRegenerations': DESIGN_REGENERATION_LIMIT,
+    max_regenerations = (OBJECT_LINK_REGENERATION_LIMIT if warnings_only
+                         else max(DESIGN_REGENERATION_LIMIT, OBJECT_LINK_REGENERATION_LIMIT))
+    for attempt in range(1, max_regenerations + 2):
+        job['previsRegeneration'] = {'attempt': attempt, 'maxRegenerations': max_regenerations,
                                      'rejectedAttempts': attempts}
         try:
+            if warnings_only:
+                return await _build_scene_attempt(request, client, job, history, emit)
             design = await plan_scene(request, job, history, emit)
             operations_before = len(job.get('codeOperations', []))
             try:
@@ -71,16 +75,21 @@ async def _build_with_regeneration(request, client, job, history, emit):
                                        stage='render_result')
             return output
         except (SceneDesignError, SceneValidationError) as error:
+            object_link_error = isinstance(error, SceneObjectLinkError)
+            if warnings_only and not object_link_error:
+                raise
+            limit = OBJECT_LINK_REGENERATION_LIMIT if object_link_error else DESIGN_REGENERATION_LIMIT
             stage = getattr(error, 'stage', 'scene_design')
             model = job.get('initialDesignModel') or job.get('initialDesignRequestedModel') or job.get('chatModel')
             attempts.append({'attempt': attempt, 'stage': stage, 'model': model, 'issues': deepcopy(error.issues),
                              'designValidation': deepcopy(job.get('designValidation', [])),
-                             'projectId': job.get('sceneProjectId')})
+                             'projectId': job.get('sceneProjectId'),
+                             **({'reason': 'object_link_validation'} if object_link_error else {})})
             emit('checkpoint', None)
             summary = _rejected_candidate_summary(error)
-            context = f'{attempt}/{DESIGN_REGENERATION_LIMIT + 1}차 · 단계={stage} · 모델={log_message(model or "-")}'
-            if attempt > DESIGN_REGENERATION_LIMIT:
-                outcome = '후보 거부 · 재생성 비활성' if DESIGN_REGENERATION_LIMIT == 0 else '최종 후보 거부'
+            context = f'{attempt}/{limit + 1}차 · 단계={stage} · 모델={log_message(model or "-")}'
+            if attempt > limit:
+                outcome = '후보 거부 · 재생성 비활성' if limit == 0 else '최종 후보 거부'
                 emit('log', f'[previs-regeneration] {outcome} · {context} · 원인 {len(error.issues)}건 · {summary}')
                 raise RuntimeError('프리비즈가 연출 검증을 통과하지 못했습니다. ' + summary) from error
             operations = job.get('codeOperations', [])
@@ -98,9 +107,12 @@ async def _build_with_regeneration(request, client, job, history, emit):
 
 async def build_scene(request, client, job, history, emit):
     if job.get('regenerateIncomplete'):
-        if not job.get('validationWarningsOnly'):
-            return await _build_with_regeneration(request, client, job, history, emit)
-        job['previsRegeneration'] = {'attempt': 1, 'maxRegenerations': 0, 'rejectedAttempts': []}
+        return await _build_with_regeneration(request, client, job, history, emit,
+                                              warnings_only=bool(job.get('validationWarningsOnly')))
+    return await _build_scene_attempt(request, client, job, history, emit)
+
+
+async def _build_scene_attempt(request, client, job, history, emit):
     budget = job.setdefault('runtimeCorrectionBudget', {'used': 0, 'limit': RUNTIME_CORRECTION_LIMIT})
     budget['limit'] = RUNTIME_CORRECTION_LIMIT
     recoverable=(ValueError,TypeError,KeyError,AttributeError,RuntimeError,TimeoutError,ConnectionError,httpx.HTTPError)
@@ -110,6 +122,8 @@ async def build_scene(request, client, job, history, emit):
         emit('checkpoint',None)
     try:
         design = await plan_scene(request, job, history, emit)
+    except SceneObjectLinkError:
+        raise
     except recoverable as error:
         # A provider refusal is not a faulty execution contract to work around.
         response=job.get('rawSceneModelResponse') or {}
@@ -126,9 +140,11 @@ async def build_scene(request, client, job, history, emit):
             return await run_scene(client, job, design, history, emit, correction_request=request,
                                    **({'review_request': request} if request is not None else {}),
                                    **({'prepared': True} if prepared else {}))
-        except SceneQualityGateError:
+        except (SceneQualityGateError, SceneObjectLinkError):
             raise
         except recoverable as error:
+            if isinstance(error, SceneValidationError):
+                reject_invalid_object_links(job, error.issues, 'execution_preparation')
             operations=job.get('codeOperations',[])[before:]
             if not operations and operation_recovery_needed(error):
                 if resumed_before_submission:

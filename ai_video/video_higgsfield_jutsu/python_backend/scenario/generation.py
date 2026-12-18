@@ -11,7 +11,8 @@ from ..service.pipeline_log import logger
 from ..policy.prompt_filter import (
     PROMPT_FILTER_MODEL, apply_presentation_rules, filter_user_prompts, model_object, check_local_terms,
 )
-from .contract import MIN_SCENES, SCENARIO_DIALOGUE_FORMAT, SCENARIO_FORMAT, resolve_scenario_duration, validate_authored_timing
+from .contract import (MIN_SCENES, SCENARIO_DIALOGUE_FORMAT, SCENARIO_FORMAT, resolve_scenario_duration,
+                       strip_scenario_banner, validate_authored_timing)
 from .policy import (DIRECTION_INSTRUCTIONS, SCENARIO_ATMOSPHERES, SCENARIO_DIALOGUE_INSTRUCTIONS,
                      SCENARIO_INSTRUCTIONS)
 from .response import normalize_scenario_response, scenario_dialogue_issues
@@ -40,16 +41,23 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
     source = {'title': title, 'summary': summary, 'duration': duration, 'minimumScenes': MIN_SCENES}
     intent_response = await _request_cards({
         'model': model, 'instructions': SCENARIO_DIALOGUE_INSTRUCTIONS,
-        'max_output_tokens': 256,
+        'max_output_tokens': 1024,
         'input': [{'role': 'user', 'content': json.dumps(source, ensure_ascii=False)}],
         'text': {'format': SCENARIO_DIALOGUE_FORMAT},
     }, api_key, transport, capture, "시나리오 발화 의도 분석")
+    fallback_route = intent_response.get('_model_route') or {}
+    model = fallback_route.get('model') or model
     try:
         intent = model_object(intent_response)
         scope = intent['scope']
-        allow_repeated_dialogue = intent.get('allowRepeatedDialogue') is True
         if scope not in ('none', 'some', 'all'):
             raise ValueError('invalid dialogue scope')
+        evidence = intent.get('spokenRequestEvidence')
+        evidence = evidence.strip() if isinstance(evidence, str) else ''
+        if scope != 'none' and (not evidence or not any(evidence in part for part in (title, summary))):
+            logger.info('[요청 %s] 사용자 원문 발화 요청 근거 미확인 · 무발화 기본값 적용', request_id)
+            scope = 'none'
+        allow_repeated_dialogue = scope != 'none' and intent.get('allowRepeatedDialogue') is True
     except (KeyError, TypeError, ValueError):
         raise RuntimeError('시나리오의 발화 요청 여부를 확인하지 못했습니다.') from None
     logger.info('[요청 %s] 시나리오 발화 범위 · %s · 동일 화자 반복=%s',
@@ -95,21 +103,28 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
                 raise
             attempt_body = body
             continue
-        issue = scenario_dialogue_issues(scenes, scope, allow_repeated_dialogue=allow_repeated_dialogue)
+        cards = [
+            {**scene, 'prompt': strip_scenario_banner(scene['prompt'], title, summary)}
+            for scene in scenes
+        ]
+        issue = scenario_dialogue_issues(
+            cards, scope, allow_repeated_dialogue=allow_repeated_dialogue, allow_silent=True,
+        )
         if not issue:
             return {"scenes": scenes, "ai_usage": usage}
         logger.warning('[요청 %s] 시나리오 발화 검증 불일치 · 범위=%s · 시도 %d/%d · %s',
                        request_id, scope, attempt, max_attempts, issue)
         if attempt == max_attempts:
-            raise RuntimeError('시나리오 대사가 사용자 요청과 일치하지 않습니다. 시나리오를 다시 생성해 주세요.')
+            raise RuntimeError(f'시나리오 대사가 사용자 요청과 일치하지 않습니다. {issue}')
         attempt_body = {
             **body,
             'instructions': body['instructions'] + (
                 f'\nFix the dialogue mismatch: {issue} Preserve the previous card titles, actions, '
-                'camera directions, and all already valid dialogue.'
+                'camera directions, and all already valid dialogue. Put each spoken line in prompt on its '
+                'own line as speaker: "exact words" [delivery]. Do not copy the source brief into the cards.'
             ),
             'input': [*body['input'], {'role': 'user', 'content': json.dumps(
-                {'previousCards': scenes}, ensure_ascii=False)}],
+                {'previousCards': cards}, ensure_ascii=False)}],
         }
 
 
@@ -119,7 +134,7 @@ async def _request_cards(body, api_key, transport, usage_sink, label):
         return await request_openai(
             http, api_key, "responses", body,
             lambda _kind, value: logging.getLogger(__name__).info("%s", value),
-            stage_label=label, usage_sink=usage_sink, allow_fallback=True,
+            stage_label=label, usage_sink=usage_sink, fallback_model=PROMPT_FILTER_MODEL,
         )
 
 

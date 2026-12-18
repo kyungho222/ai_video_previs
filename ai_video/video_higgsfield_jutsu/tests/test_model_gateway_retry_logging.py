@@ -130,3 +130,30 @@ def test_initial_gemma_read_deadline_only_speeds_up_read_timeout_fallback(
         with pytest.raises(failure):
             asyncio.run(run())
     assert calls == expected
+
+
+def test_openai_unauthorized_stops_same_key_retry_and_redacts_provider_detail(caplog):
+    model = 'gpt-6.1-terra'
+    attempts = []
+
+    def respond(request):
+        attempts.append(json.loads(request.content)['model'])
+        return httpx.Response(401, headers={'x-request-id': 'req_test'}, json={
+            'error': {'code': 'invalid_api_key', 'message': 'Incorrect API key provided: sk-proj-****TAIL'},
+        })
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            return await routed_post(client, 'test', 'responses', {
+                'model': model, 'input': 'scene',
+                'text': {'format': {'name': 'scenario_dialogue_intent'}},
+            }, config={})
+
+    with caplog.at_level(logging.DEBUG, logger='uvicorn.error'):
+        assert asyncio.run(run()).status_code == 401
+
+    assert attempts == [model]
+    assert 'code=invalid_api_key' in caplog.text
+    assert 'provider_request_id=req_test' in caplog.text
+    assert 'selected=none' in caplog.text
+    assert 'TAIL' not in caplog.text

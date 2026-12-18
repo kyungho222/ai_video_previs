@@ -428,8 +428,9 @@ SCENARIO_DIALOGUE_FORMAT = {
         "properties": {
             "scope": {"type": "string", "enum": ["none", "some", "all"]},
             "allowRepeatedDialogue": {"type": "boolean"},
+            "spokenRequestEvidence": {"type": "string"},
         },
-        "required": ["scope", "allowRepeatedDialogue"],
+        "required": ["scope", "allowRepeatedDialogue", "spokenRequestEvidence"],
     },
 }
 

@@ -73,3 +73,75 @@ def test_failed_ownership_repair_preserves_valid_actions_and_each_camera():
     assert warning['originalAction']['target'] == 'book'
     assert warning['sourceCards'] == [1]
     assert completion_outcome(job)['completionStatus'] == 'incomplete'
+
+
+
+def test_object_link_error_restarts_the_design_and_never_renders_rejected_candidate(monkeypatch):
+    import asyncio
+
+    from ai_video.video_higgsfield_jutsu.python_backend.previs import planning, workflow
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_contract import SceneValidationError
+
+    job = {'id': 'job', 'request': 'original', 'regenerateIncomplete': True, 'validationWarningsOnly': True}
+    calls = []
+    issue = {'path': 'tracks[0].interactionTarget', 'message': 'requires a distinct destination prop'}
+
+    async def plan(request, current, history, emit):
+        attempt = current['previsRegeneration']['attempt']
+        assert current['request'] == 'original'
+        assert 'sceneDesign' not in current
+        calls.append(('design', attempt))
+        current['sceneDesign'] = {'attempt': attempt}
+        return current['sceneDesign']
+
+    async def run(client, current, design, history, emit, **kwargs):
+        attempt = design['attempt']
+        if attempt == 1:
+            raise SceneValidationError([issue])
+        calls.append(('render', attempt))
+        return {'completionStatus': 'complete'}
+
+    monkeypatch.setattr(workflow, 'plan_scene', plan)
+    monkeypatch.setattr(workflow, 'run_scene', run)
+    result = asyncio.run(workflow.build_scene(None, None, job, [], lambda *_: None))
+    assert result['completionStatus'] == 'complete'
+    assert calls == [('design', 1), ('design', 2), ('render', 2)]
+    assert job['previsRegeneration']['rejectedAttempts'][0]['issues'] == [issue]
+
+    registry = build_object_registry('A man sits.')
+    candidate = {'subjects': [
+        {'id': 'candidate_1', 'label': 'unmentioned guest', 'kind': 'human'},
+    ]}
+    import pytest
+    with pytest.raises(planning.SceneObjectLinkError):
+        planning._registered_direction(candidate, {**job, 'objectRegistry': registry},
+                                       'A man sits.', stage='raw_registry', warning_only=True)
+    planning.reject_invalid_object_links(job, [
+        {'path': 'beats[0].actions[0].subject', 'objectId': 'camera'},
+        {'path': 'camera.framing'},
+    ], 'raw_registry')
+
+
+def test_repeated_object_link_failure_stops_without_minimal_render(monkeypatch):
+    import asyncio
+    import pytest
+
+    from ai_video.video_higgsfield_jutsu.python_backend.previs import workflow
+
+    job = {'id': 'job', 'regenerateIncomplete': True, 'validationWarningsOnly': True}
+
+    async def plan(request, current, history, emit):
+        workflow.reject_invalid_object_links(current, [
+            {'path': 'initialOwnership[0].prop', 'message': 'invalid owner or prop'}
+        ], 'raw_registry')
+
+    async def run(*args, **kwargs):
+        pytest.fail('Rejected candidate entered execution')
+
+    monkeypatch.setattr(workflow, 'plan_scene', plan)
+    monkeypatch.setattr(workflow, 'run_scene', run)
+    with pytest.raises(RuntimeError, match='initialOwnership'):
+        asyncio.run(workflow.build_scene(None, None, job, [], lambda *_: None))
+    assert job['previsRegeneration']['attempt'] == 2
+    assert len(job['previsRegeneration']['rejectedAttempts']) == 2
+    assert 'previsFallback' not in job

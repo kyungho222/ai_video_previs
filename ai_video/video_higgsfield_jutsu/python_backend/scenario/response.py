@@ -20,17 +20,19 @@ from .sections import GUIDE_HEADING, SCENE_HEADING, order_scenario_sections, sce
 
 _SPOKEN_LINE = re.compile(
     r'(?m)(?:^|(?<=[.!?。！？])[ \t]+)[ \t]*(?:[-*+][ \t]+)?(?:대사[ \t]*[:：][ \t]*)?'
-    r'(?:(?:화자|speaker)[ \t]*[:：][ \t]*)?([^:：\r\n"“!.?。！？]{1,80})[:：][ \t]*'
-    r'(?:"([^"\r\n]+)"|“([^”\r\n]+)”)', re.I,
+    r'(?:(?:발화자|화자|speaker)[ \t]*[:：][ \t]*)?(?:\*\*)?'
+    r'([^*:：\r\n"“!.?。！？]{1,80}?)(?:\*\*)?[:：](?:\*\*)?[ \t]*(?:\r?\n[ \t]*)?'
+    r'(?:"((?:[^"\\]|\\.)+)"|“([^”]+)”)', re.I,
 )
 _NON_SPEAKER_LABELS = {
     '대사', '발성', '자막', '화면 텍스트', '인용문', '나레이션', '내레이션',
     '제목', '화면 문구', '간판', '화면 자막', 'title', 'dialogue', 'caption',
-    'subtitle', 'on-screen text', 'narration',
+    'subtitle', 'on-screen text', 'narration', '배경', '의상', '카메라', '행동', '시간',
+    '개요', '연출', '효과음', 'background', 'wardrobe', 'camera', 'action', 'time',
 }
 
 
-def scenario_dialogue_issues(scenes, scope, *, allow_repeated_dialogue=False):
+def scenario_dialogue_issues(scenes, scope, *, allow_repeated_dialogue=False, allow_silent=False):
     spoken = set()
     occurrences = {}
     for index, scene in enumerate(scenes, 1):
@@ -42,19 +44,21 @@ def scenario_dialogue_issues(scenes, scope, *, allow_repeated_dialogue=False):
             spoken.add(index)
             key = (speaker.replace(' ', ''), words.casefold().rstrip(' .!?,…。！？'))
             occurrences.setdefault(key, []).append(index)
+    if allow_silent and not spoken:
+        return ''
     if scope == 'none' and spoken:
-        return f'Remove unauthorized spoken lines from scene cards {sorted(spoken)}.'
+        return f'대사 요청이 없지만 씬 {sorted(spoken)}에 발화가 추가되었습니다. 해당 대사를 삭제하세요.'
     if not allow_repeated_dialogue:
         duplicates = sorted({index for cards in occurrences.values() if len(cards) > 1 for index in cards})
         if duplicates:
-            return (f'The same speaker repeats identical words in scene cards {duplicates}. '
-                    'Keep each line once in the scene that fits the original request and remove extra copies. '
-                    'Where dialogue is requested in every scene, write a distinct appropriate line for the other scenes.')
+            return (f'씬 {duplicates}에 같은 화자의 동일한 대사가 반복됩니다. '
+                    '사용자 요청에 맞는 위치에 한 번만 유지하고 나머지는 삭제하세요. '
+                    '모든 씬에 대사가 필요하면 나머지 씬에는 맥락에 맞는 다른 대사를 작성하세요.')
     if scope == 'all' and len(spoken) < len(scenes):
         missing = [index for index in range(1, len(scenes) + 1) if index not in spoken]
-        return f'Add speaker-labelled spoken lines to scene cards {missing}.'
+        return f'씬 {missing}에 요청된 대사가 빠졌습니다. 해당 씬에 화자와 대사를 넣으세요.'
     if scope == 'some' and not spoken:
-        return 'Add the requested speaker-labelled spoken lines to the appropriate scene cards.'
+        return '요청된 대사가 씬에 없습니다. 해당 씬의 본문에 화자와 대사를 넣으세요.'
     return ''
 
 

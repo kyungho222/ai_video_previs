@@ -10,6 +10,7 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 from ai_video.model_gateway import routed_post
+from ai_video.model_gateway.routing import FALLBACK_MODEL
 from ..usage.ai_usage import model_attempt_meter
 from ..policy.prompt_filter import guard_model_request
 from .openai_accounts import openai_routing_options
@@ -23,7 +24,7 @@ class MappingRequestInterrupted(RuntimeError):
 
 async def request_openai(http, api_key, path, body, emit, *, stage_label=None, sleep=asyncio.sleep,
                          usage_sink=None, job_id=None, session_id=None, allow_fallback=True,
-                         gemma_fallback_read_timeout=None):
+                         gemma_fallback_read_timeout=None, fallback_model=FALLBACK_MODEL):
     stage = body.get('text',{}).get('format',{}).get('name','')
     mapping_request = path == 'responses' and stage == 'spatial_asset_mapping'
     if path == 'responses' and not mapping_request and 'max_output_tokens' not in body:
@@ -52,7 +53,7 @@ async def request_openai(http, api_key, path, body, emit, *, stage_label=None, s
             may_retry_design = attempt == 0 and stage == 'previs_scene_design'
             try:
                 response = await routed_post(http, api_key, path, body, allow_fallback=allow_fallback,
-                                             on_attempt=meter,
+                                             on_attempt=meter, fallback_model=fallback_model,
                                              gemma_fallback_read_timeout=gemma_fallback_read_timeout,
                                              failure_log_level=logging.DEBUG if may_retry_design else logging.WARNING,
                                              **openai_routing_options())
@@ -63,7 +64,7 @@ async def request_openai(http, api_key, path, body, emit, *, stage_label=None, s
                         + ' · API 키/권한 확인 필요 · Higgsfield 재인증 대상 아님')
                 if response.extensions.get('model_fallback'):
                     fallback_used = True
-                    # Any subsequent retry stays on GPT; do not restart the failed provider.
+                    # Keep subsequent retries on the selected fallback.
                     body = {**body, 'model':route_metadata['model']}
                 try:
                     data = response.json()

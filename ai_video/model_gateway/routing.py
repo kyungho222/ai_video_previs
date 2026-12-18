@@ -250,6 +250,8 @@ def _error_diagnostics(response, body):
     if response is None:
         return 'unavailable', '-', '-'
     request_id = _safe_code(response.headers.get('x-request-id') or response.headers.get('request-id'))
+    if response.status_code == 401:
+        return 'API authentication rejected', '-', request_id
     try:
         data = response.json()
     except (ValueError, TypeError):
@@ -300,7 +302,7 @@ def _error_diagnostics(response, body):
     return message or 'empty_error_message', param, request_id
 
 
-def _log_failure(body, route, status, code, *, fallback, response=None,
+def _log_failure(body, route, status, code, *, fallback_model=None, response=None,
                  level=logging.WARNING, elapsed=None, read_timeout=None):
     stage = _safe_code(body.get('text',{}).get('format',{}).get('name') or 'responses')
     detail, param, request_id = _error_diagnostics(response, body)
@@ -311,15 +313,15 @@ def _log_failure(body, route, status, code, *, fallback, response=None,
     logging.getLogger('uvicorn.error').log(
         level,
         '[model-routing] %s · 호출 실패 · stage=%s · provider=%s · model=%s · HTTP=%s · code=%s · param=%s · provider_request_id=%s · detail=%s · selected=%s',
-        'fallback' if fallback else 'call_failed', stage,
+        'fallback' if fallback_model else 'call_failed', stage,
         route.provider if route else 'unresolved', route.model if route else canonical_model(body.get('model')),
-        status, code, param, request_id, detail, FALLBACK_MODEL if fallback else 'none',
+        status, code, param, request_id, detail, fallback_model or 'none',
     )
 
 
 async def routed_post(http, openai_key, path, body, *, config=None, allow_fallback=True,
                       openai_key_resolver=None, on_attempt=None, failure_log_level=logging.WARNING,
-                      gemma_fallback_read_timeout=None):
+                      gemma_fallback_read_timeout=None, fallback_model=FALLBACK_MODEL):
     """Retry the selected model once, with optional early fallback on a Gemma read timeout."""
 
     async def post_attempt(payload, *, route=None, read_timeout=None):
@@ -380,6 +382,10 @@ async def routed_post(http, openai_key, path, body, *, config=None, allow_fallba
             return await openai_key_resolver(openai_key)
         return None
 
+    fallback_model = canonical_model(fallback_model)
+    fallback_mapping = _model_mapping(fallback_model)
+    fallback_provider = fallback_mapping.get('provider', 'openai')
+    fallback_key_provider = fallback_mapping.get('api_key_name') or fallback_provider
     key_override = await account_key(body.get('model'))
     client_read_timeout = getattr(getattr(http, 'timeout', None), 'read', None)
     for attempt in range(2):
@@ -399,21 +405,26 @@ async def routed_post(http, openai_key, path, body, *, config=None, allow_fallba
             code, safety = _response_failure(response, body)
             if code is None:
                 return response
+            if (response.status_code == 401 and route.provider == 'openai'
+                    and (route.options.get('api_key_name') or route.provider) == 'openai'):
+                # Retry only through a fallback with a separate credential.
+                allow_fallback = allow_fallback and fallback_key_provider != 'openai'
+                break
         except (httpx.TransportError, ValueError) as caught:
             error = caught
             code = type(caught).__name__
         selected_model = route.model if route else canonical_model(body.get('model'))
-        if (attempt or not allow_fallback or selected_model == FALLBACK_MODEL or safety
+        if (attempt or not allow_fallback or selected_model == fallback_model or safety
                 or (read_timeout is not None and isinstance(error, httpx.ReadTimeout))):
             break
         _log_failure(body, route, response.status_code if response is not None else '-',
-                     code, fallback=False, response=response, level=logging.DEBUG,
+                     code, response=response, level=logging.DEBUG,
                      elapsed=time.monotonic() - attempt_started,
                  read_timeout=client_read_timeout if read_timeout is None else read_timeout)
     selected_model = route.model if route else canonical_model(body.get('model'))
-    fallback = allow_fallback and selected_model != FALLBACK_MODEL and not safety
+    fallback = allow_fallback and selected_model != fallback_model and not safety
     _log_failure(body, route, response.status_code if response is not None else '-', code,
-                 fallback=fallback, response=response,
+                 fallback_model=fallback_model if fallback else None, response=response,
                  level=logging.INFO if fallback else failure_log_level,
                  elapsed=time.monotonic() - attempt_started,
                  read_timeout=client_read_timeout if read_timeout is None else read_timeout)
@@ -421,23 +432,28 @@ async def routed_post(http, openai_key, path, body, *, config=None, allow_fallba
         if error:
             raise error
         return response
-    fallback_body = {**body, 'model':FALLBACK_MODEL,
-                     'max_output_tokens':max(4096,body.get('max_output_tokens') or 0)}
-    if key_override is None:
-        key_override = await account_key(FALLBACK_MODEL)
-    fallback_route = resolve_model(FALLBACK_MODEL, config=config, openai_key=openai_key,
-                                   openai_key_override=key_override)
+    fallback_body = {**body, 'model':fallback_model}
+    if fallback_provider == 'openai':
+        fallback_body['max_output_tokens'] = max(4096, body.get('max_output_tokens') or 0)
+    fallback_key = key_override if fallback_key_provider == 'openai' else None
+    if fallback_key is None:
+        fallback_key = await account_key(fallback_model)
+    try:
+        fallback_route = resolve_model(fallback_model, config=config, openai_key=openai_key,
+                                       openai_key_override=fallback_key)
+    except ValueError as error:
+        raise RuntimeError(f'대체 모델 {fallback_model}의 연결 설정을 확인하세요.') from error
     fallback_started = time.monotonic()
     try:
         result = await post_attempt(fallback_body, route=fallback_route)
     except httpx.TransportError as error:
         # Preserve the selected fallback even when no HTTP response is available.
-        error.model_fallback = {'provider':'openai', 'model':FALLBACK_MODEL}
-        _log_failure(fallback_body, fallback_route, '-', type(error).__name__, fallback=False, level=failure_log_level,
+        error.model_fallback = {'provider':fallback_route.provider, 'model':fallback_route.model}
+        _log_failure(fallback_body, fallback_route, '-', type(error).__name__, level=failure_log_level,
                      elapsed=time.monotonic() - fallback_started, read_timeout=client_read_timeout)
         raise
-    result.extensions['model_fallback'] = {'from':selected_model, 'to':FALLBACK_MODEL, 'reason':code}
+    result.extensions['model_fallback'] = {'from':selected_model, 'to':fallback_model, 'reason':code}
     fallback_code, _ = _response_failure(result, fallback_body)
     if fallback_code:
-        _log_failure(fallback_body, fallback_route, result.status_code, fallback_code, fallback=False, response=result, level=failure_log_level)
+        _log_failure(fallback_body, fallback_route, result.status_code, fallback_code, response=result, level=failure_log_level)
     return result
