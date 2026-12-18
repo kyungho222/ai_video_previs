@@ -362,10 +362,19 @@ def repair_manipulation_roles(direction, source, *, diagnostics=None):
 def repair_authored_destinations(direction, source):
     """Replace only a contradictory no-op with a unique source-named target."""
     from .scene_execution_links import _mentions_entity
-    from .scene_contract import action_channel
+    from .scene_contract import DESTINATION_PROP_ACTIONS, action_channel
     from .scene_intent import source_scene_sections
     from ..scenario.contract import scene_directive
     result,changes=repair_manipulation_roles(direction,source)
+    subject_ids = {row['id'] for row in result.get('subjects', [])}
+    for beat_index, beat in enumerate(result.get('beats', [])):
+        for action_index, action in enumerate(beat.get('actions', [])):
+            target = action.get('target')
+            if (isinstance(target, str) and target in subject_ids and action.get('interactionTarget') == target
+                    and action.get('action') not in (*DESTINATION_PROP_ACTIONS, 'show_phone')):
+                action['interactionTarget'] = None
+                changes.append({'path': f'beats[{beat_index}].actions[{action_index}].interactionTarget',
+                                'before': target, 'after': None, 'reason': 'duplicate_primary_action_target'})
     objects={s['id']:s for s in result.get('subjects',[])}
     origins={key:s['position'][:] for key,s in objects.items()}
     yaws={key:s.get('yaw',0) for key,s in objects.items()}

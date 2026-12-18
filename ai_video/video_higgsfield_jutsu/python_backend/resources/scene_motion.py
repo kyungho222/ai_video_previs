@@ -1242,10 +1242,9 @@ def human_pose(sample):
     hip_back = -.16 * (before * (previous == 'crouch') + after * (current == 'crouch'))
     shift = sample.get('locomotionShift', .018 * neutral if action in (
         'idle', 'stand_up', 'sit', 'crouch', 'kneel') else 0.)
-    arm_action = sample.get('gesture_action') or (sample.get('vocal_action')
-        if action in ('idle','walk','run','move','turn',*_HELD_POSTURES) else None) or action
-    arm_u = sample.get('gesture_phase', sample.get('vocal_phase', u))
-    arm_seconds = sample.get('gesture_seconds', sample.get('vocal_seconds', seconds))
+    arm_action = sample.get('gesture_action') or ('idle' if action == 'speak' else action)
+    arm_u = sample.get('gesture_phase', u)
+    arm_seconds = sample.get('gesture_seconds', seconds)
     bow_arc = max(0., _scene_math.sin(_scene_math.pi * arm_u)) if arm_action == 'bow' else 0.
     # A standing greeting uses a shallow bend; a bow from a kneeling pose
     # lowers the torso far enough to read as a distinct action from the front.
@@ -1308,10 +1307,7 @@ def human_pose(sample):
             lap = [sign * .19, .28, 1.02 - crouch]
             hand = _scene_mix(hand, lap, min(1., seated))
         lift = min(1, arm_u * 3)
-        if arm_action == 'speak':
-            hand = [sign * (.32 + .025 * _scene_math.sin(arm_seconds * 3 + sign)),
-                    .12 * lift, .94 + .25 * lift + .04 * _scene_math.sin(arm_seconds * 4 + sign) - crouch]
-        elif arm_action == 'hand_heart':
+        if arm_action == 'hand_heart':
             hand = [sign * (.32 - .28 * lift), .38 * lift, .94 + .48 * lift - crouch]
         elif arm_action == 'dance':
             hand = [sign * (.32 + .18 * (.5 + .5 * _scene_math.sin(arm_seconds * 6))), .12, 1.15 + .35 * _scene_math.sin(arm_seconds * 6 + sign) - crouch]

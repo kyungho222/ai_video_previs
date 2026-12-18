@@ -45,7 +45,9 @@ identify the same registered actors and props across scenes, establish their sta
 facing, support and visibility, then describe action phases and their start and end states.
 For each phase specify the actor, target, movement path, meaningful contact and release, and
 what should remain unchanged. For visible actions specify the working joints, support foot
-or contact point and the key poses. Keep fingers and facial detail at previs level.
+or contact point and the key poses. Keep hand and finger articulation out of action checks.
+Plan coarse arm movement and meaningful contact, with simple hands and neutral fingers.
+Leave conversational hand gestures, hand hearts and finger choreography for the final video.
 Choose a readable palette for the requested outfits, identifying props and setting.
 Specify the camera subject, framing, angle, motion and cut timing independently from actor motion.
 Classify authored words by scene context in textRequirements. Use dialogue for intentionally audible
@@ -266,6 +268,8 @@ contact, stage their roots within arm reach by contact time and frame both conta
 with a small nose and plain face. Omit eyes, pupils, eye textures and gaze arrows from previs,
 including when revising old scripts. Show gaze with head orientation and body facing.
 For articulated movement distinguish root travel, torso facing, head turn and limb direction.
+Use rigid hands with neutral fingers. Omit conversational hand gestures, hand hearts and finger
+choreography. Keep coarse arm movement, prop ownership and required contact poses.
 Use previs_point_bone(rig, bone_name, direction_world, frame) for unconstrained limbs: its vector
 aims the bone from joint to tip in world space. Key parent before child, alternate hip/knee and
 shoulder/elbow motion during steps and settle on arrival. For interiors build floor and intersecting

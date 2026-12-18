@@ -978,6 +978,10 @@ def match_wardrobe_references(timeline, assets, *, subjects, bindings=(),
 
     people = {row['id']: row for row in subjects if row.get('kind') == 'human'}
     assigned_assets = {row.get('assetId') for row in bindings}
+    confirmed_wearers = {}
+    for row in bindings:
+        if row.get('purpose') in ('wear', 'wardrobe') and row.get('objectId') in people:
+            confirmed_wearers.setdefault(row.get('assetId'), []).append(row['objectId'])
     garments = {}
     for state in timeline['states']:
         if state['object'] in people:
@@ -991,6 +995,7 @@ def match_wardrobe_references(timeline, assets, *, subjects, bindings=(),
     confirmed.update(row['id'] for sample in previs_samples for row in sample.get('subjects', ())
                      if row.get('projectionPresence') == 'in_frame' and row.get('bbox'))
     candidates = {}
+    matches = {}
     compared_assets = {}
     role_mismatches = {}
     for index, asset in enumerate(assets, 1):
@@ -1001,6 +1006,12 @@ def match_wardrobe_references(timeline, assets, *, subjects, bindings=(),
                          or bool(asset.get('sourceObjectIds')))
         if job_id is not None:
             compared_assets[index] = (sorted(name[:100] for name in names if name), already_bound)
+        if wearers := confirmed_wearers.get(asset.get('id')):
+            matches[index] = tuple(dict.fromkeys(wearers))
+            continue
+        if (asset.get('purpose') == 'wear' and asset.get('sourceObjectId') in people):
+            matches[index] = (asset['sourceObjectId'],)
+            continue
         if already_bound:
             continue
         for ident, values in garments.items():
@@ -1010,10 +1021,9 @@ def match_wardrobe_references(timeline, assets, *, subjects, bindings=(),
             for title, qualifiers in _wardrobe_asset_names(asset):
                 matched_values = {value for value in values if _wardrobe_name_matches(title, value)}
                 if matched_values and qualifiers <= roles:
-                    candidates.setdefault(index, {}).setdefault(ident, set()).update(matched_values)
+                    candidates.setdefault(index, {}).setdefault(ident, set()).add(title.casefold())
                 elif matched_values and job_id is not None:
                     role_mismatches.setdefault(index, set()).add(ident)
-    matches = {}
     asset_counts = {}
     for owners in candidates.values():
         for ident, values in owners.items():
@@ -1118,6 +1128,7 @@ def apply_bound_wardrobe_defaults(design, authored, wardrobe, *, latest='', orig
             values.setdefault(row['object'], set()).add(clothing)
     defaults = {ident: next(iter(garments)) for ident, garments in values.items()
                 if ident not in timed and len(garments) == 1}
+    asset_clothing = {}
     for index, owners in wardrobe.items():
         if not 1 <= index <= len(assets):
             continue
@@ -1125,7 +1136,8 @@ def apply_bound_wardrobe_defaults(design, authored, wardrobe, *, latest='', orig
         clothing = names[0][0] if names else ''
         for ident in owners:
             if clothing and ident not in values and ident not in timed:
-                defaults.setdefault(ident, clothing)
+                asset_clothing.setdefault(ident, []).append(clothing)
+    defaults.update({ident: ', '.join(dict.fromkeys(items)) for ident, items in asset_clothing.items()})
     if not defaults:
         return design, defaults
 
@@ -1149,9 +1161,9 @@ def wardrobe_reference_line(index, wearers, *, full_sequence=None, asset=None):
         when = "throughout"
     else:
         when = "according to their resolved wardrobe timeline"
+    names = _wardrobe_asset_names(asset) if asset else []
     line = f"Image {index}: clothing worn by {', '.join(wearers)} {when}; do not stage it separately."
-    names = _wardrobe_asset_names(asset) if asset and when != 'throughout' else []
-    if names:
+    if names and when != 'throughout':
         line += f" Apply this image only where the timeline calls for {names[0][0]}."
     return line
 
@@ -1199,7 +1211,8 @@ def _wardrobe_name_matches(title, clothing):
     if not title or not clothing:
         return False
     # Keep the authored description for rendering, but allow trailing visual notes.
-    pattern = r'(?<![\w])' + re.escape(title) + r'(?:\s*옷)?$'
+    pattern = (r'(?<![\w])' + re.escape(title) +
+               r'(?:\s*옷)?(?=$|\s*[,·+&/]|(?:과|와|에)\s|\s+(?:and|with|위에|아래에|그리고|및)\s)')
     plain = re.sub(r'(?:\s*\([^()]+\))+\s*$', '', clothing)
     return any(re.search(pattern, _wardrobe_comparison_name(value), re.I) for value in (clothing, plain))
 

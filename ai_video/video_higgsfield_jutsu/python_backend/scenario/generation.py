@@ -2,6 +2,7 @@
 import json
 import logging
 import random
+import re
 
 import httpx
 from ..integrations.model_client import request_openai
@@ -16,6 +17,14 @@ from .contract import (MIN_SCENES, SCENARIO_DIALOGUE_FORMAT, SCENARIO_FORMAT, re
 from .policy import (DIRECTION_INSTRUCTIONS, SCENARIO_ATMOSPHERES, SCENARIO_DIALOGUE_INSTRUCTIONS,
                      SCENARIO_INSTRUCTIONS)
 from .response import normalize_scenario_response, scenario_dialogue_issues
+
+
+_ADD_EXCHANGE = re.compile(
+    r'(?im)(?:^|(?<=[.!?。])[ \t]*)[ \t]*(?:[-*][ \t]+)?'
+    r'(?:(?:인물(?:들)?(?:의|[ \t]+간)|서로[ \t]+간의)[ \t]*)?'
+    r'대화(?:를|도|를[ \t]+좀)?[ \t]*(?:추가|넣어(?:\s*주)?|포함)'
+    r'(?:[ \t]*(?:해(?:[ \t]*줘|[ \t]*주세요)?|해주세요|해줘|합니다|줘|주세요|십시오|세요))?[.!?。]?[ \t]*$'
+)
 
 
 async def generate_scenario(*, title, summary, model, api_key, transport, request_id=None, usage_sink=None,
@@ -67,6 +76,10 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         'some': 'Include the authorized spoken dialogue in the scenes determined by the user request.',
         'all': 'Every scene card must contain at least one authorized speaker-labelled spoken line.',
     }[scope]
+    require_exchange = scope != 'none' and bool(_ADD_EXCHANGE.search(source_text))
+    if require_exchange:
+        dialogue_rule += (' Write an audible exchange with at least two distinct speakers. '
+                          'Put each speaker and their exact words on a separate line in the scene prompt.')
     if allow_repeated_dialogue:
         dialogue_rule += ' Preserve explicitly requested repetitions at their assigned beats and counts.'
     else:
@@ -108,7 +121,7 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
             for scene in scenes
         ]
         issue = scenario_dialogue_issues(
-            cards, scope, allow_repeated_dialogue=allow_repeated_dialogue, allow_silent=True,
+            cards, scope, allow_repeated_dialogue=allow_repeated_dialogue, require_exchange=require_exchange,
         )
         if not issue:
             return {"scenes": scenes, "ai_usage": usage}

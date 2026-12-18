@@ -438,7 +438,7 @@ if (document.querySelector('[data-console-view="chat"][aria-selected="true"]')) 
 activateHistory = initUsageHistory({request, apiUrl, openHistoryJob:previs.openHistoryJob, openVideoJob:previs.openVideoJob});
 if (document.querySelector('[data-console-view="history"][aria-selected="true"]')) activateHistory();
 
-void import(apiBase + '/shortform.js?v=20261217-console-job-id')
+void import(apiBase + '/shortform.js?v=20261217-scenario-heading')
   .then(({initShortform}) => initShortform({request, ...previs,
     getWorkSettings: () => ({...getWorkSettings(), mb_id: $('sf-mb-id').value.trim() || undefined})}))
   .catch(error => {

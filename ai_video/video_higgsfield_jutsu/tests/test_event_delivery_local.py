@@ -1162,3 +1162,26 @@ def test_wan_separates_inline_story_actions_from_dialogue_and_voice_profile():
         'cast-2': 'requested_female_1 voice: 맑은 중음',
     }
     assert verify_event_delivery(contract, record, prompt, submission=True)['status'] == 'passed'
+
+
+
+def test_event_reference_does_not_extend_a_bound_face_to_another_player():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import _event_references
+
+    subjects = [{'id': f'player_{i:02}', 'label': f'선수 {i}', 'kind': 'human'} for i in range(1, 11)]
+    assets = [{'id': 'face_a', 'role': 'character'}, {'id': 'face_b', 'role': 'character'}]
+    confirmed = [
+        {'assetId': 'face_a', 'objectId': 'player_01', 'purpose': 'cast'},
+        {'assetId': 'face_a', 'objectId': 'player_03', 'purpose': 'cast'},
+        {'assetId': 'face_b', 'objectId': 'player_02', 'purpose': 'cast'},
+    ]
+    cast = [{'character_id': 'duplicate', 'source_object_ids': ['player_03'], 'asset_refs': [{'asset_id': 'face_a'}]}]
+    refs, _ = _event_references(
+        {}, '', {'execution': {'subjects': subjects}, 'assetBindings': confirmed}, assets, True, cast, [], 15,
+    )
+
+    assert refs[:2] == [
+        'Image 1: character reference for player_01.', 'Image 2: character reference for player_02.',
+    ]
+    assert refs[2].startswith('Create a distinct cast identity for each: ' +
+                              ', '.join(f'player_{i:02}' for i in range(3, 11)) + '.')

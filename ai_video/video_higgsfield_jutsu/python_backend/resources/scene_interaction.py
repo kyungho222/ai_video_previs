@@ -310,7 +310,6 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
             palm.z=max(extent[2][0],min(extent[2][1],actor['root'].location.z+1.14))
             row['hands'][side]=palm
         elif action in ('type_keyboard','use_mouse','use_phone','zoom_phone','show_phone'):
-            seconds=sample['gesture_seconds']
             sides=('left','right') if action=='type_keyboard' else (side,)
             row['tips']={}
             if action in ('use_phone','zoom_phone','show_phone'):
@@ -332,19 +331,13 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
                     continue
                 if side==owner:
                     row['ownedHand']=owner
-            for index,hand in enumerate(sides):
-                pulse=max(0.,_scene_math.sin(seconds*18+index*1.6))
-                if action=='zoom_phone':
-                    # Double tap within the requested action window.
-                    pulse=max(0.,1.-min(abs(phase-.42),abs(phase-.64))/.09)
-                lift=(1.-pulse)*.033
-                if action in ('use_phone','zoom_phone','show_phone'):
-                    point=body @ Vector((hand_sign*.05+.035*_scene_math.sin(seconds*4),
-                                         .31-lift,1.31-crouch+.025*_scene_math.sin(seconds*5)))
+            # Keep the contact pose while the final video animates taps and keystrokes.
+            for hand in sides:
+                if action in ('use_phone','zoom_phone'):
+                    point=body @ Vector((hand_sign*.05,.31,1.31-crouch))
                     retreat=body.to_quaternion() @ Vector((0,-.122,0))
                 else:
                     point=_prop_point(prop,((-.23 if hand=='left' else .23) if action=='type_keyboard' else 0.,.12,.93))
-                    point.z+=lift
                     retreat=Vector((0,0,.119))
                 row['tips'][hand]=point
                 row['hands'][hand]=home if hand==row.get('ownedHand') else point+retreat

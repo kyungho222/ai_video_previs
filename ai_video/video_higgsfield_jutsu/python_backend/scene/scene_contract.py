@@ -228,6 +228,17 @@ def validate_physical_sizes(subjects):
         raise SceneValidationError(issues)
 
 
+DESTINATION_PROP_ACTIONS = ('write', 'pour', 'chop', 'use_cooking_tool', 'toast', 'swing_equipment')
+MAX_PREVIS_HUMANS = 15
+
+
+def cast_capacity_issues(count, *, path='subjects'):
+    if count <= MAX_PREVIS_HUMANS:
+        return []
+    return [{'path': path, 'kind': 'cast_capacity', 'count': count, 'limit': MAX_PREVIS_HUMANS,
+             'message': f'인원 {count}명이 프리비즈 최대 인원 {MAX_PREVIS_HUMANS}명을 초과합니다.'}]
+
+
 def validate_scene(value, duration, scene_count=None):
     """Collect structural and semantic errors before requesting a model revision."""
     issues = []
@@ -263,6 +274,8 @@ def validate_scene(value, duration, scene_count=None):
     text(value.get('description'), 8000, 'description')
     vector(value.get('background'), 0, 1, 'background')
     ids, kinds = set(), {}
+    issues.extend(cast_capacity_issues(sum(isinstance(row, dict) and row.get('kind') == 'human'
+                                          for _, row in rows('subjects'))))
     for i, s in rows('subjects'):
         if not isinstance(s, dict):
             continue
@@ -336,7 +349,7 @@ def validate_scene(value, duration, scene_count=None):
                 fail(path+'.interactionTarget','show_phone requires a distinct registered viewer')
         elif interaction_target is not None and (not isinstance(interaction_target,str)
                 or kinds.get(interaction_target)!='prop' or interaction_target==target
-                or t.get('action') not in ('write','pour','chop','use_cooking_tool','toast','swing_equipment')):
+                or t.get('action') not in DESTINATION_PROP_ACTIONS):
             fail(path+'.interactionTarget','tool interaction requires a distinct registered destination prop')
         if t.get('action') in PROP_ACTIONS and (not isinstance(target,str) or kinds.get(target)!='prop'):
             fail(path+'.target','prop interaction requires a registered prop')

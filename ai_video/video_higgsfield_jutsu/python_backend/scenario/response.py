@@ -32,7 +32,7 @@ _NON_SPEAKER_LABELS = {
 }
 
 
-def scenario_dialogue_issues(scenes, scope, *, allow_repeated_dialogue=False, allow_silent=False):
+def scenario_dialogue_issues(scenes, scope, *, allow_repeated_dialogue=False, require_exchange=False):
     spoken = set()
     occurrences = {}
     for index, scene in enumerate(scenes, 1):
@@ -44,8 +44,6 @@ def scenario_dialogue_issues(scenes, scope, *, allow_repeated_dialogue=False, al
             spoken.add(index)
             key = (speaker.replace(' ', ''), words.casefold().rstrip(' .!?,…。！？'))
             occurrences.setdefault(key, []).append(index)
-    if allow_silent and not spoken:
-        return ''
     if scope == 'none' and spoken:
         return f'대사 요청이 없지만 씬 {sorted(spoken)}에 발화가 추가되었습니다. 해당 대사를 삭제하세요.'
     if not allow_repeated_dialogue:
@@ -59,6 +57,8 @@ def scenario_dialogue_issues(scenes, scope, *, allow_repeated_dialogue=False, al
         return f'씬 {missing}에 요청된 대사가 빠졌습니다. 해당 씬에 화자와 대사를 넣으세요.'
     if scope == 'some' and not spoken:
         return '요청된 대사가 씬에 없습니다. 해당 씬의 본문에 화자와 대사를 넣으세요.'
+    if require_exchange and len({speaker for speaker, _ in occurrences}) < 2:
+        return '요청된 대화가 빠졌습니다. 서로 다른 두 인물의 질문·응답 또는 주고받는 대사를 넣으세요.'
     return ''
 
 

@@ -283,10 +283,12 @@ class VideoAssets:
                     continue
             return {'filesDeleted': removed, 'bytesDeleted': size}
 
-    def save(self, content, role, name, *, source_object_id=None, label=None, appearance=None):
+    def save(self, content, role, name, *, source_object_id=None, label=None, appearance=None, purpose=None):
         from ..assets.asset_roles import canonical_asset_role
         role=canonical_asset_role(role)
-        extras = {}
+        if purpose not in (None, '', 'wear') or purpose == 'wear' and role != 'object':
+            raise AssetError('착용 용도는 사물 에셋에만 지정할 수 있습니다.')
+        extras = {'purpose': purpose} if purpose else {}
         for key, value, limit in (('sourceObjectId', source_object_id, 256),
                                   ('label', label, 120), ('appearance', appearance, 1000)):
             if value is None or value == '':

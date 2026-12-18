@@ -134,8 +134,7 @@ export function scenarioPrompt({title, summary, cards}) {
     }
     return '장면 ' + (index + 1) + (heading ? '. ' + heading : '') + '\n' + prompt;
   }).join('\n\n');
-  return ['아래 장면 순서대로 숏폼 프리비즈를 만들어 주세요.',
-    banner, directions].filter(Boolean).join('\n\n');
+  return [banner, directions].filter(Boolean).join('\n\n');
 }
 
 export function initShortform({request, getWorkSettings, setPrevisBusy, prepareScenario, invalidateScenario}) {

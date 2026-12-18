@@ -18,5 +18,5 @@ test('프리비즈 미리보기에는 개요 없이 제목과 씬을 표시한�
     {title:'시작', prompt:'# 인사\n\n개요: 개요 전용 내용\n\n## 씬 1. 시작\n인사한다.'}
   ]});
   assert.doesNotMatch(prompt, /개요 전용 내용/);
-  assert.match(prompt, /# 인사\n\n## 씬 1\. 시작\n인사한다\./);
+  assert.equal(prompt, '# 인사\n\n## 씬 1. 시작\n인사한다.');
 });

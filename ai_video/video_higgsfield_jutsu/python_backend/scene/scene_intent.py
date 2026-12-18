@@ -659,6 +659,44 @@ def _restore_requirement_quotes(direction, sections, request):
     return changes
 
 
+PREVIS_HAND_DETAIL_ACTIONS = ('gesture', 'hand_heart')
+
+
+def omit_previs_hand_details(direction):
+    changes = []
+    if not isinstance(direction, dict):
+        return changes
+    for i, beat in enumerate(_rows(direction.get('beats'))):
+        if not isinstance(beat, dict) or not isinstance(beat.get('actions'), list):
+            continue
+        retained = []
+        for n, action in enumerate(beat['actions']):
+            if isinstance(action, dict) and action.get('action') in PREVIS_HAND_DETAIL_ACTIONS:
+                changes.append({'path': f'beats[{i}].actions[{n}]', 'before': deepcopy(action),
+                                'after': None, 'reason': 'hand_detail_delegated_to_video'})
+            else:
+                retained.append(action)
+        beat['actions'] = retained
+    return changes
+
+
+def _normalize_simple_toasts(beat, source, index, changes):
+    actions = _rows(beat.get('actions'))
+    if not any(isinstance(action, dict) and action.get('action') == 'toast' for action in actions):
+        return
+    simple_toast = re.search(r'건배|(?:잔|컵)(?:을|를)?\s*(?:높이\s*)?들|\btoast\b|rais\w* (?:a |the |their )?(?:glass|cup)',
+                             source, re.I)
+    cup_contact = re.search(r'맞대|부딪|부딫|짠\s*(?:하고|한다)|\b(?:clink\w*)\b|'
+                            r'(?:glass(?:es)?|cups?)\s+(?:touch|meet)', source, re.I)
+    for row, action in enumerate(actions):
+        if (isinstance(action, dict) and action.get('action') == 'toast' and simple_toast and not cup_contact
+                and action.get('ownership') in (None, 'keep')):
+            before = deepcopy(action)
+            action.update(action='raise_hand', interactionTarget=None, handPosition=None)
+            changes.append({'path': f'beats[{index}].actions[{row}]', 'before': before, 'after': deepcopy(action),
+                            'reason': 'simple_toast_raises_cup_hand'})
+
+
 def prepare_authored_direction(value, request, *, duration=None):
     result, changes = deepcopy(value), []
     if not isinstance(result, dict):
@@ -669,6 +707,7 @@ def prepare_authored_direction(value, request, *, duration=None):
         changes.extend(identity_changes)
     from .scene_relations import object_reference_candidates
     subjects=_rows(result.get('subjects'))
+    changes.extend(omit_previs_hand_details(result))
     changes.extend(normalize_initial_facing_references(subjects))
     source_sections = source_scene_sections(request)
     changes.extend(_restore_requirement_quotes(result, source_sections, request))
@@ -706,6 +745,7 @@ def prepare_authored_direction(value, request, *, duration=None):
                 action.update(subject=actor['id'], position=actor['position'][:], yaw=actor.get('yaw', action.get('yaw', 0)))
                 changes.append({'path': f'beats[{i}].actions[{n}].subject', 'before': before,
                                 'after': actor['id'], 'reason': 'source_door_operator', 'sourceQuote': evidence})
+        _normalize_simple_toasts(beat, str(local or ''), i, changes)
         camera=beat.get('camera') or {}
         for n,original in enumerate(camera.get('focus') or []):
             matches=object_reference_candidates(subjects,original)
@@ -972,7 +1012,8 @@ def assess_intent(direction, design, runtime, request, *, corrections=(), measur
     expected=apply_dialogue_plan_changes(expected,dialogue_changes)
     def detail_action(action):
         from .scene_contract import action_channel
-        return coarse_previs and (action == 'gesture' or action_channel(action) in ('expression', 'gaze'))
+        return action in PREVIS_HAND_DETAIL_ACTIONS or (
+            coarse_previs and action_channel(action) in ('expression', 'gaze'))
 
     expected = {**expected, 'tracks': [track for track in expected['tracks'] if not detail_action(track['action'])]}
     action_audit=audit_action_plan(expected,design,corrections)

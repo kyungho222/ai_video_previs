@@ -76,6 +76,7 @@ def test_direction_previs_handoff(saved, monkeypatch):
     assert record == snapshot
     assert job["scenarioDirection"]["scenes"] == record["scenes"]
     assert job["timingMode"] == "event"
+    assert job["scenePrompt"].startswith("# 만남\n\n장면 1. 전달")
     assert job["scenePrompt"].count("건넨 뒤 얼굴을 비춘다.") == 1
     assert job["scenePrompt"].count('"여기 있어."') == 1
     assert job["scenarioSourceCards"][0]["range"] is None
@@ -264,7 +265,7 @@ def test_scenario_dialogue_accepts_wrapped_cues_and_excludes_visual_labels():
     ('some', '한마디 건네 달라고 한다.', '남성이 한마디 건네 달라고 한다.', 'Include the authorized spoken dialogue'),
     ('all', '씬마다 한마디씩 말한다.', '남성이 씬마다 한마디씩 말한다.', 'Every scene card must contain'),
 ])
-def test_scenario_keeps_silent_cards_when_no_line_is_generated(
+def test_scenario_only_keeps_silent_cards_when_speech_is_not_required(
     monkeypatch, scope, evidence, summary, expected_rule,
 ):
     def reply(payload):
@@ -275,7 +276,15 @@ def test_scenario_keeps_silent_cards_when_no_line_is_generated(
         {'title': '손인사', 'prompt': '남성1이 손을 흔든다.', 'direction': '미디엄 샷'},
         {'title': '마무리', 'prompt': '남성1이 조용히 미소 짓는다.', 'direction': '클로즈업'},
     ]
-    request = AsyncMock(side_effect=[reply({'scope': scope, 'spokenRequestEvidence': evidence}), reply({'scenes': scenes})])
+    requires_speech = bool(evidence and evidence in summary and scope != 'none')
+    repaired = [
+        {**scene, 'prompt': scene['prompt'] + f'\n남성1: "대사 {index + 1}"'}
+        if scope == 'all' or index == 0 else scene for index, scene in enumerate(scenes)
+    ]
+    replies = [reply({'scope': scope, 'spokenRequestEvidence': evidence}), reply({'scenes': scenes})]
+    if requires_speech:
+        replies.append(reply({'scenes': repaired}))
+    request = AsyncMock(side_effect=replies)
     monkeypatch.setattr(generation, '_request_cards', request)
     monkeypatch.setattr(generation, 'filter_user_prompts', AsyncMock(return_value={'generationRules': ''}))
 
@@ -284,6 +293,69 @@ def test_scenario_keeps_silent_cards_when_no_line_is_generated(
         model='gemma', api_key=None, transport=None,
     ))
 
-    assert result['scenes'] == scenes
-    assert request.await_count == 2
-    assert expected_rule in request.await_args.args[0]['instructions']
+    assert result['scenes'] == (repaired if requires_speech else scenes)
+    assert request.await_count == (3 if requires_speech else 2)
+    assert expected_rule in request.await_args_list[1].args[0]['instructions']
+
+
+def test_add_conversation_retries_silent_draft_and_single_speaker(monkeypatch):
+    def reply(payload):
+        return {'output': [{'content': [{'type': 'output_text', 'text': json.dumps(payload)}]}]}
+
+    scenes = [
+        {'title': f'장면 {n}', 'direction': '고정 구도', 'prompt': '두 사람이 잔을 든다.'}
+        for n in range(1, 4)
+    ]
+    one_speaker = [{**scenes[0], 'prompt': scenes[0]['prompt'] + '\n남성 1: "고마웠습니다."'}, *scenes[1:]]
+    exchange = [{**one_speaker[0], 'prompt': one_speaker[0]['prompt'] + '\n남성 2: "저도 고마웠어요."'}, *scenes[1:]]
+    request = AsyncMock(side_effect=[
+        reply({'scope': 'some', 'spokenRequestEvidence': '대화 추가'}),
+        reply({'scenes': scenes}), reply({'scenes': one_speaker}), reply({'scenes': exchange}),
+    ])
+    monkeypatch.setattr(generation, '_request_cards', request)
+    monkeypatch.setattr(generation, 'filter_user_prompts', AsyncMock(return_value={'generationRules': ''}))
+    result = asyncio.run(generation.generate_scenario(
+        title='송별회', summary='남자 5인이 송별회를 즐긴다.\n대화 추가',
+        model='gemma', api_key=None, transport=None,
+    ))
+    assert result['scenes'] == exchange
+    assert request.await_count == 4
+    assert 'at least two distinct speakers' in request.await_args_list[1].args[0]['instructions']
+    assert '요청된 대사가 씬에 없습니다' in request.await_args_list[2].args[0]['instructions']
+    assert '서로 다른 두 인물' in request.await_args_list[3].args[0]['instructions']
+
+
+
+@pytest.mark.parametrize("authored_links", [True, False])
+def test_one_character_reference_and_multiple_wearable_references(authored_links):
+    from ai_video.video_higgsfield_jutsu.python_backend.assets.asset_object_bindings import resolve_scene_asset_bindings
+
+    subjects = [{"id": "a", "label": "주인공", "kind": "human"}]
+    opts = {"duration": 5, "scenarioDirection": {"title": "", "summary": "",
+            "scenes": [{"title": "등장", "prompt": "주인공이 걸어온다."}]},
+            "prompt": "" if authored_links else "의상: 재킷과 모자"}
+    assets = [
+        {"id": "portrait", "role": "character", "sourceObjectId": "a"},
+        {"id": "jacket", "role": "object", "label": "재킷"},
+        {"id": "hat", "role": "object", "label": "모자"},
+    ]
+    proposed = [{"assetId": key, "objectId": "a", "purpose": "wear", "evidence": "주인공"}
+                for key in ("jacket", "hat")] if authored_links else []
+    bindings, issues = resolve_scene_asset_bindings(assets, subjects, proposals=proposed, request="주인공")
+    assert not issues
+    assert [row["purpose"] for row in bindings] == (["cast", "wear", "wear"] if authored_links else ["cast"])
+    contract = {
+        "duration": 5, "assetBindings": bindings,
+        "execution": {"subjects": subjects, "scenes": [{"start": 0, "end": 5}]},
+    }
+    for provider in ("wan", "replicate_video"):
+        result = build_event_delivery(opts, contract, provider=provider, mode="video", assets=assets)
+        prompt = result["prompt"]
+        assert prompt.count("Image 1: character reference for a.") == 1
+        assert prompt.count("Image 2: clothing worn by a") == 1
+        assert prompt.count("Image 3: clothing worn by a") == 1
+        assert "object reference for 재킷" not in prompt
+        assert "object reference for 모자" not in prompt
+        assert any("재킷" in row["appearance"].get("clothing", "") and
+                   "모자" in row["appearance"].get("clothing", "")
+                   for row in result["appearanceTimeline"]["states"])

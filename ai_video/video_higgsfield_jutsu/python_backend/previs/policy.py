@@ -79,9 +79,16 @@ Preserve the initial camera reference as cameras change; do not reposition objec
 Use kind=unsupported for required relations that cannot be represented faithfully; never silently omit them.
 Use objectRegistry as the fixed identity table: preserve its IDs and kinds, return every required
 object, and design its geometry/actions without replacing its identity. All references use those IDs.
+The scene permits at most 15 human subjects, including registered people and candidates.
 Only missing essential objects may use a candidateIds slot: include a setting requirement with
-that ID in subjects and a verbatim sourceQuote containing its original-language label. Candidates
-are proposals until Python validates them; never invent an object from a material adjective.
+that ID in subjects and a verbatim sourceQuote containing its original-language label.
+Read the complete authored cast before allocating action and camera roles. If an explicit group
+count requires additional people, keep any registered members and give each missing member a
+separate candidate ID. Use one setting requirement with value="cast_group", subjects containing
+all members of that group, and the exact source phrase stating the people and their total count.
+Treat the count as the group size, including people already registered. Never duplicate an existing
+person or add an unnamed person without source evidence. Candidates remain proposals until Python validates them.
+Never invent an object from a material adjective.
 hold/reach actors are human; ownership release/transfer targets the manipulated prop, while
 releaseTarget is the distinct receiving support/container prop, never the actor or held item.
 Use stable ASCII subject IDs across every scene and revision. Keep the original user-language
@@ -127,9 +134,11 @@ and hold or nod alone cannot implement showing or zooming.
 Use separate timed actions and head targets as the source switches attention. Keep the seated
 pelvis and root fixed during hand and head actions. Include visible support and setting geometry
 when the request establishes a seat or location; a background color alone cannot convey furniture. Register a separate shutter control only when explicitly requested. Use independent
-head gaze toward the phone for both people. For a toast use reciprocal toast actions with distinct cups. Each actor's target is their own held
-cup and interactionTarget is the partner's cup. Use the same interval with established ownership;
-the proxy moves both cups together and back while retaining each grip.
+head gaze toward the phone for both people. For a simple toast, use one raise_hand action per actor
+with the cup-holding hand. Keep established cup ownership and the actor's root. Use reciprocal
+toast actions only when the source explicitly requires cups to touch. Each actor targets their own
+held cup and uses the partner's cup as interactionTarget in the same interval. Do not add a generic
+gesture on top of the arm motion.
 For back-to-back blocking face opposite directions with backs close and roots separated.
 For paired dance, waves, claps and synchronized jumps, align action windows and keep independent
 rigs, silhouettes and grounded transitions. Use hand_heart independently when each person poses.
@@ -245,7 +254,7 @@ Use stand_up to return upright. For rising and then walking, use separate beats;
 rising is an initial support. Include each explicitly named follower's locomotion.
 Each action has role=speaker for dialogue, role=performer for physical action, role=observer for listening or
 background reactions. Prefer OMITTING idle observers entirely. Observers do not become camera
-targets in scope=performers. Dialogue MUST use role=speaker and action=speak (small speaking gestures), not idle;
+targets in scope=performers. Dialogue MUST use role=speaker and action=speak, not idle;
 keep the actual words in intent. This silent proxy does not animate phoneme lip-sync.
 purpose=performance is a requested action; purpose=introduction is an establishing beat;
 purpose=wait is an explicitly requested pause. Untimed idle introductions are removed by Python.
@@ -253,11 +262,11 @@ Use the schema's action enum. target is an entity ID for directed gestures; poin
 Use raise_hand (one hand) or arms_up (both), then lower_arms to lower from that pose. Use reach to
 extend to a registered target or explicit world handPosition. handPosition is only for explicit reach/point
 coordinates and never replaces root position. Use hand=left/right when specified, wave/wave_both for
-waving, gesture for conversation gestures, clap for repeated palm contact, cross_arms or clasp_hands
-for sustained arm poses. Use hands_in_pockets, touch_head, rest_chin, cover_face or hands_on_hips
-for self-contact. Keep explicit hand roles. Use hand_heart for a hand-heart.
-Preserve fine movement details in source-backed direction. Use a single compatible proxy for a
-principal action that still needs a track. Reserve reach for a distinct registered target or an
+waving, clap for repeated palm contact, cross_arms or clasp_hands for sustained arm poses.
+Use hands_in_pockets, touch_head, rest_chin, cover_face or hands_on_hips for self-contact.
+Keep explicit hand roles for blocking and physical contact. Keep conversational hand gestures,
+hand hearts and finger choreography in intent for final-video direction. Omit separate tracks
+for those details. Use a single compatible proxy for a principal action that still needs a track. Reserve reach for a distinct registered target or an
 explicitly supplied hand position.
 For pickup use reach then hold with the same prop and hand. To place it, use hold with
 ownership=release and releaseTarget=the destination surface.
@@ -289,7 +298,7 @@ Environment combinations (use registered objects and preserve authored intervals
 - Events: hold microphone while speaking; receiver holds to transfer award. Each participant gets a
   clap track; wave_both for explicit cheering, with sound separate from the silent proxy.
 kick and stomp use the right leg; kick_left and stomp_left use the left. step_side, step_back and
-foot_tap use the left foot. For unsupported actions or fine hand/foot motion, use the closest proxy
+foot_tap use the left foot. For unsupported actions or fine foot motion, use the closest proxy
 blocking and preserve the full intended action in intent for final-video completion.
 Beats cover the complete requested performance in order. When the schema uses flat beats and there
 are no source cards, use card=0.

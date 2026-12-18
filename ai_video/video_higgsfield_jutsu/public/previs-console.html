@@ -444,7 +444,7 @@ if (document.querySelector('[data-console-view="chat"][aria-selected="true"]')) 
 activateHistory = initUsageHistory({request, apiUrl});
 if (document.querySelector('[data-console-view="history"][aria-selected="true"]')) activateHistory();
 
-void import(apiBase + '/shortform.js?v=20261217-console-job-id')
+void import(apiBase + '/shortform.js?v=20261217-scenario-heading')
   .then(({initShortform}) => initShortform({request, getWorkSettings, ...previs}))
   .catch(error => {
     $('sf-status').textContent = '시나리오 화면을 불러오지 못했습니다. 페이지를 새로고침해 주세요.';

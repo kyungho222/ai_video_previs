@@ -6,11 +6,14 @@ def bind_execution_assets(job, design):
         from ..assets.asset_object_bindings import resolve_scene_asset_bindings
         from ..assets.character_direction import previs_asset_appearance
         from ..scene.scene_contract import validate_scene
+        story = job.get('scenePrompt') or job.get('request', '')
         bindings, issues = resolve_scene_asset_bindings(job.get('previsCharacterAssets', ()), design['subjects'],
-                                                        saved=job.get('previsAssetBindings', ()), match_labels=False)
+                                                        saved=job.get('previsAssetBindings', ()), match_labels=False,
+                                                        request=story, auto_assign_cast=True,
+                                                        role_order=[row['id'] for row in
+                                                                    job.get('objectRegistry', {}).get('objects', [])])
         job['previsAssetBindings'] = bindings
         job.setdefault('previsCastingReport', []).extend(issues)
-        story = job.get('scenePrompt') or job.get('request', '')
         cast_bindings = [row for row in bindings if row['purpose'] == 'cast']
         design = validate_scene(previs_asset_appearance(design, story, cast_bindings), job['duration'])
     elif job.get('previsCharacterAssets'):

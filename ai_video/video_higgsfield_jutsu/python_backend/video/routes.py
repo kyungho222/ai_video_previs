@@ -76,7 +76,7 @@ def create_video_router(service):
     @router.post("/api/video/assets", status_code=201)
     async def upload_asset(file: UploadFile = File(...), role: str = Form("object"),
                            sourceObjectId: str | None = Form(None), label: str | None = Form(None),
-                           appearance: str | None = Form(None)):
+                           appearance: str | None = Form(None), purpose: str | None = Form(None)):
         try:
             limit = MAX_AUDIO_BYTES if role == "audio" else MAX_IMAGE_BYTES
             content = await file.read(limit + 1)
@@ -84,6 +84,7 @@ def create_video_router(service):
             if sourceObjectId is not None: options['source_object_id'] = sourceObjectId
             if label is not None: options['label'] = label
             if appearance is not None: options['appearance'] = appearance
+            if purpose is not None: options['purpose'] = purpose
             asset = await asyncio.to_thread(manager.assets.save, content, role, file.filename, **options)
             return {**asset, "url": "/api/video/assets/" + asset["id"]}
         except AssetError as error:

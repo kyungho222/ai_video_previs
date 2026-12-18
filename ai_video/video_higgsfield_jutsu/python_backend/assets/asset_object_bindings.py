@@ -104,6 +104,8 @@ def _compatible(asset, source_ids, manifest):
     if obj.get('type') in ('CAMERA', 'LIGHT') or obj.get('role') == 'camera':
         return False
     kind = obj.get('kind')
+    if asset.get('role') == 'object' and asset.get('purpose') == 'wear':
+        return kind == 'human'
     return not (kind and ((asset.get('role') == 'character' and kind == 'prop')
                          or (asset.get('role') == 'object' and kind in ('human','bird','quadruped'))))
 
@@ -115,11 +117,14 @@ SCENE_ASSET_USE = {
 }
 
 
-def resolve_scene_asset_bindings(assets, subjects, *, saved=(), proposals=(), request='', match_labels=True):
+def resolve_scene_asset_bindings(assets, subjects, *, saved=(), proposals=(), request='', match_labels=True,
+                                 auto_assign_cast=False, role_order=()):
     """Validate selected reference usage while keeping each execution instance independent."""
     by_asset = {asset['id']: asset for asset in assets if asset.get('id') and asset.get('role') in SCENE_ASSET_USE}
     by_object = {row['id']: row for row in subjects}
+    priority = {ident: index for index, ident in enumerate(dict.fromkeys([*role_order, *by_object]))}
     confirmed, issues = {}, []
+    cast_assets, cast_objects = set(), set()
     explicit_assets = {asset['id'] for asset in by_asset.values() if asset.get('sourceObjectId')}
 
     def candidate(row, origin):
@@ -136,11 +141,12 @@ def resolve_scene_asset_bindings(assets, subjects, *, saved=(), proposals=(), re
                 issues.append({'assetId': asset_id, 'origin': origin, 'reason': 'asset_not_selected'})
             return None
         uses = SCENE_ASSET_USE[asset['role']]
-        purpose = row.get('purpose', uses[0])
+        purpose = row.get('purpose') or asset.get('purpose') or uses[0]
         subject = by_object.get(object_id, {})
         kind = subject.get('kind')
         compatible = (kind in ('human', 'bird', 'quadruped') if purpose == 'cast' else
-                      object_id is None or kind == 'prop' if purpose == 'environment' else kind == 'prop')
+                      object_id is None or kind == 'prop' if purpose == 'environment' else
+                      kind in ('human', 'prop') if purpose == 'wear' else kind == 'prop')
         if purpose not in uses or not compatible:
             issues.append({'assetId': asset_id, 'objectId': object_id, 'origin': origin, 'reason': 'invalid_target_or_purpose'})
             return None
@@ -151,17 +157,34 @@ def resolve_scene_asset_bindings(assets, subjects, *, saved=(), proposals=(), re
         return {'assetId': asset_id, 'objectId': object_id, 'purpose': purpose}
 
     def record(row):
-        confirmed.setdefault((row['objectId'], row['assetId']), row)
+        asset_id, object_id = row['assetId'], row['objectId']
+        key = object_id, asset_id
+        if key in confirmed:
+            return
+        if row['purpose'] == 'cast':
+            if asset_id in cast_assets or object_id in cast_objects:
+                issues.append({**row, 'reason': 'duplicate_cast_binding'})
+                return
+            cast_assets.add(asset_id)
+            cast_objects.add(object_id)
+        confirmed[key] = row
 
     for asset_id, asset in by_asset.items():
         if asset_id not in explicit_assets:
             continue
         if row := candidate({'assetId': asset_id, 'objectId': asset['sourceObjectId']}, 'explicit'):
             record(row)
-    explicit_objects = {row['objectId'] for row in confirmed.values()}
+    explicit_objects = {row['objectId'] for row in confirmed.values() if row['purpose'] != 'wear'}
+    saved_cast = []
     for row in saved:
-        if (row := candidate(row, 'saved')) and row['assetId'] not in explicit_assets and row['objectId'] not in explicit_objects:
-            record(row)
+        if (row := candidate(row, 'saved')) and row['assetId'] not in explicit_assets and (
+                row['objectId'] not in explicit_objects or row['purpose'] == 'wear'):
+            if row['purpose'] == 'cast':
+                saved_cast.append(row)
+            else:
+                record(row)
+    for row in sorted(saved_cast, key=lambda row: priority[row['objectId']]):
+        record(row)
 
     if match_labels:
         from ..resources.scene_props import CATALOG
@@ -181,7 +204,7 @@ def resolve_scene_asset_bindings(assets, subjects, *, saved=(), proposals=(), re
         for catalog in (False, True):
             candidates = {}
             for asset_id, asset in by_asset.items():
-                if asset_id in claimed_assets or asset['role'] != 'object':
+                if asset_id in claimed_assets or asset['role'] != 'object' or asset.get('purpose') == 'wear':
                     continue
                 labels = {name.casefold().strip() for name in [asset.get('label'), *(asset.get('aliases') or ())]
                           if isinstance(name, str) and name.strip()}
@@ -198,18 +221,35 @@ def resolve_scene_asset_bindings(assets, subjects, *, saved=(), proposals=(), re
                 claimed_assets.update(asset_ids)
                 claimed_objects.add(object_id)
 
-    occupied = {row['objectId'] for row in confirmed.values()}
+    occupied = {row['objectId'] for row in confirmed.values() if row['purpose'] != 'wear'}
+    placed_assets = {row['assetId'] for row in confirmed.values() if row['purpose'] == 'prop'}
     options = {}
     for proposal in proposals:
         if row := candidate(proposal, 'design'):
-            if row['assetId'] in explicit_assets or row['objectId'] in occupied:
+            if row['assetId'] in explicit_assets or row['purpose'] == 'wear' and row['assetId'] in placed_assets:
                 continue
-            options.setdefault(row['objectId'], {})[(row['assetId'], row['purpose'])] = row
-    for object_id, rows in options.items():
+            if row['purpose'] == 'wear':
+                record(row)
+            elif row['objectId'] not in occupied:
+                options.setdefault(row['objectId'], {})[(row['assetId'], row['purpose'])] = row
+    for object_id in sorted(options, key=lambda ident: priority.get(ident, len(priority))):
+        rows = options[object_id]
         if len(rows) == 1:
             record(next(iter(rows.values())))
         else:
             issues.append({'objectId': object_id, 'reason': 'ambiguous_asset_candidates'})
+
+    if auto_assign_cast:
+        from .character_direction import previs_character_cast
+
+        unused = [asset for ident, asset in by_asset.items()
+                  if asset['role'] == 'character' and ident not in cast_assets and ident not in explicit_assets]
+        available = [by_object[ident] for ident in priority if ident in by_object
+                     and all(ident != row['objectId'] or row['purpose'] == 'wear' for row in confirmed.values())]
+        if unused and available:
+            automatic, _ = previs_character_cast(unused, available, request)
+            for row in automatic:
+                record({**row, 'purpose': 'cast'})
 
     return list(confirmed.values()), issues
 

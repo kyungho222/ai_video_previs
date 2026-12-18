@@ -129,6 +129,10 @@ async def _build_scene_attempt(request, client, job, history, emit):
         response=job.get('rawSceneModelResponse') or {}
         if any(p.get('type')=='refusal' for o in response.get('output',[]) for p in o.get('content',[])):
             raise
+        if isinstance(error, SceneValidationError) and any(
+                row.get('kind') == 'cast_capacity' for row in error.issues):
+            record(error, 'planning')
+            raise
         record(error,'planning')
         design=fallback_previs_scene(job)
         emit('log',f"[previs-fallback] 설계 오류 기록 · 대체 방식={job['previsFallback']['mode']} · 추가 AI 호출 없음")

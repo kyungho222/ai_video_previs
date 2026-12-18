@@ -859,7 +859,11 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             sections.append({'name': 'screen_presence', 'text': presence, 'protected': True})
     known_ids={s['id'] for s in contract['execution']['subjects']}
     subjects_by_id = {row['id']: row for row in contract['execution']['subjects']}
-    scene_bindings = list(contract.get('assetBindings', ()))
+    from ..assets.asset_object_bindings import resolve_scene_asset_bindings
+
+    scene_bindings, _ = resolve_scene_asset_bindings(
+        asset_files, subjects_by_id.values(), saved=contract.get('assetBindings', ()), match_labels=False,
+    )
     bound_pairs = {(row['assetId'], row['objectId']) for row in scene_bindings}
     for asset in asset_files:
         asset_id, target = asset.get('id'), asset.get('sourceObjectId')
@@ -869,7 +873,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             bound_pairs.add((asset_id, target))
     for binding in scene_bindings:
         object_id = binding.get('objectId')
-        if binding.get('purpose') == 'cast' or object_id not in known_ids:
+        if (binding.get('purpose') == 'cast' or object_id not in known_ids
+                or binding.get('purpose') == 'wear' and subjects_by_id[object_id].get('kind') == 'human'):
             continue
         matches = [index for index, asset in enumerate(asset_files, 1)
                    if asset.get('id') == binding['assetId']

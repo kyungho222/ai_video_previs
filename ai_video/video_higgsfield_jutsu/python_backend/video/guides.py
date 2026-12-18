@@ -195,7 +195,7 @@ async def _prepare_spatial_guides(
         lookup = getattr(self.store, 'reusable_guides', None)
         if lookup is None:
             return []
-        keys = ('id','role','label','appearance','intro','sourceObjectId','sourceObjectIds','characterLayout','bbox','sourceIndex')
+        keys = ('id','role','label','appearance','intro','sourceObjectId','sourceObjectIds','purpose','characterLayout','bbox','sourceIndex')
         facts = lambda items:[{key:item.get(key) for key in keys} for item in items]
         candidates=(lookup(job['source'], fingerprint, policy,include_failed=True)
                     if options.get('allowUnverifiedGuides') is True else lookup(job['source'], fingerprint, policy))

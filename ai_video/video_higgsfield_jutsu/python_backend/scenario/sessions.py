@@ -50,16 +50,22 @@ def _previs_record(record):
     return {**record, 'summary': '', 'scenes': scenes}
 
 
+def strip_scenario_intro(prompt):
+    return re.sub(r'\A[ \t]*' + re.escape(SCENARIO_INTRO) + r'[ \t]*(?:\r?\n|\Z)\s*', '', prompt)
+
+
 def strip_previs_overview(prompt, record):
     """Remove the known scenario overview from an older completed baseline."""
     title, summary = record['title'], record.get('summary', '')
-    if not prompt or not summary:
+    if not prompt:
         return prompt
-    prefix = SCENARIO_INTRO + '\n\n'
+    prompt = strip_scenario_intro(prompt)
+    if not summary:
+        return prompt
     normalized = prompt.replace('\r\n', '\n')
     for heading in (scenario_banner(title, summary), scenario_banner(title, summary).replace('# ', '제목: ', 1)):
-        if normalized.startswith(prefix + heading + '\n\n'):
-            return prefix + '\n\n'.join(filter(None, (scenario_banner(title, ''), normalized[len(prefix + heading):].lstrip())))
+        if normalized.startswith(heading + '\n\n'):
+            return '\n\n'.join(filter(None, (scenario_banner(title, ''), normalized[len(heading):].lstrip())))
     return prompt
 
 
@@ -87,7 +93,7 @@ def _production_card(scene, include_direction):
 
 
 def scenario_prompt(record, *, include_direction=False):
-    sections = [SCENARIO_INTRO]
+    sections = []
     banner = scenario_banner(record['title'], record['summary'])
     if banner:
         sections.append(banner)
@@ -110,7 +116,10 @@ def scenario_prompt(record, *, include_direction=False):
 
 def _strip_scenario_echo(requirements, original):
     """Drop an exact pasted preview and retain any separate user instructions."""
-    candidate = requirements.removeprefix(PREVIEW_NOTICE + '\n\n').strip()
+    candidate = strip_scenario_intro(requirements.removeprefix(PREVIEW_NOTICE + '\n\n').strip())
+    original = strip_scenario_intro(original)
+    if not original:
+        return requirements
     if candidate == original:
         return ''
     if candidate.startswith(original + '\n\n'):
@@ -134,9 +143,10 @@ def deduplicate_scenario_echo(text):
     """Read legacy saved prompts that appended a copy of their own scenario."""
     if not isinstance(text, str):
         return text
+    text = strip_scenario_intro(text)
     normalized = text.replace('\r\n', '\n').strip()
     original, marker, requirements = normalized.partition(ADDITIONAL_REQUIREMENTS)
-    if not marker or not original.startswith(SCENARIO_INTRO + '\n\n'):
+    if not marker:
         return text
     clean = _strip_scenario_echo(requirements, original)
     if clean == requirements:

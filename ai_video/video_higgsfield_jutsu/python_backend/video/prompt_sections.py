@@ -676,7 +676,8 @@ def finalize_submission_prompt(prompt, cues=(), *, segmented=False, user_templat
 def generated_character_direction(object_ids):
     """Give characters without reference images a consistent, authored appearance."""
     return (f"Create a distinct cast identity for each: {', '.join(sorted(object_ids))}. "
-            'Use the scene and resolved styling. Keep the same face, hair and build throughout, '
+            'Use the scene and resolved styling. Reserve each referenced face for its assigned role. '
+            'Keep the same face, hair and build throughout, '
             'and keep wardrobe until a directed change. Follow each role’s entrance and visibility.')
 
 

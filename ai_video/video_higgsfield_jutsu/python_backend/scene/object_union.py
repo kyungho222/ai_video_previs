@@ -148,10 +148,23 @@ def _mentions(text, *, include_unmodeled=False, include_context=False):
 
 PERSON_TYPES = {'남성': 'male', '남자': 'male', '여성': 'female', '여자': 'female',
                 'man': 'male', 'men': 'male', 'woman': 'female', 'women': 'female'}
+_KOREAN_QUANTITIES = {
+    '한': 1, '두': 2, '세': 3, '네': 4, '다섯': 5, '여섯': 6,
+    '일곱': 7, '여덟': 8, '아홉': 9, '열': 10,
+}
+_QUANTITY_WORD = '|'.join(_KOREAN_QUANTITIES)
+_PERSON_QUANTITY = rf'(?:[0-9]{{1,3}}|{_QUANTITY_WORD})'
+_PERSON_COUNT_UNIT = r'(?:명|인)(?=(?:으로|에게|씩|만|이|가|은|는|을|를|과|와|도|의)?(?:\W|$))'
 PERSON_PATTERN = re.compile(
-    r'(?<![가-힣A-Za-z])(남성|남자|여성|여자|women|woman|men|man)'
+    rf'(?<![가-힣A-Za-z0-9])'
+    rf'(?:(?P<leading_count>{_PERSON_QUANTITY})[ \t]*(?:명|인)(?:의)?[ \t]*'
+    rf'|(?P<leading_word>{_QUANTITY_WORD})[ \t]+)?'
+    r'(?:성인[ \t]*)?'
+    r'(?P<category>남성|남자|여성|여자|women|woman|men|man)'
     r'(?:(?![가-힣A-Za-z])|(?=(?:인|이며|이고|이다|으로|에게|께서|[이가은는을를와과도의에])(?:\s|[,.:!?()\[\]]|$)))'
-    r'(?:\s*(\d+)\s*(명|인)?)?', re.I)
+    rf'(?:[ \t]*(?:(?P<trailing_count>{_PERSON_QUANTITY})[ \t]*{_PERSON_COUNT_UNIT}'
+    r'|(?P<slot>\d+)))?', re.I,
+)
 
 
 _LETTERED_PERSON = re.compile(
@@ -209,24 +222,26 @@ def lettered_person_alias(label):
     return None
 
 
-def extract_requested_people(text):
+def extract_requested_people(text, *, enforce_previs_capacity=False):
     """Deduplicate explicit numbered identities and explicit gender counts."""
-    result = []
-    for match in PERSON_PATTERN.finditer(str(text or '')):
-        category = PERSON_TYPES[match.group(1).lower()]
-        number = int(match.group(2) or 1)
-        if not 1 <= number <= 24 or NEGATION.match(str(text)[match.end():match.end()+35]):
+    text = str(text or '')
+    people = {}
+    for match in PERSON_PATTERN.finditer(text):
+        category = PERSON_TYPES[match['category'].casefold()]
+        count = match['trailing_count'] or match['leading_count'] or match['leading_word']
+        token = count or match['slot'] or '1'
+        number = _KOREAN_QUANTITIES[token] if token in _KOREAN_QUANTITIES else int(token)
+        if NEGATION.match(text[match.end():match.end() + 35]):
             continue
-        count = re.search(r'(?<![가-힣])(?P<count>두|세|네)\s+(?:명의\s+)?$', str(text)[:match.start()])
-        if count and not match.group(2):
-            indices = range(1, {'두': 2, '세': 3, '네': 4}[count['count']] + 1)
-        else:
-            indices = range(1, number + 1) if match.group(3) else [number]
-        for index in indices:
-            entry = (category, index)
-            if entry not in result:
-                result.append(entry)
-    return result
+        if enforce_previs_capacity and count:
+            from .scene_contract import SceneValidationError, cast_capacity_issues
+            if issues := cast_capacity_issues(number, path='objectRegistry'):
+                raise SceneValidationError(issues)
+        if not 1 <= number <= 24:
+            continue
+        indices = range(1, number + 1) if count else (number,)
+        people.update(dict.fromkeys((category, index) for index in indices))
+    return list(people)
 
 
 def _known_person(subject):
@@ -350,6 +365,8 @@ def _registry_role(subject):
         letter = lettered_person_alias(subject.get('label'))
         if letter:
             return ('person', ord(letter) - ord('A') + 1)
+        if match := _NUMBERED_NEUTRAL_CAST.match(str(subject.get('label') or '')):
+            return ('person', int(match[1]))
         people=extract_requested_people(str(subject.get('label','')))
         return (people[0][0],None) if len(people)==1 else ('person',1) if _neutral_person(subject.get('label')) else None
     if subject.get('kind') == 'prop':
@@ -360,7 +377,7 @@ def _registry_role(subject):
 
 def build_object_registry(source, *, baseline=None, assets=()):
     """Freeze supported identity facts, never fabricate execution geometry."""
-    from .scene_contract import KINDS, SceneValidationError
+    from .scene_contract import KINDS, SceneValidationError, cast_capacity_issues
     text = _visual_inventory_source(_registry_source(source))
     rows = []
     for row in (baseline or {}).get('subjects', []):
@@ -381,7 +398,7 @@ def build_object_registry(source, *, baseline=None, assets=()):
                 row['required'] = False
     # Reuse the existing person extractor, allowing ordinary Korean case particles.
     people_text = re.sub(r'(남성|남자|여성|여자)(?=[이가은는을를와과도의에](?:\s|$))',r'\1 ',text)
-    people = extract_requested_people(_GENDERED_CAST_LABEL.sub(' ', people_text))
+    people = extract_requested_people(_GENDERED_CAST_LABEL.sub(' ', people_text), enforce_previs_capacity=True)
     authored_labels = authored_cast_labels(source)
     if any(row['kind'] == 'human' and row['label'] not in authored_labels.values() for row in rows):
         # On revision, keep established identities when their aliases are unknown.
@@ -389,6 +406,54 @@ def build_object_registry(source, *, baseline=None, assets=()):
     people.extend(role for role in authored_labels if role not in people)
     letters = {ord(match[1]) - ord('A') + 1: match[1] for match in _LETTERED_PERSON.finditer(text)}
     people.extend(('person', index) for index in letters if ('person', index) not in people)
+    age_roles = _age_qualified_cast(people_text)
+    for gender, descriptions in age_roles.items():
+        if len(descriptions) > 1:
+            for index, label in enumerate(descriptions, 1):
+                role = (gender, index)
+                if role not in people:
+                    people.append(role)
+                authored_labels.setdefault(role, f'{label} {index}')
+    explicit_roles = list(dict.fromkeys(
+        (match[1].casefold(), int(match[2])) for match in _NUMBERED_CAST_ROLE.finditer(text)
+        if not NEGATION.match(text[match.end():])
+    ))
+    for cast_label, number in explicit_roles:
+        matching = next((row for row in rows if row['kind'] == 'human'
+                         and _numbered_cast_key(row['label']) == (cast_label, number)), None)
+        if matching:
+            continue
+        occupied_roles = {*people, *(row['role'] for row in rows if isinstance(row['role'], tuple))}
+        role = ('person', number)
+        if role in occupied_roles:
+            role = next(('person', i) for i in range(1, len(occupied_roles) + 2)
+                        if ('person', i) not in occupied_roles)
+        people.append(role)
+        authored_labels[role] = f'{cast_label} {number}'
+    names = _explicit_cast_names(source, text)
+    named_roles = set()
+    if not any(role[0] != 'person' for role in people):
+        for name in names:
+            if any(row['kind'] == 'human' and row['label'].casefold() == name.casefold() for row in rows):
+                continue
+            if any(label.casefold() == name.casefold() for label in authored_labels.values()):
+                continue
+            index = next(i for i in range(1, len(people) + len(rows) + 2)
+                         if ('person', i) not in people and all(row['role'] != ('person', i) for row in rows))
+            role = ('person', index)
+            people.append(role)
+            authored_labels[role] = name
+            named_roles.add(role)
+    baseline_people = [row for row in rows if row['kind'] == 'human' and row['required']
+                       and row['role'] not in people]
+    neutral_count = _neutral_cast_count(text)
+    if issues := cast_capacity_issues(neutral_count, path='objectRegistry'):
+        raise SceneValidationError(issues)
+    missing_people = neutral_count - len(people) - len(baseline_people)
+    for _ in range(missing_people):
+        index = next(i for i in range(1, len(people) + len(rows) + 2) if ('person', i) not in people
+                     and all(row['role'] != ('person', i) for row in rows))
+        people.append(('person', index))
     from ..layout.office_layout import needs_second_workstation
     if len(people) == 1 and needs_second_workstation(text):
         people.append(('person', 2))
@@ -438,12 +503,18 @@ def build_object_registry(source, *, baseline=None, assets=()):
         rows.append({'id':ident,'kind':kind,'label':label,'role':role,'required':True,
                      'source':'prompt','assetIds':[]})
         ids.add(ident)
+        if role in named_roles:
+            rows[-1]['explicitCastName'] = True
         if role in handheld:rows[-1]['registrationEvidence']=deepcopy(handheld[role])
     for asset in assets or []:
         ident = asset.get('sourceObjectId')
         if not ident or asset.get('role') not in ('character','object'):
             continue
         row = next((r for r in rows if r['id'] == ident), None)
+        if asset['role'] == 'object' and asset.get('purpose') == 'wear':
+            if row and row['kind'] == 'human' and asset.get('id') and asset['id'] not in row['assetIds']:
+                row['assetIds'].append(asset['id'])
+            continue
         kind = ('prop' if asset['role']=='object' else
                 row['kind'] if row else asset.get('kind'))
         if kind is None and extract_requested_people(str(asset.get('label',''))+' '+str(asset.get('appearance',''))):kind='human'
@@ -458,6 +529,8 @@ def build_object_registry(source, *, baseline=None, assets=()):
         if asset.get('id') and asset['id'] not in row['assetIds']:
             row['assetIds'].append(asset['id'])
     actors = [row for row in rows if row['kind'] == 'human' and row['required']]
+    if issues := cast_capacity_issues(len(actors), path='objectRegistry'):
+        raise SceneValidationError(issues)
     personal = scoped_personal_props(text, actors)
     prop_roles = {row['role']: row['label'] for row in rows
                   if row['kind'] == 'prop' and row['role'] and row['required']}
@@ -497,7 +570,7 @@ def build_object_registry(source, *, baseline=None, assets=()):
 
 
 def _registry_instance_limit(label, kind, source, *, default=1):
-    numbers={'한':1,'두':2,'세':3,'네':4,'다섯':5,'여섯':6,'일곱':7,'여덟':8,'아홉':9,'열':10}
+    numbers = _KOREAN_QUANTITIES
     count=r'(\d+|'+ '|'.join(numbers) +r')'
     unit=r'(?:명|인)' if kind=='human' else r'(?:마리)' if kind in ('quadruped','bird') else r'(?:개|권|대|장|채|그루|잔)'
     patterns=[re.escape(label)+r'\s*'+count+r'\s*'+unit,
@@ -994,9 +1067,171 @@ def _resolve_ballistic_roles(actions, kinds, changes, beat_index):
                                 'before': before, 'after': fields})
 
 
+_CAST_COUNT = re.compile(
+    rf'(?<![가-힣A-Za-z0-9])(?P<count>{_PERSON_QUANTITY})[ \t]*{_PERSON_COUNT_UNIT}'
+    r'|(?<![\w-])(?P<english>[0-9]{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)'
+    r'[ \t]+(?:adults?|people|persons?|participants?|men|man|women|woman)\b', re.I,
+)
+_ENGLISH_QUANTITIES = dict(zip(
+    'one two three four five six seven eight nine ten'.split(), range(1, 11),
+))
+
+
+_NEUTRAL_CAST_NOUN = r'(?:친구|일행|인물|사람|참석자|참가자|출연자|손님|직원|학생|동료|선후배|주인공|선수)'
+_NUMBERED_CAST_ROLE = re.compile(
+    r'(?<![\w-])(대표|직원|손님|학생|강사|진행자|참석자|참가자|출연자|팀원|배역)'
+    r'[ \t]*([1-9]\d?)(?=(?:은|는|이|가|의|을|를|와|과|도|에게|께서)?(?:\W|$))', re.I,
+)
+_AGE_QUALIFIED_CAST = re.compile(
+    rf'(?<!\w)(\d{{1,2}}대)[ \t]+((?:{PERSON_PATTERN.pattern}))', re.I,
+)
+_CAST_GROUP_JOIN = re.compile(r'\s*(?:과|와|및|하고|and|plus)\s*', re.I)
+
+
+_CAST_NAME = r'(?:[가-힣]{2,5}|[A-Z][a-z]{1,20}(?:[ \t]+[A-Z][a-z]{1,20})?)'
+_EXPLICIT_CAST_NAME = re.compile(
+    rf'(?m)^[ \t]*(?:[-*][ \t]+)?(?:화자[ \t]*[:：][ \t]*)?({_CAST_NAME})'
+    r'[ \t]*[:：][ \t]*["“]'
+)
+_NAMED_CAST_PAIR = re.compile(
+    rf'(?m)(?:^|(?<=[.!?。]))[ \t]*(?:[-*][ \t]+)?(?:행동[ \t]*[:：][ \t]*)?'
+    rf'({_CAST_NAME})(?:와|과)[ \t]+({_CAST_NAME})(?:이|가|은|는)[ \t]+'
+    r'(?:(?:서로|함께|마주[ \t]*보며)[ \t]+)?(?:대화(?:한다|했다)|이야기를[ \t]+나눈다|'
+    r'인사(?:한다|했다)|인사를[ \t]+나눈다|악수(?:한다|했다)|포옹(?:한다|했다))'
+    r'(?=\W|$)'
+)
+_NON_CAST_LABELS = {
+    '대사', '발화', '발성', '화자', '나레이션', '내레이션', '자막', '화면', '텍스트', '문구',
+    '제목', '행동', '음악', '효과음', '환경음', '카메라', '개요', 'speaker', 'dialogue',
+    'narration', 'narrator', 'caption', 'subtitle', 'title', 'prompt', 'camera',
+}
+
+
+def _explicit_cast_names(source, visual_source):
+    from ..scenario.contract import scenario_sections
+
+    def valid(name):
+        return (name.casefold() not in _NON_CAST_LABELS and name not in PERSON_TYPES
+                and not re.fullmatch(_NEUTRAL_CAST_NOUN, name)
+                and not _mentions(name, include_unmodeled=True))
+
+    names = {match[1]: None for match in _EXPLICIT_CAST_NAME.finditer(str(source or '')) if valid(match[1])}
+    for title, body in scenario_sections(visual_source):
+        if title not in ('캐릭터', '캐릭터 및 보이스', '씬별 캐릭터', '등장인물'):
+            continue
+        for match in re.finditer(rf'(?m)^[ \t]*[-*][ \t]+({_CAST_NAME})[ \t]*[:：]', body):
+            if valid(match[1]):
+                names.setdefault(match[1], None)
+    for match in _NAMED_CAST_PAIR.finditer(visual_source):
+        if valid(match[1]) and valid(match[2]):
+            names.setdefault(match[1], None)
+            names.setdefault(match[2], None)
+    return list(names)
+
+
+def _numbered_cast_key(label):
+    match = _NUMBERED_CAST_ROLE.fullmatch(str(label or '').strip())
+    return (match[1].casefold(), int(match[2])) if match else None
+
+
+def _age_qualified_cast(text):
+    groups = {}
+    for match in _AGE_QUALIFIED_CAST.finditer(text):
+        if NEGATION.match(text[match.end():]):
+            continue
+        gender = PERSON_TYPES[match['category'].casefold()]
+        count = match['trailing_count'] or match['leading_count'] or match['leading_word']
+        token = count or '1'
+        total = int(token) if token.isdecimal() else _KOREAN_QUANTITIES[token]
+        if 1 <= total <= 24:
+            age = match[1]
+            ages = groups.setdefault(gender, {})
+            ages[age] = max(ages.get(age, 0), total)
+    return {gender: [f"{age} {'남성' if gender == 'male' else '여성'}"
+                     for age, total in ages.items() for _ in range(total)]
+            for gender, ages in groups.items() if len(ages) > 1}
+_NEUTRAL_CAST_COUNT = re.compile(
+    rf'(?<![가-힣A-Za-z0-9])(?P<leading>{_PERSON_QUANTITY})[ \t]*(?:명|인)(?:의)?[ \t]*'
+    rf'{_NEUTRAL_CAST_NOUN}(?:들)?(?=(?:이|가|은|는|을|를|과|와|도|의)?(?:\W|$))'
+    rf'|(?<![가-힣A-Za-z0-9]){_NEUTRAL_CAST_NOUN}(?:들)?[ \t]+(?P<trailing>{_PERSON_QUANTITY})[ \t]*{_PERSON_COUNT_UNIT}'
+    r'|(?<![\w-])(?P<english>[0-9]{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)'
+    r'[ \t]+(?:people|persons?|friends?|guests?|participants?|colleagues?|students?|characters?|players?|athletes?)\b',
+    re.I,
+)
+_NUMBERED_NEUTRAL_CAST = re.compile(
+    rf'^(?:{_NEUTRAL_CAST_NOUN}|person|friend|guest|participant|colleague|student|character|player|athlete)'
+    r'[ _-]*([1-9]\d?)(?=\W|$)', re.I,
+)
+
+
+def _neutral_cast_count(text):
+    counts = []
+    previous = None
+    for match in _NEUTRAL_CAST_COUNT.finditer(text):
+        if NEGATION.match(text[match.end():]) or re.match(
+            r'\s*(?:제외|빼고|없이|말고|\b(?:are |is )?(?:excluded|absent)\b)', text[match.end():], re.I,
+        ):
+            continue
+        token = (match['leading'] or match['trailing'] or match['english']).casefold()
+        count = int(token) if token.isdecimal() else (_KOREAN_QUANTITIES.get(token) or _ENGLISH_QUANTITIES[token])
+        if 1 <= count:
+            if previous is not None and _CAST_GROUP_JOIN.fullmatch(text[previous:match.start()]):
+                counts[-1] += count
+            else:
+                counts.append(count)
+            previous = match.end()
+    return max(counts, default=0)
+
+
+def _source_cast_groups(requirements, rows, visual_source):
+    """Check the cardinality and literal evidence of groups declared by scene design."""
+    by_id = {row['id']: row for row in rows}
+    claims = {}
+    for requirement in requirements:
+        if (not isinstance(requirement, dict) or requirement.get('kind') != 'setting'
+                or requirement.get('value') != 'cast_group'):
+            continue
+        quote, members = requirement.get('sourceQuote'), requirement.get('subjects')
+        if (not isinstance(quote, str) or not quote.strip() or quote not in visual_source
+                or not isinstance(members, list)
+                or any(not isinstance(member, str) for member in members)
+                or len(set(members)) != len(members)):
+            continue
+        if not any(not NEGATION.match(visual_source[match.end():]) for match in
+                   re.finditer(re.escape(quote), visual_source)):
+            continue
+        claims.setdefault(quote, set()).add(frozenset(members))
+    evidence = {}
+    for quote, groups in claims.items():
+        counts = set()
+        for match in _CAST_COUNT.finditer(quote):
+            token = (match['count'] or match['english']).casefold()
+            counts.add(int(token) if token.isdecimal() else
+                       (_KOREAN_QUANTITIES.get(token) or _ENGLISH_QUANTITIES[token]))
+        if (len(groups) != 1 or len(counts) != 1
+                or re.search(r'제외|빼고|없이|아닌|말고|없(?:다|이|는|음)|\b(?:no|not|without|except)\b', quote, re.I)):
+            continue
+        members = next(iter(groups))
+        count = next(iter(counts))
+        if (not 1 <= count <= 24 or len(members) != count
+                or any(by_id.get(member, {}).get('kind') != 'human' for member in members)):
+            continue
+        expected_roles = set(extract_requested_people(quote))
+        member_rows = [by_id[member] for member in members]
+        roles = [_known_person(row) or gendered_cast_role(row.get('label')) for row in member_rows]
+        numbered = [role for role in roles if role is not None]
+        if len(numbered) != len(set(numbered)):
+            continue
+        if len(expected_roles) == count and set(numbered) != expected_roles:
+            continue
+        for member in members:
+            evidence.setdefault(member, []).append(quote)
+    return evidence
+
+
 def bind_object_registry(value, registry, source, *, warning_only=False):
     """Authorize source-backed proposals and bind unambiguous legacy aliases."""
-    from .scene_contract import KINDS, SceneValidationError
+    from .scene_contract import KINDS, SceneValidationError, cast_capacity_issues
     from ..previs.previs_diagnostics import validation_issue_details
     result = deepcopy(value)
     report = {'status':'validated','idChanges':[],'candidates':[],'issues':[]}
@@ -1012,9 +1247,11 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
         ident = row.get('id')
         if ident in known:continue
         role = _registry_role(row)
+        named_role = _numbered_cast_key(row.get('label'))
         matches = [entry for entry in registry['objects'] if entry['source'] == 'prompt'
-                   and entry['kind'] == row.get('kind') and role is not None
-                   and role == (tuple(entry['role']) if isinstance(entry['role'],list) else entry['role'])]
+                   and entry['kind'] == row.get('kind') and (
+                       _numbered_cast_key(entry['label']) == named_role if named_role is not None else
+                       role is not None and role == (tuple(entry['role']) if isinstance(entry['role'],list) else entry['role']))]
         if (not matches and row.get('kind')=='human' and isinstance(role,tuple) and role[1] is None):
             # A named, unnumbered actor may reuse the sole matching human role.
             # Multiple actors of the same role remain ambiguous; never use order.
@@ -1026,6 +1263,11 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
             if (len(peers)==1 and len(compatible)==1 and
                     not any(other.get('id')==compatible[0]['id'] for other in rows)):
                 matches=compatible
+        source_name = str(row.get('label') or '').strip().casefold()
+        name_matches = [entry for entry in registry['objects'] if entry.get('explicitCastName')
+                        and entry['kind'] == row.get('kind') and entry['label'].casefold() == source_name]
+        if name_matches:
+            matches = name_matches
         if len(matches) == 1 and ident not in known and isinstance(ident,str):
             reserved = ident in registry['candidateIds']
             if reserved:
@@ -1033,8 +1275,10 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
                 # than a new proposal. Never merge two instances or guess which
                 # candidate is the missing registered identity.
                 target = matches[0]
-                peers = [other for other in rows if other.get('kind') == row.get('kind')
-                         and _registry_role(other) == role]
+                peers = [other for other in rows if other.get('kind') == row.get('kind') and (
+                    str(other.get('label') or '').strip().casefold() == source_name if name_matches else
+                    _numbered_cast_key(other.get('label')) == named_role if named_role is not None else
+                    _registry_role(other) == role)]
                 if (not target.get('required') or any(other.get('id') == target['id'] for other in rows)
                         or len(peers) != 1):
                     continue
@@ -1053,8 +1297,9 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
             for item in node:bind(item)
     for row in rows:
         row['id'] = aliases.get(row['id'], row['id'])
-        registered_label = known.get(row['id'], {}).get('label')
-        if row.get('kind') == 'human' and (gendered_cast_role(registered_label)
+        registered = known.get(row['id'], {})
+        registered_label = registered.get('label')
+        if row.get('kind') == 'human' and (registered.get('explicitCastName') or gendered_cast_role(registered_label)
                 or _NUMBERED_PLAYER_LABEL.fullmatch(registered_label or '')):
             row['label'] = registered_label
     bind(result)
@@ -1076,6 +1321,7 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
     kinds = {row.get('id'):row.get('kind') for row in rows if isinstance(row,dict)}
     crowd_role = re.compile(r'(?:crowd(?: person| member)?|pedestrian|군중|보행자|행인)\s*#?\d+', re.I)
     visual_source = _visual_inventory_source(_registry_source(source))
+    cast_groups = _source_cast_groups(result.get('requirements', []), rows, visual_source)
     crowd_allowed = not re.search(r'(?:군중|인파)\s*(?:은|는|이|가|을|를)?\s*(?:없이|없|제외|금지)|'
                                   r'\b(?:no|without)\s+(?:a\s+)?(?:crowds?|pedestrians)\b', visual_source, re.I)
     for i,row in enumerate(rows):
@@ -1150,7 +1396,11 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
                 and relation.get('target')==ident and relation.get('subject') in known
                 and isinstance(relation.get('evidence'),str) and relation['evidence'].strip()
                 and relation['evidence'] in _registry_source(source)]
-        accepted = ident in registry['candidateIds'] and row.get('kind') in KINDS and (evidence or linked_evidence or placement_evidence or ground_evidence or crowd_evidence) and label.casefold() not in MATERIAL_MODIFIERS
+        group_evidence = cast_groups.get(ident, [])
+        accepted = (ident in registry['candidateIds'] and row.get('kind') in KINDS
+                    and bool(evidence or group_evidence or linked_evidence or placement_evidence
+                             or ground_evidence or crowd_evidence)
+                    and isinstance(label, str) and label.strip() and label.casefold() not in MATERIAL_MODIFIERS)
         kind_compatible=None;instance_count=None;instance_limit=None
         if accepted:
             from .scene_execution_links import _mentions_entity
@@ -1175,16 +1425,17 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
             if instance_count>instance_limit:
                 accepted=False
         report['candidates'].append({'id':ident,'label':label,'kind':row.get('kind'),
-            'status':'source_evidence_checked' if accepted else 'unresolved','sourceQuotes':evidence or linked_evidence or placement_evidence or ground_evidence or crowd_evidence,
-            'evidenceKind':'literal_object_mention' if evidence else 'canonical_source_and_execution_link' if linked_evidence and canonical_literal else 'literal_source_and_execution_link' if linked_evidence else 'source_backed_static_placement' if placement_evidence else 'source_backed_default_support' if ground_evidence else 'requested_crowd' if crowd_evidence else 'missing',
+            'status':'source_evidence_checked' if accepted else 'unresolved','sourceQuotes':evidence or group_evidence or linked_evidence or placement_evidence or ground_evidence or crowd_evidence,
+            'evidenceKind':'literal_object_mention' if evidence else 'explicit_cast_group' if group_evidence else 'canonical_source_and_execution_link' if linked_evidence and canonical_literal else 'literal_source_and_execution_link' if linked_evidence else 'source_backed_static_placement' if placement_evidence else 'source_backed_default_support' if ground_evidence else 'requested_crowd' if crowd_evidence else 'missing',
             'validationChecks':{'reservedId':ident in registry['candidateIds'],'supportedKind':row.get('kind') in KINDS,
-                'literalVisualMention':bool(literal),'requirementEvidence':bool(evidence),'linkedEvidence':bool(linked_evidence),
+                'literalVisualMention':bool(literal),'requirementEvidence':bool(evidence),'castGroupEvidence':bool(group_evidence),'linkedEvidence':bool(linked_evidence),
                 'canonicalVisualMention':bool(canonical_literal),
                 'staticPlacementEvidence':bool(placement_evidence),'groundEvidence':bool(ground_evidence),
                 'notMaterialOnly':label.casefold() not in MATERIAL_MODIFIERS,'kindCompatible':kind_compatible,
                 'instanceCount':instance_count,'instanceLimit':instance_limit}})
         if not accepted:
             issues.append({'path':f'subjects[{i}]','message':'unregistered object proposal requires a reserved ID and literal source evidence'})
+    issues.extend(cast_capacity_issues(sum(kind == 'human' for kind in kinds.values())))
     for ident,row in known.items():
         if row['required'] and ident not in ids:
             issues.append({'path':'subjects','message':f"required registered object missing: {row['label']} ({ident})",'objectId':ident})

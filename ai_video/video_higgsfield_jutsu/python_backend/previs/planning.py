@@ -8,7 +8,7 @@ from ..scene.object_union import (extract_prompt_hints, build_object_registry,
 from ..scene.scene_contract import legacy_plan
 from ..scene.scene_response_adapter import extract_scene_object
 from ..scene.scene_direction import direction_wire_schema, flatten_card_beats
-from ..scene.scene_intent import request_sources
+from ..scene.scene_intent import omit_previs_hand_details, request_sources
 from .policy import DEFAULT_REPAIR_MODEL, DESIGN_ATTEMPT_LIMIT, DESIGN_REPAIR_STAGE, PLAN_INSTRUCTIONS, REPAIR_INSTRUCTIONS, INITIAL_DESIGN_STAGE, RUNTIME_CORRECTION_LIMIT
 from .adaptation import adapt_with_completion
 from .execution import SceneDesignError
@@ -234,8 +234,10 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                            for asset in candidates],
             'rule': 'Preserve confirmed links. If assetBindings is in the response schema, propose only unambiguous '
                     'pairs with an exact source quote showing their use. Use cast for character appearance; prop for '
-                    'an object in use or placed; wear for a separate wearable object; environment for setting '
-                    '(null objectId for a scene-wide reference). One asset may reference several distinct objects. '
+                    'an object in use or placed; wear links each clothing/accessory asset directly to its wearer, '
+                    'who may have several wearable assets plus one cast asset. Keep held props as separate '
+                    'scene objects linked by action or ownership. Use environment for setting '
+                    '(null objectId for a scene-wide reference). A cast asset is exclusive to one actor. A prop or environment asset may reference several distinct objects. '
                     'Describe timed possession, contact, wearing, support and state changes using existing actions '
                     'and relations with those object IDs. Omit unclear pairs. Confirmed cast assets supply appearance.',
         }
@@ -362,7 +364,12 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             if isinstance(value, dict) and 'assetBindings' in value:
                 value = {key: item for key, item in value.items() if key != 'assetBindings'}
             job['rawSceneDirection'] = value
-            registered = _registered_direction(value, job, registry_source,stage='raw_registry',emit=emit,warning_only=True)
+            candidate = deepcopy(value)
+            hand_details = omit_previs_hand_details(candidate)
+            if hand_details:
+                job.setdefault('directionAdjustments', []).extend(hand_details)
+                emit('log', f'[previs-design] 세부 손동작 영상 연출 위임 · {len(hand_details)}건')
+            registered = _registered_direction(candidate, job, registry_source,stage='raw_registry',emit=emit,warning_only=True)
             adapter_source = current_request if revising else request_sources(current_request, history)
             adapter_args = {'duration': job['duration'], 'titles': job.get('scenarioTitles') or ()}
             adapter_input = {**response, 'structuredContent': registered}
@@ -523,7 +530,8 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             proposals = [row for row in asset_proposals if isinstance(row, dict) and isinstance(row.get('assetId'), str)
                          and row['assetId'] in selected] if isinstance(asset_proposals, list) else []
             bindings, issues = resolve_scene_asset_bindings(scene_assets, design['subjects'],
-                saved=job['previsAssetBindings'], proposals=proposals, request=registry_source)
+                saved=job['previsAssetBindings'], proposals=proposals, request=registry_source,
+                auto_assign_cast=True, role_order=[row['id'] for row in registry['objects'] if row['required']])
             job['previsAssetBindings'] = bindings
             job['previsCastingReport'].extend(issues)
         job['sceneDesign'] = design

@@ -294,20 +294,43 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
     guide_directory = folder / "guides"
     requested_spatial_input = spatial_input
     scene_asset_bindings = (confirmed or {}).get('assetBindings', scene_reference.get('previsAssetBindings', []))
-    object_ids_by_asset = {}
+    asset_files = []
+    for asset_id in dict.fromkeys(asset['id'] for asset in options.get('assets', [])):
+        current, path = self.assets.get(asset_id)
+        asset_files.append({**current, 'path': path})
+
+    if confirmed:
+        from ..assets.asset_object_bindings import casting_role_order, resolve_scene_asset_bindings
+        subjects = confirmed['execution']['subjects']
+        scene_asset_bindings, binding_issues = resolve_scene_asset_bindings(
+            asset_files, subjects, saved=scene_asset_bindings, request=generation_prompt,
+            auto_assign_cast=True, role_order=casting_role_order(subjects, confirmed.get('samples', [])),
+        )
+        if binding_issues:
+            metadata['sceneAssetBindingIssues'] = binding_issues
+    bindings_by_asset = {}
     for binding in scene_asset_bindings:
         if binding.get('objectId'):
-            object_ids_by_asset.setdefault(binding['assetId'], []).append(binding['objectId'])
-    asset_files = []
-    for asset in options.get("assets", []):
-        current, path = self.assets.get(asset["id"])
-        object_ids = ([current['sourceObjectId']] if current.get('sourceObjectId') else
-                      list(dict.fromkeys(object_ids_by_asset.get(asset['id'], ()))))
-        asset_files.append({**current, "path": path,
-                            **({'explicitCastingObjectId': current['sourceObjectId']} if current.get('sourceObjectId') else {}),
-                            **({'sourceObjectId': object_ids[0]} if len(object_ids) == 1 else {}),
-                            **({'sourceObjectIds': object_ids} if len(object_ids) > 1 else {}),
-                            **({'confirmedSceneBinding': True} if object_ids and 'assetBindings' in (confirmed or {}) else {})})
+            bindings_by_asset.setdefault(binding['assetId'], []).append(binding)
+    for current in asset_files:
+        explicit = current.get('sourceObjectId')
+        links = bindings_by_asset.get(current['id'], ())
+        bound = list(dict.fromkeys(link['objectId'] for link in links))
+        if links and all(link['purpose'] == 'wear' for link in links):
+            current['purpose'] = 'wear'
+        if confirmed and current['role'] == 'character':
+            current.pop('sourceObjectId', None)
+            current.pop('sourceObjectIds', None)
+            explicit = explicit if explicit in bound else None
+        object_ids = [explicit] if explicit else bound
+        if explicit:
+            current['explicitCastingObjectId'] = explicit
+        if len(object_ids) == 1:
+            current['sourceObjectId'] = object_ids[0]
+        elif len(object_ids) > 1:
+            current['sourceObjectIds'] = object_ids
+        if object_ids and 'assetBindings' in (confirmed or {}):
+            current['confirmedSceneBinding'] = True
     from ..assets.character_profiles import apply_cast_profile, for_asset, pin_character_profiles, reference_profile
     pinned_profiles = pin_character_profiles(metadata, asset_files)
     if 'characterProfiles' not in metadata:

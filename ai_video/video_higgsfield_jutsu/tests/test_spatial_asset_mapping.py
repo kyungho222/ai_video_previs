@@ -237,3 +237,80 @@ def test_mapping_http_failure_is_delegated_to_mapping_budget(monkeypatch):
         asyncio.run(run())
     assert error.value.retry_delay == 3
     assert len(requests) == 1
+
+
+
+@pytest.mark.parametrize('binding_origin', ['saved', 'proposals'])
+def test_one_cast_asset_uses_only_its_highest_priority_role(binding_origin):
+    from ai_video.video_higgsfield_jutsu.python_backend.assets.asset_object_bindings import resolve_scene_asset_bindings
+
+    subjects = [{'id': f'player_{i}', 'label': f'선수 {i}', 'kind': 'human'} for i in range(1, 11)]
+    assets = [
+        {'id': 'face_a', 'role': 'character'},
+        {'id': 'face_b', 'role': 'character'},
+    ]
+    duplicate = [{'assetId': 'face_a', 'objectId': object_id, 'purpose': 'cast', 'evidence': '선수'}
+                 for object_id in ('player_4', 'player_2')]
+    bindings, issues = resolve_scene_asset_bindings(
+        assets, subjects, request='선수', role_order=['player_2', 'player_4', 'player_1'],
+        auto_assign_cast=True, **{binding_origin: duplicate},
+    )
+
+    assert [(row['assetId'], row['objectId']) for row in bindings] == [
+        ('face_a', 'player_2'), ('face_b', 'player_4'),
+    ]
+    assert [issue['reason'] for issue in issues] == ['duplicate_cast_binding']
+
+
+def test_cast_priority_preserves_explicit_roles_and_reuses_prop_assets():
+    from ai_video.video_higgsfield_jutsu.python_backend.assets.asset_object_bindings import resolve_scene_asset_bindings
+
+    subjects = [
+        {'id': 'actor1', 'label': '선수 1', 'kind': 'human'},
+        {'id': 'actor2', 'label': '선수 2', 'kind': 'human'},
+        {'id': 'actor3', 'label': '선수 3', 'kind': 'human'},
+        {'id': 'prop1', 'label': '공 1', 'kind': 'prop'},
+        {'id': 'prop2', 'label': '공 2', 'kind': 'prop'},
+    ]
+    assets = [
+        {'id': 'face_a', 'role': 'character', 'sourceObjectId': 'actor3'},
+        {'id': 'face_b', 'role': 'character'},
+        {'id': 'ball', 'role': 'object'},
+    ]
+    saved = [{'assetId': 'ball', 'objectId': subject_id, 'purpose': 'prop'}
+             for subject_id in ('prop1', 'prop2')]
+    bindings, issues = resolve_scene_asset_bindings(
+        assets, subjects, saved=saved, auto_assign_cast=True, role_order=['actor2', 'actor1', 'actor3'],
+    )
+
+    assert not issues
+    assert {(row['assetId'], row['objectId']) for row in bindings} == {
+        ('face_a', 'actor3'), ('face_b', 'actor2'), ('ball', 'prop1'), ('ball', 'prop2'),
+    }
+
+
+
+def test_explicit_cast_and_multiple_object_assets_keep_identity_and_physical_props_separate():
+    from ai_video.video_higgsfield_jutsu.python_backend.assets.asset_object_bindings import resolve_scene_asset_bindings
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.object_union import build_object_registry
+
+    source = '남성 1이 공을 든다.'
+    assets = [
+        {'id': 'face', 'role': 'character', 'sourceObjectId': 'requested_male_1'},
+        {'id': 'jacket', 'role': 'object', 'purpose': 'wear', 'sourceObjectId': 'requested_male_1'},
+        {'id': 'hat', 'role': 'object', 'purpose': 'wear', 'sourceObjectId': 'requested_male_1'},
+        {'id': 'ball', 'role': 'object', 'sourceObjectId': 'requested_ball'},
+    ]
+    registry = build_object_registry(source, assets=assets)
+    bindings, issues = resolve_scene_asset_bindings(assets, registry['objects'])
+
+    assert not issues
+    assert [(row['id'], row['kind']) for row in registry['objects']] == [
+        ('requested_male_1', 'human'), ('requested_ball', 'prop'),
+    ]
+    assert [(row['assetId'], row['objectId'], row['purpose']) for row in bindings] == [
+        ('face', 'requested_male_1', 'cast'),
+        ('jacket', 'requested_male_1', 'wear'),
+        ('hat', 'requested_male_1', 'wear'),
+        ('ball', 'requested_ball', 'prop'),
+    ]

@@ -6,7 +6,8 @@ import re
 from collections import Counter
 
 from ..previs.previs_reference import _contract_json
-from ..scenario.sessions import (ADDITIONAL_REQUIREMENTS, SCENARIO_INTRO, scenario_prompt,
+from ..scenario.contract import scenario_banner
+from ..scenario.sessions import (ADDITIONAL_REQUIREMENTS, scenario_prompt, strip_scenario_intro,
                                  _strip_scenario_echo)
 from ..audio.character_voice import bind_voice_cues, validate_vocal_contract
 from ..audio.audio_policy import (SPEECH_PROSODY_RULES, execution_speaker_cast, is_music_performance, registered_speaker_aliases,
@@ -202,15 +203,13 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
     execution = (contract or {}).get('execution') or {}
     from ..assets.asset_object_bindings import resolve_scene_asset_bindings
 
-    scene_bindings = (contract or {}).get('assetBindings') or ()
-    resolved_bindings, _ = resolve_scene_asset_bindings(assets, execution.get('subjects', ()), saved=scene_bindings)
-    assigned_assets = {row['assetId'] for row in scene_bindings}
-    assigned_objects = {row['objectId'] for row in scene_bindings}
-    scene_bindings = [*scene_bindings, *(row for row in resolved_bindings
-                      if row['assetId'] not in assigned_assets and row['objectId'] not in assigned_objects)]
+    scene_bindings, _ = resolve_scene_asset_bindings(
+        assets, execution.get('subjects', ()), saved=(contract or {}).get('assetBindings', ()),
+    )
     by_character = {row['characterId']: row['objectIds'] for row in bindings}
     identities, descriptions, image_targets = {}, [], {}
-    asset_objects = set()
+    cast_by_asset = {row['assetId']: row['objectId'] for row in scene_bindings if row['purpose'] == 'cast'}
+    asset_objects = set(cast_by_asset.values())
     for actor in cast:
         objects = by_character.get(actor['character_id'], actor.get('source_object_ids', ()))
         if len(objects) != 1:
@@ -221,10 +220,12 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
             matches = [i for i, asset in enumerate(assets, 1)
                        if ref.get('asset_id') and ref['asset_id'] == asset.get('id')
                        and (not ref.get('bbox') or ref['bbox'] == asset.get('bbox'))]
-            if len(matches) == 1:
+            if len(matches) == 1 and ref['asset_id'] not in cast_by_asset and ident not in asset_objects:
+                cast_by_asset[ref['asset_id']] = ident
                 asset_objects.add(ident)
-                if images_sent:
-                    image_targets.setdefault(matches[0], []).append(ident)
+    if images_sent:
+        image_targets = {index: [ident] for index, asset in enumerate(assets, 1)
+                         if (ident := cast_by_asset.get(asset.get('id')))}
 
     timeline = {'states': [], 'scenes': [], 'changes': []}
     wearers, wardrobe_defaults = {}, {}
@@ -270,7 +271,8 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
         for ident in targets:
             identities[ident] = f'Image {i}'
         for link in scene_bindings:
-            if asset.get('id') and link.get('assetId') == asset['id'] and link.get('objectId'):
+            if (asset.get('id') and link.get('assetId') == asset['id'] and link.get('objectId')
+                    and link.get('objectId') not in targets):
                 targets.append(f"{link['objectId']} ({link.get('purpose', 'reference')})")
         name = ', '.join(dict.fromkeys(targets)) or asset.get('label') or asset.get('name') or ''
         role = asset.get('role', 'visual')
@@ -511,8 +513,9 @@ def _production_source(story, request):
             return story, stripped
     # The console also permits editing the complete preview in place. Rebind
     # those edits to their cards so superseded lines cannot become extra speech.
-    if latest.startswith(SCENARIO_INTRO):
-        script, _, extra = latest.partition(ADDITIONAL_REQUIREMENTS)
+    script, _, extra = strip_scenario_intro(latest).partition(ADDITIONAL_REQUIREMENTS)
+    title = scenario_banner(story['title'], '')
+    if script != latest.partition(ADDITIONAL_REQUIREMENTS)[0] or not title or script.startswith(title + '\n'):
         headings = list(re.finditer(r'(?im)^(?:#{1,6}[ \t]*)?(?:장면|씬|scene|shot)\s*(\d+)\b[^\r\n]*',
                                     mask_dialogue(script)))
         if [int(h[1]) for h in headings] == list(range(1, len(story['scenes'])+1)):
@@ -523,7 +526,7 @@ def _production_source(story, request):
                 body, marker, direction = chunk.partition('\n\n씬 연출:\n')
                 cards.append({**original, 'prompt': body,
                               'direction': direction if marker else original.get('direction', '')})
-            overview = script[len(SCENARIO_INTRO):headings[0].start()].strip()
+            overview = script[:headings[0].start()].removeprefix(title).strip()
             return {**story, 'summary': overview, 'scenes': cards}, extra.strip()
     return story, latest
 
