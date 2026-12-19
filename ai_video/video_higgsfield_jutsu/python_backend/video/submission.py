@@ -384,6 +384,16 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         submitted_prompt, silence = hailuo_prompt
         submitted_prompt += audio_suffix + silence
         metadata['hailuoPromptCompression']['afterCharacters'] = len(submitted_prompt)
+    if prepare_prompt := getattr(client, "prepare_prompt", None):
+        submitted_prompt = prepare_prompt(
+            submitted_prompt, image_count=delivery["imageCount"],
+            video_count=media_types.count("reference_video"), audio_count=len(reference_audio),
+            generate_audio=wan_generates_audio(wan_audio_control(options, metadata)),
+        )
+        if len(submitted_prompt) > capabilities.prompt_limit:
+            raise PromptLengthError("최종 제출 프롬프트가 선택한 모델의 서비스 입력 한도를 초과했습니다.")
+        if "promptBudget" in metadata:
+            metadata["promptBudget"]["final"] = len(submitted_prompt)
     if options.get('audioMode') == 'voice_reference' and reference_audio:
         delivery['voiceReference'] = {'purpose': 'timbre', 'audioIndex': 1}
     if capabilities.provider == 'wan':

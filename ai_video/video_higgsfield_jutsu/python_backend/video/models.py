@@ -113,6 +113,17 @@ def register_builtin_adapters():
             ),
         )
 
+    if "meta_video" not in _FACTORIES:
+        from .muse import MuseVideoAdapter
+
+        register_video_adapter(
+            "meta_video",
+            lambda config, transport: MuseVideoAdapter(
+                config.get("META_MODEL_API_KEY") or config.get("MODEL_API_KEY"),
+                transport=transport,
+            ),
+        )
+
 
 def video_adapters(config, transport=None):
     register_builtin_adapters()
