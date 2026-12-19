@@ -441,7 +441,8 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
     # textual order; do not invent word-level or equal-duration subdivisions.
     inline_pattern = re.compile(
         r'^\s*[-*]?\s*'+DIALOGUE_SPEAKER_PREFIX+r'([^:：\n]+)[:：]\s*[“"]([^”"]*)[”"]'
-        r'\s*(?:\((?P<delivery_ascii>[^()（）\r\n]{1,240})\)|（(?P<delivery_full>[^()（）\r\n]{1,240})）)?\s*$', re.S|re.I)
+        r'\s*(?:\((?P<delivery_ascii>[^()（）\r\n]{1,240})\)|（(?P<delivery_full>[^()（）\r\n]{1,240})）'
+        r'|\[(?P<delivery_bracket>[^\[\]\r\n]{1,240})\])?\s*[.。]?\s*$', re.S|re.I)
     delivery_marker = re.compile(r'(?:발성|말투|delivery)\s*[:：]', re.I)
     named_delivery_pattern = re.compile(r'([^:："“”\n]+)[:：]\s*([^"“”\n]+)')
     voice_style = re.compile(r'목소리|음성|말투|어조|톤|속도|\b(?:voice|tone|pace|pitch)\b', re.I)
@@ -718,7 +719,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             if heading:
                 active=[heading[1].strip()];in_dialogue=True
                 delivery_context=None;context_speakers=set();continue
-            suffix = ((inline['delivery_ascii'] or inline['delivery_full'] or '').strip()
+            suffix = ((inline['delivery_ascii'] or inline['delivery_full'] or inline['delivery_bracket'] or '').strip()
                       if inline and inline.re is inline_pattern else '')
             inline_context=None
             line_language=None

@@ -6,12 +6,14 @@ import logging
 import os
 from pathlib import Path
 import re
+from stat import S_ISREG
 from shutil import copyfileobj
 from tempfile import NamedTemporaryFile
 from uuid import UUID
 
 from PIL import Image, ImageDraw
 
+from ..storage.video_paths import VideoJobPaths
 from ..storage.media_archive import ArchiveError
 from .usage_database import usage_database_allowed
 
@@ -21,6 +23,8 @@ PNG_SIGNATURE = bytes.fromhex('89504e470d0a1a0a')
 
 
 def _upload_path(config, relative_dir):
+    if relative_dir.is_absolute() or '..' in relative_dir.parts:
+        raise ValueError('허용된 업로드 상대 경로가 아닙니다.')
     root = Path(config.get('VIDEO_LOG_IMAGE_WEB_ROOT') or '/FileUpload').resolve()
     destination = root / relative_dir
     if destination.resolve() != destination or destination.is_symlink():
@@ -37,6 +41,31 @@ def _chatbot_upload_dir(db_name, chatbot_id):
         raise ValueError('chatbotid에 올바른 UUID를 입력하세요.') from None
     domain = UPLOAD_DOMAIN_BY_DATABASE.get(db_name.lower(), f'{db_name}.han.kr')
     return Path(domain) / chatbot_uuid.rsplit('-', 1)[1]
+
+
+def published_job_files(config, db_name, chatbot_id, job_id):
+    # Resolve only the tenant and names assigned by the publishing code.
+    if str(UUID(job_id)) != job_id:
+        raise ValueError('작업 ID가 올바른 UUID 형식이 아닙니다.')
+    tenant = _chatbot_upload_dir(db_name, chatbot_id)
+    videos = tenant / 'previs-video'
+    guides = tenant / 'guide-images'
+    guide_pattern = re.compile(r'guide-' + re.escape(job_id) + r'-[0-9]+\.png')
+    candidates = [videos / f'video-{job_id}.mp4', videos / f'{job_id}.mp4']
+    try:
+        candidates.extend(guides / path.name for path in _upload_path(config, guides).iterdir()
+                          if guide_pattern.fullmatch(path.name))
+    except FileNotFoundError:
+        pass
+    for relative in candidates:
+        path = _upload_path(config, relative)
+        try:
+            mode = path.stat().st_mode
+        except FileNotFoundError:
+            continue
+        if not S_ISREG(mode):
+            raise ValueError('게시된 작업 파일이 일반 파일이 아닙니다.')
+        yield relative, path
 
 
 def _upload_public_url(relative_path):
@@ -127,7 +156,7 @@ def _publish_guide(archive, config, db_name, chatbot_id, job_id, guide, *, log_e
             raise FileNotFoundError('chatbotid의 상위 폴더 또는 운영 컨테이너 마운트를 확인하세요.')
 
         stage = '원본 PNG 확인'
-        source = archive.safe_path(Path('runtime/wan') / job_id / 'guides' / guide['name'])
+        source = archive.safe_path((VideoJobPaths(archive.root, job_id).guides / guide['name']).relative_to(archive.root))
         content = source.read_bytes()
         digest = sha256(content).hexdigest()
         if not content.startswith(PNG_SIGNATURE) or digest != guide.get('sha256'):
@@ -159,7 +188,7 @@ def completed_video_url(archive, config, db_name, chatbot_id, job_id):
     try:
         if str(UUID(job_id)) != job_id:
             raise ValueError('작업 ID가 올바른 UUID 형식이 아닙니다.')
-        source = archive.safe_path(Path('runtime/wan') / job_id / 'wan.mp4')
+        source = archive.safe_path(VideoJobPaths(archive.root, job_id).result.relative_to(archive.root))
         if not source.is_file() or source.stat().st_size == 0:
             raise FileNotFoundError('완료된 원본 MP4가 없거나 비어 있습니다.')
         stage = '저장 폴더 확인'

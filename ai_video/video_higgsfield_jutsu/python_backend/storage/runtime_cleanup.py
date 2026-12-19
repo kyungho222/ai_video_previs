@@ -7,6 +7,7 @@ import re
 import time
 from threading import RLock
 
+from .video_paths import VideoJobPaths
 from .repositories import runtime_base
 
 IDENTIFIER = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
@@ -94,7 +95,7 @@ class RuntimeCleanup:
         if parts[0] in {'archive', 'recovered'}:
             return len(parts) == 2 and bool(IDENTIFIER.search(parts[1])) and relative.suffix in {
                 '.mp4', '.blend', '.json', '.part'}
-        if parts[0] in {'wan', 'wan-inputs'}:
+        if parts[0] in {'video', 'wan', 'wan-inputs'}:
             return len(parts) > 2 and bool(IDENTIFIER.fullmatch(parts[1]))
         if parts[0] == 'data':
             return len(parts) > 2 and (
@@ -192,12 +193,16 @@ class RuntimeCleanup:
             records = self._records()
             kept = [r for r in records if r['jobId'] not in selected_ids]
             kept_ids = {r['jobId'] for r in kept}
-            kept_videos = [v for v in videos if self._source_id(v) in kept_ids]
+            owned = selected_ids | {v['id'] for v in videos if self._history_id(v) in selected_ids}
+            kept_videos = [v for v in videos if v['id'] not in owned and (
+                selected_ids or self._history_id(v) in kept_ids or self._source_id(v) in kept_ids
+            )]
             stored = [self.service.usage_history.get(r['jobId']) for r in kept] if hasattr(self.service.usage_history, 'get') else []
             keep_values = [kept, stored, kept_videos, [job for ident, _, job in jobs if ident in kept_ids]]
             protected_ids, protected_paths = self._references(keep_values)
-            owned = selected_ids | {v['id'] for v in videos if self._source_id(v) in selected_ids}
             selected_videos = [v for v in videos if v['id'] in owned]
+            # A retained video can keep its source files even if that source has its own selected history row.
+            published = self._published_files([v for v in selected_videos if v['id'] not in protected_ids])
             selected_records = [r for r in records if r['jobId'] in selected_ids]
             if hasattr(self.service.usage_history, 'get'):
                 selected_records.extend(self.service.usage_history.get(identifier) for identifier in selected_ids)
@@ -218,10 +223,35 @@ class RuntimeCleanup:
                     continue
                 files.append({'path':relative.as_posix(), 'size':stat.st_size, 'mtimeNs':stat.st_mtime_ns})
             return {'jobId':delete_job_id, 'jobIds':sorted(selected_ids), 'ownedIds':sorted(owned),
-                    'files':files, 'filesPlanned':len(files),
-                    'bytesPlanned':sum(item['size'] for item in files),
+                    'files':files, 'publishedFiles':published, 'filesPlanned':len(files) + len(published),
+                    'bytesPlanned':sum(item['size'] for item in files + published),
                     'historyRecordsKept':len(kept), 'graceSeconds':grace_seconds,
                     'protectedIds':sorted(protected_ids), 'protectedPaths':sorted(protected_paths)}
+
+    def _published_files(self, videos):
+        config = getattr(self.service, 'config', {})
+        if config.get('PREVIS_STORAGE_MODE') != 'server':
+            return []
+        from ..usage.usage_registration import video_usage_scope
+        from ..usage.video_create_log_images import published_job_files
+
+        files = {}
+        for video in videos:
+            options = video.get('options') or {}
+            _, scope = video_usage_scope(self.service, video['source'], options)
+            db_name, chatbot_id = scope.get('db_name'), scope.get('chatbotid')
+            if not db_name or not chatbot_id:
+                continue
+            for relative, path in published_job_files(config, db_name, chatbot_id, video['id']):
+                stat = path.stat()
+                name = relative.as_posix()
+                files[name] = {'path': name, 'size': stat.st_size, 'mtimeNs': stat.st_mtime_ns}
+        return list(files.values())
+
+    @classmethod
+    def _history_id(cls, video):
+        options = video.get('options') or {}
+        return options.get('productionJobId') or options.get('usageJobId') or cls._source_id(video) or video['id']
 
     @staticmethod
     def _source_id(video):
@@ -244,9 +274,27 @@ class RuntimeCleanup:
                     continue  # idempotent retry after partial completion
                 if allowed.get(item['path']) != item:
                     raise CleanupChanged('파일 또는 History 참조가 변경되었습니다. 다시 확인하세요.')
-                paths.append((item, path))
+                paths.append((item, path, False))
+            from ..usage.video_create_log_images import _upload_path
+
+            published = {item['path']: item for item in current['publishedFiles']}
+            planned_published = plan.get('publishedFiles', ())
+            if current['jobIds'] and (allowed.keys() - {item['path'] for item in plan['files']}
+                                      or published.keys() - {item['path'] for item in planned_published}):
+                raise CleanupChanged('새로 저장된 파일이 있습니다. 다시 확인하세요.')
+            published_paths = []
+            for item in planned_published:
+                path = _upload_path(self.service.config, Path(item['path']))
+                if not path.exists():
+                    continue
+                if published.get(item['path']) != item:
+                    raise CleanupChanged('게시 파일 또는 History 참조가 변경되었습니다. 다시 확인하세요.')
+                published_paths.append((item, path, True))
             removed, byte_count, failures = [], 0, []
-            for index, (item, path) in enumerate(paths):
+            published_removed = 0
+            for index, (item, path, is_published) in enumerate(published_paths + paths):
+                if index == len(published_paths) and failures:
+                    break  # Keep source data available for resolving the tenant on retry.
                 if index % 32 == 0:
                     self._idle()
                 try:
@@ -254,7 +302,10 @@ class RuntimeCleanup:
                     if stat.st_size != item['size'] or stat.st_mtime_ns != item['mtimeNs']:
                         raise CleanupChanged('정리 중 파일이 변경되었습니다. 다시 확인하세요.')
                     path.unlink()
-                    removed.append('runtime/' + item['path'])
+                    if is_published:
+                        published_removed += 1
+                    else:
+                        removed.append('runtime/' + item['path'])
                     byte_count += item['size']
                 except FileNotFoundError:
                     continue
@@ -265,10 +316,12 @@ class RuntimeCleanup:
                 raise CleanupFailed('파일 삭제를 완료하지 못했습니다. 파일 사용 종료 후 다시 시도하세요: '
                                     + ', '.join(failures[:5]))
             # Only remove empty output directories; never recurse through deletion targets.
-            for _, path in reversed(paths):
+            for _, path, is_published in reversed(paths):
+                if is_published:
+                    continue
                 parent = path.parent
                 while parent != self.root and parent not in {
-                    self.root/'data', self.root/'archive', self.root/'recovered', self.root/'wan', self.root/'wan-inputs'}:
+                    self.root/'data', self.root/'archive', self.root/'recovered', self.root/'video', self.root/'wan', self.root/'wan-inputs'}:
                     try:
                         parent.rmdir()
                     except OSError:
@@ -300,7 +353,8 @@ class RuntimeCleanup:
                         directories_removed += 1
                     except OSError:
                         pass
-            return {'filesDeleted':len(removed), 'bytesDeleted':byte_count,
+            return {'filesDeleted':len(removed) + published_removed, 'bytesDeleted':byte_count,
+                    'publishedFilesDeleted': published_removed,
                     'emptyDirectoriesDeleted':directories_removed}
 
     def delete_generated_videos(self, video_ids):
@@ -312,7 +366,7 @@ class RuntimeCleanup:
                 if video is None or video['state'] != 'completed':
                     failed.append({'id': video_id, 'detail': '완료된 영상 작업을 찾을 수 없습니다.'})
                     continue
-                relative = Path('wan') / video_id / 'wan.mp4'
+                relative = VideoJobPaths(self.root.parent, video_id).result.relative_to(self.root)
                 try:
                     self._safe(relative).unlink(missing_ok=True)
                     self.service.archive.forget_paths(['runtime/' + relative.as_posix()])

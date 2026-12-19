@@ -18,17 +18,17 @@ from ai_video.video_higgsfield_jutsu.python_backend.video.seedance_assembly impo
 @pytest.mark.parametrize(
     "replicate, duration, resolution, expected",
     [
-        (True, None, None, "minimax/h3"),
-        (True, 15, "768P", "minimax/h3"),
-        (True, 30, None, "minimax/h3"),
-        (True, 30, "768P", "minimax/h3"),
-        (True, 45, None, "wan3.0-video"),
-        (True, 3, None, "wan3.0-video"),
-        (True, 15, "480P", "wan3.0-video"),
+        (True, None, None, "alibaba/happywan"),
+        (True, 15, "768P", "wan3.0-video"),
+        (True, 30, None, "alibaba/happywan"),
+        (True, 30, "768P", "wan3.0-video"),
+        (True, 45, None, "alibaba/happywan"),
+        (True, 3, None, "alibaba/happywan"),
+        (True, 15, "480P", "alibaba/happywan"),
         (False, 15, None, "wan3.0-video"),
     ],
 )
-def test_default_video_model_prefers_hailuo_for_supported_requests(replicate, duration, resolution, expected):
+def test_default_video_model_prefers_happywan_for_supported_requests(replicate, duration, resolution, expected):
     from ai_video.video_higgsfield_jutsu.python_backend.video.models import default_video_adapter
 
     config = {"REPLICATE_API_TOKEN": "test" if replicate else None, "DASHSCOPE_API_KEY": "test"}
@@ -166,6 +166,10 @@ def test_video_failure_retry_and_fallback(tmp_path, model, outcome):
     async def prepare(job, owner, reference, folder, update):
         options = job["options"]
         submissions.append(options["provider"])
+        adapter_dir = ("wan" if options["provider"] == "wan"
+                       else "hailuo" if model == "minimax/h3" else "seedance")
+        assert folder == tmp_path / "runtime/video/video"
+        assert reference.parent == folder / "work" / adapter_dir
         update(state="submitting")
         client = adapter_for(options)
         if options["provider"] == "replicate_video":
@@ -556,7 +560,7 @@ def test_completed_hailuo_usage_reaches_database_outbox(tmp_path, resolution, de
 
     adapter.download = noop
     manager = SimpleNamespace(
-        adapter_for=lambda _: adapter,
+        root=tmp_path, adapter_for=lambda _: adapter,
         store=SimpleNamespace(get=lambda _: deepcopy(job), publish_result=publish),
         service=SimpleNamespace(usage_history={"source": {"id": "source"}}, usage_database=db),
         _review_completed_video=noop, result_asset=lambda _: None, assets=None,

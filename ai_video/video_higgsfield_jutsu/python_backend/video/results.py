@@ -7,6 +7,7 @@ import time
 
 from fastapi import HTTPException
 from .errors import AssetError, TemporaryVideoDnsError, VideoError, VideoGenerationRejected
+from ..storage.video_paths import VideoJobPaths
 from .replicate import HAILUO_MODEL, hailuo_billing_usage
 
 from .validation import continuity_boundaries, validate_video_result
@@ -335,7 +336,7 @@ async def _wait_for_result(self, job, owner, reference, candidate, folder, updat
                 from .audio_first import attach_audio_master, saved_voice_master
 
                 update(message="제출에 사용한 화자 합성 음원을 영상에 입힙니다.")
-                master = await asyncio.to_thread(saved_voice_master, folder, metadata.get("voiceMaster"))
+                master = await asyncio.to_thread(saved_voice_master, reference.parent, metadata.get("voiceMaster"))
                 await attach_audio_master(candidate, master, candidate)
                 audio_delivery = {
                     "status": "voice_master_attached",
@@ -360,7 +361,7 @@ async def _wait_for_result(self, job, owner, reference, candidate, folder, updat
             if audio_delivery:
                 update(metadata={**metadata, "audioDelivery": audio_delivery})
             await self._review_completed_video(job, owner, reference, candidate, folder, update)
-            if not self.store.publish_result(job_id, owner, candidate, folder / "wan.mp4"):
+            if not self.store.publish_result(job_id, owner, candidate, VideoJobPaths(self.root, job_id).result):
                 raise LostLease()
             logging.getLogger("uvicorn.error").info("[작업 %s] 영상 생성 완료", job_id)
             self.result_asset(self.store.get(job_id))

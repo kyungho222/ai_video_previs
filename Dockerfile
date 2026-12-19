@@ -11,7 +11,7 @@ COPY . .
 RUN useradd --uid 10001 --gid video --create-home video \
     && mkdir -p /app/ai_video/jutsu_auth/data \
     && chown video:video /app/ai_video/jutsu_auth/data \
-    && mkdir -p /app/ai_video/runtime/archive /app/ai_video/runtime/recovered /app/ai_video/runtime/wan /app/ai_video/runtime/wan-inputs /app/ai_video/runtime/data \
+    && mkdir -p /app/ai_video/runtime/archive /app/ai_video/runtime/recovered /app/ai_video/runtime/video /app/ai_video/runtime/wan /app/ai_video/runtime/wan-inputs /app/ai_video/runtime/data \
     && chown -R video:video /app/ai_video/runtime
 USER video
 EXPOSE 9000

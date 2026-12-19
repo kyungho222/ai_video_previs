@@ -196,7 +196,7 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
 
   bulkDelete.addEventListener('click', () => {
     const selected = selections().filter(input => input.checked && !input.disabled);
-    if (!selected.length || !window.confirm('선택한 ' + selected.length + '개 사용기록과 응답 JSON을 삭제할까요?\n연결된 원본·생성 영상과 전용 파일도 삭제됩니다. 다른 기록에서 공유하는 파일은 유지됩니다.')) return;
+    if (!selected.length || !window.confirm('선택한 ' + selected.length + '개 사용기록과 응답 JSON을 삭제할까요?\n연결된 영상·이미지 원본과 웹 공개용 사본도 삭제됩니다. 다른 기록에서 공유하는 파일은 유지됩니다.')) return;
     void submitDeletion(selected);
   });
   deleteVideos.addEventListener('click', async () => {
@@ -401,7 +401,7 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
     deleteButton.dataset.historyDelete = '';
     deleteButton.setAttribute('aria-label', 'Job ' + displayId + ' 기록 삭제');
     deleteButton.addEventListener('click', () => {
-      if (!window.confirm('Job ' + displayId + '의 사용기록과 응답 JSON을 삭제할까요?\n연결된 원본·생성 영상과 전용 파일도 삭제됩니다. 다른 기록에서 공유하는 파일은 유지됩니다.')) return;
+      if (!window.confirm('Job ' + displayId + '의 사용기록과 응답 JSON을 삭제할까요?\n연결된 영상·이미지 원본과 웹 공개용 사본도 삭제됩니다. 다른 기록에서 공유하는 파일은 유지됩니다.')) return;
       void submitDeletion([selection]);
     });
     const hideButton = element('button', item.hidden ? '숨기기 해제' : '숨기기');

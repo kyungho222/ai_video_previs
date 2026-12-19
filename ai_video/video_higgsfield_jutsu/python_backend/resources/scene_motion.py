@@ -20,7 +20,7 @@ PROP_INTERACTION_ACTIONS = PROP_ACTIONS + ('push', 'pull')
 MUTUAL_PAIR_ACTIONS = ('handshake','hold_hands','hug','high_five','fist_bump','shared_heart','link_arms')
 PAIR_ACTIONS = MUTUAL_PAIR_ACTIONS[1:] + ('pat_shoulder','assist','shoulder_link','pat_head')
 ARM_ACTIONS = ('lower_arms','gesture','cross_arms','clasp_hands','hands_in_pockets',
-               'touch_head','rest_chin','cover_face','hands_on_hips','stretch','balance','wash_face','throw_arm') + PAIR_ACTIONS
+               'touch_head','rest_chin','cover_face','hands_on_hips','stretch','balance','wash_face','throw_arm','cradle') + PAIR_ACTIONS
 _ARM_HELD = ('hold','raise_hand','hand_heart','arms_up','point','reach',
              'lower_arms','cross_arms','clasp_hands','hands_in_pockets','touch_head','rest_chin','cover_face','hands_on_hips')
 _ARM_REPEATING = ('wave','wave_both','gesture','clap','stretch','balance','wash_face','throw_arm')
@@ -257,10 +257,12 @@ def _sample_single_track(plan, subject_id, time, release=None):
             ahead=_scene_segment_position(plan,subject,track,position,destination,min(1.,u+.09))
             behind=_scene_segment_position(plan,subject,track,position,destination,max(0.,u-.09))
             current_yaw=face_camera_yaw(behind,ahead,current_yaw,min(1.,u*8,(1-u)*8))
+        locomotion_posture = track.get('locomotionPosture') if track['action'] in ('walk', 'move', 'run') else None
         if time < track['end']:
             return {'position': current, 'yaw': current_yaw, 'action': track['action'],
                     'phase': 1. if track.get('initialPosture') else u, 'seconds': time - track['start'], 'target': track['target'],
-                    'posture': None if track['action'] in ('move','walk','run','jump','fly') else posture,
+                    'posture': locomotion_posture or (None if track['action'] in ('move','walk','run','jump','fly') else posture),
+                    **({'locomotionPosture': locomotion_posture} if locomotion_posture else {}),
                     'postureTarget': posture_target, 'floorSeat': floor_seat,
                     'pedalSide': track.get('hand') or 'right',
                     'terrainTravel': mode in _TERRAIN_MODES and bool(track.get('motionPath'))}
@@ -278,7 +280,7 @@ def _sample_single_track(plan, subject_id, time, release=None):
             posture, posture_target = last_action, last_target
             floor_seat = last_action == 'sit' and last_target is None
         elif last_action in ('stand_up', 'move', 'walk', 'run', 'jump', 'fly'):
-            posture, posture_target, floor_seat = None, None, False
+            posture, posture_target, floor_seat = locomotion_posture, None, False
     if release:
         position,yaw=release[1:]
     # Pose states persist between action intervals; cyclic gestures stop at the endpoint.
@@ -397,6 +399,8 @@ def sample_track(plan, subject_id, time, *, gaze_observer=None):
                 primary['gesture_yaw']=current['yaw']
                 primary['sourceBeat']=current.get('sourceBeat')
                 primary['gesture_start']=current['start']
+                if current.get('pickupSupport'):
+                    primary['pickupSupport']=current['pickupSupport']
                 primary['gesture_duration']=current['end']-current['start']
                 if not active:
                     primary['gesture_seconds']=primary['gesture_duration']
@@ -1205,7 +1209,7 @@ def human_pose(sample):
         current = action
     elif action in (
         'stand_up', 'move', 'walk', 'run', 'jump', 'fly'):
-        current = None
+        current = sample.get('locomotionPosture')
     else:
         current = previous
     blend = u * u * (3 - 2 * u) if current != previous else 1.

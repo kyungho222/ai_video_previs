@@ -53,14 +53,18 @@ def test_native_audio_outside_dialogue_windows_is_retained(monkeypatch, caplog):
 
 
 @pytest.mark.parametrize(('windows', 'prompt', 'settings', 'expected'), [
-    ([], '고개를 끄덕인다. 배경음악 없음.', {}, 'silent'),
-    ([], '휴대폰 화면에 "말한다"가 표시된다.', {}, 'silent'),
+    ([], '고개를 끄덕인다. 배경음악 없음.', {}, 'native_audio'),
+    ([], '휴대폰 화면에 "말한다"가 표시된다.', {}, 'native_audio'),
+    ([], '대사 없음. 인물이 창밖을 바라본다.', {}, 'native_audio'),
+    ([], '전체 영상은 무음으로 진행한다.', {}, 'silent'),
+    ([], '대사 없음.', {'voiceEnabled': False}, 'audio_disabled'),
     ([], '여자는 숨을 고르고 작게 흐느낀다.', {}, 'native_audio'),
+    ([], '대사 없음. 커피잔을 내려놓고 깊은 숨을 내쉬며 의자에 기댄다.', {}, 'native_audio'),
     ([], '작게 빗소리가 들린다.', {}, 'native_audio'),
     ([], '', {'scenarioDirection': {'scenes': [{'direction': '뒤쪽 빗소리를 살린다.'}]}}, 'native_audio'),
     ([], '등장인물이 한마디를 속삭인다.', {}, 'native_audio'),
     ([], '', {'musicEnabled': True, 'audioAssets': ['music']}, 'native_audio'),
-    ([[2, 4]], '인물이 손을 든다.', {}, 'dialogue_windows'),
+    ([[2, 4]], '인물이 손을 든 뒤 지정된 시간에 말한다.', {}, 'native_audio'),
     ([[0, 3], [3, 6]], '', {}, 'native_audio'),
     (None, '', {}, 'native_audio'),
     ([[2, 4]], '', {'voiceClips': ['assigned-clip']}, 'voice_master'),
@@ -77,13 +81,11 @@ def test_wan_audio_control_preserves_requested_sounds_and_unresolved_timing(wind
     assert wan_audio_control(options, metadata) == expected
     metadata['voiceContractValidation']['status'] = 'unverified'
     assert wan_audio_control(options, metadata) == (
-        'voice_master' if expected == 'voice_master' else 'native_audio')
-    if expected == 'dialogue_windows':
-        assert not wan_generates_audio(expected, windows, start=0, end=2)
-        assert wan_generates_audio(expected, windows, start=2, end=4)
-        assert not wan_generates_audio(expected, windows, start=4, end=6)
-    elif expected in ('silent', 'voice_master'):
+        expected if expected in ('voice_master', 'audio_disabled') else 'native_audio')
+    if expected in ('silent', 'voice_master', 'audio_disabled'):
         assert not wan_generates_audio(expected)
+    else:
+        assert wan_generates_audio(expected, windows, start=0, end=2)
 
 
 @pytest.mark.parametrize(('control', 'windows', 'action'), [

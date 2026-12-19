@@ -3,6 +3,7 @@ import json
 import logging
 import re
 from pathlib import Path
+from ..storage.video_paths import VideoJobPaths
 from ..spatial.spatial_guides import GuideError, SpatialGuideBuilder, OpenAIGuideImageEditor
 from ..scene.scene_flow import FIRST_SCENE_CONTINUITY, continuous_guides
 from ..spatial.camera_reference import source_scene_reference
@@ -200,7 +201,7 @@ async def _prepare_spatial_guides(
         candidates=(lookup(job['source'], fingerprint, policy,include_failed=True)
                     if options.get('allowUnverifiedGuides') is True else lookup(job['source'], fingerprint, policy))
         return [{**row, 'directory':self.service.archive.safe_path(
-                    Path('runtime/wan')/row['jobId']/'guides')}
+                    VideoJobPaths(self.root, row['jobId']).guides.relative_to(self.root))}
                 for row in candidates
                 if facts(row.get('assets',[]))==facts(asset_files)]
     authored_entrances = None
@@ -226,6 +227,7 @@ async def _prepare_spatial_guides(
         input_format=spatial_input,
         appearance_contract=(confirmed or {}).get("execution"),
         appearance_repairs=appearance_repairs,
+        automatic_wardrobe=(metadata.get('automaticWardrobe') or {}).get('defaults'),
         casting_scope=casting_scope if confirmed and 'assetBindings' not in confirmed else None,
         casting_order=casting_role_order(confirmed["execution"]["subjects"], confirmed.get("samples", [])) if confirmed else None,
         brief="\n".join(dict.fromkeys((scene_prompt, generation_prompt))) + (

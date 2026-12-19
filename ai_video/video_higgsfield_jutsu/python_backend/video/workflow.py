@@ -8,6 +8,7 @@ from .models import effective_video_options, wan_fallback_resolution
 from ..audio.character_voice import VoiceContractError
 from . import results as video_results
 from .results import LostLease
+from ..storage.video_paths import VideoJobPaths
 from .segments import run_segments
 from ..usage.stage_usage import STAGE_USAGE_SINK as VIDEO_USAGE_SINK
 from ..integrations.openai_accounts import ACCOUNT_DB_FIELD, openai_accounts
@@ -34,7 +35,9 @@ def retry_failed_generation(job, error, update):
 def wan_fallback(self, job, error, update):
     options = effective_video_options(job)
     wan = self.adapters.get("wan")
-    if options.get("provider", "wan") == "wan" or not wan or not wan.configured:
+    failure = job["metadata"].get("providerFailure") or {}
+    if (options.get("provider", "wan") == "wan" or not wan or not wan.configured
+            or failure.get("kind") == "content_policy_violation"):
         return False
 
     capabilities = wan.capabilities
@@ -97,9 +100,9 @@ async def run(self, job_id, owner):
     pulse = asyncio.create_task(heartbeat())
     job = self.store.get(job_id)
     options = job["options"]
-    folder = self.root / "runtime/wan" / job_id
-    reference = folder / (owner + "-previs.mp4")
-    candidate = folder / (owner + "-wan.mp4")
+    paths = VideoJobPaths(self.root, job_id)
+    folder = paths.folder
+    temporary_files = set()
 
     def capture_analysis_usage(row):
         current = self.store.get(job_id)
@@ -116,6 +119,11 @@ async def run(self, job_id, owner):
             while True:
                 job = self.store.get(job_id)
                 job = {**job, "options": effective_video_options(job)}
+                work = paths.work(job["options"])
+                work.mkdir(parents=True, exist_ok=True)
+                reference = work / (owner + "-previs.mp4")
+                candidate = work / (owner + "-result.mp4")
+                temporary_files.update((reference, candidate))
                 try:
                     if not job["provider_id"] and not job["metadata"].get("segmentedDelivery"):
                         job = await self._prepare_submission(job, owner, reference, folder, update)
@@ -191,5 +199,5 @@ async def run(self, job_id, owner):
         pulse.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await pulse
-        reference.unlink(missing_ok=True)
-        candidate.unlink(missing_ok=True)
+        for path in temporary_files:
+            path.unlink(missing_ok=True)

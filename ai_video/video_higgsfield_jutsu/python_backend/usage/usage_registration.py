@@ -238,6 +238,16 @@ async def prepare_video_usage(service, options, body, *, source, previous_job, s
             resolve_member_id, {**identity, **registration}, service.config)
 
 
+def video_usage_scope(service, descriptor, options):
+    source = video_source_usage(service, descriptor)
+    requested = dict(options.get('workSettings') or {})
+    if options.get('usageDbName'):
+        requested['db_name'] = options['usageDbName']
+    if not same_usage_scope(source.get('workSettings') or {}, requested):
+        source = {}
+    return source, {**(source.get('workSettings') or {}), **requested}
+
+
 def record_video_usage(manager, job_id):
     try:
         current = manager.store.get(job_id)
@@ -254,13 +264,7 @@ def record_video_usage(manager, job_id):
             return
         descriptor = current.get('source', {})
         source_id = descriptor.get('jobId')
-        source = video_source_usage(manager.service, descriptor)
-        requested = dict(options.get('workSettings') or {})
-        if options.get('usageDbName'):
-            requested['db_name'] = options['usageDbName']
-        if not same_usage_scope(source.get('workSettings') or {}, requested):
-            source = {}
-        settings = {**(source.get('workSettings') or {}), **requested}
+        source, settings = video_usage_scope(manager.service, descriptor, options)
         context = {**settings, 'db_name': options.get('usageDbName') or settings.get('db_name'),
                    'usageLogEnabled': True, 'usageLogOverride': options.get('usageLogOverride') is True,
                    'job_id': options.get('productionJobId') or options.get('usageJobId') or source.get('usageJobId') or source_id or job_id,

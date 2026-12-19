@@ -1330,6 +1330,7 @@ class SpatialGuideBuilder:
         binding_source=None,
         appearance_contract=None,
         appearance_repairs=None,
+        automatic_wardrobe=None,
         casting_scope=None,
         casting_order=None,
         execution_contract=None,
@@ -1350,6 +1351,7 @@ class SpatialGuideBuilder:
             selection=selection, scenario_frames=scenario_frames, opening_state=opening_state,
             mapping_request=mapping_request, user_request=user_request, job_id=job_id,
             appearance_contract=appearance_contract, appearance_repairs=appearance_repairs,
+            automatic_wardrobe=automatic_wardrobe,
             casting_scope=casting_scope, casting_order=casting_order,
             execution_contract=execution_contract, reuse_lookup=reuse_lookup,
             implementation_digest=guide_implementation_digest(), guide_version=GUIDE_VERSION,
@@ -1414,7 +1416,11 @@ class SpatialGuideBuilder:
         appearance_design, wardrobe_defaults = apply_bound_wardrobe_defaults(
             appearance_design, requested_timeline, wardrobe_links, latest=user_request or brief,
             original=mapping_request, assets=assets)
-        if wardrobe_defaults:
+        if automatic_wardrobe:
+            from ..assets.automatic_wardrobe import apply_automatic_wardrobe
+            appearance_design = apply_automatic_wardrobe(
+                appearance_design, automatic_wardrobe, wardrobe_links.values())
+        if appearance_scenes and (wardrobe_defaults or automatic_wardrobe):
             requested_timeline = resolve_scene_appearance(appearance_design, [], appearance_scenes[-1]['end'])
         bundle['wardrobeBindings'] = [{'assetIndex': index, 'assetId': assets[index-1]['id'],
                                       'objectId': wearer, 'purpose': 'wear'}

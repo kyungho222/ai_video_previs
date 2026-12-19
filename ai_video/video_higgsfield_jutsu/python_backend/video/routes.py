@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-from pathlib import Path
 import re
 import time
 from uuid import uuid4
@@ -20,6 +19,7 @@ from fastapi import (
 from fastapi.responses import FileResponse
 from pymysql import MySQLError
 from ai_video.model_gateway import canonical_model
+from ..storage.video_paths import VideoJobPaths
 from ..storage.media_archive import MediaExpired, ArchiveError
 from ..scenario.sessions import deduplicate_scenario_echo
 from ..storage.job_repository import VIDEO_QUEUE_LIMIT
@@ -544,6 +544,17 @@ def create_video_router(service):
             "region": region,
             "allowUnverifiedGuides": body.get('allowUnverifiedGuides', False),
         }
+        auto_wardrobe = body.get('autoWardrobe', saved_options.get('autoWardrobe', False))
+        if type(auto_wardrobe) is not bool:
+            raise HTTPException(400, detail='의상 자동 생성 설정은 켜기 또는 끄기로 지정하세요.')
+        if auto_wardrobe:
+            options['autoWardrobe'] = True
+        from .replicate import HAPPYWAN_MODEL
+        if capabilities.model == HAPPYWAN_MODEL:
+            photorealistic = body.get("photorealistic", saved_options.get("photorealistic", False))
+            if not isinstance(photorealistic, bool):
+                raise HTTPException(400, detail="실사화 설정은 켜기 또는 끄기로 지정하세요.")
+            options["photorealistic"] = photorealistic
         if timing_mode:
             options['timingMode'] = timing_mode
             if source_record.get('scenarioDirection'):
@@ -901,7 +912,7 @@ def create_video_router(service):
             raise HTTPException(404, detail="공간 가이드를 찾을 수 없습니다.")
         try:
             path = service.archive.safe_path(
-                Path("runtime/wan") / job_id / "guides" / guide["name"]
+                (VideoJobPaths(manager.root, job_id).guides / guide["name"]).relative_to(manager.root)
             )
         except ArchiveError:
             raise HTTPException(404, detail="공간 가이드 경로가 올바르지 않습니다.") from None
@@ -956,7 +967,7 @@ def create_video_router(service):
         _, source = completed_video_file(job_id)
         filename = preview_gif_name(job_id)
         try:
-            path = await gif_exports.get(source, manager.root / 'runtime/wan' / job_id / 'exports', filename)
+            path = await gif_exports.get(source, VideoJobPaths(manager.root, job_id).exports, filename)
         except FileNotFoundError:
             raise HTTPException(404, detail='변환할 원본 영상이 없습니다.') from None
         except VideoError as error:

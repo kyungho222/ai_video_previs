@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import httpx
 
+from .video_paths import VideoJobPaths
 from ..compat.video_media import PublicHTTPTransport, public_https
 from ..compat.video_errors import VideoError
 from .retention_policy import is_expired
@@ -59,7 +60,7 @@ class MediaArchive:
             relative.is_absolute()
             or len(relative.parts) < 3
             or relative.parts[0] != "runtime"
-            or relative.parts[1] not in ("archive", "wan", "recovered", "wan-inputs")
+            or relative.parts[1] not in ("archive", "video", "wan", "recovered", "wan-inputs")
             or ".." in relative.parts
         ):
             raise ArchiveError("저장 파일 경로가 올바르지 않습니다.")
@@ -380,14 +381,18 @@ class MediaArchive:
                     self.track("scene-" + match[1], path, created=path.stat().st_mtime)
                 except FileNotFoundError:
                     pass
-        for folder in (self.root / "runtime/wan").glob("*"):
-            if re.fullmatch(UUID, folder.name) and not folder.is_symlink():
-                path = folder / "wan.mp4"
-                if path.is_file() and not path.is_symlink():
-                    try:
-                        self.track("wan-" + folder.name, path, created=path.stat().st_mtime)
-                    except FileNotFoundError:
-                        pass
+        job_ids = {
+            folder.name for directory in ("video", "wan")
+            for folder in (self.root / "runtime" / directory).glob("*")
+            if re.fullmatch(UUID, folder.name) and not folder.is_symlink()
+        }
+        for job_id in job_ids:
+            path = VideoJobPaths(self.root, job_id).result
+            if path.is_file() and not path.is_symlink():
+                try:
+                    self.track("wan-" + job_id, path, created=path.stat().st_mtime)
+                except FileNotFoundError:
+                    pass
 
         for folder in (self.root / "runtime/wan-inputs").glob("*"):
             if re.fullmatch(UUID, folder.name) and not folder.is_symlink():

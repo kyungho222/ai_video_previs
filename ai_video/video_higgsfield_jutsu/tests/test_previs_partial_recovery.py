@@ -176,6 +176,120 @@ def test_scene_design_counts_already_registered_members_in_same_group():
 
 
 
+def test_numbered_neutral_actors_preserve_candidate_actions_without_duplicate_roles():
+    source = '두 인물이 만난다. 인물 1은 먼저 앉는다. 사람 1은 기다린다. 캐릭터 2가 다가와 앉는다.'
+    registry = build_object_registry(source)
+    humans = [row['id'] for row in registry['objects'] if row['kind'] == 'human']
+    assert humans == ['requested_person_1', 'requested_person_2']
+    draft = {
+        'subjects': [
+            {'id': humans[0], 'kind': 'human', 'label': '인물 1'},
+            {'id': 'candidate_1', 'kind': 'human', 'label': '사람 2'},
+        ],
+        'beats': [{'actions': [{'subject': 'candidate_1', 'action': 'nod', 'target': humans[0]}]}],
+    }
+    bound, report = bind_object_registry(draft, registry, source, warning_only=True)
+    assert not report['issues']
+    assert bound['beats'][0]['actions'][0]['subject'] == humans[1]
+    assert len([row for row in build_object_registry('두 사람이 나란히 서 있다.')['objects']
+                if row['kind'] == 'human']) == 2
+
+
+def test_conversational_gesture_can_run_with_speech():
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_intent import omit_previs_hand_details
+
+    actions = [{'subject': 'actor', 'action': action} for action in ('speak', 'gesture', 'hand_heart')]
+    direction = {'beats': [{'actions': actions}]}
+    omit_previs_hand_details(direction)
+    assert [item['action'] for item in direction['beats'][0]['actions']] == ['speak', 'gesture']
+
+
+def test_inferred_opening_position_leaves_room_to_approach_the_seat():
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_relations import recalculate_relative_execution
+
+    source = '인물 1이 의자에 다가가 앉는다.'
+    actor = {'id': 'actor', 'kind': 'human', 'position': [.3, 0, 0], 'size': [1, 1, 1], 'yaw': 0}
+    seat = {'id': 'seat', 'kind': 'prop', 'position': [0, 0, 0], 'size': [.5, .5, .9], 'yaw': 0}
+    walk = {'subject': 'actor', 'action': 'walk', 'target': 'seat', 'position': [.3, 0, 0],
+            'start': 0, 'end': 2, 'yaw': 0, 'sourceBeat': 0, 'channel': 'movement',
+            'motion': {'reference': 'target', 'distance': None, 'evidence': source}}
+    sit = {'subject': 'actor', 'action': 'sit', 'target': 'seat', 'position': [0, 0, 0],
+           'start': 2, 'end': 4, 'yaw': 0, 'sourceBeat': 0, 'channel': 'posture'}
+    design = {'subjects': [actor, seat], 'tracks': [walk, sit], 'scenes': []}
+    result, audit = recalculate_relative_execution(design, source)
+    assert result['subjects'][0]['position'][0] > result['tracks'][0]['position'][0] > 0
+    assert result['subjects'][1]['position'] == seat['position']
+    assert result['tracks'][-1] == sit
+    assert any(row['reason'] == 'opening_clearance_for_seat_approach' for row in audit['changes'])
+
+    authored, _ = recalculate_relative_execution(design, source + ' 시작 좌표 (0.3, 0, 0).')
+    assert authored['subjects'][0]['position'] == actor['position']
+
+
+def test_source_dialogue_with_bracketed_delivery_replaces_parallel_placeholders():
+    from ai_video.video_higgsfield_jutsu.python_backend.previs.adaptation import prepare_source_dialogue
+
+    source = '## 씬 1. 만남\n인물 1: "왔어?" [밝게]\n인물 2: "응." [차분하게]'
+    actors = [{'id': f'requested_person_{i}', 'kind': 'human', 'label': f'인물 {i}',
+               'shape': 'cylinder', 'size': [1, 1, 1], 'position': [i, 0, 0],
+               'color': [.5, .5, .5], 'yaw': 0} for i in (1, 2)]
+    tracks = [{'subject': row['id'], 'action': 'speak', 'position': row['position'],
+               'yaw': 0, 'start': 0, 'end': 5, 'sourceCard': 0} for row in actors]
+    scene = {'start': 0, 'end': 5, 'title': 'Meeting', 'description': 'Meeting', 'sourceCard': 0,
+             'camera': {'focus': [row['id'] for row in actors], 'framing': 'medium',
+                        'movement': 'locked', 'azimuth': 0, 'end_azimuth': 0, 'elevation': 4}}
+    design = {'description': 'Meeting', 'background': [.5, .5, .5], 'subjects': actors,
+              'tracks': tracks, 'scenes': [scene]}
+    result, trace = prepare_source_dialogue(design, source, 5)
+    assert [(cue['text'], cue['deliveryContext']) for cue in trace['cues']] == [('왔어?', '밝게'), ('응.', '차분하게')]
+    assert result['tracks'][0]['end'] <= result['tracks'][1]['start']
+
+
+def test_parallel_lateral_travel_keeps_spacing_and_requested_low_posture():
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_relations import recalculate_relative_execution
+    from ai_video.video_higgsfield_jutsu.python_backend.resources.scene_motion import human_pose, sample_track
+
+    source = '두 사람이 낮은 자세를 유지하며 옆으로 이동한다'
+    actors = [{'id': name, 'kind': 'human', 'position': [x, 0, 0], 'size': [1, 1, 1], 'yaw': yaw}
+              for name, x, yaw in [('a', 0, 90), ('b', 2, -90)]]
+    tracks = [{'subject': who, 'target': target, 'action': 'walk', 'position': [x, 0, 0],
+               'start': 0, 'end': 2, 'yaw': 0, 'sourceCard': 0, 'sourceBeat': 0, 'channel': 'movement',
+               'motion': {'reference': 'target', 'mode': 'slow', 'distance': 1, 'evidence': source}}
+              for who, target, x in [('a', 'b', 2), ('b', 'a', 0)]]
+    result, _ = recalculate_relative_execution({'subjects': actors, 'tracks': tracks, 'scenes': []}, source)
+    positions = [t['position'] for t in result['tracks']]
+    assert positions[0] == [0, 1, 0]
+    assert positions[1] == [2, 1, 0]
+    for name in ('a', 'b'):
+        pose = sample_track(result, name, 1)
+        assert pose['action'] == 'walk'
+        assert human_pose(pose)['crouch'] >= .52
+    stopped, _ = recalculate_relative_execution({'subjects': actors, 'tracks': tracks, 'scenes': []},
+        '## 씬 1. 이동\n' + source + '. 두 사람이 멈춰 선다.')
+    assert abs(stopped['tracks'][0]['end'] - 1.6) < 1e-6
+    assert sample_track(stopped, 'a', 1.9)['action'] == 'idle'
+
+
+def test_handheld_camera_is_distinct_from_pan():
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_intent import (
+        _source_camera_movement, restore_source_camera_phases,
+    )
+    from ai_video.video_higgsfield_jutsu.python_backend.resources.scene_motion import camera_quality
+
+    assert _source_camera_movement('핸드헬드 카메라로 두 인물을 잡는다') == 'handheld'
+    assert _source_camera_movement('핸드헬드로 오른쪽을 패닝한다') == 'pan'
+    samples = [{'frame': i, 'movement': 'handheld', 'position': [0, 0, 1], 'target': [0, 1, 1]}
+               for i in (1, 2)]
+    assert camera_quality(samples, [])['issues'] == []
+    scene = {'sourceCard': 0, 'start': 0, 'end': 5,
+             'camera': {'movement': 'pan', 'framing': 'medium', 'azimuth': 0, 'end_azimuth': 20, 'focus': ['a']}}
+    plan = {'subjects': [{'id': 'a', 'label': '인물 1', 'kind': 'human'}], 'scenes': [scene]}
+    result, changes = restore_source_camera_phases(plan, '## 씬 1. 만남\n씬 연출:\n핸드헬드 카메라로 촬영한다.')
+    assert result['scenes'][0]['camera']['movement'] == 'handheld'
+    assert result['scenes'][0]['camera']['end_azimuth'] == 0
+    assert changes[0]['reason'] == 'restored_source_handheld'
+
+
 def test_simple_toast_raises_the_cup_hand_without_an_extra_gesture():
     from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_intent import prepare_authored_direction
 

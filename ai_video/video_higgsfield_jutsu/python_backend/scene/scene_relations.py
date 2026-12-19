@@ -1,5 +1,6 @@
 """Coordinate-only relative constraints; unsupported relations fail explicitly."""
 from copy import deepcopy
+from itertools import combinations
 import math
 import re
 from ..resources.scene_props import CATALOG, scene_anchor_definitions, scene_prop_key, scene_prop_parts, scene_support_bounds
@@ -1015,6 +1016,7 @@ def recalculate_relative_execution(design,request):
     """Recompute target-relative paths after placement; absolute paths are untouched."""
     from ..resources.scene_motion import sample_track, face_camera_yaw
     from .scene_execution_audit import source_pass_by_requests, source_stop_dependencies
+    from .scene_intent import source_scene_sections
     result=deepcopy(design);objects={s['id']:s for s in result['subjects']};changes=[];warnings=[]
     for travel, gesture, _ in source_stop_dependencies(request, result):
         # A shared full-beat interval comes from parallel channel allocation.
@@ -1041,9 +1043,69 @@ def recalculate_relative_execution(design,request):
                          'distance': None, 'evidence': intent['sourceQuote']})
             changes.append({'subject': intent['subject'], 'target': intent['target'], 'before': before,
                             'after': deepcopy(track), 'reason': 'source_pass_by_intent_recovered'})
+    lateral_pairs = [track for track in result['tracks'] if track['action'] in ('walk', 'move', 'run')
+                     and objects.get(track['subject'], {}).get('kind') == 'human' and not track.get('motionPath')
+                     and (track.get('motion') or {}).get('reference') == 'target']
+    sections = source_scene_sections(request) if lateral_pairs else []
+    for first, second in combinations(lateral_pairs, 2):
+        if (first.get('target'), second.get('target')) != (second['subject'], first['subject']) or (
+                first['start'], first['end'], first.get('sourceCard'), first.get('sourceBeat')) != (
+                second['start'], second['end'], second.get('sourceCard'), second.get('sourceBeat')):
+            continue
+        pair = (first, second)
+        motions = (first['motion'], second['motion'])
+        evidence = motions[0].get('evidence')
+        if (not evidence or evidence != motions[1].get('evidence') or evidence not in request
+                or not re.search(r'옆으로|\bsideways\b|\bside[ -]?step', evidence, re.I)
+                or re.search(r'왼쪽|오른쪽|반대|각자|\bleft\b|\bright\b|\bopposite\b|\bseparately\b', evidence, re.I)
+                or any(m.get('reference') != 'target' or m.get('mode') not in (None, 'approach', 'slow', 'sideways')
+                       for m in motions)
+                or any(source_has_coordinates(request, track['position'], request) for track in pair)):
+            continue
+        # Use a shared axis so the two paths preserve spacing, independent of actor order.
+        origins = [sample_track(result, track['subject'], track['start'])['position'] for track in pair]
+        dx, dy = (origins[1][i] - origins[0][i] for i in range(2))
+        separation = math.hypot(dx, dy)
+        if separation < .1 or abs(origins[0][2] - origins[1][2]) > .05:
+            continue
+        distances = [m['distance'] for m in motions if type(m.get('distance')) in (int, float) and m['distance'] > 0]
+        distance = min(distances) if distances else min(.6, (first['end'] - first['start']) * .7)
+        if any(abs(d - distance) > .05 for d in distances):
+            continue
+        axis = (-dy / separation, dx / separation)
+        if axis[0] < -1e-6 or abs(axis[0]) <= 1e-6 and axis[1] < 0:
+            axis = tuple(-value for value in axis)
+        projections = [sum((track['position'][i] - origin[i]) * axis[i] for i in range(2))
+                       for track, origin in zip(pair, origins)]
+        if min(projections) < -.15 and max(projections) > .15:
+            continue
+        sign = -1 if sum(projections) < -.15 else 1
+        card = first.get('sourceCard')
+        local = sections[card]['text'] if type(card) is int and 0 <= card < len(sections) else ''
+        after_quote = local.partition(evidence)[2]
+        stop = re.search(r'(?:두\s*(?:사람|인물)|\bboth\b|\bthey\b)[^.!?\n]{0,55}'
+                         r'(?:멈춰\s*(?:선|섰)|멈춘다|\bstop(?:s|ped)?\b|\bfreeze(?:s)?\b)', after_quote, re.I)
+        end = first['end']
+        if (stop and not re.search(r'않|없이|말고|\b(?:not|never|without)\b', stop[0], re.I)
+                and end - first['start'] >= 1):
+            end -= min(1., (end - first['start']) * .2)
+        for track, origin in zip(pair, origins):
+            before = deepcopy(track)
+            track.update(position=[*(origin[i] + sign * axis[i] * distance for i in range(2)), origin[2]],
+                         end=end, motion={**track['motion'], 'mode': 'sideways', 'reference': 'absolute'})
+            changes.append({'subject': track['subject'], 'before': before, 'after': deepcopy(track),
+                            'reason': 'shared_lateral_travel', **({'stopEvidence': stop[0]} if end != before['end'] else {})})
+    clauses = re.split(r'[.!?\n]', request)
     for t in result['tracks'][:]:
         if t['action'] not in ('walk','run','move'):continue
         motion=t.get('motion')
+        quote = (motion or {}).get('evidence') if isinstance(motion, dict) else None
+        matching_clauses = [clause for clause in clauses if quote and quote in clause]
+        if (objects.get(t['subject'], {}).get('kind') == 'human' and len(matching_clauses) == 1
+                and re.search(r'낮은\s*자세를?\s*유지|몸을\s*(?:낮춘|웅크린)\s*채|'
+                              r'\b(?:stay|keep)\w*\s+(?:low|crouched)\b', matching_clauses[0], re.I)
+                and not re.search(r'않|말고|\b(?:not|never)\b', matching_clauses[0], re.I)):
+            t['locomotionPosture'] = 'crouch'
         if isinstance(motion,dict) and (motion.get('reference')=='absolute' or motion.get('mode') in ('dribble', 'pass_by')):
             continue
         if isinstance(motion,dict) and motion.get('reference')=='target' and t.get('target') not in objects:
@@ -1146,6 +1208,34 @@ def recalculate_relative_execution(design,request):
             target=sample_track(result,t['target'],t['start'])['position']
             dx,dy=target[0]-origin[0],target[1]-origin[1];distance=math.hypot(dx,dy)
         available=max(0,distance-clearance)
+        # A generated start inside the seat's clearance leaves no visible approach.
+        # Keep the seat fixed and adjust only the unanchored opening position.
+        if (available <= 1e-6 and distance > 1e-6 and t['start'] == 0
+                and t['end'] >= 1 and actor['kind'] == 'human' and partner['kind'] == 'prop'
+                and motion.get('distance') is None and motion.get('mode') in (None, 'approach', 'slow')
+                and evidence and evidence in request and initial_posture_action(actor) is None
+                and not source_has_coordinates(request, origin, request)
+                and not any(actor['id'] in (row.get('subject'), row.get('target'))
+                            for row in result.get('executionConstraints', {}).get('distances', []))
+                and not any(row.get('subject') == actor['id']
+                            for row in result.get('spatialContext', {}).get('relations', []))
+                and any(row['subject'] == actor['id'] and row['action'] == 'sit' and row.get('target') == partner['id']
+                        and row.get('sourceBeat') == t.get('sourceBeat') and row['start'] == t['end']
+                        for row in result['tracks'])):
+            actor_policy = derive_movement_limits(request, result).get(actor['id'], {})
+            if not actor_policy.get('locked') and actor_policy.get('maxTranslation') is None:
+                step = .72
+                retreat = clearance + step - distance
+                staged = [origin[0] - dx * retreat / distance, origin[1] - dy * retreat / distance, origin[2]]
+                if all(math.dist(staged[:2], row['position'][:2]) >= (
+                        max(actor['size'][:2]) + max(row['size'][:2])) * .25 + .15
+                       for row in objects.values() if row['id'] != actor['id']):
+                    changes.append({'subject': actor['id'], 'target': partner['id'], 'before': actor['position'][:],
+                                    'after': staged[:], 'reason': 'opening_clearance_for_seat_approach'})
+                    actor['position'] = origin = staged
+                    dx, dy = target[0] - origin[0], target[1] - origin[1]
+                    distance = math.hypot(dx, dy)
+                    available = distance - clearance
         amount=motion.get('distance');amount=available if amount is None else min(available,max(0,amount))
         endpoint=[origin[0]+dx*amount/max(distance,1e-9),origin[1]+dy*amount/max(distance,1e-9),origin[2]]
         before=deepcopy(t);end=t['end']

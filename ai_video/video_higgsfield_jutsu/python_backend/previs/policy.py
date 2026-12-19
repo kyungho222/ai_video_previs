@@ -32,7 +32,13 @@ Camera cuts change the view, never the situation. time_jump/location_change requ
 sourceQuote; otherwise use continue and null. An explicit move or return to another setting starts
 a location_change beat even during one continuous performance. Begin descriptions of established
 settings with "Setting: <place and stated time of day>." Keep the same actor IDs across locations.
-Unchanged posture, props, relationships and appearance
+Resolve all cards' actors, manipulated items, supports and gaze targets before assigning beats.
+A container and the item taken from it have distinct IDs. Use the item as the grasp target and
+carry its holder into subsequent cards until an explicit release or transfer. In continuity.heldAfter
+record the intended owner and prop with a verbatim sourceQuote when the source establishes possession;
+use [] otherwise. Do not repeat the pickup at the next cut. Use the named gaze
+target even when it lies outside the shot. Link each required state change to executable actions;
+an intent or outcome sentence alone does not execute it. Unchanged posture, props, relationships and appearance
 persist. Do not reinterpret an ongoing pursuit or interaction as a fresh independent scene.
 Emit every required objectRegistry ID exactly once, including separate instances of the same prop. Keep each instance's ID through support, pickup and release.
 When the response schema contains beatsByCard, put one or more beats in each sourceCards.outputGroup.
@@ -44,6 +50,14 @@ registry ID. Preserve the original scene prose and dialogue, and prioritize expl
 Use sourceBlockingRequirements as a checklist for explicit actions in each card. For each essential
 action, emit its executable action and actor under the correct card and link the exact source quote
 with requirements.beats. Include prerequisites, the directed reaction and the resulting state in order.
+For explicitly requested physical outcomes, also add requirements with kind=measurement,
+a verbatim sourceQuote and the implementing beats. Use these machine-readable values and
+ordered subjects: gaze [actor,target]; initial_hold [holder,item] for an item already held at the start;
+acquire [holder,item] for a grip acquired on screen; retain [holder,item]; open [actor,item];
+hold_to_chest [holder,item]. For continued handling across a cut, retain must cover the pickup
+beat and the following handling beats. Emit separate checks for different outcomes even when
+they share a quote. Use registered IDs. A check describes the goal independently of whether the
+action was authored correctly. For readables whose covers open, use read_book to animate the cover.
 Split successive actions that occupy the same channel into distinct beats. A change of view, speech,
 or a generic reach is insufficient for an authored entrance, exit, or object manipulation.
 Allocate brief transitions and gestures enough time to register, and preserve the total card window.
@@ -271,11 +285,15 @@ extend to a registered target or explicit world handPosition. handPosition is on
 coordinates and never replaces root position. Use hand=left/right when specified, wave/wave_both for
 waving, clap for repeated palm contact, cross_arms or clasp_hands for sustained arm poses.
 Use hands_in_pockets, touch_head, rest_chin, cover_face or hands_on_hips for self-contact.
-Keep explicit hand roles for blocking and physical contact. Keep conversational hand gestures,
-hand hearts and finger choreography in intent for final-video direction. Omit separate tracks
-for those details. Use a single compatible proxy for a principal action that still needs a track. Reserve reach for a distinct registered target or an
+Keep explicit hand roles for blocking and physical contact. Use a simple arm gesture with dialogue
+when the source requests it and the actor is free to gesture. Keep hand hearts and finger
+choreography in intent for final-video direction. Reserve reach for a distinct registered target or an
 explicitly supplied hand position.
-For pickup use reach then hold with the same prop and hand. To place it, use hold with
+For pickup use reach then hold with the same prop and hand.
+Use stand_up before walking away from a seat. Name the container separately from the item,
+place the item on its reachable surface from the first frame, then walk to the container, reach
+and hold at arrival. Carry the item into later shots. Use cradle with the already held item ID
+for bringing it against the chest. Opening and cradling are successive beats when both are requested. To place it, use hold with
 ownership=release and releaseTarget=the destination surface.
 For handing/receiving use a receiver hold with ownership=transfer, the registered prop and receiving
 hand; establish the donor's ownership first. For moving a prop by push/pull, target the prop and use

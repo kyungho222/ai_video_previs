@@ -35,10 +35,12 @@ def _video_model_fields(options):
         if model in ('wan3.0-video', 'wan3.0'):
             model = 'wan-3.0'
     elif provider == 'replicate_video':
-        from ..video.replicate import HAILUO_MODEL
+        from ..video.replicate import HAILUO_MODEL, HAPPYWAN_MODEL
 
         if model == HAILUO_MODEL:
             model = 'hailuo-03'
+        elif model == HAPPYWAN_MODEL:
+            model = 'happywan'
         elif model.startswith('bytedance/seedance-'):
             model = model.removeprefix('bytedance/')
 

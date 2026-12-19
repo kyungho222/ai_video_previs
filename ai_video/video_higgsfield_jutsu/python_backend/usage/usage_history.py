@@ -8,6 +8,7 @@ import sqlite3
 import time
 from threading import Lock
 
+from ..storage.video_paths import VideoJobPaths
 from .ai_usage import COLUMNS
 from ..storage.retention_policy import is_expired
 from ..storage.repositories import runtime_base
@@ -221,7 +222,7 @@ class UsageHistory:
         return result
 
     def video_summary(self, video, service):
-        path = runtime_base(service.root)/'runtime/wan'/video['id']/'wan.mp4'
+        path = VideoJobPaths(runtime_base(service.root), video['id']).result
         asset = service.archive.record('wan-' + video['id'])
         expires = asset['expiresAt'] if asset else None
         available = video['state']=='completed' and path.is_file() and not path.is_symlink() and not is_expired(expires)

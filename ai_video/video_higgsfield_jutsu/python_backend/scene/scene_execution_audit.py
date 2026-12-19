@@ -249,6 +249,40 @@ def pass_by_crossed(actor_start, target_start, actor_end, target_end):
     return travel > .1 and beyond > .1
 
 
+def _planned_possession_gaps(source, design):
+    """Compare sparse authored goals with planned grip events, never measured contact."""
+    shots = design.get('scenes', ())
+    if not any((shot.get('continuity') or {}).get('heldAfter') for shot in shots):
+        return []
+    holders = {(row['owner'], row['prop']) for row in design.get('initialOwnership', ())}
+    events = sorted((track for track in design.get('tracks', ()) if track.get('action') == 'hold'),
+                    key=lambda track: (track['end'], track.get('ownership') == 'transfer'))
+    gaps = []
+    event = 0
+    for shot in sorted(shots, key=lambda row: row['end']):
+        while event < len(events) and events[event]['end'] <= shot['end'] + 1e-6:
+            track = events[event]
+            event += 1
+            prop, actor = track.get('target'), track.get('subject')
+            if track.get('ownership') == 'release':
+                holders.discard((actor, prop))
+            elif track.get('ownership') == 'transfer':
+                if any(item == prop and owner != actor for owner, item in holders):
+                    holders = {pair for pair in holders if pair[1] != prop}
+                    holders.add((actor, prop))
+            else:
+                holders.add((actor, prop))
+        for goal in (shot.get('continuity') or {}).get('heldAfter', ()):
+            quote = goal['sourceQuote']
+            if quote and quote in source and (goal['owner'], goal['prop']) not in holders:
+                gaps.append({'kind': 'source_possession_missing', 'status': 'mismatch',
+                             'sourceCard': shot.get('sourceCard', 0), 'sourceQuote': quote,
+                             'subject': goal['owner'], 'target': goal['prop'], 'action': 'hold',
+                             'repairScope': 'source_design_coverage',
+                             'message': '씬 종료 시 소지해야 할 물건이 해당 인물의 실행 동작에 연결되지 않았습니다.'})
+    return gaps
+
+
 def source_design_gaps(source, design):
     """Check explicit staging in the compiled plan before Blender is called."""
     from ..scenario.sections import mask_dialogue
@@ -256,7 +290,21 @@ def source_design_gaps(source, design):
     from .scene_intent import _camera_source_lines, source_scene_sections
     from ..resources.scene_motion import linked_root_sample
 
-    gaps = source_blocking_gaps(source, design)
+    from .object_union import cross_card_handheld_uses, contextual_gaze_targets
+
+    gaps = source_blocking_gaps(source, design) + _planned_possession_gaps(source, design)
+    for label, uses in cross_card_handheld_uses(source).items():
+        items = {obj['id'] for obj in design.get('subjects', ()) if obj.get('kind') == 'prop'
+                 and _mentions_entity(label, obj)}
+        for card, quote, _ in dict.fromkeys(uses):
+            if not any(track.get('sourceCard') == card and
+                       (track.get('target') in items or track.get('interactionTarget') in items
+                        or track.get('subject') in items and track.get('action') != 'idle')
+                       for track in design.get('tracks', ())):
+                gaps.append({'kind': 'source_item_action_missing', 'status': 'mismatch',
+                             'sourceCard': card, 'sourceQuote': quote, 'objectLabel': label,
+                             'repairScope': 'source_design_coverage',
+                             'message': f'{label}에 대한 요청 동작을 연결한 실행 트랙이 없습니다.'})
     for travel, gesture, requirement in source_stop_dependencies(source, design):
         if travel['end'] > gesture['start']:
             gaps.append({**requirement, 'kind': 'source_action_order_conflict', 'status': 'mismatch',
@@ -267,6 +315,18 @@ def source_design_gaps(source, design):
         if not shots:
             continue
         text = section['text']
+        body = mask_dialogue(text[len(section['heading']):])
+        for clause in re.split(r'[.!?\n]', body):
+            for label in contextual_gaze_targets(clause).values():
+                targets = {obj['id'] for obj in design.get('subjects', ()) if obj.get('kind') == 'prop'
+                           and _mentions_entity(label, obj)}
+                if len(people) == 1 and not any(track.get('subject') == people[0]['id']
+                        and track.get('sourceCard') == card and track.get('target') in targets
+                        and (track.get('bodyPart') == 'head' or track.get('action') == 'turn')
+                        for track in design.get('tracks', ())):
+                    gaps.append({'kind': 'source_gaze_target_unconfirmed', 'status': 'unverified',
+                                 'sourceCard': card, 'subject': people[0]['id'], 'sourceQuote': clause.strip(),
+                                 'message': f'{label} 방향의 시선을 실행 트랙에서 확인할 수 없습니다.'})
         staging = _SOURCE_STAGING.split(text, maxsplit=1)
         camera_lines = _camera_source_lines(text) + (staging[1].splitlines() if len(staging) > 1 else [])
         for line in dict.fromkeys(camera_lines):
@@ -472,11 +532,14 @@ def _audit_interactions(plan, runtime, frames, record):
                    'measuredFrames','blockedFrames','mismatchFrames','maxError')})
 
 
-def audit_execution_measurements(plan, runtime):
+def audit_execution_measurements(plan, runtime, *, direction=None, source=''):
     frames=(runtime.get('screenComposition') or {}).get('samples') or [];checks=[];issues=[]
     def record(kind,status,**facts):
         row={'kind':kind,'status':status,**facts};checks.append(row)
         if status!='matched':issues.append(row)
+    from .scene_measurement_requirements import audit_measurement_requirements
+    for row in audit_measurement_requirements(plan, frames, direction, source):
+        record('source_measurement', **row)
     _audit_interactions(plan, runtime, frames, record)
     for subject in plan.get('subjects',[]):
         if not any(s.get('id')==subject['id'] and s.get('worldPosition') is not None for row in frames for s in row['subjects']):

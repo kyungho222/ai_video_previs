@@ -90,7 +90,7 @@ async def prepare_guide_bundle(builder, *, source, assets, directory, brief, inp
         user_request, job_id, appearance_contract, appearance_repairs, casting_scope,
         casting_order, execution_contract, reuse_lookup, implementation_digest,
         guide_version, asset_authority_rules, activity_space_rules, single_character_rule,
-        reuse_guide_bundle, authored_entrances=None):
+        reuse_guide_bundle, authored_entrances=None, automatic_wardrobe=None):
     reuse_policy = hashlib.sha256(json.dumps({
         'implementation':implementation_digest,
         'presentation':getattr(builder.image_editor, 'presentation_rules', ''),
@@ -102,6 +102,7 @@ async def prepare_guide_bundle(builder, *, source, assets, directory, brief, inp
         "appearancePolicy": "source-backed-asset-style-v2",
         "userAppearanceRequest": brief if user_request is None else user_request,
         "appearanceContract": hashlib.sha256(json.dumps(appearance_contract, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
+        **({"automaticWardrobe": automatic_wardrobe} if automatic_wardrobe else {}),
         "castingPolicy": "compatible-order-v1" if casting_scope else None,
         "castingScope": casting_scope,
         "castingOrder": casting_order,

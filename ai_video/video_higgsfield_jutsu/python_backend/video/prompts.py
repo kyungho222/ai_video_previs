@@ -680,7 +680,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                           supports_reference_edit=False, camera_staging=False, requirements=(), object_links=None, asset_bindings=None,
                           max_length=None, opening_conflicts=(), wan_dialogue=False, compact_profile="",
                           scoped_wan_mp4=False, excluded_camera_objects=(), audio_driven=False,
-                          replicate_prompt_limit=None, job_id=None, execution_speakers=()):
+                          replicate_prompt_limit=None, job_id=None, execution_speakers=(), automatic_wardrobe=None):
     """Assemble selected direction once; all integrity/provenance stays internal."""
     from ..previs.previs_reference import select_video_direction, _contract_json, continuous_shot_groups
     from ..assets.character_direction import resolve_scene_appearance
@@ -954,6 +954,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         directions = wan_unlinked_object_directions(subjects_by_id.values(), linked, asset_files, scene_bindings)
         if directions:
             add('unreferenced_objects', '\n'.join(directions))
+    if automatic_wardrobe:
+        from ..assets.automatic_wardrobe import apply_automatic_wardrobe
+        appearance_design = apply_automatic_wardrobe(appearance_design, automatic_wardrobe, wardrobe.values())
     cast_rows, appearance_timeline, appearance_projection = project_cast_appearance(
         appearance_design, cast_rows, output_duration, identity_references=identity_references,
         asset_objects=asset_objects)

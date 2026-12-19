@@ -13,7 +13,9 @@ _action = deepcopy(SCENE_SCHEMA['properties']['tracks']['items'])
 _action['properties'].pop('sourceBeat', None)
 _action['properties'].pop('channel', None)
 _action['properties'].pop('initialPosture', None)
+_action['properties'].pop('locomotionPosture', None)
 _action['properties'].pop('flowOwned', None)
+_action['properties'].pop('pickupSupport', None)
 _action['properties'].pop('motionPath', None)
 _action['properties'].pop('sourceCard', None)
 for _key in ('start', 'end'):
@@ -58,7 +60,7 @@ DIRECTION_SCHEMA['properties']['relations'] = {**array(obj({
 DIRECTION_SCHEMA['properties']['relations']['items']['properties']['referenceFrame'] = {
     'type': 'string', 'enum': ['screen', 'world', 'object']}
 DIRECTION_SCHEMA['properties']['requirements'] = array(obj({
-    'id': {'type': 'string'}, 'kind': {'type': 'string', 'enum': ['camera', 'action', 'setting', 'appearance', 'dialogue', 'typed_text', 'screen_text', 'text_unresolved']},
+    'id': {'type': 'string'}, 'kind': {'type': 'string', 'enum': ['camera', 'action', 'setting', 'appearance', 'dialogue', 'typed_text', 'screen_text', 'text_unresolved', 'measurement']},
     'sourceQuote': {'type': 'string'}, 'beats': array({'type': 'integer', 'minimum': 0}),
 }))
 DIRECTION_SCHEMA['properties']['requirements']['items']['properties'].update({
@@ -466,7 +468,8 @@ def prepare_direction(value, adjustments=None):
             break
         if re.search(r'prepar|review|observ|준비|검토|관찰',str(first.get('intent','')),re.I):
             break
-        if first.get('appearanceDefaults') or first.get('appearanceChanges') or first.get('continuity',{}).get('endStates'):
+        if (first.get('appearanceDefaults') or first.get('appearanceChanges')
+                or any(first.get('continuity', {}).get(key) for key in ('endStates', 'heldAfter'))):
             break  # Do not discard a presentation state boundary as an empty introduction.
         actions = first.get('actions')
         if not isinstance(actions, list) or not actions or not all(isinstance(a, dict) and a.get('action') == 'idle' for a in actions):
@@ -545,6 +548,7 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
         if adjustments is not None:
             adjustments.append({'beat': index, 'subject': actor, 'reason': 'explicit_wave_motion',
                                 'sourceQuote': requirement['sourceQuote']})
+    props = {s['id'] for s in subjects if s.get('kind') == 'prop'}
     possessed={(owner,prop) for prop,owner in owners.items()}
     for index, (beat, span) in enumerate(zip(beats, spans)):
         source_index = index + len(source.get('_introductions', []))
@@ -685,7 +689,17 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
             tracks.append({**{k: deepcopy(v) for k, v in action.items() if k in _action['properties'] and k != 'role'},
                            'start': start, 'end': finish, 'sourceBeat': source_index,
                            'sourceCard':beat.get('card',0), 'channel': action_channel(action.get('action'),action.get('bodyPart'))})
-            if action.get('action')=='hold' and action.get('ownership')=='transfer':
+            if (action.get('action') == 'hold' and action.get('ownership') in (None, 'keep')
+                    and actor in humans and action.get('target') in props):
+                prop = action['target']
+                # Only a unique planned holder can authorize a later handover.
+                if {person for person, item in possessed if item == prop} == {actor}:
+                    owners[prop] = actor
+                    held_hands[prop] = action.get('hand') or held_hands.get(prop, 'right')
+                else:
+                    owners.pop(prop, None)
+                    held_hands.pop(prop, None)
+            elif action.get('action')=='hold' and action.get('ownership')=='transfer':
                 previous_owner=owners.get(action.get('target'))
                 if previous_owner:possessed.discard((previous_owner,action['target']))
                 owners[action.get('target')]=actor;held_hands[action.get('target')]=action.get('hand') or 'right'

@@ -131,13 +131,14 @@ def video_adapters(config, transport=None):
 
 
 def video_model_adapters(adapters):
-    from .replicate import SEEDANCE_VARIANTS, HailuoAdapter, SeedanceAdapter
+    from .replicate import SEEDANCE_VARIANTS, HailuoAdapter, HappyWanAdapter, SeedanceAdapter
 
     models = {(provider, adapter.capabilities.model): adapter for provider, adapter in adapters.items()}
     seedance = adapters.get("replicate_video")
     if isinstance(seedance, SeedanceAdapter):
-        hailuo = HailuoAdapter(seedance.token, transport=seedance.transport)
-        models["replicate_video", hailuo.capabilities.model] = hailuo
+        for factory in (HailuoAdapter, HappyWanAdapter):
+            model_adapter = factory(seedance.token, transport=seedance.transport)
+            models["replicate_video", model_adapter.capabilities.model] = model_adapter
         for model in SEEDANCE_VARIANTS:
             if model != seedance.capabilities.model:
                 models["replicate_video", model] = SeedanceAdapter(
@@ -153,19 +154,21 @@ def supports_video_output(capabilities, *, duration=None, resolution=None):
 
 
 def default_video_adapter(adapters, model_adapters, *, provider=None, duration=None, resolution=None):
-    from .replicate import HAILUO_MODEL
+    from .replicate import HAPPYWAN_MODEL
 
     wan = adapters.get("wan")
-    if provider is not None:
-        if provider not in adapters:
-            raise ValueError("VIDEO_DEFAULT_PROVIDER must name a registered video adapter")
-        preferred = adapters[provider]
+    if provider is not None and provider not in adapters:
+        raise ValueError("VIDEO_DEFAULT_PROVIDER must name a registered video adapter")
+    happywan = model_adapters.get(("replicate_video", HAPPYWAN_MODEL))
+    if provider is None:
+        preferred = happywan or wan or next(iter(adapters.values()))
     else:
-        preferred = model_adapters.get(("replicate_video", HAILUO_MODEL)) or wan or next(iter(adapters.values()))
+        preferred = (happywan if provider == "replicate_video" else None) or adapters[provider]
     if (wan is not None and wan.configured and
             (not preferred.configured or not supports_video_output(
                 preferred.capabilities, duration=duration, resolution=resolution)) and
-            supports_video_output(wan.capabilities, duration=duration, resolution=resolution)):
+            supports_video_output(wan.capabilities, duration=duration,
+                                  resolution=wan_fallback_resolution(resolution))):
         return wan
     return preferred
 

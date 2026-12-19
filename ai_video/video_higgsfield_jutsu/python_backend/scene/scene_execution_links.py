@@ -609,6 +609,61 @@ def _pass_by_routes(origin, target, boxes, clearance):
     return [(point(exit_at, offset), [point(entry, offset)]) for offset in offsets]
 
 
+def original_approach(track):
+    motion = track.get('motion') or {}
+    evidence = motion.get('evidence') or ''
+    fixed_distance = motion.get('distance') is not None and re.search(
+        r'\d\s*(?:m\b|미터|걸음)|한\s*걸음|one\s+step', evidence, re.I)
+    return motion.get('reference') == 'target' and motion.get('mode') in (None, 'approach', 'slow') and not fixed_distance
+
+
+def _stage_pickup_support(plan, actor, item, support, track, request):
+    """Recover a usable interior surface when the source names the container."""
+    from .scene_intent import source_scene_sections
+
+    card = track.get('sourceCard')
+    sections = source_scene_sections(request)
+    if type(card) is not int or not 0 <= card < len(sections):
+        return None
+    clause = sections[card]['text']
+    if (not _mentions_entity(clause, item) or not _mentions_entity(clause, support)
+            or not re.search(r'에서|\b(?:from|out of)\b', clause, re.I)
+            or any(link.get('subject') == item['id'] and link.get('kind') in ('inside','supported_by','attached_to')
+                   for link in (plan.get('spatialContext') or {}).get('relations', ()))
+            or any(row.get('prop') == item['id'] for row in plan.get('initialOwnership', ()))
+            or any(row['subject'] == item['id'] or row.get('target') == item['id'] and row['action'] == 'hold'
+                   for row in plan['tracks'] if row['start'] < track['start'])):
+        return None
+    # Wide thin parts at multiple heights identify an open storage fixture.
+    surfaces = [(center, size) for shape, center, size, _ in scene_local_prop_parts(support)
+                if shape == 'box' and min(size[0]*support['size'][0], size[1]*support['size'][1]) > .15
+                and size[2]*support['size'][2] < .18]
+    if len(surfaces) < 2:
+        return None
+    before = item['position'][:]
+    if any(math.dist(before[:2], s['position'][:2]) < .3 for s in plan['subjects']
+           if s['id'] not in (item['id'], support['id']) and s['kind'] == 'prop' and s['size'][2] > .35):
+        return None
+    subject_height = actor['size'][2]
+    def height(surface):
+        center, size = surface
+        return support['position'][2] + (center[2] + size[2]/2) * support['size'][2]
+    surface = min(surfaces, key=lambda part: abs(height(part) - 1.15 * subject_height))
+    z = height(surface)
+    if not .75 * subject_height <= z <= 1.40 * subject_height:
+        return None
+    center, size = surface
+    facing = _scene_rotate_xy([0., 1., 0.], support['yaw'])
+    origin = sample_track(plan, actor['id'], track['start'])['position']
+    side = 1 if sum((origin[i]-support['position'][i])*facing[i] for i in (0,1)) >= 0 else -1
+    reach_edge = max(0., size[1]*support['size'][1]/2 - max(item['size'][0], item['size'][1])/2)
+    local = [center[0]*support['size'][0], center[1]*support['size'][1]+side*reach_edge, 0.]
+    dx, dy, _ = _scene_rotate_xy(local, support['yaw'])
+    item['position'] = [support['position'][0]+dx, support['position'][1]+dy, z]
+    return {'subject': item['id'], 'target': support['id'], 'before': before, 'after': item['position'][:],
+            'reason': 'registered_item_placed_on_accessible_storage_surface'}
+
+
 def enforce_motion_clearance(design,request=''):
     """Resolve walking obstacles and validate explicit collision-free pairs.
 
@@ -745,6 +800,77 @@ def enforce_motion_clearance(design,request=''):
                                'start': track['start'], 'end': track['end']})
             continue
 
+        # Use the actual manipulated object for the final approach when the
+        # walk is paired with one pickup. The container remains an obstacle.
+        pickup = {step['target'] for step in result['tracks']
+                  if automatic and original_approach(track) and step['subject'] == actor
+                  and step.get('sourceBeat') == track.get('sourceBeat')
+                  and step['action'] == 'hold' and step.get('ownership') in (None, 'keep')
+                  and step.get('target') in objects and objects[step['target']]['kind'] == 'prop'
+                  and any(reach['action'] == 'reach' and reach['subject'] == actor
+                          and reach.get('target') == step['target'] and reach.get('sourceBeat') == step.get('sourceBeat')
+                          for reach in result['tracks'])}
+        if len(pickup) == 1:
+            item = next(iter(pickup))
+            placement = (_stage_pickup_support(result, objects[actor], objects[item], objects[target], track, request)
+                         if target in objects and target != item and objects[target]['kind'] == 'prop' else None)
+            position = linked_root_sample(result, item, track['end'])['position']
+            initial = deepcopy(track)
+            previous_margin = margins.get(target)
+            if placement and previous_margin is not None:
+                # The stationary pickup faces the fixture. Use a face-on torso envelope
+                # at this fixture while preserving normal clearance at other obstacles.
+                margins[target] = min(previous_margin, .32 * objects[actor]['size'][0])
+            routes = []
+            for step in range(16):
+                angle = step * math.tau / 16
+                for radius in (.40, .46, .52):
+                    endpoint = [position[0] + radius * objects[actor]['size'][0] * math.cos(angle),
+                                position[1] + radius * objects[actor]['size'][1] * math.sin(angle), start_position[2]]
+                    if any(penetration(endpoint, foreign[key][-1], margins[key]) > 0 for key in candidates):
+                        continue
+                    routes.append((endpoint, []))
+                    # Use independent obstacle footprints to avoid blocking off the gap between furniture.
+                    for key in candidates:
+                        lo, hi = foreign[key][-1]
+                        margin = margins[key] + .04
+                        routes.extend((endpoint, route) for route in _detour_routes(
+                            start_position, endpoint, [v-margin for v in lo], [v+margin for v in hi]))
+            routes.sort(key=lambda row: sum(math.dist(a,b) for a,b in
+                        zip([start_position,*row[1]], [*row[1],row[0]])))
+            for endpoint, route in routes[:64]:
+                track.update(position=endpoint, yaw=face_camera_yaw(endpoint, position, start_pose['yaw']))
+                if route:
+                    track['motionPath'] = route
+                else:
+                    track.pop('motionPath', None)
+                if blockers():
+                    continue
+                for idle in result['tracks']:
+                    if (idle['subject'] == actor and idle['action'] == 'idle'
+                            and idle.get('sourceBeat') == track.get('sourceBeat')
+                            and abs(idle['start'] - track['end']) <= 1e-6):
+                        idle.update(position=endpoint[:], yaw=track['yaw'])
+                changes.append({'subject': actor, 'target': item, 'before': initial, 'after': deepcopy(track),
+                                'reason': 'pickup_approach_resolved'})
+                break
+            else:
+                track.clear()
+                track.update(initial)
+            if track != initial:
+                if placement:
+                    changes.append(placement)
+                    for hold in result['tracks']:
+                        if (hold['subject'] == actor and hold.get('sourceBeat') == track.get('sourceBeat')
+                                and hold.get('action') == 'hold' and hold.get('target') == item
+                                and hold.get('ownership') in (None, 'keep')):
+                            hold['pickupSupport'] = target
+                continue
+            if placement:
+                objects[item]['position'] = placement['before']
+            if previous_margin is not None:
+                margins[target] = previous_margin
+
         track.pop('motionPath',None)
         direct_hits = blockers()
         if not direct_hits:
@@ -782,7 +908,9 @@ def enforce_motion_clearance(design,request=''):
         high=[max(box[1][i] for box in boxes)+clearance+.1 for i in (0,1)]
         routes = [(end_position, route) for route in _detour_routes(start_position,end_position,low,high)] if not blocked_end else []
         if (blocked_end and not explicit_coordinate and target in objects and original_motion
-                and original_motion.get('reference')=='target' and original_motion.get('distance') is None
+                and original_motion.get('reference')=='target'
+                and not (original_motion.get('distance') is not None and re.search(
+                    r'\d\s*(?:m\b|미터|걸음)|한\s*걸음|one\s+step', original_motion.get('evidence') or '', re.I))
                 and original_motion.get('mode') in (None,'approach','slow')
                 and original_motion.get('evidence') and original_motion['evidence'] in request):
             goal = sample_track(result,target,track['end'])['position']

@@ -309,6 +309,7 @@ def _camera_source_lines(section):
     from ..scenario.contract import scene_directive
     lines = []
     headed = False
+    direction_block = False
     for line in section.splitlines():
         if re.match(r'^\s*#{1,6}\s+카메라\s*$', line):
             headed = True
@@ -316,9 +317,20 @@ def _camera_source_lines(section):
         if line.lstrip().startswith('#'):
             headed = False
         clean = re.sub(r'^\s*[-*]\s+', '', line).strip()
+        scene_direction = re.fullmatch(r'(?:씬|장면)\s*연출\s*[:：]\s*(.*)', clean)
+        if scene_direction:
+            direction_block = True
+            clean = scene_direction[1]
+            if not clean:
+                continue
+        elif not clean or clean.startswith('#'):
+            direction_block = False
         directive = scene_directive(clean)
         if directive and directive[0] == 'camera' and directive[1]:
             lines.append(directive[1])
+        elif direction_block and not directive and (_source_camera_framing(clean)
+                or _source_camera_movement(clean) or re.search(r'카메라|\bcamera\b', clean, re.I)):
+            lines.append(clean)
         elif headed and clean:
             if directive:
                 headed = False
@@ -401,6 +413,7 @@ def _source_camera_movement(text):
         ('pan', r'\bpan\b|패닝|팬\s*(?:\(|하|을|으)'),
         ('push', r'접근|다가|(?:줌|돌리)\s*인|push[- ]?in|dolly[- ]?in'),
         ('track', r'추적|트래킹|따라가|따라\s*이동|tracking'),
+        ('handheld', r'핸드\s*헬드|\bhand[ -]?held\b|(?:카메라|camera)[^.!?\n]{0,32}(?:흔들|shak\w*)'),
     ):
         if re.search(pattern, text, re.I):
             return value
@@ -482,7 +495,7 @@ def _apply_source_camera(result, request, changes, *, sections=None):
             if len(phases) > 1:
                 # Continuous target/framing changes already interpolate existing
                 # camera bounds between these shots. Avoid applying a second zoom.
-                setup['movement'] = movement if movement in ('orbit', 'pan', 'track') else 'locked'
+                setup['movement'] = movement if movement in ('orbit', 'pan', 'track', 'handheld') else 'locked'
                 if phase_index and framing=='close' and movement=='push' and any(
                     action.get('subject') in setup.get('focus', [])
                     and action.get('action') in ('walk','run','move')
@@ -544,7 +557,10 @@ def restore_source_camera_phases(design, request, *, sections=None):
     ]}
     _apply_source_camera(draft, request, [], sections=sections)
     shot_sets = {beat['card']: beat['cameraShots'] for beat in draft['beats'] if beat.get('cameraShots')}
-    if not shot_sets:
+    handheld = {beat['card']: beat['camera'] for beat in draft['beats'] if not beat.get('cameraShots')
+                and beat['camera'].get('movement') == 'handheld'
+                and grouped[beat['card']][0]['camera'].get('movement') != 'handheld'}
+    if not shot_sets and not handheld:
         return design, []
     maximum = SCENE_SCHEMA['properties']['scenes']['maxItems']
     compiled, changes = [], []
@@ -552,6 +568,14 @@ def restore_source_camera_phases(design, request, *, sections=None):
     for scene in design['scenes']:
         card = scene.get('sourceCard')
         shots = shot_sets.get(card) or []
+        if card in handheld:
+            camera = {**scene['camera'], 'movement': 'handheld', 'end_azimuth': scene['camera']['azimuth']}
+            if 'directionPolicy' in camera:
+                camera['directionPolicy'] = {key: value for key, value in camera['directionPolicy'].items()
+                                             if key not in ('panTarget', 'panSettleEarly', 'lockPosition')}
+            compiled.append({**scene, 'camera': camera})
+            changes.append({'reason': 'restored_source_handheld', 'sourceCard': card})
+            continue
         if not shots or shot_count + len(shots) - 1 > maximum:
             compiled.append(scene)
             continue
@@ -659,19 +683,27 @@ def _restore_requirement_quotes(direction, sections, request):
     return changes
 
 
-PREVIS_HAND_DETAIL_ACTIONS = ('gesture', 'hand_heart')
+PREVIS_HAND_DETAIL_ACTIONS = ('hand_heart',)
 
 
 def omit_previs_hand_details(direction):
+    from .scene_contract import action_channel
+
     changes = []
     if not isinstance(direction, dict):
         return changes
     for i, beat in enumerate(_rows(direction.get('beats'))):
         if not isinstance(beat, dict) or not isinstance(beat.get('actions'), list):
             continue
+        occupied_arms = {
+            action.get('subject') for action in beat['actions']
+            if isinstance(action, dict) and action.get('action') not in ('gesture', *PREVIS_HAND_DETAIL_ACTIONS)
+            and action_channel(action.get('action'), action.get('bodyPart')) == 'gesture'
+        }
         retained = []
         for n, action in enumerate(beat['actions']):
-            if isinstance(action, dict) and action.get('action') in PREVIS_HAND_DETAIL_ACTIONS:
+            if isinstance(action, dict) and (action.get('action') in PREVIS_HAND_DETAIL_ACTIONS
+                    or action.get('action') == 'gesture' and action.get('subject') in occupied_arms):
                 changes.append({'path': f'beats[{i}].actions[{n}]', 'before': deepcopy(action),
                                 'after': None, 'reason': 'hand_detail_delegated_to_video'})
             else:

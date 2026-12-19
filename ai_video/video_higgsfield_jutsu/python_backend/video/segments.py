@@ -26,6 +26,7 @@ from .policy import (WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CON
 from .results import LostLease, download_provider_result, finish_video_audio
 from .segment_direction import segment_visual_sections
 from .prompt_sections import compress_hailuo_submission, finalize_submission_prompt
+from ..storage.video_paths import VideoJobPaths
 from .replicate import HAILUO_MODEL, hailuo_billing_usage
 from .submission_diagnostics import log_object_delivery
 
@@ -355,7 +356,7 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
     delivery = deepcopy(metadata["segmentedDelivery"])
     parts = delivery["parts"]
     reference_use = (metadata.get("deliveryDirection") or {}).get("requestedReferenceUse")
-    directory = folder / "segments"
+    directory = (reference.parent if reference is not None else folder) / "segments"
 
     def checkpoint(**state):
         current = self.store.get(job_id)["metadata"]
@@ -603,6 +604,6 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
         current = self.store.get(job_id)["metadata"]
         update(metadata={**current, "audioDelivery": audio_delivery})
     await self._review_completed_video(job, owner, reference, candidate, folder, update)
-    if not self.store.publish_result(job_id, owner, candidate, folder / "wan.mp4"):
+    if not self.store.publish_result(job_id, owner, candidate, VideoJobPaths(self.root, job_id).result):
         raise LostLease()
     self.result_asset(self.store.get(job_id))

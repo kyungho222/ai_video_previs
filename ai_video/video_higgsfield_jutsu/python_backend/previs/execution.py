@@ -2,6 +2,7 @@
 import json
 import logging
 import time
+from collections import Counter
 from pathlib import Path
 from traceback import extract_tb
 import httpx
@@ -113,7 +114,8 @@ def critical_execution_issues(job, validation, quality, *, measurement_failed=Fa
     critical.extend(row for row in quality.get('issues', []) if row.get('status') != 'unverified' and (
         row.get('kind') in ('required_execution_violation', 'subject_missing', 'prohibited_action_present')
         or row.get('reason') == 'source_scenes_unrepresented'
-        or row.get('kind') in ('source_blocking_action_missing', 'source_pass_by_missing', 'source_camera_sequence_missing')
+        or row.get('kind') in ('source_blocking_action_missing', 'source_pass_by_missing', 'source_camera_sequence_missing',
+                               'source_item_action_missing', 'source_possession_missing')
     ))
     if (job.get('previsFallback') or {}).get('mode') == 'minimal':
         critical.append({'path': 'sceneDesign', 'reason': 'minimal_scene_missing_requested_execution'})
@@ -124,8 +126,6 @@ def critical_execution_issues(job, validation, quality, *, measurement_failed=Fa
 
 def verify_source_blocking_repair(before, after, original, revised, source, feedback):
     """Require real coverage gains and preserve contracts outside the source cards."""
-    from collections import Counter
-
     def gaps(plan):
         return Counter((row['sourceCard'], row['kind'], row.get('subject'), row.get('action'), row['sourceQuote'])
                        for row in source_design_gaps(source, plan))
@@ -173,6 +173,34 @@ def verify_source_blocking_repair(before, after, original, revised, source, feed
 
     if any(unrelated(before, name) != unrelated(after, name) for name in ('tracks', 'scenes')):
         raise ValueError('source_blocking_repair_changed_unrelated_timing')
+
+
+def verify_runtime_repair_coverage(before, after, feedback):
+    """Preserve represented source cards and actions when repairing an executed scene."""
+    from ..scene.scene_contract import action_channel
+
+    def actions(plan):
+        return Counter((track.get('sourceCard'), track['subject'], track['action'], track.get('target'))
+                       for track in plan.get('tracks', ()) if track.get('sourceCard') is not None
+                       and track['action'] not in ('idle', 'speak'))
+
+    old, new = actions(before), actions(after)
+    old_cards = {key[0] for key in old}
+    new_cards = {key[0] for key in new}
+    if old_cards - new_cards:
+        raise ValueError(f'runtime_repair_removed_source_cards: {sorted(old_cards - new_cards)}')
+    repaired = {(row.get('subject'), row.get('action'), row.get('target')) for row in feedback
+                if row.get('subject') and row.get('action')}
+    replacements = Counter()
+    for (card, actor, action, _), count in (new - old).items():
+        replacements[card, actor, action_channel(action)] += count
+    for (card, actor, action, target), count in (old - new).items():
+        # A measured track may change its target or action to resolve the error.
+        # It still needs the same actor in the same card on the same channel.
+        channel = (card, actor, action_channel(action))
+        if (actor, action, target) not in repaired or replacements[channel] < count:
+            raise ValueError(f'runtime_repair_removed_existing_action: card={card} actor={actor} action={action}')
+        replacements[channel] -= count
 
 
 def causal_execution_feedback(issues, design):
@@ -245,6 +273,12 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             issues = source_design_gaps(blocking_source, design)
             coverage.update(status='issues_found' if issues else 'no_gaps_detected', issues=issues)
         emit('log', f"[previs-design-coverage] Blender 실행 전 원문 대조 · 설계 누락 {len(coverage['issues'])}건")
+    from ..scene.scene_measurement_requirements import (
+        extract_measurement_requirements, preserves_pickup_actions, realize_cradle_goals,
+    )
+    measurement_direction = await extract_measurement_requirements(
+        correction_request, job, design, blocking_source, emit)
+    design = realize_cradle_goals(design, measurement_direction, blocking_source)
     emit('log', '[previs-adapter] 공통 장면 변환 완료 · 미확정 ' + str(len(job['sceneAdapter']['unresolved'])) + '건')
     emit('checkpoint', None)
     from .hybrid_motion import prepare_motion
@@ -333,7 +367,8 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     measured_started=time.monotonic()
     measurement_failed = False
     try:
-        validation['requiredMeasurements'] = audit_execution_measurements(design, runtime)
+        validation['requiredMeasurements'] = audit_execution_measurements(
+            design, runtime, direction=measurement_direction, source=blocking_source)
     except UnboundLocalError as error:
         measurement_failed = True
         frame = extract_tb(error.__traceback__, limit=-1)[0]
@@ -417,7 +452,10 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                               if r.get('reason') == 'front_start_only_for_turn']
     source_gaps = (job.get('designCoverage') or {}).get('issues', [])
     if source_gaps:
-        quality['status'] = 'mismatch'
+        if any(row.get('status') != 'unverified' for row in source_gaps):
+            quality['status'] = 'mismatch'
+        elif quality.get('status') != 'mismatch':
+            quality['status'] = 'unverified'
         quality['issues'].extend(row for row in source_gaps if row not in quality['issues'])
         emit('log', f'[previs-feedback] 원문 대비 설계 누락 · {len(source_gaps)}건')
     job['intentQuality'] = quality
@@ -438,7 +476,8 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                         for track in design.get('tracks', ()) if (track.get('motion') or {}).get('mode') == 'pass_by'}
     # A confirmed pass-by that geometry cannot realize is a Python route
     # failure. Sending it back for model-authored coordinates cannot fix it.
-    semantic_gaps = [row for row in source_gaps if row.get('kind') != 'source_pass_by_missing'
+    semantic_gaps = [row for row in source_gaps if row.get('status') != 'unverified'
+                     if row.get('kind') != 'source_pass_by_missing'
                      or (row['sourceCard'], row['subject'], row['target']) not in resolved_intents]
     causal_feedback = semantic_gaps or causal_execution_feedback(critical, design)
     repair_limit = max(RUNTIME_CORRECTION_LIMIT, 1) if causal_feedback else RUNTIME_CORRECTION_LIMIT
@@ -529,9 +568,12 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             # A fallback to the unchanged design is not a successful repair.
             from ..scene.scene_contract import validate_scene
             validate_scene(repaired,job['duration'])
+            if (job.get('previsFallback') or {}).get('mode') == 'minimal':
+                raise ValueError('runtime_repair_returned_minimal_scene')
+            repaired = bind_execution_assets(job, prepare_execution(repaired, job, emit))
+            revised_measurements = await extract_measurement_requirements(None, job, repaired, blocking_source, emit)
+            repaired = realize_cradle_goals(repaired, revised_measurements, blocking_source)
             if source_gaps:
-                repaired = prepare_execution(repaired, job, emit)
-                repaired = bind_execution_assets(job, repaired)
                 if job.get('previsAssetBindings') != snapshot.get('previsAssetBindings'):
                     raise ValueError('source_blocking_repair_changed_asset_bindings')
                 verify_source_blocking_repair(design, repaired, snapshot.get('sceneDirection') or {},
@@ -544,6 +586,10 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                             for row in rows]
                 if cues(snapshot) != cues(job):
                     raise ValueError('source_blocking_repair_changed_dialogue')
+            else:
+                verify_runtime_repair_coverage(design, repaired, feedback)
+            if not preserves_pickup_actions(design, repaired, measurement_direction):
+                raise ValueError('runtime_repair_removed_required_pickup')
             if repaired == design and job.get('sceneDirection') == snapshot.get('sceneDirection'):
                 raise ValueError('runtime_repair_no_effective_change')
         except (ValueError,TypeError,KeyError,AttributeError,RuntimeError,OSError,httpx.HTTPError) as error:
@@ -564,7 +610,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             emit('log', '[previs-feedback] 보정 설계로 Blender 장면 재실행 시작')
             emit('checkpoint',None)
             return await run_scene(client,job,repaired,history,emit,correction_request=correction_request,
-                                   prepared=bool(source_gaps))
+                                   prepared=True)
     job['sceneRenderGate'] = {'status': 'ready_with_warnings' if critical else 'ready',
                               'issues': deepcopy(critical), 'correctionsUsed': budget['used']}
     if job.get('regenerateIncomplete') and not job.get('validationWarningsOnly'):

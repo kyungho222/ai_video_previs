@@ -25,6 +25,20 @@ from .models import VideoCapabilities, validate_video_input
 API = "https://api.replicate.com/v1"
 MODEL = "bytedance/seedance-2.0-fast"
 HAILUO_MODEL = "minimax/h3"
+HAPPYWAN_MODEL = "alibaba/happywan"
+_HAPPYWAN_DEFAULT_STYLE = (
+    "Unless a different visual style is explicitly requested, render photorealistic live action with natural "
+    "skin texture, realistic materials and lighting. Use previs for direction, not its proxy rendering style."
+)
+
+
+def happywan_visual_prompt(prompt, limit, *, enabled=False):
+    if not enabled or _HAPPYWAN_DEFAULT_STYLE in prompt:
+        return prompt
+    styled = "\n\n".join(section for section in (prompt, _HAPPYWAN_DEFAULT_STYLE) if section)
+    return styled if len(styled) <= limit else prompt
+
+
 HAILUO_USD_PER_SECOND = {"768P": Decimal("0.08"), "2K": Decimal("0.13")}
 SEEDANCE_VARIANTS = {
     "bytedance/seedance-2.0": ("Seedance 2.0", 15, ("480P", "720P", "1080P", "4K"), 9, 3),
@@ -487,4 +501,62 @@ class HailuoAdapter(ReplicateVideoAdapter):
                 inputs.setdefault(kind + "_urls", []).append(url)
         if audio:
             inputs["reference_audio_urls"] = audio
+        return await self._submit_prediction(inputs)
+
+class HappyWanAdapter(ReplicateVideoAdapter):
+    capabilities = VideoCapabilities(
+        provider="replicate_video", label="HappyWan", model=HAPPYWAN_MODEL,
+        catalog_aliases=(("replicate_video", "happywan"),),
+        regions=("global",), reference_modes=("text", "images", "video", "spatial", "spatial_motion"),
+        reference_image_limit=50, reference_audio_limit=10, prompt_limit=25000,
+        min_duration=2, max_duration=45, use_wan_direction=True,
+        audio_reference_control="general_reference_not_speaker_bound",
+    )
+
+    async def upload(self, path, region, *, media_type="video/mp4"):
+        if media_type.startswith("video/"):
+            info = await asyncio.to_thread(inspect_video, path, max_duration=45, min_fps=24, check_dimensions=True)
+            if info["duration"] < 2 or info["fps"] > 60:
+                raise VideoError("HappyWan 참조 영상은 2~45초, 24~60fps여야 합니다.")
+        return await self._upload_file(Path(path), media_type)
+
+    async def submit(self, reference, prompt, duration, resolution, region, *,
+                     reference_images=None, reference_audio=None, scene_prompt="",
+                     reference_mode="video", ratio="adaptive", final_prompt=None,
+                     guide_frames=None, spatial_input="references", generate_audio=True):
+        prompt = final_prompt if final_prompt is not None else prompt
+        if not isinstance(prompt, str) or len(prompt) > self.capabilities.prompt_limit:
+            raise PromptLengthError("HappyWan 프롬프트는 25,000자 이하여야 합니다.")
+        assets, guides, audio = reference_images or [], guide_frames or [], reference_audio or []
+        validate_video_input(self, reference_mode, spatial_input, duration, resolution, region,
+                             len(assets) + len(guides))
+        if ratio not in ASPECTS:
+            raise VideoError("HappyWan 화면비를 확인하세요.")
+        if reference_mode in ("spatial", "spatial_motion"):
+            if spatial_input != "references" and (assets or audio or reference):
+                raise VideoError("HappyWan 시작·종료 프레임은 참조 에셋·영상·음원과 함께 사용할 수 없습니다.")
+            media = self.build_media(reference_mode, spatial_input, assets, guides, reference)
+        else:
+            media = [{"type": "reference_image", "url": item["url"]} for item in assets]
+            if reference_mode == "video":
+                if not reference:
+                    raise VideoError("HappyWan 참조 영상이 없습니다.")
+                media.append({"type": "reference_video", "url": reference})
+        if len(audio) > self.capabilities.reference_audio_limit:
+            raise VideoError("HappyWan 참조 음원은 최대 10개입니다.")
+        if reference_mode == "images" and not media:
+            raise VideoError("HappyWan 참조 이미지가 없습니다.")
+        if not (prompt.strip() or media or audio):
+            raise VideoError("HappyWan 프롬프트 또는 참조 자료가 필요합니다.")
+        inputs = {"prompt": prompt, "duration": duration, "resolution": resolution.lower(),
+                  "aspect_ratio": ratio, "generate_audio": generate_audio,
+                  "task_type": "reference" if audio or any(i["type"].startswith("reference_") for i in media) else "auto"}
+        for item in media:
+            kind, url = item["type"], item["url"]
+            if kind in ("first_frame", "last_frame"):
+                inputs[kind + "_image"] = url
+            else:
+                inputs.setdefault(kind + "s", []).append(url)
+        if audio:
+            inputs["reference_audios"] = audio
         return await self._submit_prediction(inputs)

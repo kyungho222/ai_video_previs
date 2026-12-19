@@ -47,6 +47,8 @@ class ChatPollingAccessFilter(logging.Filter):
             # OAuth code/state must never appear in web access logs.
             record.args = (*args[:2], path, *args[3:])
         if method == "GET":
+            if status == 200 and path == "/api/console/workload" and "?logJobId=" in target:
+                return False
             if status in (200, 204) and self.status_paths.fullmatch(path):
                 return False
             if status in (200, 206) and self.media_paths.fullmatch(path):

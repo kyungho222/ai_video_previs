@@ -1228,7 +1228,25 @@ def _scene_build_camera(scene, rigs, plan):
                 if head and pelvis:target=target.lerp(pelvis.matrix_world.translation,.25)
                 camera.location=position;camera.rotation_euler=(target-position).to_track_quat('-Z','Y').to_euler()
                 bpy.context.view_layer.update()
-        actual_views = [world_to_camera_view(scene, camera, point) for point in (transition_points if entering_focus else actual_points)]
+        visible_points = transition_points if entering_focus else actual_points
+        actual_views = [world_to_camera_view(scene, camera, point) for point in visible_points]
+        sampled_target = target
+        if setup['movement'] == 'handheld' and not interior and blend >= 1:
+            base_rotation = camera.rotation_euler.copy()
+            local_wobble = Vector((.006 * _scene_math.sin(elapsed * 8.1),
+                                   .004 * _scene_math.sin(elapsed * 11.7), 0))
+            offset = (base_rotation.to_quaternion() @ local_wobble) * (target - position).length
+            trial_target = target + offset
+            camera.rotation_euler = (trial_target - position).to_track_quat('-Z', 'Y').to_euler('XYZ', base_rotation)
+            bpy.context.view_layer.update()
+            trial_views = [world_to_camera_view(scene, camera, point) for point in visible_points]
+            if any(base.z > 0 and .02 <= base.x <= .98 and .02 <= base.y <= .98
+                   and (trial.z <= 0 or not .02 <= trial.x <= .98 or not .02 <= trial.y <= .98)
+                   for base, trial in zip(actual_views, trial_views)):
+                camera.rotation_euler = base_rotation
+                bpy.context.view_layer.update()
+            else:
+                actual_views, sampled_target = trial_views, trial_target
         projection_issues = _scene_projection_issues([(p.x, p.y, p.z) for p in actual_views], setup['framing'])
         if projection_issues:
             projection_warnings.append({'frame': frame, 'issues': projection_issues, 'focus': list(setup['focus']),
@@ -1248,7 +1266,7 @@ def _scene_build_camera(scene, rigs, plan):
         previous_position, previous_target = position.copy(), target.copy()
         camera_samples.append({'frame': frame, 'shot': index, 'movement': setup['movement'],
                                'transitioning': blend < 1, 'focus': setup['focus'], 'framing': setup['framing'],
-                               'position': list(position), 'target': list(target), 'supportTop': support_floor})
+                               'position': list(position), 'target': list(sampled_target), 'supportTop': support_floor})
         if pan_destination is not None:
             end_ray = pan_destination - position
             actual_ray = target - position
@@ -1377,7 +1395,7 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports):
                         'stateEvidence':'python_execution_sampler',
                         'ownership':rig.get('attachmentSamples', {}).get(frame, []),
                         'joints':{name:[round(float(v),4) for v in rig['parts'][name].matrix_world.translation]
-                                  for name in ('L_Hand','R_Hand','L_Foot','R_Foot','Head','Pelvis') if name in rig['parts']}})
+                                  for name in ('L_Hand','R_Hand','L_Foot','R_Foot','Head','Pelvis','Torso') if name in rig['parts']}})
                     arm_evidence=rig.get('armEvidence',{}).get(frame)
                     if arm_evidence:
                         objects[-1]['armGestureEvidence']=arm_evidence
@@ -1394,6 +1412,9 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports):
                     declared=next(s for s in plan['subjects'] if s['id']==ident)
                     if declared['kind']=='prop':
                         objects[-1]['supportSurface']=_scene_measured_support(scene,rig,declared)
+                        if scene_prop_key(declared.get('label')) in ('book','document') and 'part_1' in rig['parts']:
+                            cover = rig['parts']['part_1'].rotation_euler
+                            objects[-1]['openingAngle'] = round(_scene_math.degrees(cover.to_quaternion().angle), 3)
                         wearer=rig.get('wornSamples',{}).get(frame)
                         if wearer:
                             objects[-1]['bodyAttachment']=wearer
@@ -2014,6 +2035,24 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                         sample['heldHands'][side] = [
                             (min(p[i] for p in points) + max(p[i] for p in points)) / 2 - offset[i]
                             for i in range(3)]
+                        if (len(link['holders']) == 1 and target_id == prop and sample.get('pickupSupport')
+                                and sample.get('gesture_action') == 'hold' and 'pickupAt' in holder):
+                            palm = Vector(sample['heldHands'][side])
+                            actor_root = rigs[s['id']]['root']
+                            side_sign = -1 if side == 'left' else 1
+                            carried = actor_root.matrix_world @ Vector(
+                                (side_sign * .22, .28, 1.18-human_pose(sample)['crouch']))
+                            phase = _prop_ease((t-holder['pickupAt'])/.55)
+                            sample['heldHands'][side] = list(palm.lerp(carried, phase))
+                        if (len(link['holders']) == 1 and target_id == prop
+                                and sample.get('gesture_action') == 'cradle'):
+                            # The palm and prop still follow the confirmed grip.
+                            palm = Vector(sample['heldHands'][side])
+                            root = rigs[s['id']]['root']
+                            side_sign = -1 if side == 'left' else 1
+                            chest = root.matrix_world @ Vector((side_sign * .12, .22, 1.22-human_pose(sample)['crouch']))
+                            phase = sample.get('gesture_phase', 0.)
+                            sample['heldHands'][side] = list(palm.lerp(chest, min(1., phase * 3)))
                         if (prop in vocal_grip_props and len(link['holders']) == 1
                                 and (s['id'], side) not in handovers
                                 and not (target_id == prop and sample.get('ownership') in ('release', 'transfer'))

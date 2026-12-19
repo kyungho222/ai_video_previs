@@ -428,6 +428,8 @@ def scene_prop_key(label):
     text = str(label or '').casefold()
     matches = []
     for key,(aliases, parts) in CATALOG.items():
+        if key == 'book':
+            aliases = (*aliases, '일기장','diary','notebook','journal')
         for alias in aliases:
             if alias.isascii():
                 pattern = r'(?<![a-z])' + re.escape(alias) + r'(?![a-z])'

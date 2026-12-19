@@ -9,7 +9,7 @@ from .audio_controls import music_drives_lip_sync, wan_audio_control, wan_genera
 from .prompts import PROMPT_POLICY_VERSION, verify_delivery_prompt
 from ..previs.previs_timeline import bind_source_identity
 from .results import LostLease
-from .replicate import HAILUO_MODEL
+from .replicate import HAPPYWAN_MODEL, HAILUO_MODEL, happywan_visual_prompt
 from dataclasses import dataclass
 from pathlib import Path
 from .models import VideoCapabilities
@@ -129,6 +129,7 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
             asset_bindings=metadata.get('executionAssetBindings', ()),
             presentation=metadata.get('promptFilter', {}).get('generationRules', ''),
             text_requirements=(metadata.get('deliveryDirection') or {}).get('textRequirements', ()),
+            automatic_wardrobe=(metadata.get('automaticWardrobe') or {}).get('defaults'),
         )['prompt']
     if user_template and (
         not sends_video or model_reference != reference or spatial or bundle is not None
@@ -384,6 +385,11 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         submitted_prompt, silence = hailuo_prompt
         submitted_prompt += audio_suffix + silence
         metadata['hailuoPromptCompression']['afterCharacters'] = len(submitted_prompt)
+    if capabilities.model == HAPPYWAN_MODEL:
+        submitted_prompt = happywan_visual_prompt(
+            submitted_prompt, capabilities.prompt_limit, enabled=options.get("photorealistic", False))
+        if 'promptBudget' in metadata:
+            metadata['promptBudget']['final'] = len(submitted_prompt)
     if prepare_prompt := getattr(client, "prepare_prompt", None):
         submitted_prompt = prepare_prompt(
             submitted_prompt, image_count=delivery["imageCount"],
@@ -460,6 +466,8 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         extra["reference_audio"] = reference_audio
     if capabilities.provider == "wan":
         extra["generate_audio"] = wan_generates_audio(metadata["wanAudioControl"])
+    elif capabilities.model == HAPPYWAN_MODEL:
+        extra["generate_audio"] = wan_generates_audio(wan_audio_control(options, metadata))
     if user_template:
         logging.getLogger("uvicorn.error").info(
             "[작업 %s] Seedance 사용자 템플릿 · %d/%d자 · MP4 1개 · 이미지 %d장",

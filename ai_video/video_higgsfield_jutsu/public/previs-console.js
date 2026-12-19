@@ -49,7 +49,7 @@ export function createPrevisTasks(storage, key) {
   };
 }
 
-const DEFAULT_VIDEO_MODEL = {provider: 'replicate_video', model: 'minimax/h3', label: 'Hailuo 03 (MiniMax H3)'};
+const DEFAULT_VIDEO_MODEL = {provider: 'replicate_video', model: 'alibaba/happywan', label: 'HappyWan'};
 
 export function videoModelTarget(choice) {
   const requested = choice ?? DEFAULT_VIDEO_MODEL;
@@ -275,6 +275,82 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     if (element.textContent !== label) element.textContent = label;
   }
 
+  const serverLogPanel = $('server-job-logs');
+  const serverLogDetails = serverLogPanel?.closest('details');
+  const serverLogPicker = $('server-log-job');
+  const serverLogEntries = $('server-job-log-entries');
+  const serverLogTitle = $('server-log-title');
+  let serverLogEnabled = false;
+  let serverLogTimer;
+  let serverLogRequest = false;
+  let serverLogVersion = 0;
+  let serverLogPinned = false;
+
+  function rememberServerLogJob(id, label, active = true) {
+    if (!serverLogPicker || !id || [...serverLogPicker.options].some(option => option.value === id)) return;
+    const option = new Option(label + ' ' + id.slice(0, 8), id);
+    serverLogPicker.append(option);
+    if ((!serverLogPicker.value || active) && !serverLogPinned) {
+      serverLogPicker.value = id;
+      selectServerLogJob();
+    }
+    if (serverLogPicker.options.length > 33) {
+      [...serverLogPicker.options].slice(1).find(item => item.value !== serverLogPicker.value)?.remove();
+    }
+  }
+
+  function selectServerLogJob() {
+    serverLogVersion++;
+    serverLogEntries.replaceChildren();
+    serverLogTitle.textContent = '로컬 서버';
+    refreshServerJobLog();
+  }
+
+  async function refreshServerJobLog() {
+    clearTimeout(serverLogTimer);
+    if (!serverLogEnabled || document.hidden || !$('console-panel') || $('console-panel').hidden
+        || !serverLogDetails.open || !serverLogPicker.value) return;
+    if (!serverLogRequest) {
+      const id = serverLogPicker.value;
+      const version = serverLogVersion;
+      serverLogRequest = true;
+      try {
+        const data = await request('/api/console/workload?logJobId=' + encodeURIComponent(id));
+        if (version !== serverLogVersion) return;
+        const events = data.jobLogEvents ?? [];
+        const last = events.at(-1);
+        if (last) serverLogTitle.textContent = last.message;
+        const rows = events.map(event => {
+          const row = document.createElement('div');
+          row.className = ['error', 'warning'].includes(event.level) ? 'log error' : 'log';
+          const time = new Date(event.time * 1000).toLocaleTimeString('ko-KR', {hour12: false});
+          row.textContent = time + ' · ' + event.message;
+          return row;
+        });
+        if (!rows.length) {
+          const empty = document.createElement('div');
+          empty.className = 'welcome';
+          empty.textContent = '현재 서버 실행에서 기록된 로그가 없습니다.';
+          rows.push(empty);
+        }
+        serverLogEntries.replaceChildren(...rows);
+      } catch {
+        if (version === serverLogVersion) serverLogTitle.textContent = '서버 로그 조회 지연';
+      } finally {
+        serverLogRequest = false;
+        serverLogTimer = setTimeout(refreshServerJobLog, 2000);
+      }
+    }
+  }
+
+  serverLogDetails?.addEventListener('toggle', refreshServerJobLog);
+  serverLogPicker?.addEventListener('change', () => {
+    serverLogPinned = !!serverLogPicker.value;
+    selectServerLogJob();
+  });
+  document.addEventListener('visibilitychange', refreshServerJobLog);
+  $('console-chat-tab')?.addEventListener('click', () => setTimeout(refreshServerJobLog, 0));
+
   async function refreshQueueStatus() {
     if (!document.hidden) {
       try {
@@ -282,6 +358,12 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         runningServerJobs = workload.runningJobs;
         maxConcurrentJobs = workload.maxConcurrentJobs;
         maxQueuedVideoJobs = workload.maxQueuedVideoJobs;
+        if (workload.jobLogsEnabled && serverLogPanel && !serverLogEnabled) {
+          serverLogEnabled = true;
+          serverLogPanel.hidden = false;
+          serverLogDetails.open = false;
+          serverLogTitle.textContent = '로컬 서버';
+        }
       } catch {
         runningServerJobs = null;
       }
@@ -340,7 +422,12 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     welcome.className = 'welcome';
     welcome.textContent = '새 대화를 시작합니다. 원하는 장면과 동작, 배경, 카메라 구도를 입력하세요.';
     $('messages').replaceChildren(welcome);
-    $('logs').replaceChildren();
+    $('logs').replaceChildren(...(serverLogPanel ? [serverLogPanel] : []));
+    if (serverLogPicker) {
+      serverLogPicker.replaceChildren(new Option('작업을 선택하세요', ''));
+      serverLogPinned = false;
+      if (serverLogEnabled) selectServerLogJob();
+    }
     lastConnectionLog = '';
     $('input').value = '';
     $('input').placeholder = '원하는 장면과 요청사항을 입력하세요.';
@@ -592,6 +679,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   }
 
   async function followPrevis(job, tracker) {
+    rememberServerLogJob(job.jobId, '프리비즈');
     if (activePrevis?.jobId === job.jobId) sessionId = job.sessionId;
     if (job.version) log('v' + job.version + (job.baseVersion ? ' · v' + job.baseVersion + ' 기준 수정' : ' · 새 장면 생성'));
     if (activePrevis?.jobId === job.jobId) applyPrevisDuration(job.duration);
@@ -1212,7 +1300,14 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     musicEnabled.type = 'checkbox';
     const voiceField = field('Voice · 캐릭터 보이스', voiceEnabled);
     const musicField = field('Music · 첨부 음원', musicEnabled);
-    settings.append(field('영상모델', providerSelect), field('생성 방식', referenceMode), field('생성 길이(초)', duration), field('해상도', resolution), voiceField, musicField);
+    const autoWardrobe = document.createElement('input');
+    autoWardrobe.type = 'checkbox';
+    const autoWardrobeField = field('배경에 맞춰 의상 자동 생성', autoWardrobe);
+    autoWardrobeField.title = '프리비즈의 배역 중 요청과 에셋에 의상이 지정되지 않은 인물만 적용합니다.';
+    const photorealistic = document.createElement('input');
+    photorealistic.type = 'checkbox';
+    const photorealisticField = field('실사화 지시', photorealistic);
+    settings.append(field('영상모델', providerSelect), field('생성 방식', referenceMode), field('생성 길이(초)', duration), field('해상도', resolution), voiceField, musicField, photorealisticField, autoWardrobeField);
     const note = document.createElement('p');
     note.className = 'wan-help';
     const guideOverride = document.createElement('input');
@@ -1506,6 +1601,9 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       audioPicker.disabled = locked || !config.referenceAudioLimit;
       const wanAudio = (config.directionProvider ?? config.provider) === 'wan';
       voiceField.style.display = musicField.style.display = wanAudio ? '' : 'none';
+      photorealisticField.style.display = config.model === DEFAULT_VIDEO_MODEL.model ? '' : 'none';
+      photorealistic.disabled = locked;
+      autoWardrobe.disabled = locked;
       if (audioCount > (config.referenceAudioLimit ?? 0)) {
         submit.disabled = true;
         note.textContent += ' 선택한 모델의 배경음악 지원 범위를 확인하세요.';
@@ -1621,10 +1719,12 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
           mb_id,
           referenceMode: referenceMode.value,
           allowUnverifiedGuides: guideOverride.checked,
+          autoWardrobe: autoWardrobe.checked,
           characterMotion: 'independent',
           spatialInput: spatialInput.value,
           spatialGuideCount: guideCount.value === 'auto' ? 'auto' : Number(guideCount.value)
         };
+        if (target.model === DEFAULT_VIDEO_MODEL.model) body.photorealistic = photorealistic.checked;
         if ((config.directionProvider ?? config.provider) === 'wan') {
           body.voiceEnabled = voiceEnabled.checked;
           body.musicEnabled = musicEnabled.checked;
@@ -1745,6 +1845,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
   }
 
   function renderWanJob(job, outputTarget) {
+    rememberServerLogJob(job.id, '영상', !['completed', 'failed'].includes(job.state));
     let card = wanCards.get(job.id);
     if (!card) {
       const title = document.createElement('div');

@@ -341,9 +341,36 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         profile = for_asset(asset, pinned_profiles)
         if profile:
             asset['characterProfile'] = profile
+    if options.get('autoWardrobe') and 'automaticWardrobe' not in metadata:
+        from ..assets.automatic_wardrobe import plan_automatic_wardrobe, wardrobe_candidates
+
+        report = {'status': 'execution_unavailable'}
+        if confirmed and not comparison and analysis_available:
+            original_wardrobe_source = scene_prompt or scene_reference.get('request') or ''
+            candidates = wardrobe_candidates(
+                confirmed['execution'], asset_files, scene_asset_bindings, generation_prompt,
+                original_wardrobe_source, samples=confirmed.get('samples', ()))
+            if candidates:
+                metadata['automaticWardrobe'] = {'status': 'requesting', 'model': review_model}
+                update(metadata=metadata, message='배경과 장면에 어울리는 의상을 정하고 있습니다.')
+            report = await plan_automatic_wardrobe(
+                optimize_request, review_model, candidates=candidates, assets=asset_files,
+                request=generation_prompt, original=original_wardrobe_source)
+            if candidates:
+                report['model'] = review_model
+        elif confirmed and not comparison:
+            report = {'status': 'analysis_unavailable'}
+        metadata['automaticWardrobe'] = report
+        logging.getLogger('uvicorn.error').info(
+            '[auto-wardrobe] 작업 %s · 상태 %s · 자동 의상 %d건',
+            job_id, report['status'], len(report.get('defaults', ())))
+        update(metadata=metadata)
+    elif (metadata.get('automaticWardrobe') or {}).get('status') == 'requesting':
+        metadata['automaticWardrobe'] = {**metadata['automaticWardrobe'], 'status': 'interrupted'}
+        update(metadata=metadata)
     camera_transcript = None
     if ((not event_mode or spatial) and (options.get("previsTranscript") == "camera_timeline_v1" or confirmed)):
-        timeline_directory = folder / "camera-timeline"
+        timeline_directory = reference.parent / "camera-timeline"
         try:
             scene_runtime = (scene_reference.get('serverSceneCorrection') or {}).get('runtime')
             logical_duration = confirmed['duration'] if confirmed else metadata.get('duration') or options['duration']
@@ -556,7 +583,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
             metadata["cameraReference"] = record
             update(metadata=metadata)
         camera_reference = await prepare_camera_reference(
-            self.service.client, project_id, folder / (owner + "-camera-staging.mp4"),
+            self.service.client, project_id, reference.parent / (owner + "-camera-staging.mp4"),
             metadata.get("cameraReference"), save_camera_reference,
             lambda message: update(message=message),
             authentication=getattr(self.service, 'auth', None),
@@ -896,6 +923,7 @@ def _assemble_fixed_delivery(job, update, *, metadata, contract, direction, asse
             max_length=video_prompt_target(client.capabilities.prompt_limit, client.capabilities.prompt_target),
             compact_profile=client.capabilities.prompt_profile,
             job_id=job['id'],
+            automatic_wardrobe=(metadata.get('automaticWardrobe') or {}).get('defaults'),
             execution_speakers=[actor for actor in speakers if actor['character_id'] in active_speakers],
             replicate_prompt_limit=(client.capabilities.assembly_prompt_limit
                                     if client.capabilities.prompt_profile == 'seedance-v2' else None))
@@ -966,7 +994,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
             background_reference = (model_reference if model_reference != reference
                                     and render.get('characters') == 0 else None)
             backgrounds = await prepare_location_backgrounds(
-                self.service, background_reference, guide_directory / 'location-backgrounds', contract, asset_files,
+                self.service, background_reference, reference.parent / 'location-backgrounds', contract, asset_files,
                 output_duration=options['duration'],
                 image_capacity=client.capabilities.reference_image_limit - len(asset_files) - len(guides),
                 presentation=presentation, check_owner=check_owner,
@@ -981,6 +1009,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
             spatial_input=spatial_input, assets=asset_files, guides=(bundle or {}).get('guides', ()),
             cast=direction['cast'], presentation=presentation, asset_bindings=metadata.get('executionAssetBindings', ()),
             job_id=job['id'],
+            automatic_wardrobe=(metadata.get('automaticWardrobe') or {}).get('defaults'),
             text_requirements=scene_text_requirements(source_scene),
             continuous_sequence=(client.capabilities.provider == 'wan' or bool(
                 client.capabilities.max_sequence_duration and options['duration'] > client.capabilities.max_duration
@@ -1010,6 +1039,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
     protected=tuple(s['text'] for s in delivery['sections'] if s['protected'])
     if not spatial or spatial_input=='references':
         from ..assets.character_direction import project_identity_references
+        from .replicate import HAPPYWAN_MODEL
         subjects = ((contract or {}).get('execution') or {}).get('subjects') or [
             {'id': ident, 'kind': 'human'} for actor in direction['cast']
             if actor.get('casting_kind', 'human') == 'human'
@@ -1031,9 +1061,12 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
                 metadata['wornStyleReferences'] = worn_references
                 logging.getLogger('uvicorn.error').info(
                     '[worn-style] 작업 %s · 저장된 착용 참조 %d장 재사용', job['id'], len(worn_references))
-        asset_files,identity_projection=await asyncio.to_thread(project_identity_references,
-            asset_files,delivery.get('appearanceTimeline'),metadata.get('executionAssetBindings'),
-            guide_directory/'identity', subjects=subjects)
+        identity_options = {'subjects': subjects}
+        if client.capabilities.model == HAPPYWAN_MODEL:
+            identity_options['preserve_sheet_panel'] = True
+        asset_files, identity_projection = await asyncio.to_thread(
+            project_identity_references, asset_files, delivery.get('appearanceTimeline'),
+            metadata.get('executionAssetBindings'), reference.parent/'identity', **identity_options)
         metadata['identityReferenceProjection']=identity_projection
         update(metadata=metadata)
     if event_mode and uses_seedance_user_template(client.capabilities, mode):

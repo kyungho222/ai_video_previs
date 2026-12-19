@@ -24,6 +24,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import FileResponse
+from ..storage.video_paths import VideoJobPaths
 from ..integrations.remote_tools import result_data, tool_kind
 from ..integrations.model_client import request_openai
 from ..storage.media_archive import MediaExpired, ArchiveError
@@ -375,7 +376,7 @@ class VideoManager:
             return None
         key = "wan-" + job["id"]
         record = self.service.archive.record(key)
-        path = self.root / "runtime/wan" / job["id"] / "wan.mp4"
+        path = VideoJobPaths(self.root, job["id"]).result
         if not record and path.is_file():
             record = self.service.archive.track(
                 key, path, created=job["metadata"].get("completedAt", path.stat().st_mtime)
@@ -445,6 +446,9 @@ class VideoManager:
         task.add_done_callback(done)
 
     async def run(self, job_id, owner):
+        logs = getattr(self.service, 'console_job_logs', None)
+        if logs is not None:
+            return await logs.run(job_id, workflow.run, self, job_id, owner)
         return await workflow.run(self, job_id, owner)
 
     async def _analysis_request(self, path, body):

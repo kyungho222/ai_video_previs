@@ -12,7 +12,7 @@ ACTIONS = HUMAN_GESTURES + HUMAN_POSTURES + HEAD_ACTIONS + ARM_ACTIONS + PROP_AC
            'slap', 'turn', 'jump', 'fall', 'lie_down', 'fly', 'move')
 KINDS = ('human', 'quadruped', 'bird', 'prop')
 FRAMINGS = ('wide', 'full', 'medium', 'close')
-MOVEMENTS = ('locked', 'track', 'orbit', 'push', 'pull', 'pan')
+MOVEMENTS = ('locked', 'track', 'orbit', 'push', 'pull', 'pan', 'handheld')
 
 
 def obj(properties):
@@ -104,6 +104,9 @@ SCENE_SCHEMA['properties']['initialOwnership']=array(obj({'prop':TEXT,'owner':TE
 SCENE_SCHEMA['properties']['executionConstraints']=obj({'distances':array(obj({
     'subject':TEXT,'target':TEXT,'distance':NUMBER}))})
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['initialPosture'] = {'type': 'boolean'}
+SCENE_SCHEMA['properties']['tracks']['items']['properties']['locomotionPosture'] = {
+    'type': 'string', 'enum': ['crouch'],
+}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['motion']['properties']['mode']={
     'type':['string','null'],'enum':[None,'approach','follow','alongside','pass_by','retreat','slow','backward','sideways','detour','stairs_up','stairs_down','ramp','linear','ballistic','bounce','roll','dribble']}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['motionPath'] = {
@@ -137,10 +140,13 @@ CONTINUITY = obj({'mode':{'type':'string','enum':['continue','time_jump','locati
     'sourceQuote':{'type':['string','null']}, 'outcome':TEXT,
     'endStates':array(obj({'subject':TEXT, 'position':{**VECTOR,'type':['array','null']},
         'target':{'type':['string','null']}, 'offset':{**VECTOR,'type':['array','null']}, 'sourceQuote':TEXT}))})
+# Sparse, source-authored possession goals. Older stored scenes omit this field.
+CONTINUITY['properties']['heldAfter'] = array(obj({'owner': TEXT, 'prop': TEXT, 'sourceQuote': TEXT}))
 SCENE_SCHEMA['properties']['flow'] = FLOW
 SCENE_SCHEMA['properties']['scenes']['items']['properties']['continuity'] = CONTINUITY
 SCENE_SCHEMA['properties']['flowResolution'] = {'type':'object'}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['flowOwned'] = {'type':'boolean'}
+SCENE_SCHEMA['properties']['tracks']['items']['properties']['pickupSupport'] = TEXT
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['sourceCard'] = {'type':'integer','minimum':0}
 SCENE_SCHEMA['properties']['scenes']['items']['properties']['sourceCard'] = {'type':'integer','minimum':0}
 
@@ -631,6 +637,7 @@ def execution_scene(value, duration, *, titles=(), request=''):
             **({'motion':copy.deepcopy(track['motion'])} if isinstance(track.get('motion'),dict) and not contract_issues(track['motion'],SCENE_SCHEMA['properties']['tracks']['items']['properties']['motion']) else {}),
             **({'channel':channel} if channel != 'legacy' else {}),
             **({'sourceBeat':track['sourceBeat']} if type(track.get('sourceBeat')) is int and track['sourceBeat'] >= 0 else {}),
+            **({'pickupSupport':track['pickupSupport']} if isinstance(track.get('pickupSupport'),str) else {}),
             'position': vector(track.get('position'), -50, 50, [0, 0, 0], ground=True),
             'yaw': number(track.get('yaw'), -720, 720), 'target': target})
         previous[key] = max(previous.get(key,0),end)

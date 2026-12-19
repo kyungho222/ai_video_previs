@@ -287,13 +287,51 @@ def _literal_prop_role(label):
     return 'literal_'+hashlib.sha256(words[-1].casefold().encode('utf-8')).hexdigest()[:12] if words else None
 
 
-def _source_handheld_props(text):
-    """Register positive literal manipulation evidence beyond the mesh catalog."""
-    nonobjects={'마음','생각','기분','감정','용기','희망','시간','기회','관심','시선','자세','균형',
+_NONOBJECTS = {'마음','생각','기분','감정','용기','희망','시간','기회','관심','시선','자세','균형',
         '아이','어린이','아기','노인','친구','상대방','동료','직원','동생','형','누나','언니','오빠',
         '아버지','어머니','엄마','아빠','할머니','할아버지','손자','손녀',
         '동물','강아지','반려견','고양이','반려묘','토끼','새','새끼','병아리','강아지들',
         '손','손목','손가락','팔','팔꿈치','어깨','머리','얼굴','목','허리','무릎','다리','발','몸','상체','하체'}
+
+
+def contextual_gaze_targets(text):
+    """Contextual place nouns become landmarks only for an explicit visual target."""
+    targets = {}
+    for phrase in re.finditer(r'([가-힣]+)(?:을|를)\s*(?:바라보|응시)', text or ''):
+        if re.match(r'[^.!?\n]{0,8}(?:않|말고|금지)', text[phrase.end():]):
+            continue
+        for role, terms in CONTEXT_OBJECT_NOUNS.items():
+            if phrase[1] in terms:
+                targets[role] = CATALOG[role][0][0]
+    return targets
+
+
+def cross_card_handheld_uses(text):
+    """Keep literal item identity when a pickup and later use name the same object."""
+    from .scene_intent import source_scene_sections
+    from ..scenario.sections import mask_dialogue
+
+    from ..assets.asset_object_bindings import character_role_terms
+
+    uses = {}
+    for card, section in enumerate(source_scene_sections(text)):
+        body = section['text'][len(section['heading']):]
+        for clause in re.split(r'[.!?\n]', mask_dialogue(body)):
+            if re.search(r'않|없|금지|말고', clause):
+                continue
+            for match in re.finditer(r'(?<![가-힣])([가-힣]{2,16})(?:을|를)\s*'
+                                     r'(꺼낸|꺼내|집어\s*든|집어\s*들|펼친|펼쳐|품에\s*안)', clause):
+                label, verb = match.groups()
+                if label in _NONOBJECTS or character_role_terms(label) or extract_requested_people(label) or _neutral_person(label):
+                    continue
+                uses.setdefault(label, []).append((card, clause.strip(), verb))
+    return {label: rows for label, rows in uses.items()
+            if any(verb.startswith(('꺼', '집어')) and any(later > card for later, _, _ in rows)
+                   for card, _, verb in rows)}
+
+
+def _source_handheld_props(text, *, source=None):
+    """Register positive literal manipulation evidence beyond the mesh catalog."""
     pattern=re.compile(r'(?<![가-힣A-Za-z])([가-힣]{2,16})(?:을|를)\s*'
         r'(?:(?:단단히|가볍게|살짝|조심스럽게|꽉|양손으로|한손으로|왼손으로|오른손으로)\s*)*'
         r'(?:쥐(?:고|어|었|는|며)|들고|든\s*채)')
@@ -307,10 +345,13 @@ def _source_handheld_props(text):
             parent=sentence[:match.start()].strip().split()
             attached=(label in ('손잡이','뚜껑','좌석','등받이','바퀴','문짝','서랍') and parent
                 and bool(_mentions(parent[-1].removesuffix('의'),include_unmodeled=True)))
-            if (label in nonobjects or attached or _mentions(label,include_unmodeled=True)
+            if (label in _NONOBJECTS or attached or _mentions(label,include_unmodeled=True)
                     or character_role_terms(label) or extract_requested_people(label) or _neutral_person(label)):
                 continue
             found.setdefault(_literal_prop_role(label),{'label':label,'sourceQuote':sentence.strip()})
+    for label, rows in cross_card_handheld_uses(source or text).items():
+        if not _mentions(label, include_unmodeled=True):
+            found.setdefault(_literal_prop_role(label), {'label': label, 'sourceQuote': rows[0][1]})
     return found
 
 
@@ -415,7 +456,7 @@ def build_object_registry(source, *, baseline=None, assets=()):
                     people.append(role)
                 authored_labels.setdefault(role, f'{label} {index}')
     explicit_roles = list(dict.fromkeys(
-        (match[1].casefold(), int(match[2])) for match in _NUMBERED_CAST_ROLE.finditer(text)
+        _numbered_cast_key(match[0]) for match in _NUMBERED_CAST_ROLE.finditer(text)
         if not NEGATION.match(text[match.end():])
     ))
     for cast_label, number in explicit_roles:
@@ -481,7 +522,8 @@ def build_object_registry(source, *, baseline=None, assets=()):
                       if role[0] == gender else label) for kind, role, label in facts]
     facts = [(kind, role, authored_labels.get(role, label)) for kind, role, label in facts]
     facts += [('prop', role, label) for role, label in _mentions(text, include_unmodeled=True)]
-    handheld = _source_handheld_props(text)
+    facts.extend(('prop', role, label) for role, label in contextual_gaze_targets(text).items())
+    handheld = _source_handheld_props(text, source=source)
     facts += [('prop',role,evidence['label']) for role,evidence in handheld.items()]
     ids = {row['id'] for row in rows}
     for kind, role, label in facts:
@@ -1077,10 +1119,11 @@ _ENGLISH_QUANTITIES = dict(zip(
 ))
 
 
-_NEUTRAL_CAST_NOUN = r'(?:친구|일행|인물|사람|참석자|참가자|출연자|손님|직원|학생|동료|선후배|주인공|선수)'
+_NEUTRAL_CAST_NOUN = r'(?:등장인물|친구|일행|인물|사람|캐릭터|참석자|참가자|출연자|손님|직원|학생|동료|선후배|주인공|선수)'
 _NUMBERED_CAST_ROLE = re.compile(
-    r'(?<![\w-])(대표|직원|손님|학생|강사|진행자|참석자|참가자|출연자|팀원|배역)'
-    r'[ \t]*([1-9]\d?)(?=(?:은|는|이|가|의|을|를|와|과|도|에게|께서)?(?:\W|$))', re.I,
+    r'(?<![\w-])(대표|직원|손님|학생|강사|진행자|참석자|참가자|출연자|팀원|배역|인물|사람|캐릭터)'
+    rf'[ \t]*([1-9]\d?)(?![ \t]*{_PERSON_COUNT_UNIT})'
+    r'(?=(?:은|는|이|가|의|을|를|와|과|도|에게|께서)?(?:\W|$))', re.I,
 )
 _AGE_QUALIFIED_CAST = re.compile(
     rf'(?<!\w)(\d{{1,2}}대)[ \t]+((?:{PERSON_PATTERN.pattern}))', re.I,
@@ -1131,7 +1174,10 @@ def _explicit_cast_names(source, visual_source):
 
 def _numbered_cast_key(label):
     match = _NUMBERED_CAST_ROLE.fullmatch(str(label or '').strip())
-    return (match[1].casefold(), int(match[2])) if match else None
+    if not match:
+        return None
+    noun = match[1].casefold()
+    return ('인물' if noun in ('인물', '사람', '캐릭터') else noun, int(match[2]))
 
 
 def _age_qualified_cast(text):
@@ -1153,6 +1199,8 @@ def _age_qualified_cast(text):
 _NEUTRAL_CAST_COUNT = re.compile(
     rf'(?<![가-힣A-Za-z0-9])(?P<leading>{_PERSON_QUANTITY})[ \t]*(?:명|인)(?:의)?[ \t]*'
     rf'{_NEUTRAL_CAST_NOUN}(?:들)?(?=(?:이|가|은|는|을|를|과|와|도|의)?(?:\W|$))'
+    rf'|(?<![가-힣A-Za-z0-9])(?P<prenominal>{"|".join(_KOREAN_QUANTITIES)})[ \t]+'
+    rf'{_NEUTRAL_CAST_NOUN}(?:들)?(?=(?:이|가|은|는|을|를|과|와|도|의)?(?:\W|$))'
     rf'|(?<![가-힣A-Za-z0-9]){_NEUTRAL_CAST_NOUN}(?:들)?[ \t]+(?P<trailing>{_PERSON_QUANTITY})[ \t]*{_PERSON_COUNT_UNIT}'
     r'|(?<![\w-])(?P<english>[0-9]{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)'
     r'[ \t]+(?:people|persons?|friends?|guests?|participants?|colleagues?|students?|characters?|players?|athletes?)\b',
@@ -1172,7 +1220,7 @@ def _neutral_cast_count(text):
             r'\s*(?:제외|빼고|없이|말고|\b(?:are |is )?(?:excluded|absent)\b)', text[match.end():], re.I,
         ):
             continue
-        token = (match['leading'] or match['trailing'] or match['english']).casefold()
+        token = (match['leading'] or match['prenominal'] or match['trailing'] or match['english']).casefold()
         count = int(token) if token.isdecimal() else (_KOREAN_QUANTITIES.get(token) or _ENGLISH_QUANTITIES[token])
         if 1 <= count:
             if previous is not None and _CAST_GROUP_JOIN.fullmatch(text[previous:match.start()]):

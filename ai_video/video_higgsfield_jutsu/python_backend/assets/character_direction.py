@@ -36,7 +36,23 @@ def _identity_sheet_boundaries(gray):
     return [0, *bounds, width]
 
 
-def project_identity_references(assets,timeline,bindings,directory, *, subjects=()):
+def _identity_sheet_closeup(groups, boundaries):
+    """Choose a dominant close-up only when every other detection is in another panel."""
+    boxes = [max(group, key=lambda box: box[2] * box[3]) for group in groups]
+    panels = [
+        next((left for left, right in zip(boundaries, boundaries[1:])
+              if left + 2 <= x and x + w <= right - 2), None)
+        for x, _, w, _ in boxes
+    ]
+    if None in panels or len(set(panels)) != len(boxes):
+        return None
+    largest, runner_up, *_ = sorted(boxes, key=lambda box: box[2] * box[3], reverse=True)
+    if largest[2] * largest[3] >= 4 * runner_up[2] * runner_up[3]:
+        return largest
+    return None
+
+
+def project_identity_references(assets,timeline,bindings,directory, *, subjects=(), preserve_sheet_panel=False):
     """Derived head references avoid showing a superseded garment to the generator.
 
     A verified sheet with a unique face can be projected per registered actor.
@@ -90,9 +106,11 @@ def project_identity_references(assets,timeline,bindings,directory, *, subjects=
                     cluster=group;break
             if cluster is None:groups.append([box])
             else:cluster.append(box)
-        if len(groups)!=1:
+        closeup = (_identity_sheet_closeup(groups, boundaries)
+                   if len(groups) > 1 and boundaries and roots[0] in changed else None)
+        if len(groups) != 1 and closeup is None:
             record.update(reason='face_identity_ambiguous',faceGroups=len(groups));report.append(record);result.append(asset);continue
-        x,y,w,h=min(groups[0],key=lambda b:(b[1],-b[2]*b[3]))
+        x,y,w,h=closeup or min(groups[0],key=lambda b:(b[1],-b[2]*b[3]))
         height,width=image.shape[:2]
         crop=[max(0,int(x-w*.35)),max(0,int(y-h*.35)),min(width,int(x+w*1.35)),min(height,int(y+h*1.08))]
         if boundaries:
@@ -102,7 +120,7 @@ def project_identity_references(assets,timeline,bindings,directory, *, subjects=
                 record['reason']='face_crosses_sheet_boundary';report.append(record);result.append(asset);continue
             left, right = panel
             crop = ([max(crop[0], left+2), crop[1], min(crop[2], right-2), crop[3]]
-                    if roots[0] in changed else [left+2, 0, right-2, height])
+                    if roots[0] in changed and not preserve_sheet_panel else [left+2, 0, right-2, height])
         pixels=image[crop[1]:crop[3],crop[0]:crop[2]]
         if min(pixels.shape[:2])<96:
             record['reason']='identity_pixels_insufficient';report.append(record);result.append(asset);continue
@@ -117,7 +135,9 @@ def project_identity_references(assets,timeline,bindings,directory, *, subjects=
             'width':pixels.shape[1],'height':pixels.shape[0],'sourceSha256':source_sha})
         record.update(status='identity_only',sourceCrop=crop,sourceSize=[width,height],
             sourceSha256=source_sha,derivedSha256=derived_sha,
-            reason='single_view_from_character_sheet' if boundaries else 'explicit_wardrobe_override',
+            reason=('full_character_sheet_panel' if boundaries and preserve_sheet_panel else
+                    'dominant_closeup_from_character_sheet' if closeup else
+                    'single_view_from_character_sheet' if boundaries else 'explicit_wardrobe_override'),
             originalRegisteredAssetId=asset['id'])
         report.append(record)
     return result,report
@@ -971,12 +991,25 @@ def character_records(assets, bundle=None, *, parts=None):
     return list(records.values())
 
 
-def match_wardrobe_references(timeline, assets, *, subjects, bindings=(),
+def match_wardrobe_references(timeline, assets, *, subjects, bindings=(), cast_by_asset=None,
                               appearance_recovery=(), previs_samples=(), job_id=None, stage='guide'):
     """Link garment images to matching stable clothing states and supported wearers."""
-    from .asset_object_bindings import character_role_terms
+    from .asset_object_bindings import character_role_terms, registered_character_gender
 
     people = {row['id']: row for row in subjects if row.get('kind') == 'human'}
+    roles_by_person = {ident: character_role_terms(ident + ' ' + str(row.get('label') or ''))
+                       for ident, row in people.items()}
+    cast_objects = dict(cast_by_asset or {})
+    cast_objects.update((row['assetId'], row['objectId']) for row in bindings if row.get('purpose') == 'cast')
+    genders = {}
+    for asset in assets:
+        ident = cast_objects.get(asset.get('id'))
+        gender = registered_character_gender(asset) if ident in people else None
+        if gender:
+            genders.setdefault(ident, set()).add(gender)
+    for ident, values in genders.items():
+        if len(values) == 1 and not roles_by_person[ident].intersection({'male', 'female'}):
+            roles_by_person[ident].update(values)
     assigned_assets = {row.get('assetId') for row in bindings}
     confirmed_wearers = {}
     for row in bindings:
@@ -1017,9 +1050,9 @@ def match_wardrobe_references(timeline, assets, *, subjects, bindings=(),
         for ident, values in garments.items():
             if len(values) != 1 and ident not in confirmed:
                 continue
-            roles = character_role_terms(ident + ' ' + str(people[ident].get('label') or ''))
+            roles = roles_by_person[ident]
             for title, qualifiers in _wardrobe_asset_names(asset):
-                matched_values = {value for value in values if _wardrobe_name_matches(title, value)}
+                matched_values = {value for value in values if _wardrobe_name_matches(title, value, qualifiers)}
                 if matched_values and qualifiers <= roles:
                     candidates.setdefault(index, {}).setdefault(ident, set()).add(title.casefold())
                 elif matched_values and job_id is not None:
@@ -1041,15 +1074,13 @@ def match_wardrobe_references(timeline, assets, *, subjects, bindings=(),
                        for values in garments.values() for value in values)
     recovered = set()
     if len(people) == 1 and not has_clothing and not matches:
-        ident, subject = next(iter(people.items()))
+        ident = next(iter(people))
         outfits = unassigned_wardrobe_indices(assets, {}, bindings=bindings)
         if len(outfits) == 1 and not any(row.get('purpose') in ('wear', 'wardrobe') for row in bindings):
             index = next(iter(outfits))
             asset = assets[index - 1]
-            roles = character_role_terms(ident + ' ' + str(subject.get('label') or ''))
-            names = ' '.join(str(asset.get(field) or '') for field in ('name', 'label'))
-            qualifiers = character_role_terms(names) & {'male', 'female'}
-            if (asset.get('id') not in assigned_assets and qualifiers <= roles
+            qualifiers = set().union(*(terms for _, terms in _wardrobe_asset_names(asset)))
+            if (asset.get('id') not in assigned_assets and qualifiers <= roles_by_person[ident]
                     and asset.get('purpose') in (None, '', 'wear', 'wardrobe', 'clothing', 'costume')):
                 matches[index] = (ident,)
                 recovered.add(index)
@@ -1132,8 +1163,11 @@ def apply_bound_wardrobe_defaults(design, authored, wardrobe, *, latest='', orig
     for index, owners in wardrobe.items():
         if not 1 <= index <= len(assets):
             continue
-        names = _wardrobe_asset_names(assets[index - 1])
-        clothing = names[0][0] if names else ''
+        asset = assets[index - 1]
+        names = _wardrobe_asset_names(asset)
+        description = asset.get('appearance')
+        clothing = description.strip() if isinstance(description, str) and description.strip() else (
+            names[0][0] if names else '')
         for ident in owners:
             if clothing and ident not in values and ident not in timed:
                 asset_clothing.setdefault(ident, []).append(clothing)
@@ -1163,9 +1197,14 @@ def wardrobe_reference_line(index, wearers, *, full_sequence=None, asset=None):
         when = "according to their resolved wardrobe timeline"
     names = _wardrobe_asset_names(asset) if asset else []
     line = f"Image {index}: clothing worn by {', '.join(wearers)} {when}; do not stage it separately."
+    if when == 'throughout':
+        line += " It defines clothing over any outfit shown in the character identity references."
     if names and when != 'throughout':
         line += f" Apply this image only where the timeline calls for {names[0][0]}."
     return line
+
+
+_WARDROBE_FILENAME_PREFIX = '의상_'
 
 
 def unassigned_wardrobe_indices(assets, matched, *, bindings=()):
@@ -1173,18 +1212,19 @@ def unassigned_wardrobe_indices(assets, matched, *, bindings=()):
     from .asset_roles import canonical_asset_role
     bound = {row.get('assetId') for row in bindings if row.get('objectId')}
     garment = re.compile(
-        r'(?:복장|의상|코스튬|유니폼|재킷|셔츠|치마|바지|한복|운동복|교복|정장|수영복|잠옷|[가-힣]{2,}복)'
+        r'(?:복장|의상|코스튬|유니폼|후드(?:\s*(?:집업|티|패션))?|재킷|셔츠|치마|바지|한복|운동복|교복|정장|수영복|잠옷|[가-힣]{2,}복)'
         r'(?=$|[\s_-]|남성|여성|남자|여자)|'
-        r'\b(?:outfit|costume|wardrobe|uniform|jacket|shirt|dress|skirt|trousers|coat)\b', re.I)
+        r'\b(?:outfit|costume|wardrobe|uniform|hoodie|jacket|shirt|dress|skirt|trousers|coat)\b', re.I)
     excluded = set()
     for index, asset in enumerate(assets, 1):
         if (canonical_asset_role(asset.get('role')) != 'object' or index in matched
                 or asset.get('id') in bound or asset.get('sourceObjectId') or asset.get('sourceObjectIds')):
             continue
         tags = (asset.get(key) for key in ('purpose', 'referenceUse', 'category'))
-        names = [re.sub(r'[_-]', ' ', Path(str(asset.get(key) or '')).stem) for key in ('name', 'label')]
+        names = [Path(str(asset.get(key) or '')).stem.strip() for key in ('name', 'label')]
         if any(tag in ('wear', 'wardrobe', 'clothing', 'costume') for tag in tags) or any(
-                garment.search(name) for name in names):
+                name.startswith(_WARDROBE_FILENAME_PREFIX) or garment.search(re.sub(r'[_-]', ' ', name))
+                for name in names):
             excluded.add(index)
     return excluded
 
@@ -1194,27 +1234,42 @@ def _wardrobe_comparison_name(value):
     return re.sub(r'\s*복\s*장$', '복', value)
 
 
-def _wardrobe_asset_names(asset):
+def _wardrobe_role_name(value):
     from .asset_object_bindings import character_role_terms
+
+    # Short gender prefixes apply to apparel names, such as 여세미정장.
+    value = re.sub(r'^([남여])(?=[ _-]|(?:세미\s*)?정장|한복|교복|후드|셔츠|재킷|운동복|수영복)',
+                   lambda match: '남성' if match[1] == '남' else '여성', value)
+    match = re.fullmatch(r'(?:(여성|남성|여자|남자)[ _-]*)?(.+?)(?:[ _-]*(여성|남성|여자|남자))?', value)
+    if not match:
+        return '', set()
+    left, title, right = match.groups()
+    return _wardrobe_comparison_name(title), character_role_terms(' '.join(filter(None, (left, right))))
+
+
+def _wardrobe_asset_names(asset):
     result = []
     for key in ('label', 'name'):
-        name = Path(str(asset.get(key) or '')).stem.strip()
-        match = re.fullmatch(r'(?:(여성|남성|여자|남자)[ _-]*)?(.+?)(?:[ _-]*(여성|남성|여자|남자))?', name)
-        if match:
-            left, title, right = match.groups()
-            title = _wardrobe_comparison_name(title)
-            result.append((title, character_role_terms(' '.join(filter(None, (left, right))))))
+        name = Path(str(asset.get(key) or '')).stem.strip().removeprefix(_WARDROBE_FILENAME_PREFIX)
+        if name:
+            result.append(_wardrobe_role_name(name))
     return result
 
 
-def _wardrobe_name_matches(title, clothing):
+def _wardrobe_name_matches(title, clothing, qualifiers):
     if not title or not clothing:
         return False
     # Keep the authored description for rendering, but allow trailing visual notes.
     pattern = (r'(?<![\w])' + re.escape(title) +
                r'(?:\s*옷)?(?=$|\s*[,·+&/]|(?:과|와|에)\s|\s+(?:and|with|위에|아래에|그리고|및)\s)')
     plain = re.sub(r'(?:\s*\([^()]+\))+\s*$', '', clothing)
-    return any(re.search(pattern, _wardrobe_comparison_name(value), re.I) for value in (clothing, plain))
+    for value in (clothing, plain):
+        normalized, roles = _wardrobe_role_name(value)
+        if qualifiers and roles and qualifiers.isdisjoint(roles):
+            continue
+        if re.search(pattern, normalized, re.I):
+            return True
+    return False
 
 
 def guide_appearance_at(frame, *, timeline, mapping, object_links, design):

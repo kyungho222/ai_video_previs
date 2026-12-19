@@ -491,6 +491,69 @@ def test_wan_event_resolves_entrance_and_filters_unassigned_costumes_at_referenc
     assert f'Keep {female} offscreen until the entrance described in scene 2.' in entrance
 
 
+def test_explicit_wardrobe_filename_binds_to_single_registered_character():
+    from ai_video.video_higgsfield_jutsu.python_backend.video.event_delivery import build_event_delivery
+
+    person = 'requested_person_1'
+    opts = {'duration': 10, 'scenarioDirection': {'title': '카페', 'summary': '', 'scenes': [
+        {'title': '독서', 'prompt': '주인공이 카페에서 책을 읽는다.'},
+        {'title': '휴식', 'prompt': '주인공이 창밖을 바라본다.'},
+    ]}}
+    contract = {'duration': 10, 'execution': {
+        'subjects': [{'id': person, 'kind': 'human', 'label': '주인공 1'}],
+        'scenes': [{'start': 0, 'end': 5}, {'start': 5, 'end': 10}],
+    }}
+    cast = [{'character_id': 'actor', 'source_object_ids': [person],
+             'asset_refs': [{'asset_id': 'face'}], 'appearance': {'clothing': '반바지'}}]
+    assets = [
+        {'id': 'face', 'role': 'character', 'label': '20대초 여자'},
+        {'id': 'outfit', 'role': 'object', 'name': '의상_$@#$.png', 'label': '여성후드패션',
+         'appearance': '분홍 후드 집업과 아이보리 티셔츠'},
+    ]
+    for garment in (assets[1], {**assets[1], 'name': 'random.png'}, {**assets[1], 'label': '편한 일상'}):
+        result = build_event_delivery(opts, contract, provider='wan', mode='video',
+                                      assets=[assets[0], garment], cast=cast)
+        assert result['referenceAssetIndices'] == [1, 2]
+        assert f'Image 2: clothing worn by {person} throughout' in result['prompt']
+        assert 'clothing=분홍 후드 집업과 아이보리 티셔츠' in result['prompt']
+        assert 'clothing=반바지' not in result['prompt']
+
+    conflicting = build_event_delivery(opts, contract, provider='wan', mode='video',
+        assets=[{**assets[0], 'label': '20대 남자'}, assets[1]], cast=cast)
+    assert conflicting['referenceAssetIndices'] == [1]
+
+
+def test_wardrobe_identity_sheet_prefers_dominant_closeup_over_small_detection():
+    from ai_video.video_higgsfield_jutsu.python_backend.assets.character_direction import _identity_sheet_closeup
+
+    boundaries = [0, 639, 1279, 1920]
+    closeup = [1397, 239, 443, 443]
+    assert _identity_sheet_closeup([[[371, 520, 58, 58]], [closeup]], boundaries) == closeup
+    assert _identity_sheet_closeup([[[150, 230, 380, 380]], [closeup]], boundaries) is None
+    assert _identity_sheet_closeup([[[1310, 520, 58, 58]], [closeup]], boundaries) is None
+
+
+def test_wardrobe_gender_aliases_bind_the_same_garment_to_each_part():
+    from ai_video.video_higgsfield_jutsu.python_backend.assets.character_direction import match_wardrobe_references
+
+    subjects = [
+        {'id': 'requested_male_1', 'kind': 'human', 'label': '남자 1'},
+        {'id': 'requested_female_1', 'kind': 'human', 'label': '여자 1'},
+    ]
+    assets = [
+        {'id': 'male-suit', 'role': 'object', 'label': '의상_남성세미정장'},
+        {'id': 'female-suit', 'role': 'object', 'label': '의상_여세미정장'},
+    ]
+    for male, female in [('남', '여'), ('남성', '여성'), ('남자', '여자')]:
+        timeline = {'states': [
+            {'object': subject['id'], 'appearance': {'clothing': prefix + '세미정장'}}
+            for subject, prefix in zip(subjects, (male, female))
+        ]}
+        assert match_wardrobe_references(timeline, assets, subjects=subjects) == {
+            1: ('requested_male_1',), 2: ('requested_female_1',),
+        }
+
+
 def test_entrance_projection_keeps_an_actor_already_established_in_an_earlier_card():
     from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_intent import authored_entrance_cards
 

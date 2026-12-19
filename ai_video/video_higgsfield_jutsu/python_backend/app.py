@@ -26,6 +26,7 @@ from .usage.usage_database import UsageDatabase
 from .usage.video_create_log_images import save_guide_image_sample
 from .storage.repositories import FEATURE_ROOT, local_repositories, runtime_base
 from .service.pipeline_log import logger as pipeline_logger
+from .service.console_job_logs import ConsoleJobLogs, JOB_ID, console_job_logs_enabled, local_log_request
 from .scenario.routes import create_shortform_router
 from .scenario.sessions import ScenarioSessions
 from .storage.media_archive import ArchiveError, CLEANUP_INTERVAL
@@ -89,6 +90,7 @@ class Service:
             **os.environ,
         }
         self.config = config
+        self.console_job_logs = ConsoleJobLogs() if console_job_logs_enabled(config) else None
         try:
             self.max_concurrent_jobs = int(config.get("CONSOLE_MAX_CONCURRENT_JOBS", "10"))
         except (TypeError, ValueError):
@@ -162,6 +164,8 @@ class Service:
             await asyncio.sleep(CLEANUP_INTERVAL)
 
     async def execute(self, job, history):
+        if self.console_job_logs is not None:
+            return await self.console_job_logs.run(job['id'], execute_job, self, job, history)
         return await execute_job(self, job, history)
 
     async def close(self):
@@ -176,6 +180,8 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
 
     @asynccontextmanager
     async def lifespan(app):
+        if service.console_job_logs is not None:
+            pipeline_logger.addHandler(service.console_job_logs)
         maintenance = asyncio.create_task(service.maintain_media())
         service.tasks.add(maintenance)
         deletion_worker = asyncio.create_task(history_deletion.run())
@@ -187,6 +193,8 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
         try:
             yield
         finally:
+            if service.console_job_logs is not None:
+                pipeline_logger.removeHandler(service.console_job_logs)
             history_deletion.stop()
             try:
                 await deletion_worker
@@ -218,12 +226,17 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
     router.include_router(create_auth_router(service.auth))
 
     @router.get('/api/console/workload')
-    async def console_workload():
-        return JSONResponse({
+    async def console_workload(request: Request, logJobId: str | None = Query(None, pattern=rf'^{JOB_ID}$')):
+        data = {
             'runningJobs': service.slots.running,
             'maxConcurrentJobs': service.max_concurrent_jobs,
             'maxQueuedVideoJobs': VIDEO_QUEUE_LIMIT,
-        }, headers={'Cache-Control': 'no-store'})
+        }
+        if service.console_job_logs is not None and local_log_request(request):
+            data['jobLogsEnabled'] = True
+            if logJobId:
+                data['jobLogEvents'] = service.console_job_logs.recent(logJobId)
+        return JSONResponse(data, headers={'Cache-Control': 'no-store'})
 
     @router.post('/api/console/spatial-guide-directory')
     async def provision_spatial_guide_directory(body: SpatialGuideDirectoryRequest):

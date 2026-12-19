@@ -195,7 +195,7 @@ def _dialogue_audio_text(windows, *, clip=False):
 
 
 def _event_references(story, request, contract, assets, images_sent, cast, bindings, duration, *, wan=False,
-                      job_id=None, selection=None):
+                      job_id=None, selection=None, automatic_wardrobe=None):
     from ..assets.character_direction import (apply_bound_wardrobe_defaults, match_wardrobe_references, project_cast_appearance,
                                        recover_authored_appearance, resolve_scene_appearance,
                                        unassigned_wardrobe_indices, wardrobe_reference_line)
@@ -229,6 +229,7 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
 
     timeline = {'states': [], 'scenes': [], 'changes': []}
     wearers, wardrobe_defaults = {}, {}
+    authored = {'states': []}
     design = execution
     if execution.get('scenes'):
         original = scenario_prompt(story, include_direction=True)
@@ -239,10 +240,14 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
         if (images_sent or wan) and assets:
             authored = resolve_scene_appearance(design, [], duration)
             wearers = match_wardrobe_references(authored, assets, subjects=design.get('subjects', []),
-                bindings=scene_bindings, appearance_recovery=recovery, previs_samples=(contract or {}).get('samples', ()),
+                bindings=scene_bindings, cast_by_asset=cast_by_asset,
+                appearance_recovery=recovery, previs_samples=(contract or {}).get('samples', ()),
                 job_id=job_id, stage='event_delivery')
             design, wardrobe_defaults = apply_bound_wardrobe_defaults(
                 design, authored, wearers, latest=request, original=original, assets=assets)
+    if automatic_wardrobe:
+        from ..assets.automatic_wardrobe import apply_automatic_wardrobe
+        design = apply_automatic_wardrobe(design, automatic_wardrobe, wearers.values())
     excluded = unassigned_wardrobe_indices(assets, wearers, bindings=scene_bindings) if wan else set()
     retained = [index for index in range(1, len(assets) + 1) if index not in excluded]
     if selection is not None:
@@ -303,11 +308,10 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
                                                 identity_references=identities, asset_objects=asset_objects)
     if wan and identities and design.get('scenes'):
         bound_wearers = {ident for owners in wearers.values() for ident in owners}
-        text_wardrobe = list(dict.fromkeys(
-            state['object'] for state in authored['states']
-            if state['object'] in identities and state['object'] not in bound_wearers
-            and state['appearance'].get('clothing')
-        ))
+        directed_wardrobe = {state['object'] for state in authored['states'] if state['appearance'].get('clothing')}
+        directed_wardrobe.update(automatic_wardrobe or ())
+        text_wardrobe = [ident for ident in identities
+                         if ident in directed_wardrobe and ident not in bound_wearers]
         if text_wardrobe:
             refs.append('Generate the requested clothing from the scene directions for '
                         + ', '.join(text_wardrobe) + '; character images provide identity and unchanged features.')
@@ -750,7 +754,7 @@ def validate_event_cast(options, contract, cast, assets, *, job_id=None, text_re
 
 def build_event_delivery(options, contract=None, *, provider, mode, spatial_input='references',
                          assets=(), guides=(), cast=(), presentation='', asset_bindings=(), job_id=None,
-                         text_requirements=(), continuous_sequence=False):
+                         text_requirements=(), continuous_sequence=False, automatic_wardrobe=None):
     story, latest = _production_source(options['scenarioDirection'], options.get('prompt', ''))
     reference_cast = cast
     cast, speaker_aliases = _event_speaker_aliases(story, cast, contract, asset_bindings)
@@ -905,7 +909,7 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
     selection = {}
     refs, appearance = _event_references(story, latest or scenario_prompt(story, include_direction=True),
         contract, assets, images_sent, reference_cast, asset_bindings or (contract or {}).get('bindings', ()), duration,
-        wan=provider == 'wan', job_id=job_id, selection=selection)
+        wan=provider == 'wan', job_id=job_id, selection=selection, automatic_wardrobe=automatic_wardrobe)
     entrances = event_opening_entrances(story, latest, contract) if provider == 'wan' else {}
     if provider == 'wan':
         refs = [_EVENT_BACKGROUND if line == BACKGROUND_REBUILD_RULES else line for line in refs]

@@ -178,7 +178,7 @@ WAN_ASSET_RULE = (
     'Keep the same resolved garment across shots until explicitly changed. Never reproduce reference images, layouts, split panels, '
     'headless bodies or mannequins.'
 )
-WAN_QUIET_AMBIENCE = ('Keep quiet ambience matching the setting under speech and between lines. '
+WAN_QUIET_AMBIENCE = ('Use quiet ambience matching the setting throughout, including scenes with no dialogue. '
                       'Honor explicit silence and requested sound levels.')
 WAN_AUDIO_SCOPE = ('Preserve requested or supplied music, ambience and effects. ' + WAN_QUIET_AMBIENCE
                    + ' Add no unrequested voices, music or foreground effects.')

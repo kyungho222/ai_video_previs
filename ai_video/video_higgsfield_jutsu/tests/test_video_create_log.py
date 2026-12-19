@@ -36,6 +36,12 @@ def test_video_log_preserves_distinct_wan_model_ids(model, expected):
     assert fields["video_model"] == expected
 
 
+def test_replicate_happywan_uses_frontend_model_id():
+    assert _video_model_fields({"provider": "replicate_video", "model": "alibaba/happywan"}) == {
+        "video_model": "happywan",
+    }
+
+
 @pytest.mark.parametrize(
     "database, selected, state, expected",
     [
@@ -376,14 +382,17 @@ def test_aniestkh_guide_is_published_to_web_directory(tmp_path, caplog):
     assert target.read_bytes() == b'existing file'
 
 
-def test_completed_media_filenames_match_in_both_log_tables(tmp_path, caplog):
+@pytest.mark.parametrize(("directory", "filename"), [("wan", "wan.mp4"), ("video", "result.mp4")])
+def test_completed_media_filenames_match_in_both_log_tables(tmp_path, caplog, directory, filename):
     caplog.set_level('INFO', logger='uvicorn.error')
     job_id = '92e6c430-c208-43a1-9053-b9d54938a578'
     chatbot_id = '6a905a5e-e697-43da-b4ab-67484c292eb9'
     archive = MediaArchive(tmp_path / 'a')
-    source = archive.safe_path(f'runtime/wan/{job_id}/wan.mp4')
+    source = archive.safe_path(f'runtime/{directory}/{job_id}/{filename}')
     source.parent.mkdir(parents=True)
     source.write_bytes(b'\x00\x00\x00\x18ftypmp42' + b'video content')
+    archive.discover()
+    assert archive.path(f'wan-{job_id}') == source
     guide = source.parent / 'guides' / 'spatial-0.png'
     guide.parent.mkdir()
     Image.new('RGB', (16, 16), 'navy').save(guide)
