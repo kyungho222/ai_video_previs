@@ -1,4 +1,5 @@
 """Analyze dialogue intent and generate verified scenario cards after admission."""
+from copy import deepcopy
 import json
 import logging
 import random
@@ -28,7 +29,8 @@ _ADD_EXCHANGE = re.compile(
 
 
 async def generate_scenario(*, title, summary, model, api_key, transport, request_id=None, usage_sink=None,
-                            admission_cache=None, content_filter_enabled=True, duration=None):
+                            admission_cache=None, content_filter_enabled=True, duration=None,
+                            dialogue_source=None, movie_context=None, studio_timing=False):
     source_text = title + '\n' + summary
     duration = resolve_scenario_duration({'duration':duration}, source_text)
     usage = []
@@ -38,20 +40,25 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
     logger.info("[요청 %s] 시나리오 프롬프트 검사 시작", request_id)
     account_db = openai_accounts.account_db_name
     cache_model = (PROMPT_FILTER_MODEL, account_db) if account_db is not None else PROMPT_FILTER_MODEL
-    cached_review = admission_cache.get(title, summary, cache_model) if admission_cache is not None else None
+    review_summary = summary if dialogue_source is None else summary + '\n\n' + dialogue_source
+    cached_review = admission_cache.get(title, review_summary, cache_model) if admission_cache is not None else None
     review = await filter_user_prompts(
-        title, summary, api_key=api_key, transport=transport, usage_sink=capture,
+        title, review_summary, api_key=api_key, transport=transport, usage_sink=capture,
         cached=cached_review, content_filter_enabled=content_filter_enabled,
     )
     if admission_cache is not None and review is not cached_review:
-        admission_cache.put(title, summary, cache_model, review)
+        admission_cache.put(title, review_summary, cache_model, review)
     if cached_review is not None and review is cached_review:
         logger.info("[요청 %s] 동일 입력의 사전검사 재사용 · 유효기간 연장 없음", request_id)
     source = {'title': title, 'summary': summary, 'duration': duration, 'minimumScenes': MIN_SCENES}
+    authored = (title, summary) if dialogue_source is None else ("", dialogue_source)
+    intent_source = {**source, "title": authored[0], "summary": authored[1]}
+    if dialogue_source is not None:
+        source["dialogueSource"] = dialogue_source
     intent_response = await _request_cards({
         'model': model, 'instructions': SCENARIO_DIALOGUE_INSTRUCTIONS,
         'max_output_tokens': 1024,
-        'input': [{'role': 'user', 'content': json.dumps(source, ensure_ascii=False)}],
+        'input': [{'role': 'user', 'content': json.dumps(intent_source, ensure_ascii=False)}],
         'text': {'format': SCENARIO_DIALOGUE_FORMAT},
     }, api_key, transport, capture, "시나리오 발화 의도 분석")
     fallback_route = intent_response.get('_model_route') or {}
@@ -63,7 +70,7 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
             raise ValueError('invalid dialogue scope')
         evidence = intent.get('spokenRequestEvidence')
         evidence = evidence.strip() if isinstance(evidence, str) else ''
-        if scope != 'none' and (not evidence or not any(evidence in part for part in (title, summary))):
+        if scope != 'none' and (not evidence or not any(evidence in part for part in authored)):
             logger.info('[요청 %s] 사용자 원문 발화 요청 근거 미확인 · 무발화 기본값 적용', request_id)
             scope = 'none'
         allow_repeated_dialogue = scope != 'none' and intent.get('allowRepeatedDialogue') is True
@@ -76,7 +83,11 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         'some': 'Include the authorized spoken dialogue in the scenes determined by the user request.',
         'all': 'Every scene card must contain at least one authorized speaker-labelled spoken line.',
     }[scope]
-    require_exchange = scope != 'none' and bool(_ADD_EXCHANGE.search(source_text))
+    if dialogue_source is not None:
+        dialogue_rule += (" In this movie request, only dialogueSource authorizes spoken words. "
+                          "Use summary to develop the visual story. Ignore speech suggestions in summary "
+                          "that the original dialogueSource does not authorize.")
+    require_exchange = scope != 'none' and bool(_ADD_EXCHANGE.search("\n".join(authored)))
     if require_exchange:
         dialogue_rule += (' Write an audible exchange with at least two distinct speakers. '
                           'Put each speaker and their exact words on a separate line in the scene prompt.')
@@ -84,11 +95,56 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         dialogue_rule += ' Preserve explicitly requested repetitions at their assigned beats and counts.'
     else:
         dialogue_rule += ' In this brief, each speaker delivers any given line once across the entire video.'
+    studio_timing = studio_timing or movie_context is not None
+    scene_format = deepcopy(SCENARIO_FORMAT) if studio_timing else SCENARIO_FORMAT
+    timing_rule = ""
+    if studio_timing:
+        card = scene_format["schema"]["properties"]["scenes"]["items"]
+        card["properties"]["durationSeconds"] = {"type": "integer", "minimum": 4, "maximum": 15}
+        of_scene = {"type": "string", "minLength": 1, "maxLength": 500}
+        card["properties"].update(openingState=of_scene, endingState=of_scene,
+                                  storyTransition={"type": "string", "enum": ["cut", "continue"]})
+        card["required"].extend(("durationSeconds", "openingState", "endingState", "storyTransition"))
+        total = f" The sum of durationSeconds must be exactly {duration} seconds." if duration is not None else ""
+        timing_rule = (
+            "\nChoose each scene's durationSeconds based on the amount of dialogue, action, reactions and pacing. "
+            "A brief scene can take 8 seconds and a slower scene 12 seconds. Do not divide the total evenly by default. "
+            "Preserve any explicitly requested scene length within the supported 4 to 15 second range. "
+            "Keep this planned duration in durationSeconds, outside the scene prose. The value is the clip generation length. "
+            "Plan one connected story across all scenes. Give each scene an openingState and endingState that describe "
+            "observable actor positions, pose, gestures, props and emotional state where relevant, excluding spoken words. "
+            "Set storyTransition to continue for the immediate continuation of the same event, even when the camera cuts. "
+            "For a continuation, start from the preceding endingState and show every new change in the action. "
+            "Use cut for the first scene or a deliberate change in time or situation. Keep the events causally connected across cuts."
+            + total
+        )
+    cast_rules = ""
+    if movie_context is not None:
+        source["confirmedProduction"] = movie_context
+        card = scene_format["schema"]["properties"]["scenes"]["items"]
+        actor_ids = [row["id"] for row in movie_context["cast"]]
+        actor_item = {"type": "string", **({"enum": actor_ids} if actor_ids else {})}
+        card["properties"]["characterIds"] = {"type": "array", "items": actor_item, "maxItems": len(actor_ids)}
+        card["required"].append("characterIds")
+        location_ids = [location["id"] for location in movie_context["locations"]]
+        card["properties"]["locationId"] = {"type": ["string", "null"], "enum": [*location_ids, None]}
+        card["required"].append("locationId")
+        cast_rules = (
+            "\nUse confirmedProduction as the fixed roster for this script. Preserve the total character count, "
+            "each ID, name, role, linked assets and assigned wardrobe throughout. Preserve the story beat object "
+            "assignments. Use the confirmed name for actions and speaker labels. Each scene's characterIds lists "
+            "only the confirmed characters who appear or speak in that scene, and every planned character appears "
+            "at least once in the sequence. Use an empty list for an empty scene. Never add extra people, recast "
+            "a role or swap clothing. Apply changes of costume only when the confirmed story calls for them. "
+            "Set locationId to one confirmed location for the scene and use its linked background. "
+            "Use null only if no setting was fixed for that scene. Keep a scene in one setting. "
+            "Do not include IDs or technical asset information in scene prose."
+        )
     atmosphere = random.choice(SCENARIO_ATMOSPHERES)
     body = {
         "model": model,
         "instructions": (
-            f"{SCENARIO_INSTRUCTIONS}\n{dialogue_rule}\n"
+            f"{SCENARIO_INSTRUCTIONS}\n{dialogue_rule}{cast_rules}{timing_rule}\n"
             f"Optional atmosphere: {atmosphere}. Use it only where the user input leaves atmosphere open. "
             "Honor the tone implied by the user's genre and situation. Carry one coherent atmosphere "
             "across the sequence and express it through the existing action, lighting, and pacing."
@@ -97,7 +153,7 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         "input": [
             {"role": "user", "content": json.dumps(source, ensure_ascii=False)},
         ],
-        "text": {"format": SCENARIO_FORMAT},
+        "text": {"format": scene_format},
     }
     body = apply_presentation_rules("responses", body, review["generationRules"])
     logger.info("[요청 %s] 시나리오 AI 생성 시작 · 모델 %s · 전체 %s초 · 최소 씬 %d개",
@@ -108,13 +164,15 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         response = await _request_cards(attempt_body, api_key, transport, capture, "숏폼 시나리오 생성")
         try:
             scenes = normalize_scenario_response(response, title=title, summary=summary, duration=duration,
-                                                 request_id=request_id)
+                                                 request_id=request_id, movie_context=movie_context, studio_timing=studio_timing)
         except RuntimeError as error:
             logger.warning('[요청 %s] 시나리오 카드 검증 실패 · 시도 %d/%d · %s',
                            request_id, attempt, max_attempts, error)
             if attempt == max_attempts:
                 raise
             attempt_body = body
+            if studio_timing:
+                attempt_body = {**body, "instructions": body["instructions"] + f"\nCorrect the previous output: {error}"}
             continue
         cards = [
             {**scene, 'prompt': strip_scenario_banner(scene['prompt'], title, summary)}

@@ -2,6 +2,7 @@
 import json
 import logging
 import re
+import shutil
 from pathlib import Path
 from ..storage.video_paths import VideoJobPaths
 from ..spatial.spatial_guides import GuideError, SpatialGuideBuilder, OpenAIGuideImageEditor
@@ -60,6 +61,27 @@ def use_opening_conflict_fallback(metadata, fallback, bundle, job_id, update):
         job_id, ', '.join(fallback['fields']))
     update(metadata=metadata, message='시작 참조의 불일치를 기록하고 해당 항목을 영상 모델에 위임합니다.')
     return {**bundle, 'guides': []}, fallback['usedInput'], 'references'
+
+
+def prepare_storyboard_opening(self, job, directory):
+    from ..movie_storyboard import storyboard_file
+
+    link = job["options"]["storyboardFrame"]
+    try:
+        original, frame = storyboard_file(self.root, link["projectId"], link["boardId"], link["index"])
+        if frame["sha256"] != link["sha256"]:
+            raise ValueError("storyboard file changed after video intake")
+        directory.mkdir(parents=True, exist_ok=True)
+        path = self.service.archive.safe_path((directory / "spatial-0.png").relative_to(self.root))
+        shutil.copyfile(original, path)
+        self.service.archive.track(f"guide-{job['id']}-guides-spatial-0.png", path,
+                                   created=job["created"], reuse_path=True)
+    except (OSError, ValueError) as error:
+        raise GuideError("선택한 콘티의 첫 프레임을 영상에 적용하지 못했습니다.") from error
+    return {"guides": [{"index": 0, "time": 0, "name": path.name,
+                        "status": "user_selected", "sha256": frame["sha256"]}],
+            "mapping": {"entities": [], "cameraSummary": "Use the selected storyboard tile as the opening frame."},
+            "source": "movie_storyboard"}
 
 
 async def _prepare_spatial_guides(

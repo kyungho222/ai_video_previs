@@ -15,7 +15,7 @@ class ScenarioGenerationError(RuntimeError):
         super().__init__(message)
 
 
-async def create_scenario(service, body, *, model, request_id, admission_cache):
+async def create_scenario(service, body, *, model, request_id, admission_cache, movie_context=None, studio_timing=False):
     title, summary = body["title"], body["summary"]
     session_id = str(uuid4())
     scenario_job_id = session_id
@@ -32,7 +32,10 @@ async def create_scenario(service, body, *, model, request_id, admission_cache):
                     request_id=request_id,
                     usage_sink=usage.capture,
                     admission_cache=admission_cache,
+                    **({"movie_context": movie_context} if movie_context is not None else {}),
+                    **({"studio_timing": True} if studio_timing else {}),
                     content_filter_enabled=body.get("contentFilterEnabled", True),
+                    **({"dialogue_source": body["dialogueSource"]} if "dialogueSource" in body else {}),
                     **({'duration': body['duration']} if body.get('duration') is not None else {}),
                 )
         except PromptFilterError as error:
@@ -45,10 +48,13 @@ async def create_scenario(service, body, *, model, request_id, admission_cache):
             "job_id": scenario_job_id,
             **usage.snapshot_fields,
             "title": title.strip(), "summary": summary.strip(), "scenes": result["scenes"],
+            **({"movieProduction": movie_context} if movie_context is not None else {}),
             "settings": {"model": model, "db_name": body.get("db_name", ""),
                          "chatbotid": body.get("chatbotid", ""),
                          **({'duration': body['duration']} if body.get('duration') is not None else {})},
         }, session_id=session_id)
+        if movie_context is not None:
+            result["movieProduction"] = movie_context
         result['job_id'] = scenario_job_id
         logger.info('[scenario-voice-link] request=%s job=%s session=%s scenes=%d',
                     request_id,scenario_job_id,session_id,len(result['scenes']))

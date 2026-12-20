@@ -10,6 +10,7 @@ from ..scene.scene_response_adapter import extract_scene_object
 from ..scene.scene_direction import direction_wire_schema, flatten_card_beats
 from ..scene.scene_intent import omit_previs_hand_details, request_sources
 from .policy import DEFAULT_REPAIR_MODEL, DESIGN_ATTEMPT_LIMIT, DESIGN_REPAIR_STAGE, PLAN_INSTRUCTIONS, REPAIR_INSTRUCTIONS, INITIAL_DESIGN_STAGE, RUNTIME_CORRECTION_LIMIT
+from .policy import INITIAL_SEQUENCE_INSTRUCTIONS
 from .adaptation import adapt_with_completion
 from .execution import SceneDesignError
 from copy import deepcopy
@@ -130,6 +131,10 @@ def _delegate_unregistered_subjects(direction, report, job, emit):
                         'card': beat.get('card'), 'action': action.get('action'),
                         **{key: action[key] for key in fields if action.get(key)}})
         beat['actions'] = kept
+        continuity = beat.get('continuity') or {}
+        for field, keys in (('endStates', ('subject', 'target')), ('heldAfter', ('owner', 'prop'))):
+            if field in continuity:
+                continuity[field] = [row for row in continuity[field] if all(row.get(key) not in rejected for key in keys)]
         for shot in [beat, *beat.get('cameraShots', [])]:
             camera = shot.get('camera') or {}
             if camera.get('focus'):
@@ -252,8 +257,13 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
     registry_source = current_request if revising else job.get('scenePrompt') or current_request
     if not job.get('objectRegistry'):
         job['objectRegistry'] = build_object_registry(registry_source, baseline=payload.get('baseline'),
-                                                     assets=job.get('previsCharacterAssets') or job.get('assets') or ())
+                                                     assets=job.get('previsCharacterAssets') or job.get('assets') or (),
+                                                     confirmed_cast=job.get('previsCast', ()),
+                                                     fixed_cast=bool((job.get('movieProductionContext') or {}).get('sceneCastConfirmed')))
     registry = job['objectRegistry']
+    if context := job.get('movieProductionContext'):
+        from ..movie_production import previs_movie_direction
+        payload.update(previs_movie_direction(context, registry['objects']))
     # The object inventory describes the scene. Explicit links travel in assetMapping.
     payload['objectRegistry'] = {**registry, 'objects': [
         {key: value for key, value in row.items() if key != 'assetIds'}
@@ -271,12 +281,20 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         if prop_defaults:
             payload['propPlacementDefaults'] = prop_defaults
     from ..assets.asset_object_bindings import SCENE_ASSET_USE, resolve_scene_asset_bindings
-    scene_assets = [asset for asset in job.get('previsCharacterAssets', ()) if asset.get('role') in SCENE_ASSET_USE]
+    cast_asset_targets = {row['assetId']: row['id'] for row in job.get('previsCast', ()) if row.get('assetId')}
+    active_cast = {row['id'] for row in registry['objects'] if row['required']}
+    scene_assets = [asset for asset in job.get('previsCharacterAssets', ())
+                    if asset.get('role') in SCENE_ASSET_USE
+                    and (asset['id'] not in cast_asset_targets or cast_asset_targets[asset['id']] in active_cast)]
     candidates = []
     if scene_assets:
         from ..assets.character_direction import previs_character_cast
         objects = [row for row in job['objectRegistry']['objects'] if row['required']]
         saved = job.get('previsAssetBindings', (job.get('baseSnapshot') or {}).get('previsAssetBindings', ()))
+        declared = [{'objectId': row['id'], 'assetId': asset_id, 'purpose': 'cast'}
+                    for row in objects if row['source'] == 'confirmed_cast' for asset_id in row['assetIds']]
+        from ..movie_production import project_asset_bindings
+        saved = project_asset_bindings(job.get('movieProductionContext'), objects, [*declared, *saved])
         assignments, issues = resolve_scene_asset_bindings(scene_assets, objects, saved=saved)
         linked = {row['assetId'] for row in assignments}
         automatic, _ = previs_character_cast(
@@ -332,12 +350,15 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                  stored_cards and section['text'] not in current_request) else {})}
             for i, section in enumerate(cards)
         ]
+    gemma_initial = not repairing and model in ('gemma4-26b-a4b-it', 'google/gemma-4-26B-A4B-it')
     if not repairing and cards:
-        from ..scene.scene_execution_audit import source_blocking_requirements
+        from ..scene.scene_execution_audit import initial_direction_evidence, source_blocking_requirements
 
         requirements = list(source_blocking_requirements(registry_source, registry['objects']))
         if requirements:
             payload['sourceBlockingRequirements'] = requirements
+        if gemma_initial and (evidence := initial_direction_evidence(registry_source, cards, registry['objects'])):
+            payload['initialDesignEvidence'] = evidence
     if repairing:
         payload.pop('pythonExtractedHints')
         payload.pop('history')
@@ -364,6 +385,9 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
     budget['limit'] = limit
     # One correction proposal per measured execution round.
     attempt_limit = min(limit, budget['used'] + 1) if repairing else limit
+    instructions = REPAIR_INSTRUCTIONS if repairing else PLAN_INSTRUCTIONS + '\n' + KOREAN_ATMOSPHERE_RULE + '\n' + FRONT_CAMERA_RULE
+    if gemma_initial:
+        instructions = INITIAL_SEQUENCE_INSTRUCTIONS + '\n\n' + instructions
     while budget['used'] < attempt_limit:
         budget['used'] += 1
         attempt = budget['used']
@@ -371,7 +395,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         emit('log', f'[previs-design] AI {stage_label} {attempt}/{limit} · 모델 {model}')
         design_started=time.monotonic()
         body={
-            'model': model, 'instructions': REPAIR_INSTRUCTIONS if repairing else PLAN_INSTRUCTIONS + '\n' + KOREAN_ATMOSPHERE_RULE + '\n' + FRONT_CAMERA_RULE,
+            'model': model, 'instructions': instructions,
             'input': messages,
             'text': {'format': {'type': 'json_schema', 'name': 'previs_scene_design',
                                 'strict': True, 'schema': direction_wire_schema(source=registry_source, object_registry=job['objectRegistry'], sections=cards, assets=candidates if not repairing else (), group_cards=group_cards)}},

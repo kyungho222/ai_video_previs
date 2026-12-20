@@ -195,16 +195,18 @@ def _dialogue_audio_text(windows, *, clip=False):
 
 
 def _event_references(story, request, contract, assets, images_sent, cast, bindings, duration, *, wan=False,
-                      job_id=None, selection=None, automatic_wardrobe=None):
+                      job_id=None, selection=None, automatic_wardrobe=None, movie_context=None):
     from ..assets.character_direction import (apply_bound_wardrobe_defaults, match_wardrobe_references, project_cast_appearance,
                                        recover_authored_appearance, resolve_scene_appearance,
                                        unassigned_wardrobe_indices, wardrobe_reference_line)
 
     execution = (contract or {}).get('execution') or {}
     from ..assets.asset_object_bindings import resolve_scene_asset_bindings
+    from ..movie_production import project_asset_bindings, project_wardrobe_defaults
 
     scene_bindings, _ = resolve_scene_asset_bindings(
-        assets, execution.get('subjects', ()), saved=(contract or {}).get('assetBindings', ()),
+        assets, execution.get('subjects', ()),
+        saved=project_asset_bindings(movie_context, execution.get('subjects', ()), (contract or {}).get('assetBindings', ())),
     )
     by_character = {row['characterId']: row['objectIds'] for row in bindings}
     identities, descriptions, image_targets = {}, [], {}
@@ -237,6 +239,14 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
         if request and request != original:
             design, latest_recovery = recover_authored_appearance(design, request, change_sources=(original,), asset_objects=asset_objects)
             recovery.extend(latest_recovery)
+        if defaults := project_wardrobe_defaults(movie_context, design.get('subjects', ())):
+            from ..assets.automatic_wardrobe import apply_automatic_wardrobe
+            local = resolve_scene_appearance(design, [], duration)
+            authored_clothes = {row['object'] for row in local['states'] if row['appearance'].get('clothing')}
+            design = apply_automatic_wardrobe(design, {ident: value for ident, value in defaults.items()
+                                                      if ident not in authored_clothes})
+            if automatic_wardrobe:
+                automatic_wardrobe = {ident: value for ident, value in automatic_wardrobe.items() if ident not in defaults}
         if (images_sent or wan) and assets:
             authored = resolve_scene_appearance(design, [], duration)
             wearers = match_wardrobe_references(authored, assets, subjects=design.get('subjects', []),
@@ -903,13 +913,17 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
     if overview:
         sections.insert(overview_index, {'name': 'overview', 'text': overview, 'protected': True})
     add('conditions', '\n'.join(dict.fromkeys(conditions)))
+    if movie_context := options.get('movieProductionContext'):
+        from ..movie_production import movie_continuity_direction
+        add('movie_continuity', movie_continuity_direction(movie_context))
     if latest and latest not in [row['text'] for row in sections]:
         add('latest_request', 'Additional user direction (takes precedence):\n' + latest)
     images_sent = mode not in ('spatial', 'spatial_motion') or spatial_input == 'references'
     selection = {}
     refs, appearance = _event_references(story, latest or scenario_prompt(story, include_direction=True),
         contract, assets, images_sent, reference_cast, asset_bindings or (contract or {}).get('bindings', ()), duration,
-        wan=provider == 'wan', job_id=job_id, selection=selection, automatic_wardrobe=automatic_wardrobe)
+        wan=provider == 'wan', job_id=job_id, selection=selection, automatic_wardrobe=automatic_wardrobe,
+        movie_context=movie_context)
     entrances = event_opening_entrances(story, latest, contract) if provider == 'wan' else {}
     if provider == 'wan':
         refs = [_EVENT_BACKGROUND if line == BACKGROUND_REBUILD_RULES else line for line in refs]

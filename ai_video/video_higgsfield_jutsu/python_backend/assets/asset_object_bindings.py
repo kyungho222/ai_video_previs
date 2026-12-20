@@ -386,6 +386,7 @@ def character_role_terms(text):
     """Explicit label vocabulary only; never infer a role from appearance or position."""
     from ..scene.object_union import PERSON_TYPES
     words={**PERSON_TYPES,'male':'male','female':'female','boy':'male','girl':'female',
+           '남주인공':'male','여주인공':'female','남자주인공':'male','여자주인공':'female',
            '남학생':'male student','여학생':'female student','남선생님':'male teacher',
            '여선생님':'female teacher','선생님':'teacher','교사':'teacher','학생':'student',
            'teacher':'teacher','student':'student'}

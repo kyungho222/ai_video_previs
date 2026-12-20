@@ -19,6 +19,16 @@ in the supplied schema. Keep unaffected objects, relationships, beats, actions, 
 timing and source evidence intact. Preserve explicit concurrency, including shared vocal windows.
 Do not delete requirements or invent evidence to pass validation. Return JSON only.'''
 
+INITIAL_SEQUENCE_INSTRUCTIONS = """Plan the full sequence before filling the JSON. Work across cards as
+opening state -> ordered change -> resulting state -> next opening. Keep source actors, targets and
+camera subjects separate. For each object operation, decide whether the item starts held, is acquired
+on screen, changes owner, is released or simply stays held. Represent the prerequisite and resulting
+state with executable beats and carry the same IDs across cuts. Use initialDesignEvidence and
+sourceBlockingRequirements as source-backed aids, including their explicit camera constraints.
+If evidence is absent, read the original request; the aids are not exhaustive.
+Use one beat per necessary change in action/state or camera view. Combine compatible simultaneous actions;
+avoid extra beats for properties that carry forward. Return only the existing direction JSON schema."""
+
 PLAN_INSTRUCTIONS = f"""You direct a 3D blocking previs. Return only concise direction JSON, no analysis.
 Write an ordered sequence of beats, with action and camera authored together.
 First define flow.initialContext and flow.finalContext for the whole request, then develop each beat as

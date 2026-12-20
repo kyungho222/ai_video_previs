@@ -328,6 +328,8 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         if mode in ('spatial', 'spatial_motion') else
         ['reference_video'] * int(sends_video) + ['reference_image'] * len(reference_images))
     media_types += ['reference_audio'] * len(reference_audio)
+    if options.get("storyboardFrame") and media_types != ["first_frame"]:
+        raise VideoError("콘티에서 선택한 이미지는 첫 프레임 한 장으로 제출해야 합니다.")
     if hasattr(client, 'validate_media_types'):
         client.validate_media_types(media_types)
     delivery = (client.reference_delivery(mode, spatial_input,

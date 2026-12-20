@@ -7,8 +7,10 @@ def bind_execution_assets(job, design):
         from ..assets.character_direction import previs_asset_appearance
         from ..scene.scene_contract import validate_scene
         story = job.get('scenePrompt') or job.get('request', '')
+        from ..movie_production import project_asset_bindings
+        saved = project_asset_bindings(job.get('movieProductionContext'), design['subjects'], job.get('previsAssetBindings', ()))
         bindings, issues = resolve_scene_asset_bindings(job.get('previsCharacterAssets', ()), design['subjects'],
-                                                        saved=job.get('previsAssetBindings', ()), match_labels=False,
+                                                        saved=saved, match_labels=False,
                                                         request=story, auto_assign_cast=True,
                                                         role_order=[row['id'] for row in
                                                                     job.get('objectRegistry', {}).get('objects', [])])

@@ -64,7 +64,7 @@ from ..audio.character_voice import (
 )
 from ..policy.prompt_filter import apply_presentation_rules, attach_presentation_rules
 from .results import LostLease
-from .guides import verified_guide_inputs, _prepare_spatial_guides
+from .guides import verified_guide_inputs, _prepare_spatial_guides, prepare_storyboard_opening
 from .submission import SubmissionInputs, submit_prepared
 from .seedance_assembly import uses_seedance_user_template
 from .event_delivery import build_event_delivery, is_event_job, validate_event_cast
@@ -295,13 +295,16 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
     requested_spatial_input = spatial_input
     scene_asset_bindings = (confirmed or {}).get('assetBindings', scene_reference.get('previsAssetBindings', []))
     asset_files = []
-    for asset_id in dict.fromkeys(asset['id'] for asset in options.get('assets', [])):
+    excluded = set((options.get('movieProductionContext') or {}).get('excludedAssetIds', ()))
+    for asset_id in dict.fromkeys(asset['id'] for asset in options.get('assets', []) if asset['id'] not in excluded):
         current, path = self.assets.get(asset_id)
         asset_files.append({**current, 'path': path})
 
     if confirmed:
         from ..assets.asset_object_bindings import casting_role_order, resolve_scene_asset_bindings
+        from ..movie_production import project_asset_bindings
         subjects = confirmed['execution']['subjects']
+        scene_asset_bindings = project_asset_bindings(options.get('movieProductionContext'), subjects, scene_asset_bindings)
         scene_asset_bindings, binding_issues = resolve_scene_asset_bindings(
             asset_files, subjects, saved=scene_asset_bindings, request=generation_prompt,
             auto_assign_cast=True, role_order=casting_role_order(subjects, confirmed.get('samples', [])),
@@ -429,17 +432,22 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         metadata['characterAssetLayout']='single'
         update(metadata=metadata)
     if spatial:
-        bundle, mode, spatial_input = await self._prepare_spatial_guides(
-            job=job,
-            owner=owner,
-            reference=reference,
-            asset_files=asset_files,
-            guide_directory=guide_directory,
-            scene_prompt=scene_prompt,
-            generation_prompt=generation_prompt,
-            metadata=metadata,
-            update=update,
-        )
+        if options.get("storyboardFrame"):
+            bundle = await asyncio.to_thread(prepare_storyboard_opening, self, job, guide_directory)
+            metadata["spatialGuides"] = bundle
+            update(metadata=metadata, message="선택한 콘티의 시작 프레임을 적용합니다.")
+        else:
+            bundle, mode, spatial_input = await self._prepare_spatial_guides(
+                job=job,
+                owner=owner,
+                reference=reference,
+                asset_files=asset_files,
+                guide_directory=guide_directory,
+                scene_prompt=scene_prompt,
+                generation_prompt=generation_prompt,
+                metadata=metadata,
+                update=update,
+            )
         spatial = mode in ('spatial', 'spatial_motion')
         sends_video = mode in ('video', 'spatial_motion')
         guide_context = spatial_prompt_context(bundle, spatial_input)
@@ -466,7 +474,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
         metadata["characterAssetParts"] = parts
         metadata['characterAssetLayout']='single'
         update(metadata=metadata)
-    records = character_records(asset_files, bundle, parts=parts)
+    records = character_records(asset_files, None if options.get("storyboardFrame") else bundle, parts=parts)
     if confirmed:
         from ..assets.asset_object_bindings import casting_role_order, resolve_character_links
         for record in records:
@@ -1128,7 +1136,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
                     presentation=presentation, client=client, review_model=review_model, request=request,
                     check_owner=check_owner, source_scene=source_scene)
     previous_appearance_repair = metadata.get('guideAppearanceRepair')
-    if spatial and bundle and (input_report.get('imageCorrections') or
+    if spatial and bundle and not options.get("storyboardFrame") and (input_report.get('imageCorrections') or
             (previous_appearance_repair or {}).get('status') in ('repairing', 'rechecking', 'failed', 'unresolved', 'budget_exhausted')):
         from .guides import resolve_guide_appearance_review
         metadata['inputValidation'] = input_report

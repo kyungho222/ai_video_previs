@@ -47,6 +47,30 @@ def test_wardrobe_reference_is_sent_once_for_two_previs_people():
     assert "Video 1: framing, camera moves, layout, paths and verified support/contact." in result["prompt"]
 
 
+@pytest.mark.parametrize("provider", ["wan", "replicate_video"])
+@pytest.mark.parametrize("local_wardrobe", ["", "배역1은 우비를 입은 채 서 있다."])
+def test_movie_common_wardrobe_yields_to_explicit_scene_wardrobe(provider, local_wardrobe):
+    subjects = [{"id": "a", "label": "배역1", "kind": "human"}]
+    actor = {"character_id": "c", "label": "배역1", "source_object_ids": ["a"],
+             "asset_refs": [{"asset_id": "portrait"}], "appearance": {"outfit": "denim"}}
+    opts = {
+        "duration": 5, "prompt": "",
+        "scenarioDirection": {"title": "", "summary": "", "scenes": [
+            {"title": "등장", "prompt": local_wardrobe or "배역1이 서 있다."}]},
+        "movieProductionContext": {"cast": [{"name": "배역1", "assetId": "portrait", "wardrobe": "회색 작업복"}],
+                                   "visualStyle": "저채도", "previousVisual": "공구 가방을 들고 들어왔다."},
+    }
+    contract = {"execution": {"subjects": subjects, "scenes": [{"start": 0, "end": 5}]}}
+    result = build_event_delivery(opts, contract, provider=provider, mode="spatial", spatial_input="first_frame",
+                                  cast=[actor], assets=[{"id": "portrait", "role": "character"}])
+    assert "공구 가방을 들고 들어왔다." in result["prompt"]
+    assert "Do not replay the previous scene" in result["prompt"]
+    assert "denim" not in result["prompt"]
+    states = result["appearanceTimeline"]["states"]
+    assert states[0]["appearance"]["clothing"] == ("우비" if local_wardrobe else "회색 작업복")
+    assert actor["appearance"]["outfit"] == "denim"
+
+
 @pytest.mark.parametrize("saved", [True, False])
 def test_direction_previs_handoff(saved, monkeypatch):
     session = str(uuid4())
@@ -296,6 +320,43 @@ def test_scenario_only_keeps_silent_cards_when_speech_is_not_required(
     assert result['scenes'] == (repaired if requires_speech else scenes)
     assert request.await_count == (3 if requires_speech else 2)
     assert expected_rule in request.await_args_list[1].args[0]['instructions']
+
+
+@pytest.mark.parametrize("authored_speech", [False, True])
+def test_movie_plan_speech_notes_cannot_authorize_scenario_dialogue(monkeypatch, authored_speech):
+    summary = "카페에서 창밖을 보며 미소 짓는다. 내레이션이 있다면 낮고 차분한 톤으로."
+    original = '주인공: "오늘은 좋네요."' if authored_speech else "test"
+    evidence = original if authored_speech else "내레이션이 있다면 낮고 차분한 톤으로."
+    scenes = [
+        {"title": f"장면 {n}", "prompt": "주인공이 창밖을 바라본다.", "direction": "고정 구도"}
+        for n in range(1, 4)
+    ]
+    if authored_speech:
+        scenes[0]["prompt"] += "\n" + original
+
+    def reply(value):
+        return {"output": [{"content": [{"type": "output_text", "text": json.dumps(value)}]}]}
+
+    request = AsyncMock(side_effect=[
+        reply({"scope": "some", "spokenRequestEvidence": evidence}),
+        reply({"scenes": scenes}),
+    ])
+    monkeypatch.setattr(generation, "_request_cards", request)
+    monkeypatch.setattr(generation, "filter_user_prompts", AsyncMock(return_value={"generationRules": ""}))
+
+    result = asyncio.run(generation.generate_scenario(
+        title="카페", summary=summary, dialogue_source=original,
+        model="gemma", api_key=None, transport=None,
+    ))
+
+    assert result["scenes"] == scenes
+    assert request.await_count == 2
+    classifier = request.await_args_list[0].args[0]
+    scene_generation = request.await_args_list[1].args[0]
+    assert json.loads(classifier["input"][0]["content"])["summary"] == original
+    assert json.loads(scene_generation["input"][0]["content"])["summary"] == summary
+    expected = "Include the authorized spoken dialogue" if authored_speech else "Use no spoken dialogue"
+    assert expected in scene_generation["instructions"]
 
 
 def test_add_conversation_retries_silent_draft_and_single_speaker(monkeypatch):

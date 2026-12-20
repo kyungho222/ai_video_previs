@@ -178,6 +178,54 @@ def source_blocking_requirements(source, subjects):
                            'acceptableActions': list(actions), 'sourceQuote': text[start_at:end_at].strip()}
 
 
+def initial_direction_evidence(source, cards, registry):
+    """Collect concise, source-backed planning cues for the first design request."""
+    from ..scenario.sections import mask_dialogue
+    from .object_union import contextual_gaze_targets, cross_card_handheld_uses
+    from .scene_intent import _camera_source_lines, authored_entrance_cards
+    from .scene_relations import object_reference_candidates
+
+    subjects = [row for row in registry if row.get("required")]
+    actors = [row for row in subjects if row.get("kind") == "human"]
+    texts = [card["text"] for card in cards]
+    cues = {}
+
+    def add(card, kind, quote, **fields):
+        quote = quote.strip()
+        if not 0 <= card < len(texts) or not quote or len(quote) > 240 or quote not in texts[card]:
+            return
+        entries = cues.setdefault(card, [])
+        entry = {"kind": kind, "sourceQuote": quote, **fields}
+        if len(entries) < 12 and entry not in entries:
+            entries.append(entry)
+
+    for row in source_pass_by_requests(source, actors):
+        add(row["sourceCard"], "pass_by", row["sourceQuote"], actor=row["subject"], target=row["target"])
+    for label, uses in cross_card_handheld_uses(source).items():
+        items = object_reference_candidates(subjects, label, kind="prop")
+        if len(items) == 1:
+            item = next(iter(items))
+            for card, quote, _ in uses:
+                add(card, "same_item_across_cards", quote, object=item)
+    entrances = authored_entrance_cards(texts, actors)
+    for card, text in enumerate(texts):
+        for quote in _camera_source_lines(text):
+            add(card, "camera", quote)
+        if len(actors) == 1:
+            for clause in re.split(r"[.!?\n]", mask_dialogue(_SOURCE_STAGING.split(text, maxsplit=1)[0])):
+                for label in contextual_gaze_targets(clause).values():
+                    targets = object_reference_candidates(subjects, label, kind="prop")
+                    if len(targets) == 1:
+                        add(card, "gaze", clause, actor=actors[0]["id"], target=next(iter(targets)))
+
+    result = {}
+    if cues:
+        result["sceneCues"] = [{"card": card, "cues": cues[card]} for card in sorted(cues)]
+    if entrances:
+        result["laterEntrances"] = [{"actor": actor, "firstEntranceCard": card} for actor, card in entrances.items()]
+    return result
+
+
 def source_blocking_gaps(source, design):
     tracks = design.get('tracks', ())
     available = set(range(len(tracks)))

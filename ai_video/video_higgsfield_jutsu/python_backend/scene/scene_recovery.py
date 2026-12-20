@@ -212,7 +212,7 @@ def fallback_previs_scene(job, *, prefer_existing=True):
                                       'adjustments':deepcopy(recovered['adjustments'])})
             break
     if design is None:
-        registry=job.get('objectRegistry') or build_object_registry(source)
+        registry=job.get('objectRegistry') or build_object_registry(source, confirmed_cast=job.get('previsCast', ()))
         raw=job.get('rawSceneDirection') or job.get('sceneDirection') or {}
         rows=raw.get('subjects',[]) if isinstance(raw,dict) else []
         rows=[row for row in rows if isinstance(row,dict)] if isinstance(rows,list) else []

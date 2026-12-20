@@ -18,6 +18,7 @@ from ..usage.usage_registration import (PREVIS, bind_usage_tenant, registration_
                                        prepare_previs_usage, record_request_usage, same_usage_scope)
 from ..storage.repositories import runtime_base
 from ..service.pipeline_log import log_request, logger as pipeline_logger
+from ..movie_jobs import CLIP_HEADER, track_movie_job
 from ..policy.prompt_filter import filter_user_prompts, PromptFilterError
 from ..integrations.openai_accounts import ACCOUNT_DB_FIELD, AccountRoutingError, openai_accounts, request_account_db
 from ..scenario.sessions import MAX_PRODUCTION_CHARS, deduplicate_scenario_echo, scenario_previs_input, strip_previs_overview
@@ -110,6 +111,7 @@ def create_previs_router(service):
     @router.post("/api/previs/generate", status_code=202)
     @router.post("/api/chat", status_code=202, include_in_schema=False)
     @log_request("프리비즈 생성")
+    @track_movie_job("previs", service=service)
     async def chat(request: Request):
         if len(await request.body()) > MAX_PRODUCTION_CHARS * 4 + 16384:
             raise HTTPException(413, detail="입력이 너무 깁니다.")
@@ -217,7 +219,13 @@ def create_previs_router(service):
             model = effective_chat_model(service, body.get("model", service.default_model))
         if not isinstance(model, str) or model not in service.chat_models:
             raise HTTPException(400, detail="허용된 채팅 모델을 선택하세요.")
+        from ..movie_production import movie_clip_context
+        from ..scene.object_union import normalize_previs_cast
+        movie_context = (await asyncio.to_thread(movie_clip_context, request, runtime_base(service.root))
+                         if request.headers.get(CLIP_HEADER) else None)
         try:
+            declared_cast = movie_context['cast'] if movie_context is not None else body.get('previsCast')
+            previs_cast = normalize_previs_cast(declared_cast) if declared_cast is not None else None
             work_metadata = request_work_metadata(body)
         except ValueError as error:
             raise HTTPException(400, detail=str(error)) from None
@@ -249,8 +257,9 @@ def create_previs_router(service):
             manager = service.video_manager
             try:
                 selection = [row for row in normalize_stylesheet_selection(body) if row['type'] in ('character', 'object', 'background')]
+                excluded = set((movie_context or {}).get('excludedAssetIds', ()))
                 assets = [asset for asset in manager.assets.resolve(body.get('assets', []))
-                          if asset['role'] in ('character', 'object', 'background')]
+                          if asset['role'] in ('character', 'object', 'background') and asset['id'] not in excluded]
                 if selection:
                     if len(assets) + len(selection) > manager.assets.max_images:
                         raise StylesheetError('참고 이미지와 디자인시트의 합계가 제한을 초과했습니다.')
@@ -296,6 +305,10 @@ def create_previs_router(service):
                 reuse_settings['timingMode'] = timing_mode
             if scenario is not None and has_direction:
                 reuse_settings['scenarioCards'] = scenario['scenes']
+            if movie_context:
+                reuse_settings['movieProductionContext'] = movie_context
+            if previs_cast is not None:
+                reuse_settings['previsCast'] = previs_cast
             if account_db is not None:
                 reuse_settings[ACCOUNT_DB_FIELD] = account_db
             fingerprint=None if new_scene else sha256(json.dumps(
@@ -405,6 +418,14 @@ def create_previs_router(service):
             job['previsCharacterAssets'] = assets
         elif revision_base and 'previsCharacterAssets' in revision_base:
             job['previsCharacterAssets'] = revision_base['previsCharacterAssets']
+        if previs_cast is not None:
+            job['previsCast'] = previs_cast
+        elif previous_snapshot.get('previsCast'):
+            job['previsCast'] = previous_snapshot['previsCast']
+        if movie_context:
+            job['movieProductionContext'] = movie_context
+        elif (previous_snapshot or {}).get('movieProductionContext'):
+            job['movieProductionContext'] = previous_snapshot['movieProductionContext']
         await prepare_previs_usage(service, job, body, scenario=saved_scenario,
                                    metadata=work_metadata, request_id=request.state.pipeline_id,
                                    revision=revision_base or previous_snapshot)

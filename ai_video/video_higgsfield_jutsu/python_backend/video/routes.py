@@ -33,6 +33,7 @@ from .prompts import DEFAULT_VIDEO_PROMPT, PROMPT_POLICY_VERSION
 
 from ..spatial.camera_reference import scene_project_id, source_scene_reference
 from ..policy.work_settings import request_work_metadata, effective_chat_model, DEFAULT_VIDEO_ANALYSIS_MODEL
+from ..movie_jobs import track_movie_job
 from ..usage.usage_registration import (VIDEO, bind_usage_tenant, prepare_video_usage, record_request_usage,
                                        registration_options, same_usage_scope, video_source_usage)
 from .models import (registered_video_models, resolve_video_model, supports_video_output, validate_video_input,
@@ -314,6 +315,7 @@ def create_video_router(service):
 
     @router.post("/api/video/generate", status_code=202)
     @log_request("영상 생성")
+    @track_movie_job("video", service=service)
     async def generate(request: Request):
         if len(await request.body()) > 65536:
             raise HTTPException(413, detail="입력이 너무 깁니다.")
@@ -705,10 +707,41 @@ def create_video_router(service):
             if previous_job is None:
                 options["sceneProjectId"] = project_id
         options["referenceMode"] = mode
+        from ..movie_production import movie_clip_context
+        context = (saved_options.get("movieProductionContext") if previous_job else
+                   await asyncio.to_thread(movie_clip_context, request, manager.root))
+        source_context = source_record.get("movieProductionContext") or {}
+        if context and any(context.get(key) and source_context.get(key) and context[key] != source_context[key]
+                           for key in ("projectId", "clipId")):
+            raise HTTPException(409, detail="이 프리비즈는 다른 스튜디오 프로젝트 또는 클립에 연결돼 있습니다.")
+        context = context or source_context
+        if context:
+            options["movieProductionContext"] = context
+        opening = body.get("storyboardFrame", saved_options.get("storyboardFrame"))
+        if opening is not None:
+            from ..movie_storyboard import storyboard_file
+
+            if (not isinstance(opening, dict) or not {"projectId", "boardId", "index"}.issubset(opening)
+                    or mode != "spatial" or body.get("spatialInput", saved_options.get("spatialInput")) != "first_frame"):
+                raise HTTPException(400, detail="콘티 첫 프레임은 시작 이미지 모드에서 사용하세요.")
+            link = {key: opening[key] for key in ("projectId", "boardId", "index")}
+            try:
+                _, frame = await asyncio.to_thread(
+                    storyboard_file, manager.root, link["projectId"], link["boardId"], link["index"],
+                )
+            except (OSError, ValueError, TypeError):
+                raise HTTPException(409, detail="저장된 콘티 첫 프레임을 확인하지 못했습니다.") from None
+            if context and not previous_job and any(context.get(key) for key in ("cast", "visualStyle", "setting")):
+                if frame.get("lookSha256") != context["lookSha256"]:
+                    raise HTTPException(409, detail="공용 배역·의상을 반영하려면 이미지 콘티를 다시 생성하세요.")
+            if options.get("aspect") and options["aspect"] != frame["aspect"]:
+                raise HTTPException(409, detail="콘티와 영상의 화면 비율이 다릅니다. 콘티를 다시 생성하세요.")
+            options["aspect"] = frame["aspect"]
+            options["storyboardFrame"] = {**link, **frame}
         if voice_reference and mode not in ('video', 'images', 'spatial', 'spatial_motion'):
             raise HTTPException(400, detail="H3 음색 참조에는 이미지 또는 영상 참조가 필요합니다.")
         if mode in ("spatial", "spatial_motion"):
-            if account_db is None and not service.config.get("OPENAI_API_KEY"):
+            if opening is None and account_db is None and not service.config.get("OPENAI_API_KEY"):
                 raise HTTPException(
                     503,
                     detail="공간 가이드 생성용 OPENAI_API_KEY가 없습니다. 기존 MP4 방식을 선택하세요.",
@@ -718,8 +751,10 @@ def create_video_router(service):
                 "references" if camera_mp4 or requested_mode == "text_continuity" else
                 ("references" if include_video else "first_frame")
                 if options.get("identityComparison") == "B"
-                else body.get("spatialInput", "references")
+                else body.get("spatialInput", saved_options.get("spatialInput", "references"))
             )
+            if opening is not None and spatial_input != "first_frame":
+                raise HTTPException(400, detail="콘티 첫 프레임은 다른 참조 모드와 함께 설정할 수 없습니다.")
             if provider == "wan" and spatial_input == "first_frame" and duration not in WAN_FIRST_FRAME_DURATION:
                 raise HTTPException(400, detail="WAN 시작 프레임 방식은 2~30초를 지원합니다.")
             music_reference = audio_options.get("musicEnabled") and not audio_options.get("voiceEnabled")
@@ -730,7 +765,7 @@ def create_video_router(service):
                 count == "auto" or type(count) is int and 1 <= count <= 64
             ):
                 raise HTTPException(400, detail="공간 가이드 형식과 최대 수를 확인하세요.")
-            if not assets:
+            if not assets and opening is None:
                 raise HTTPException(400, detail="공간 가이드에 적용할 에셋을 등록하세요.")
             try:
                 count = (
@@ -752,7 +787,7 @@ def create_video_router(service):
                 adapter.build_media(
                     mode,
                     spatial_input,
-                    [{"url": "asset"} for _ in assets],
+                    [{"url": "asset"} for _ in assets] if spatial_input == "references" else [],
                     [{"url": "guide"} for _ in range(count)],
                     "motion" if mode == "spatial_motion" else None,
                 )
@@ -799,6 +834,11 @@ def create_video_router(service):
                     log_message(resolution), log_message(region),
                 )
             raise HTTPException(400, detail=str(error)) from None
+        excluded = set((context or {}).get("excludedAssetIds", ()))
+        if excluded:
+            assets = [asset for asset in assets if asset['id'] not in excluded]
+            asset_groups = {role: [asset for asset in items if asset['id'] not in excluded]
+                            for role, items in asset_groups.items()}
         if assets:
             options["assets"] = assets
         if sheet_request:

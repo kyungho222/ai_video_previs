@@ -1,37 +1,37 @@
 {
   "50": {
     "name": "정민준", "label": "20대초 남자", "gender": "male", "age": 21,
-    "appearance": {"description": "짧게 스타일링한 짙은 머리", "clothing": "크림색 짜임 스웨터와 연청바지"},
+    "appearance": {"description": "짧게 스타일링한 짙은 머리", "clothing": "아이보리 라운드넥 니트, 연청 와이드 데님 팬츠와 흰색 운동화를 매치한 캐주얼 복장."},
     "persona": "자유롭고 낙천적이며 새로운 경험을 좋아하는 대학생",
     "voice": {"range": "중저음", "timbre": "부드럽고 따뜻함", "resonance": "또렷한 가슴 울림", "texture": "매끈하고 밀도 있음", "speakingStyle": "친근하고 구어적인 화법", "language": "ko"}
   },
   "51": {
     "name": "한유나", "label": "20대초 여자", "gender": "female", "age": 21,
-    "appearance": {"description": "짙은 머리를 번으로 묶음", "clothing": "크림색 상의 위에 연분홍 후드와 같은 색 반바지"},
+    "appearance": {"description": "짙은 머리를 번으로 묶음", "clothing": "핑크 후드 집업, 아이보리 후드티, 플리츠스커트, 레그워머와 흰색 운동화를 매치한 캐주얼 복장."},
     "persona": "새로운 트렌드와 일상 속 즐거움에 관심이 많은 발랄한 대학생",
     "voice": {"range": "고음", "timbre": "맑고 경쾌함", "resonance": "앞쪽으로 가볍게 퍼지는 울림", "texture": "가늘고 투명함", "speakingStyle": "활기 있고 친근한 구어체", "language": "ko"}
   },
   "52": {
     "name": "강현우", "label": "20대 남자", "gender": "male", "age": 27,
-    "appearance": {"description": "짙은 머리와 밝은 피부", "clothing": "흰 후드 위에 올리브색 재킷과 연청바지"},
+    "appearance": {"description": "짙은 머리와 밝은 피부", "clothing": "카키색 재킷, 흰색 후드티, 와이드 데님 팬츠와 흰색 운동화를 매치한 데일리 복장."},
     "persona": "합리적이고 유연하며 새로운 기술과 변화를 받아들이는 직장인",
     "voice": {"range": "중저음", "timbre": "차분하고 묵직함", "resonance": "낮고 깊은 가슴 울림", "texture": "살짝 거칠고 밀도 있음", "speakingStyle": "간결하고 침착한 화법", "language": "ko"}
   },
   "53": {
     "name": "윤지아", "label": "20대 여자", "gender": "female", "age": 27,
-    "appearance": {"description": "짙은 긴 머리와 앞머리, 밝은 피부", "clothing": "흰 터틀넥 위에 파란 브이넥 스웨터와 진청바지"},
+    "appearance": {"description": "짙은 긴 머리와 앞머리, 밝은 피부", "clothing": "블루 브이넥 꽈배기 니트, 흰색 목폴라, 진청 데님 팬츠, 목걸이와 흰색 운동화를 매치한 데일리 복장."},
     "persona": "섬세한 관찰력과 창의성으로 새로운 아이디어를 기획하는 직장인",
     "voice": {"range": "중음", "timbre": "선명하고 담백함", "resonance": "입 앞쪽에서 또렷하게 모이는 울림", "texture": "맑고 탄탄함", "speakingStyle": "관찰을 자연스럽게 덧붙이는 간결한 화법", "language": "ko"}
   },
   "54": {
     "name": "김태현", "label": "30대 남자", "gender": "male", "age": 35,
-    "appearance": {"description": "짧고 물결이 있는 짙은 머리", "clothing": "흰 티셔츠 위에 짙은 남색 블레이저와 베이지색 바지"},
+    "appearance": {"description": "짧고 물결이 있는 짙은 머리", "clothing": "네이비 블레이저, 흰색 라운드넥 티셔츠, 베이지 치노 팬츠와 흰색 운동화를 매치한 세미정장."},
     "persona": "책임감 있고 실무에 능하며 효율적인 문제 해결을 추구하는 직장인",
     "voice": {"range": "중저음", "timbre": "따뜻하고 부드러움", "resonance": "둥글게 퍼지는 가슴 울림", "texture": "매끈하고 안정적", "speakingStyle": "배려하는 말투로 요점을 먼저 전함", "language": "ko"}
   },
   "55": {
     "name": "서지연", "label": "30대 여자", "gender": "female", "age": 35,
-    "appearance": {"description": "짙은 웨이브 머리를 묶고 옆머리가 얼굴을 감쌈", "clothing": "연한 크림색 단추 블라우스와 짙은색 바지"},
+    "appearance": {"description": "짙은 웨이브 머리를 묶고 옆머리가 얼굴을 감쌈", "clothing": "베이지 셔츠형 블라우스, 블랙 슬랙스, 가죽 벨트, 손목시계와 베이지 펌프스 힐을 매치한 세미정장."},
     "persona": "업무를 체계적으로 처리하고 명확하게 소통하는 직장인",
     "voice": {"range": "여성 중저음", "timbre": "맑고 부드러움", "resonance": "낮게 모이는 둥근 울림", "texture": "고르고 매끈함", "speakingStyle": "문장이 또렷한 정돈된 화법", "language": "ko"}
   },
@@ -67,13 +67,13 @@
   },
   "48": {
     "name": "박지훈", "label": "10대 남자", "gender": "male", "age": 17,
-    "appearance": {"description": "짧은 검은 머리와 이마 쪽으로 내려오는 앞머리", "clothing": "흰 선이 들어간 짙은 교복 재킷, 흰 셔츠와 어두운 바지"},
+    "appearance": {"description": "짧은 검은 머리와 이마 쪽으로 내려오는 앞머리", "clothing": "흰색 테두리의 네이비 교복 재킷, 니트 조끼, 줄무늬 넥타이, 차콜 슬랙스와 흰색 운동화."},
     "persona": "새로운 도전을 즐기고 자기 생각을 솔직하게 표현하는 긍정적인 남학생",
     "voice": {"range": "중음", "timbre": "시원하고 직선적", "resonance": "입 안 가운데에서 또렷하게 모임", "texture": "가볍고 탄탄함", "speakingStyle": "친근한 구어체로 의견을 솔직히 표현함", "language": "ko"}
   },
   "49": {
     "name": "최하은", "label": "10대 여자", "gender": "female", "age": 17,
-    "appearance": {"description": "앞머리가 있는 긴 검은 머리", "clothing": "짙은 교복 재킷, 체크무늬 치마와 검은 양말"},
+    "appearance": {"description": "앞머리가 있는 긴 검은 머리", "clothing": "네이비 교복 재킷, 버건디 리본, 체크무늬 플리츠스커트, 니삭스와 흰색 운동화."},
     "persona": "친구들과 소통하기를 좋아하고 자신의 미래를 적극적으로 탐색하는 여학생",
     "voice": {"range": "중고음", "timbre": "밝지만 차분함", "resonance": "입 앞쪽에서 둥글게 울림", "texture": "투명하면서 포근함", "speakingStyle": "상대의 말에 호응하며 자기 생각을 자연스럽게 이어감", "language": "ko"}
   },

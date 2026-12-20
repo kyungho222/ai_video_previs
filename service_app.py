@@ -69,6 +69,7 @@ def create_app(*, video_router=None, python_client=None, agent=None, previs_root
         DEFAULT_CORS_ORIGIN_REGEX,
         DEFAULT_CORS_ORIGINS,
         CONSOLE_ASSETS,
+        MOVIE_ASSETS,
     )
 
     app = FastAPI(title="AI Video Previs")
@@ -141,7 +142,7 @@ def create_app(*, video_router=None, python_client=None, agent=None, previs_root
     async def console():
         return FileResponse(public / "previs-console01.html", headers={"Cache-Control": "no-store"})
 
-    for name in CONSOLE_ASSETS:
+    for name in (*CONSOLE_ASSETS, *MOVIE_ASSETS):
 
         def asset_endpoint(filename):
             async def serve():

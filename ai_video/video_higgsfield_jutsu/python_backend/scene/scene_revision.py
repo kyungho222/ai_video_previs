@@ -26,7 +26,7 @@ def resolve_revision_baseline(service, source_job_id, session_id=None, *, previs
     return {**{key:data.get(key) for key in ('scenePrompt','sceneDesign','sceneDirection','sceneState','scenarioTitles',
              'remoteProjects','duration','aspect','plan','workSettings')},
              **{key:data[key] for key in ('previsCharacterAssets','previsAssetBindings','previsAssetBindingVersion',
-                                          'scenarioDirection','timingMode','previsMode','blenderScript',
+                                          'scenarioDirection','timingMode','previsMode','blenderScript','previsCast','movieProductionContext',
                                           'directBlenderAnalysis','scenarioSessionId','productionJobId','usageMemberId','usageJobId','usageDbName') if key in data},
             'id':source_job_id,'sceneId':data.get('sceneId') or source_job_id,
             'version':version,'sessionId':saved_session}

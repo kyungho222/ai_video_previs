@@ -172,9 +172,11 @@ class MediaArchive:
             data["scenarioSourceCards"] = job["scenarioSourceCards"]
         if job.get("scenarioTitles"):
             data["scenarioTitles"] = job["scenarioTitles"]
+        if job.get("movieProductionContext"):
+            data["movieProductionContext"] = job["movieProductionContext"]
         if job.get('revisionApplication'):
             data['revisionApplication']=job['revisionApplication']
-        for field in ('objectRegistry', 'objectRegistryValidation', 'sceneDirection', 'directionAdjustments', 'sceneDesignBeforeCorrection', 'serverSceneCorrection', 'rawSceneDirection', 'rawSceneModelResponse', 'normalizedSceneDirection', 'normalizationChanges', 'canonicalSceneStatus', 'designValidation', 'designExecutionValidation', 'relationQuality', 'runtimeValidation', 'intentQuality', 'cameraQuality', 'generationOutcome', 'completionStatus', 'requestCompliance', 'previsCharacterAssets', 'previsAssetBindings', 'previsAssetBindingVersion', 'previsCastingReport'):
+        for field in ('objectRegistry', 'objectRegistryValidation', 'sceneDirection', 'directionAdjustments', 'sceneDesignBeforeCorrection', 'serverSceneCorrection', 'rawSceneDirection', 'rawSceneModelResponse', 'normalizedSceneDirection', 'normalizationChanges', 'canonicalSceneStatus', 'designValidation', 'designExecutionValidation', 'relationQuality', 'runtimeValidation', 'intentQuality', 'cameraQuality', 'generationOutcome', 'completionStatus', 'requestCompliance', 'previsCharacterAssets', 'previsAssetBindings', 'previsAssetBindingVersion', 'previsCastingReport', 'previsCast'):
             if field in job:
                 data[field] = job[field]
         if job.get("workSettings"):

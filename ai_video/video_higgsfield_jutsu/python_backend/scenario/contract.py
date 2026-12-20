@@ -561,6 +561,8 @@ def format_scene_prompt(text, *, include_dialogue=True, plain_labels=False, sect
         if '”' in original:curly=False
     return '\n\n'.join('\n'.join(groups[key]) for key in ('action','dialogue','camera','other') if groups[key] and (include_dialogue or key!='dialogue'))
 
+SCENARIO_DIALOGUE_SOURCE_LIMIT = 1900
+
 SCENARIO_REQUEST = {
     "required": True,
     "content": {
@@ -571,6 +573,8 @@ SCENARIO_REQUEST = {
                 "properties": {
                     "title": {"type": "string", "minLength": 1, "maxLength": 120},
                     "summary": {"type": "string", "minLength": 1, "maxLength": 4000},
+                    "dialogueSource": {"type": "string", "maxLength": SCENARIO_DIALOGUE_SOURCE_LIMIT,
+                                       "description": "Original authored text used to authorize speech when summary is derived."},
                     "model": {"type": "string", "description": "Defaults to the configured chat model."},
                     "duration": {"type": "number", "exclusiveMinimum": 0,
                                  "description": "Explicit total video duration in seconds."},
@@ -619,5 +623,23 @@ def validate_draft_cards(scenes):
                 or not isinstance(scene.get("prompt"), str) or not scene["prompt"].strip() or len(scene["prompt"]) > 8000
                 or not isinstance(scene.get("direction", ""), str) or len(scene.get("direction", "")) > 4000):
             raise ValueError("씬 제목, 본문 및 연출 내용을 확인하세요.")
-        cards.append({key: scene[key] for key in ("title", "prompt", "direction") if key in scene})
+        card = {key: scene[key] for key in ("title", "prompt", "direction") if key in scene}
+        if "characterIds" in scene:
+            ids = scene["characterIds"]
+            if (not isinstance(ids, list) or len(ids) > 16
+                    or any(not isinstance(ident, str) or not 1 <= len(ident) <= 40 for ident in ids)
+                    or len(set(ids)) != len(ids)):
+                raise ValueError("씬 배역 ID 목록을 확인하세요.")
+            card["characterIds"] = ids
+        if "locationId" in scene:
+            location = scene["locationId"]
+            if location is not None and (not isinstance(location, str) or not 1 <= len(location) <= 40):
+                raise ValueError("씬 배경 장소 ID를 확인하세요.")
+            card["locationId"] = location
+        if "durationSeconds" in scene:
+            seconds = scene["durationSeconds"]
+            if type(seconds) is not int or not 4 <= seconds <= 15:
+                raise ValueError("씬 길이는 4~15초 사이의 정수로 입력하세요.")
+            card["durationSeconds"] = seconds
+        cards.append(card)
     return cards

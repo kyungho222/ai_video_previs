@@ -168,3 +168,36 @@ def test_repair_cannot_drop_the_required_grasp_or_its_approach():
     assert not preserves_pickup_actions(original, {'tracks': original['tracks'][:1]}, goals)
     assert not preserves_pickup_actions(original, {'tracks': original['tracks'][1:]}, goals)
     assert preserves_pickup_actions(original, {'tracks': [{**row, 'sourceBeat': 3} for row in original['tracks']]}, goals)
+
+
+def test_gemma_first_design_request_binds_continuous_prop_gaze_and_camera():
+    import asyncio
+    import json
+
+    from ai_video.video_higgsfield_jutsu.python_backend.previs.planning import plan_scene
+
+    source = (
+        '## 씬 1. 준비\n주인공이 창밖을 바라보며 웃는다. 가방에서 나침반을 꺼낸다.\n'
+        '카메라: 정면 고정.\n'
+        '## 씬 2. 이동\n주인공이 나침반을 품에 안는다.\n카메라: 나침반 클로즈업.\n'
+    )
+    captured = []
+    async def capture(path, body, **kwargs):
+        captured.append(body)
+        return {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}
+
+    job = {"chatModel": "gemma4-26b-a4b-it", "request": source, "duration": 10, "aspect": "16:9"}
+    with pytest.raises(RuntimeError):
+        asyncio.run(plan_scene(capture, job, [], lambda *_: None))
+    assert len(captured) == 1
+    body = captured[0]
+    assert body["instructions"].startswith("Plan the full sequence")
+    payload = json.loads(body["input"][0]["content"])
+    assert payload["request"] == source
+    design = payload["initialDesignEvidence"]["sceneCues"]
+    assert [row["card"] for row in design] == [0, 1]
+    by_kind = [{cue["kind"]: cue for cue in row["cues"]} for row in design]
+    assert by_kind[0]["same_item_across_cards"]["object"] == by_kind[1]["same_item_across_cards"]["object"]
+    assert by_kind[0]["gaze"]["target"] == "requested_window"
+    assert by_kind[0]["camera"]["sourceQuote"] == "정면 고정."
+    assert by_kind[1]["camera"]["sourceQuote"] == "나침반 클로즈업."

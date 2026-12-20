@@ -416,7 +416,42 @@ def _registry_role(subject):
     return None
 
 
-def build_object_registry(source, *, baseline=None, assets=()):
+def normalize_previs_cast(value):
+    """Validate the previously confirmed cast supplied by a production client."""
+    from hashlib import blake2s
+
+    from .scene_contract import cast_capacity_issues
+
+    if not isinstance(value, list) or cast_capacity_issues(len(value)):
+        raise ValueError('프리비즈 배역 목록 또는 인원수를 확인하세요.')
+    cast = []
+    for slot, row in enumerate(value, 1):
+        if not isinstance(row, dict):
+            raise ValueError('프리비즈 배역 형식을 확인하세요.')
+        name, role, asset_id = row.get('name'), row.get('role', ''), row.get('assetId')
+        if (not isinstance(name, str) or not name.strip() or len(name) > 80
+                or not isinstance(role, str) or len(role) > 120
+                or (asset_id is not None and (not isinstance(asset_id, str) or not asset_id or len(asset_id) > 36))
+                or '\n' in name or '\r' in name):
+            raise ValueError('프리비즈 배역 이름, 역할 또는 에셋을 확인하세요.')
+        genders = {gender for gender, _ in extract_requested_people(role) if gender in ('male', 'female')}
+        category = next(iter(genders)) if len(genders) == 1 else 'person'
+        plan_id = row.get('id')
+        if plan_id is not None and (not isinstance(plan_id, str) or not plan_id.strip() or len(plan_id) > 40):
+            raise ValueError('프리비즈 배역 ID를 확인하세요.')
+        identity = 'id:' + plan_id.strip() if plan_id is not None else 'name:' + name.strip().casefold()
+        token = blake2s(identity.encode('utf-8'), digest_size=8).hexdigest()
+        cast.append({'id': f'production_{category}_cast_{token}', 'label': name.strip(),
+                     'kind': 'human', 'role': (category, slot), 'assetId': asset_id})
+    labels = [row['label'].casefold() for row in cast]
+    assets = [row['assetId'] for row in cast if row['assetId']]
+    ids = [row['id'].split('_')[-1] for row in cast]
+    if len(set(labels)) != len(labels) or len(set(ids)) != len(ids) or len(set(assets)) != len(assets):
+        raise ValueError('프리비즈 배역 ID, 이름 또는 캐릭터 에셋이 중복되었습니다.')
+    return cast
+
+
+def build_object_registry(source, *, baseline=None, assets=(), confirmed_cast=(), fixed_cast=False):
     """Freeze supported identity facts, never fabricate execution geometry."""
     from .scene_contract import KINDS, SceneValidationError, cast_capacity_issues
     text = _visual_inventory_source(_registry_source(source))
@@ -424,8 +459,26 @@ def build_object_registry(source, *, baseline=None, assets=()):
     for row in (baseline or {}).get('subjects', []):
         if not isinstance(row, dict) or not isinstance(row.get('id'), str) or row.get('kind') not in KINDS:
             continue
+        if fixed_cast and row['kind'] == 'human':
+            continue
         rows.append({'id': row['id'], 'kind': row['kind'], 'label': row.get('label') or row['id'],
                      'role': _registry_role(row), 'required': True, 'source': 'baseline', 'assetIds': []})
+    from ..assets.asset_object_bindings import bilingual_person_names
+
+    active_cast = []
+    for actor in confirmed_cast:
+        terms = (actor['label'], *bilingual_person_names(actor['label']))
+        if fixed_cast or any(re.search(r'(?<![\w-])' + re.escape(term)
+                         + r'(?:에게|께서|의|은|는|이|가|을|를|과|와|도)?(?![\w-])', text, re.I)
+               for term in terms):
+            active_cast.append(actor)
+    for actor in active_cast:
+        entry = {key: actor[key] for key in ('id', 'kind', 'label', 'role')}
+        entry['role'] = tuple(entry['role'])
+        entry.update(required=True, source='confirmed_cast', explicitCastName=True,
+                     assetIds=[actor['assetId']] if actor.get('assetId') else [])
+        rows = [row for row in rows if row['id'] != actor['id']]
+        rows.append(entry)
     # A removal applies only to a literal, uniquely identified object; no pronoun guesses.
     for row in rows:
         aliases = [row['id'], row['label']]
@@ -435,11 +488,12 @@ def build_object_registry(source, *, baseline=None, assets=()):
             if sum(alias in (other['id'], other['label']) or
                    row['role'] is not None and row['role'] == other['role'] for other in rows) > 1:
                 continue
-            if re.search(re.escape(alias)+r'(?:을|를|은|는)?\s*(?:삭제|제거|제외|없애|빼|remove\b|delete\b)',text,re.I):
+            if (not fixed_cast or row['kind'] != 'human') and re.search(
+                    re.escape(alias)+r'(?:을|를|은|는)?\s*(?:삭제|제거|제외|없애|빼|remove\b|delete\b)',text,re.I):
                 row['required'] = False
     # Reuse the existing person extractor, allowing ordinary Korean case particles.
     people_text = re.sub(r'(남성|남자|여성|여자)(?=[이가은는을를와과도의에](?:\s|$))',r'\1 ',text)
-    people = extract_requested_people(_GENDERED_CAST_LABEL.sub(' ', people_text), enforce_previs_capacity=True)
+    people = extract_requested_people(_GENDERED_CAST_LABEL.sub(' ', people_text), enforce_previs_capacity=not fixed_cast)
     authored_labels = authored_cast_labels(source)
     if any(row['kind'] == 'human' and row['label'] not in authored_labels.values() for row in rows):
         # On revision, keep established identities when their aliases are unknown.
@@ -488,9 +542,9 @@ def build_object_registry(source, *, baseline=None, assets=()):
     baseline_people = [row for row in rows if row['kind'] == 'human' and row['required']
                        and row['role'] not in people]
     neutral_count = _neutral_cast_count(text)
-    if issues := cast_capacity_issues(neutral_count, path='objectRegistry'):
+    if not fixed_cast and (issues := cast_capacity_issues(neutral_count, path='objectRegistry')):
         raise SceneValidationError(issues)
-    missing_people = neutral_count - len(people) - len(baseline_people)
+    missing_people = 0 if fixed_cast else neutral_count - len(people) - len(baseline_people)
     for _ in range(missing_people):
         index = next(i for i in range(1, len(people) + len(rows) + 2) if ('person', i) not in people
                      and all(row['role'] != ('person', i) for row in rows))
@@ -521,6 +575,20 @@ def build_object_registry(source, *, baseline=None, assets=()):
             facts = [(kind, role, sides[('왼쪽', '오른쪽')[role[1]-1]] + ' ' + label
                       if role[0] == gender else label) for kind, role, label in facts]
     facts = [(kind, role, authored_labels.get(role, label)) for kind, role, label in facts]
+    if active_cast:
+        # Declared actors already satisfy unnamed counts for compatible roles.
+        covered = [row['role'][0] for row in active_cast]
+        independent = []
+        for kind, role, label in facts:
+            category = role[0]
+            if role not in authored_labels and category in covered:
+                covered.remove(category)
+            else:
+                independent.append((kind, role, label))
+        facts = independent
+    if fixed_cast:
+        facts = []
+        authored_labels = {}
     facts += [('prop', role, label) for role, label in _mentions(text, include_unmodeled=True)]
     facts.extend(('prop', role, label) for role, label in contextual_gaze_targets(text).items())
     handheld = _source_handheld_props(text, source=source)
@@ -562,6 +630,8 @@ def build_object_registry(source, *, baseline=None, assets=()):
         if kind is None and extract_requested_people(str(asset.get('label',''))+' '+str(asset.get('appearance',''))):kind='human'
         if kind not in KINDS:
             raise SceneValidationError([{'path':'objectRegistry','message':'explicit asset object type requires known baseline or declared type','objectId':ident}])
+        if row is None and fixed_cast and asset['role'] == 'character':
+            continue
         if row is None:
             row = {'id':ident,'kind':kind,'label':asset.get('label') or ident,'role':None,
                    'required':True,'source':'explicit_asset','assetIds':[]}
@@ -603,6 +673,8 @@ def build_object_registry(source, *, baseline=None, assets=()):
         if ident not in ids: candidates.append(ident)
         if len(candidates) >= 24-sum(row['required'] for row in rows):break
     registry = {'version':1,'objects':rows,'candidateIds':candidates if sum(row['required'] for row in rows)<24 else []}
+    if fixed_cast:
+        registry['fixedCast'] = True
     if personal:
         registry['personalProps'] = personal
     resolutions = _seat_reference_resolutions(text)
@@ -1289,11 +1361,37 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
         error=SceneValidationError([{'path':'subjects','message':'registered objects require an array of objects with string IDs'}])
         report.update(status='unresolved',issues=error.issues,issueDetails=validation_issue_details(result,error.issues,registry));error.object_registry_report=report;raise error
     known = {row['id']:row for row in registry['objects']}
+    from ..assets.asset_object_bindings import bilingual_person_names
+
+    def names(label):
+        return {name.strip().casefold() for name in (label, *bilingual_person_names(label)) if name}
+
     aliases = {}
+    fixed_aliases = {}
+    cast_proxy_types = {}
+    for row in rows:
+        source_names = names(row.get('label') or '')
+        exact = [entry for entry in registry['objects']
+                 if entry.get('source') == 'confirmed_cast'
+                 and (entry['kind'] == row.get('kind') or row.get('kind') == 'prop')
+                 and names(entry['label']).intersection(source_names)]
+        if len(exact) == 1:
+            fixed_aliases[row['id']] = exact[0]['id']
+            if row['kind'] == 'prop' and exact[0]['kind'] == 'human':
+                cast_proxy_types[row['id']] = 'human'
+    destinations = [fixed_aliases.get(row['id'], row['id']) for row in rows]
+    for before, after in fixed_aliases.items():
+        if before != after and destinations.count(after) == 1:
+            aliases[before] = after
+            report['idChanges'].append({'before': before, 'after': after, 'reason': 'confirmed_cast_name'})
     for i, row in enumerate(rows):
         if not isinstance(row, dict):continue
         ident = row.get('id')
-        if ident in known:continue
+        if ident in known or ident in fixed_aliases:
+            if ident in fixed_aliases and fixed_aliases[ident] != ident and ident not in aliases:
+                issues.append({'path': f'subjects[{i}].id', 'objectId': ident,
+                               'message': 'confirmed cast name conflicts with another scene object'})
+            continue
         role = _registry_role(row)
         named_role = _numbered_cast_key(row.get('label'))
         matches = [entry for entry in registry['objects'] if entry['source'] == 'prompt'
@@ -1311,9 +1409,9 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
             if (len(peers)==1 and len(compatible)==1 and
                     not any(other.get('id')==compatible[0]['id'] for other in rows)):
                 matches=compatible
-        source_name = str(row.get('label') or '').strip().casefold()
+        source_names = names(row.get('label') or '')
         name_matches = [entry for entry in registry['objects'] if entry.get('explicitCastName')
-                        and entry['kind'] == row.get('kind') and entry['label'].casefold() == source_name]
+                        and entry['kind'] == row.get('kind') and names(entry['label']).intersection(source_names)]
         if name_matches:
             matches = name_matches
         if len(matches) == 1 and ident not in known and isinstance(ident,str):
@@ -1324,7 +1422,7 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
                 # candidate is the missing registered identity.
                 target = matches[0]
                 peers = [other for other in rows if other.get('kind') == row.get('kind') and (
-                    str(other.get('label') or '').strip().casefold() == source_name if name_matches else
+                    bool(names(other.get('label') or '').intersection(names(target['label']))) if name_matches else
                     _numbered_cast_key(other.get('label')) == named_role if named_role is not None else
                     _registry_role(other) == role)]
                 if (not target.get('required') or any(other.get('id') == target['id'] for other in rows)
@@ -1343,8 +1441,14 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
                 else:bind(item)
         elif isinstance(node,list):
             for item in node:bind(item)
-    for row in rows:
-        row['id'] = aliases.get(row['id'], row['id'])
+    for index, row in enumerate(rows):
+        original_id = row['id']
+        row['id'] = aliases.get(original_id, original_id)
+        if original_id in cast_proxy_types and row['id'] == fixed_aliases[original_id] and destinations.count(row['id']) == 1:
+            row['kind'] = cast_proxy_types[original_id]
+            report.setdefault('normalizationChanges', []).append({
+                'path': f'subjects[{index}].kind', 'before': 'prop', 'after': row['kind'],
+                'reason': 'confirmed_cast_uses_articulated_proxy'})
         registered = known.get(row['id'], {})
         registered_label = registered.get('label')
         if row.get('kind') == 'human' and (registered.get('explicitCastName') or gendered_cast_role(registered_label)
@@ -1383,10 +1487,11 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
             if row.get('kind') != known[ident]['kind']:
                 issues.append({'path':f'subjects[{i}].kind','message':'fixed object type changed','expected':known[ident]['kind']})
             continue
+        label_terms = (label, *bilingual_person_names(label))
         evidence = [r.get('sourceQuote','') for r in result.get('requirements', [])
                     if isinstance(r,dict) and ident in r.get('subjects',[]) and isinstance(r.get('sourceQuote'),str)
                     and r['sourceQuote'].strip() and r['sourceQuote'] in _registry_source(source)
-                    and isinstance(label,str) and label.strip() and label.casefold() in r['sourceQuote'].casefold()]
+                    and any(term.strip() and term.casefold() in r['sourceQuote'].casefold() for term in label_terms)]
         linked_evidence=[]
         placement_evidence=[]
         literal=[]
@@ -1397,7 +1502,8 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
             # action or a source-backed relation also connects it to the scene.
             literal=[line.strip() for line in visual_source.splitlines()
                 if any(not NEGATION.match(line[m.end():m.end()+35])
-                    for m in re.finditer(re.escape(label),line,re.I))]
+                    for term in label_terms if term.strip()
+                    for m in re.finditer(r'(?<!\w)'+re.escape(term)+r'(?![A-Za-z0-9_])',line,re.I))]
             role=_registry_role(row)
             if not literal and role in CONTEXT_OBJECT_NOUNS:
                 canonical_literal=[line.strip() for line in visual_source.splitlines()
@@ -1445,7 +1551,8 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
                 and isinstance(relation.get('evidence'),str) and relation['evidence'].strip()
                 and relation['evidence'] in _registry_source(source)]
         group_evidence = cast_groups.get(ident, [])
-        accepted = (ident in registry['candidateIds'] and row.get('kind') in KINDS
+        accepted = (not (registry.get('fixedCast') and row.get('kind') == 'human')
+                    and ident in registry['candidateIds'] and row.get('kind') in KINDS
                     and bool(evidence or group_evidence or linked_evidence or placement_evidence
                              or ground_evidence or crowd_evidence)
                     and isinstance(label, str) and label.strip() and label.casefold() not in MATERIAL_MODIFIERS)
@@ -1482,7 +1589,9 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
                 'notMaterialOnly':label.casefold() not in MATERIAL_MODIFIERS,'kindCompatible':kind_compatible,
                 'instanceCount':instance_count,'instanceLimit':instance_limit}})
         if not accepted:
-            issues.append({'path':f'subjects[{i}]','message':'unregistered object proposal requires a reserved ID and literal source evidence'})
+            message = ('human subject is outside the confirmed cast' if registry.get('fixedCast') and row.get('kind') == 'human'
+                       else 'unregistered object proposal requires a reserved ID and literal source evidence')
+            issues.append({'path':f'subjects[{i}]','message':message})
     issues.extend(cast_capacity_issues(sum(kind == 'human' for kind in kinds.values())))
     for ident,row in known.items():
         if row['required'] and ident not in ids:

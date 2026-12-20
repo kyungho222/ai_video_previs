@@ -3,10 +3,14 @@ import re
 import unicodedata
 from uuid import UUID, uuid4
 from fastapi import APIRouter, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 from ..service.pipeline_log import log_request
 from .admission import ScenarioAdmissionCache
 from ..policy.work_settings import request_work_metadata, effective_chat_model
-from .contract import SCENARIO_REQUEST, resolve_scenario_duration, validate_draft_cards
+from ..movie_jobs import PROJECT_JOB_HEADER, track_movie_job
+from ..movie_production import movie_scenario_context
+from .contract import (SCENARIO_DIALOGUE_SOURCE_LIMIT, SCENARIO_REQUEST,
+                       resolve_scenario_duration, validate_draft_cards)
 from ..policy.prompt_filter import PromptFilterError
 from ..usage.usage_registration import begin_scenario_usage, bind_usage_tenant, same_usage_scope
 from .generation import generate_directions
@@ -56,8 +60,10 @@ def create_shortform_router(service):
 
     @router.post("/scenario", openapi_extra={"requestBody": SCENARIO_REQUEST})
     @log_request("시나리오 생성")
+    @track_movie_job("scenario", service=service)
     async def shortform_scenario(request: Request):
-        if len(await request.body()) > 16384:
+        size = len(await request.body())
+        if size > 24576:
             raise HTTPException(413, detail="입력이 너무 깁니다.")
         try:
             body = await request.json()
@@ -65,12 +71,21 @@ def create_shortform_router(service):
             raise HTTPException(400, detail="JSON 요청 형식이 올바르지 않습니다.") from None
         if not isinstance(body, dict):
             raise HTTPException(400, detail="제목과 내용을 입력하세요.")
+        if "dialogueSource" in body:
+            source = body["dialogueSource"]
+            if not isinstance(source, str) or len(source) > SCENARIO_DIALOGUE_SOURCE_LIMIT:
+                raise HTTPException(400, detail="발화 판단에 사용할 원본 제작 요청을 확인하세요.")
+        elif size > 16384:
+            raise HTTPException(413, detail="입력이 너무 깁니다.")
         body = bind_usage_tenant(request, body)
         title, summary = body.get("title"), body.get("summary")
         if (not isinstance(title, str) or not 1 <= len(title.strip()) <= 120
                 or not isinstance(summary, str) or not 1 <= len(summary.strip()) <= 4000):
             raise HTTPException(400, detail="제목은 1~120자, 내용은 1~4000자로 입력하세요.")
-        _check_scenario_input(title, summary)
+        movie_context = await run_in_threadpool(movie_scenario_context, request, service)
+        if movie_context is not None:
+            body = {**body, "dialogueSource": movie_context.pop("dialogueSource")}
+        _check_scenario_input(title, summary, body.get("dialogueSource", ""))
         model = effective_chat_model(service, body.get("model", service.default_model))
         if not isinstance(model, str) or model not in service.chat_models:
             raise HTTPException(400, detail="허용된 채팅 모델을 선택하세요.")
@@ -84,7 +99,9 @@ def create_shortform_router(service):
             account_db = request_account_db(request, body, service.config)
             async with openai_accounts.scope(account_db):
                 return await create_scenario(service, body, model=model,
-                                             request_id=request.state.pipeline_id, admission_cache=admission_cache)
+                                             request_id=request.state.pipeline_id, admission_cache=admission_cache,
+                                             **({"movie_context": movie_context} if movie_context is not None else {}),
+                                             **({"studio_timing": True} if request.headers.get(PROJECT_JOB_HEADER) else {}))
         except AccountRoutingError as error:
             raise HTTPException(503, detail=str(error)) from None
         except ScenarioGenerationError as error:

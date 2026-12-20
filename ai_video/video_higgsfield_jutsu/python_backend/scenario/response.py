@@ -114,7 +114,7 @@ def _normalize_card(scene, index, request_id):
     return {'title': scene_title, 'prompt': prompt}
 
 
-def normalize_scenario_response(response, *, title, summary, duration, request_id):
+def normalize_scenario_response(response, *, title, summary, duration, request_id, movie_context=None, studio_timing=False):
     try:
         scenes = model_object(response)["scenes"]
     except (AttributeError, KeyError, TypeError, ValueError):
@@ -141,6 +141,48 @@ def normalize_scenario_response(response, *, title, summary, duration, request_i
             normalized[0]['prompt'] = banner + '\n\n' + normalized[0]['prompt']
     for scene in normalized:
         check_local_terms('\n'.join((scene['title'], scene['prompt'], scene.get('direction', ''))))
+    if movie_context is not None:
+        cast = {actor["id"]: actor["name"] for actor in movie_context["cast"]}
+        locations = {row["id"] for row in movie_context["locations"]}
+        used = set()
+        for index, (raw, scene) in enumerate(zip(scenes, normalized), 1):
+            ids = raw.get("characterIds")
+            if (not isinstance(ids, list) or any(not isinstance(ident, str) or ident not in cast for ident in ids)
+                    or len(set(ids)) != len(ids)):
+                raise RuntimeError(f"씬 {index}의 배역 ID가 확정된 기획과 일치하지 않습니다.")
+            names = {" ".join(cast[ident].split()).casefold() for ident in ids}
+            for label, _, _ in _SPOKEN_LINE.findall(scene["prompt"]):
+                name = " ".join(label.split()).casefold()
+                if name not in names and name not in _NON_SPEAKER_LABELS:
+                    raise RuntimeError(f"씬 {index}의 발화자를 해당 씬의 확정 배역 이름으로 지정하세요.")
+            location = raw.get("locationId")
+            if "locationId" not in raw or (location is None and len(locations) == 1) or (location is not None and (
+                    not isinstance(location, str) or location not in locations)):
+                raise RuntimeError(f"씬 {index}의 배경 장소를 확정된 장소 ID로 지정하세요.")
+            scene["characterIds"] = ids
+            scene["locationId"] = location
+            used.update(ids)
+        if used != set(cast):
+            missing = ", ".join(cast[ident] for ident in cast if ident not in used)
+            raise RuntimeError(f"시나리오에 확정 배역이 누락됐습니다 ({missing}).")
+    if studio_timing or movie_context is not None:
+        for index, (raw, scene) in enumerate(zip(scenes, normalized), 1):
+            seconds = raw.get("durationSeconds")
+            if type(seconds) is not int or not 4 <= seconds <= 15:
+                raise RuntimeError(f"씬 {index}의 durationSeconds를 4~15초 정수로 지정하세요.")
+            scene["durationSeconds"] = seconds
+            for key in ("openingState", "endingState"):
+                state = raw.get(key)
+                if not isinstance(state, str) or not state.strip() or len(state) > 500:
+                    raise RuntimeError(f"씬 {index}의 {key}에 인물·소품의 상태를 1~500자로 작성하세요.")
+                scene[key] = state.strip()
+            transition = raw.get("storyTransition")
+            if transition not in ("cut", "continue") or index == 1 and transition != "cut":
+                raise RuntimeError(f"씬 {index}의 storyTransition을 확인하세요. 첫 씬은 cut이어야 합니다.")
+            scene["storyTransition"] = transition
+        total = sum(scene["durationSeconds"] for scene in normalized)
+        if duration is not None and total != duration:
+            raise RuntimeError(f"씬 durationSeconds 합계가 {total}초입니다. 전체 길이 {duration}초에 맞추세요.")
     from ..audio.voice_diagnostics import log_scenario_voice_trace
     log_scenario_voice_trace(request_id, scenes, normalized)
     return normalized

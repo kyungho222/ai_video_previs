@@ -33,6 +33,8 @@ from .storage.media_archive import ArchiveError, CLEANUP_INTERVAL
 
 DEFAULT_ROOT = FEATURE_ROOT
 UUID = r"[a-f0-9-]{36}"
+MOVIE_ASSETS = ("movie-creator.html", "movie-creator.css", "movie-creator.js")
+
 CONSOLE_ASSETS = (
     "api-client.js",
     "video-validation.js",
@@ -220,6 +222,9 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
     router.include_router(video_router)
     router.video = video_router.manager
     router.wan = router.video
+    from .movie import create_movie_router
+
+    router.include_router(create_movie_router(service, router.video))
     history_deletion = HistoryDeletionQueue(runtime_base(service.root) / 'runtime/data/history-deletion.sqlite3',
                                            RuntimeCleanup(service, router.video))
 
@@ -398,6 +403,7 @@ def create_app(**options):
     files = {
         "/": "previs-console01.html",
         "/previs-console01.html": "previs-console01.html",
+        **{"/" + name: name for name in MOVIE_ASSETS},
         **{"/" + name: name for name in CONSOLE_ASSETS},
         "/higgsfield-previs-console.html": "higgsfield-previs-console.html",
         "/higgsfield-previs-console.js": "higgsfield-previs-console.js",

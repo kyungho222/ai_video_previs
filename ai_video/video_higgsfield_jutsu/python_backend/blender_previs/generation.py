@@ -668,11 +668,16 @@ def scene_input(job):
     if requirements:
         payload['additionalRequirements'] = requirements
     if 'objectRegistry' not in job:
-        job['objectRegistry'] = build_object_registry(scenario, assets=job.get('previsCharacterAssets') or ())
+        job['objectRegistry'] = build_object_registry(
+            scenario, assets=job.get('previsCharacterAssets') or (), confirmed_cast=job.get('previsCast', ()),
+            fixed_cast=bool((job.get('movieProductionContext') or {}).get('sceneCastConfirmed')))
     payload['registeredObjects'] = [
         {key: row[key] for key in ('id', 'label', 'kind', 'role') if row.get(key) is not None}
         for row in job['objectRegistry']['objects'] if row.get('required')
     ]
+    if context := job.get('movieProductionContext'):
+        from ..movie_production import previs_movie_direction
+        payload.update(previs_movie_direction(context, job['objectRegistry']['objects']))
     payload['sourceSectionCount'] = len(sections)
     windows = source_timing_windows(sections)
     frame_ranges = [(round(start * FPS) + 1, round(end * FPS))

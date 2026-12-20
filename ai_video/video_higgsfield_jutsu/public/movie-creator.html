@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>영화 제작 스튜디오</title>
+  <link rel="stylesheet" href="./movie-creator.css?v=previs-progress">
+  <script type="module" src="./movie-creator.js?v=studio-story-continuity"></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="./movie-creator.html"><span class="brand-mark" aria-hidden="true">▶</span> 영화 제작 스튜디오</a>
+    <a href="./previs-console01.html">숏폼 콘솔 ↗</a>
+  </header>
+  <div class="workspace">
+    <aside class="sidebar">
+      <h2>프로젝트</h2>
+      <select id="projects" aria-label="저장된 프로젝트"></select>
+      <button type="button" id="new-project">＋ 새 프로젝트</button>
+      <nav aria-label="제작 단계">
+        <button type="button" data-stage="planning">기획과 에셋</button>
+        <button type="button" data-stage="story">시나리오와 콘티</button>
+        <button type="button" data-stage="production">클립 제작</button>
+        <button type="button" data-stage="editing">편집과 출력</button>
+        <button type="button" data-stage="jobs">작업 관리</button>
+        <button type="button" data-stage="history">히스토리</button>
+      </nav>
+      <div id="overview" class="overview"></div>
+    </aside>
+    <main>
+      <div class="headline">
+        <div><p class="eyebrow">1분 단편 제작</p><h1 id="project-title">영화 프로젝트</h1></div>
+        <span id="saved" role="status"></span>
+      </div>
+      <p id="notice" role="status" hidden></p>
+      <section id="screen" aria-label="제작 작업 공간"></section>
+    </main>
+  </div>
+</body>
+</html>
