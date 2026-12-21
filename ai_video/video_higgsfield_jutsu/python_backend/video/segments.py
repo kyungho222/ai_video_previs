@@ -27,7 +27,7 @@ from .results import LostLease, download_provider_result, finish_video_audio
 from .segment_direction import segment_visual_sections
 from .prompt_sections import compress_hailuo_submission, finalize_submission_prompt
 from ..storage.video_paths import VideoJobPaths
-from .replicate import HAILUO_MODEL, hailuo_billing_usage
+from .adapters.replicate import HAILUO_MODEL, hailuo_billing_usage
 from .submission_diagnostics import log_object_delivery
 
 

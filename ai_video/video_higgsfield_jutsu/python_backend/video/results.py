@@ -8,7 +8,7 @@ import time
 from fastapi import HTTPException
 from .errors import AssetError, TemporaryVideoDnsError, VideoError, VideoGenerationRejected
 from ..storage.video_paths import VideoJobPaths
-from .replicate import HAILUO_MODEL, hailuo_billing_usage
+from .adapters.replicate import HAILUO_MODEL, hailuo_billing_usage
 
 from .validation import continuity_boundaries, validate_video_result
 from .submission_diagnostics import log_unreferenced_object_review

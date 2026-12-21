@@ -303,9 +303,19 @@ def record_video_usage(manager, job_id):
                                 duration=part_durations.get(row.get('provider_request_id'), options.get('duration')))
                 for row in receipts]
         database = manager.service.usage_database
+        requested_duration = current['options'].get('duration')
 
         def record_completion(metering):
-            video_row = next((row for row in metering if row.get('modality') == 'video'), None)
+            video_rows = [row for row in metering if row.get('modality') == 'video']
+            if type(requested_duration) is int and requested_duration > 0:
+                for row in video_rows:
+                    row.update(duration_seconds=requested_duration, quantity=requested_duration)
+                    raw = row['raw_usage']
+                    raw['duration_source'] = 'user_request'
+                    raw['partial_fields'] = [
+                        field for field in raw['partial_fields'] if field not in ('duration_seconds', 'quantity')
+                    ]
+            video_row = next(iter(video_rows), None)
             if video_row is None or current['state'] != 'completed':
                 return {}
             if video_row.get('duration_seconds') is None or 'duration_seconds' in video_row['raw_usage']['partial_fields']:

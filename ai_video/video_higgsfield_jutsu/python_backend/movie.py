@@ -26,7 +26,7 @@ from .policy.prompt_filter import PromptFilterError, check_prompt_injection
 from .spatial.spatial_guides import GuideError
 from .storage.media_archive import MediaExpired
 from .video.media import inspect_video
-from .video.replicate import HAPPYWAN_MODEL
+from .video.adapters.replicate import HAPPYWAN_MODEL
 
 
 FPS = 24

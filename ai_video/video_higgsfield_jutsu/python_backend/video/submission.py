@@ -9,7 +9,8 @@ from .audio_controls import music_drives_lip_sync, wan_audio_control, wan_genera
 from .prompts import PROMPT_POLICY_VERSION, verify_delivery_prompt
 from ..previs.previs_timeline import bind_source_identity
 from .results import LostLease
-from .replicate import HAPPYWAN_MODEL, HAILUO_MODEL, happywan_visual_prompt
+from .adapters.replicate import HAPPYWAN_MODEL, HAILUO_MODEL, SEEDANCE_26_MODEL, happywan_visual_prompt
+from .adapters.replicate_models import PIXVERSE_V7_MODEL
 from dataclasses import dataclass
 from pathlib import Path
 from .models import VideoCapabilities
@@ -389,7 +390,7 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         metadata['hailuoPromptCompression']['afterCharacters'] = len(submitted_prompt)
     if capabilities.model == HAPPYWAN_MODEL:
         submitted_prompt = happywan_visual_prompt(
-            submitted_prompt, capabilities.prompt_limit, enabled=options.get("photorealistic", False))
+            submitted_prompt, capabilities.prompt_limit, enabled=options.get("photorealistic", True))
         if 'promptBudget' in metadata:
             metadata['promptBudget']['final'] = len(submitted_prompt)
     if prepare_prompt := getattr(client, "prepare_prompt", None):
@@ -468,7 +469,7 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         extra["reference_audio"] = reference_audio
     if capabilities.provider == "wan":
         extra["generate_audio"] = wan_generates_audio(metadata["wanAudioControl"])
-    elif capabilities.model == HAPPYWAN_MODEL:
+    elif capabilities.model in (HAPPYWAN_MODEL, SEEDANCE_26_MODEL, PIXVERSE_V7_MODEL):
         extra["generate_audio"] = wan_generates_audio(wan_audio_control(options, metadata))
     if user_template:
         logging.getLogger("uvicorn.error").info(

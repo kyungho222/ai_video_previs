@@ -92,7 +92,7 @@ def register_video_adapter(provider, factory):
 
 def register_builtin_adapters():
     if "wan" not in _FACTORIES:
-        from ..integrations.wan import WanClient
+        from .adapters.wan import WanClient
 
         register_video_adapter(
             "wan",
@@ -104,7 +104,7 @@ def register_builtin_adapters():
 
 
     if "replicate_video" not in _FACTORIES:
-        from .replicate import SeedanceAdapter
+        from .adapters.replicate import SeedanceAdapter
 
         register_video_adapter(
             "replicate_video",
@@ -114,7 +114,7 @@ def register_builtin_adapters():
         )
 
     if "meta_video" not in _FACTORIES:
-        from .muse import MuseVideoAdapter
+        from .adapters.muse import MuseVideoAdapter
 
         register_video_adapter(
             "meta_video",
@@ -131,16 +131,17 @@ def video_adapters(config, transport=None):
 
 
 def video_model_adapters(adapters):
-    from .replicate import SEEDANCE_VARIANTS, HailuoAdapter, HappyWanAdapter, SeedanceAdapter
+    from .adapters.replicate import SEEDANCE_26_MODEL, SEEDANCE_VARIANTS, HailuoAdapter, HappyWanAdapter, SeedanceAdapter
+    from .adapters.replicate_models import Kling45PreviewAdapter, PixVerseV7Adapter, Seedance26Adapter
 
     models = {(provider, adapter.capabilities.model): adapter for provider, adapter in adapters.items()}
     seedance = adapters.get("replicate_video")
     if isinstance(seedance, SeedanceAdapter):
-        for factory in (HailuoAdapter, HappyWanAdapter):
+        for factory in (HailuoAdapter, HappyWanAdapter, Seedance26Adapter, Kling45PreviewAdapter, PixVerseV7Adapter):
             model_adapter = factory(seedance.token, transport=seedance.transport)
             models["replicate_video", model_adapter.capabilities.model] = model_adapter
         for model in SEEDANCE_VARIANTS:
-            if model != seedance.capabilities.model:
+            if model not in (seedance.capabilities.model, SEEDANCE_26_MODEL):
                 models["replicate_video", model] = SeedanceAdapter(
                     seedance.token, transport=seedance.transport, model=model
                 )
@@ -154,7 +155,7 @@ def supports_video_output(capabilities, *, duration=None, resolution=None):
 
 
 def default_video_adapter(adapters, model_adapters, *, provider=None, duration=None, resolution=None):
-    from .replicate import HAPPYWAN_MODEL
+    from .adapters.replicate import HAPPYWAN_MODEL
 
     wan = adapters.get("wan")
     if provider is not None and provider not in adapters:

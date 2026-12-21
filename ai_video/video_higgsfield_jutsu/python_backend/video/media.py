@@ -419,20 +419,20 @@ class VideoAssets:
 class LimitedUploadRoute(APIRoute):
     """Bound the request before FastAPI spools multipart UploadFile objects."""
 
+    upload_limits = {
+        "/assets": (MAX_IMAGE_BYTES, "에셋 업로드 요청이 20MB 제한을 초과합니다."),
+        "/previs": (MAX_REFERENCE_BYTES, "프리비즈 업로드 요청이 100MB 제한을 초과합니다."),
+    }
+
     def get_route_handler(self):
         handler = super().get_route_handler()
 
         async def limited(request):
-            is_image = request.url.path.endswith("/assets")
-            is_video = request.url.path.endswith("/previs")
-            if request.method != "POST" or not (is_image or is_video):
+            limit_config = self.upload_limits.get("/" + request.url.path.rsplit("/", 1)[-1])
+            if request.method != "POST" or limit_config is None:
                 return await handler(request)
-            limit = (MAX_IMAGE_BYTES if is_image else MAX_REFERENCE_BYTES) + MAX_FORM_OVERHEAD
-            message = (
-                "에셋 업로드 요청이 20MB 제한을 초과합니다."
-                if is_image
-                else "프리비즈 업로드 요청이 100MB 제한을 초과합니다."
-            )
+            file_limit, message = limit_config
+            limit = file_limit + MAX_FORM_OVERHEAD
             length = request.headers.get("content-length")
             if length is not None and (not length.isdigit() or int(length) > limit):
                 raise HTTPException(413, detail=message)
@@ -445,7 +445,7 @@ class LimitedUploadRoute(APIRoute):
                 if size > limit:
                     exceeded = True
                     # Starlette closes in-progress spooled files for this error.
-                    raise MultiPartException("프리비즈 업로드 요청 크기 제한을 초과했습니다.")
+                    raise MultiPartException(message)
                 return message
 
             try:

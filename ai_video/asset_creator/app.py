@@ -15,20 +15,26 @@ from uuid import UUID, uuid4
 
 import httpx
 from dotenv import dotenv_values
-from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from PIL import Image, ImageOps
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from ai_video.video_higgsfield_jutsu.python_backend.integrations.openai_accounts import (
     AccountRoutingError, openai_accounts,
+)
+from ai_video.video_higgsfield_jutsu.python_backend.policy.prompt_filter import (
+    PromptFilterError, attach_presentation_rules, filter_user_prompts,
 )
 from ai_video.video_higgsfield_jutsu.python_backend.usage.usage_database import (
     UsageDatabase, usage_database_allowed,
 )
 from ai_video.video_higgsfield_jutsu.python_backend.usage.video_create_log_images import (
     UPLOAD_DOMAIN_BY_DATABASE, publish_design_asset_png,
+)
+from .character_photo import (
+    CharacterPhotoRoute, FORM_LIMIT_MESSAGE, PHOTO_MAX_BYTES, normalize_photo, review_photo,
 )
 from .database import DEFAULT_CHATBOT_ID, DEFAULT_DB_NAME, register_generation
 from .description import describe_asset
@@ -73,8 +79,12 @@ PROFILES: dict[AssetKind, ImageProfile] = {
     "character": ImageProfile(
         "Create one character reference sheet with exactly six panels. "
         "The left panel fills about 40% of the canvas and spans its full height. "
-        "Fill that panel with a large straight-on face portrait. On the upper right, place a side "
-        "profile of the face and a rear view of the head, in that order. On the lower right, "
+        "Fill the left panel with a newly rendered, centered frontal studio portrait from an eye-level camera. "
+        "The head is upright and square to the lens, with zero yaw, pitch, and roll. The gaze is straight "
+        "into the lens, the eye line is level, the facial midline is vertical, and the shoulders are level "
+        "and face the camera. Use a natural portrait perspective and preserve individual facial asymmetry. "
+        "On the upper right, place a side profile of the face and a rear view of the head, in that order. "
+        "On the lower right, "
         "place three equally scaled body-and-outfit reference views in front, side, and back order. "
         "Preserve the character's torso, both arms, both hands, legs, and shoes under normal perspective "
         "occlusion. Bare forearms extend naturally from the short sleeves and hands rest beside the thighs. "
@@ -167,6 +177,12 @@ class AssetRequest(BaseModel):
         if not 1 <= len(value) <= 4000:
             raise ValueError("이미지 설명은 1~4,000자로 입력하세요.")
         return value
+
+
+class CharacterPhotoRequest(AssetRequest):
+    kind: Literal["character"] = "character"
+    prompt: str = "인물 사진을 기준으로 캐릭터 디자인 시트 제작"
+    sourceAssetId: None = None
 
 
 class HistoryEntry(BaseModel):
@@ -278,7 +294,7 @@ def create_asset_router(
                 with suppress(asyncio.CancelledError):
                     await worker
 
-    router = APIRouter(lifespan=lifespan)
+    router = APIRouter(lifespan=lifespan, route_class=CharacterPhotoRoute)
     generation_lock = asyncio.Lock()
     storage_lock = asyncio.Lock()
     database_by_domain = {domain: db for db, domain in UPLOAD_DOMAIN_BY_DATABASE.items()}
@@ -338,8 +354,7 @@ def create_asset_router(
             deleted, failed = await asyncio.to_thread(delete_history, directory, entries, config=config)
         return {"deleted": deleted, "failed": failed}
 
-    @router.post("/api/assets/generate", status_code=201)
-    async def generate(payload: AssetRequest, request: Request):
+    async def generate_asset(payload: AssetRequest, request: Request, photo: UploadFile | None = None):
         if not server_mode:
             require_same_origin(request)
         database = request_database(request)
@@ -368,14 +383,29 @@ def create_asset_router(
         details = None
         description_usage = None
         failure = None
-        operation = "수정" if payload.sourceAssetId is not None else "생성"
+        operation = "생성"
+        if photo is not None:
+            operation = "사진 변환"
+        elif payload.sourceAssetId is not None:
+            operation = "수정"
         started = time.monotonic()
         logger.info("[에셋] %s 시작 · 작업 %s · %s · DB %s",
                     operation, asset_id, ASSET_KIND_LABELS[payload.kind], work["db_name"])
         async with generation_lock:
             try:
                 async with openai_accounts.scope(database):
+                    review = await filter_user_prompts(
+                        payload.prompt, api_key=config.get("OPENAI_API_KEY"), transport=transport,
+                    )
                     token = await openai_accounts.resolve_openai_key((config.get("OPENAI_API_KEY") or "").strip())
+            except PromptFilterError as error:
+                if error.status_code == 422:
+                    reason = ("프롬프트 인젝션 의심" if "prompt_injection" in error.categories
+                              else "입력 프롬프트 검사 미통과")
+                    logger.info("[에셋] %s 차단 · 작업 %s\n  %s", operation, asset_id, reason)
+                else:
+                    logger.warning("[에셋] %s 실패 · 작업 %s\n  입력 프롬프트 검사 서비스 오류", operation, asset_id)
+                raise HTTPException(error.status_code, detail=str(error)) from None
             except AccountRoutingError:
                 logger.warning("[에셋] %s 실패 · 작업 %s\n  OpenAI 계정 조회 또는 설정 실패",
                                operation, asset_id)
@@ -384,7 +414,21 @@ def create_asset_router(
                 logger.warning("[에셋] %s 실패 · 작업 %s\n  OpenAI API 키 미설정", operation, asset_id)
                 raise HTTPException(503, "서버에 OpenAI API 키를 설정하세요.")
             source_image = None
-            if payload.sourceAssetId is not None:
+            if photo is not None:
+                try:
+                    contents = await photo.read(PHOTO_MAX_BYTES + 1)
+                    if len(contents) > PHOTO_MAX_BYTES:
+                        raise HTTPException(413, FORM_LIMIT_MESSAGE)
+                    source_image = await asyncio.to_thread(normalize_photo, contents)
+                    del contents
+                    await review_photo(source_image, transport)
+                except HTTPException as error:
+                    logger.info("[에셋] 사진 변환 중단 · 작업 %s\n  사진 검사 · HTTP %s",
+                                asset_id, error.status_code)
+                    raise
+                finally:
+                    await photo.close()
+            elif payload.sourceAssetId is not None:
                 async with storage_lock:
                     try:
                         source_image = await asyncio.to_thread(
@@ -393,7 +437,9 @@ def create_asset_router(
                     except HTTPException:
                         logger.info("[에셋] 수정 실패 · 작업 %s\n  수정할 배경 이미지 없음", asset_id)
                         raise
-            attempt = image_attempt(payload.prompt, profile, payload.style, source_image=source_image)
+            attempt = image_attempt(payload.prompt, profile, payload.style, source_image=source_image,
+                                    character_photo=photo is not None)
+            attempt.payload["prompt"] = attach_presentation_rules(attempt.payload["prompt"], review["generationRules"])
             try:
                 async with asyncio.timeout(220):
                     async with httpx.AsyncClient(
@@ -484,6 +530,18 @@ def create_asset_router(
             **trace,
             "imageUrl": image_url(request, payload.kind, asset_id),
         }
+
+    @router.post("/api/assets/generate", status_code=201)
+    async def generate(payload: AssetRequest, request: Request):
+        return await generate_asset(payload, request)
+
+    @router.post("/api/assets/character-from-photo", status_code=201)
+    async def character_from_photo(request: Request, settings: str = Form(...), photo: UploadFile = File(...)):
+        try:
+            payload = CharacterPhotoRequest.model_validate_json(settings)
+        except ValidationError:
+            raise HTTPException(422, "캐릭터 사진 변환 설정을 확인하세요.") from None
+        return await generate_asset(payload, request, photo)
 
     @router.get("/api/assets/images/{kind}/{asset_id}", name="asset_image")
     async def asset_image(kind: AssetKind, asset_id: UUID, request: Request):

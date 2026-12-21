@@ -153,6 +153,12 @@
       </fieldset>
       <label for="image-style">이미지 스타일</label>
       <select id="image-style" name="style"><option value="photo">실사</option></select>
+      <div id="character-photo-options">
+        <label for="character-photo">참조 인물 사진 (선택)</label>
+        <input type="file" id="character-photo" accept="image/jpeg,image/png,image/webp"
+               aria-describedby="character-photo-note">
+        <p class="input-note" id="character-photo-note">얼굴이 보이는 인물 1명 · JPG, PNG, WebP · 최대 8MB</p>
+      </div>
       <label for="prompt" id="prompt-label">캐릭터 설명</label>
       <textarea id="prompt" name="prompt" required maxlength="4000" aria-describedby="prompt-count"></textarea>
       <p class="input-note" id="prompt-count">0 / 4,000자</p>
@@ -243,6 +249,8 @@
   const button = form.querySelector("button");
   const types = document.querySelector("#types");
   const promptField = document.querySelector("#prompt");
+  const characterPhoto = document.querySelector("#character-photo");
+  const characterPhotoOptions = document.querySelector("#character-photo-options");
   const status = document.querySelector("#status");
   const sheet = document.querySelector("#sheet");
   const resultPanel = document.querySelector("#result");
@@ -353,13 +361,24 @@
       panel.textContent = name;
       return panel;
     }));
-    document.querySelector("#prompt-label").textContent = layout.label + " 설명";
+    updatePhotoMode();
     document.querySelector("#layout-caption").textContent = layout.caption;
-    promptField.placeholder = layout.example;
     const format = profiles[kind] ? formatText(profiles[kind]) : "";
     document.querySelector("#format").textContent = [format, layout.panels.length + "분할", styleSelect.selectedOptions[0]?.textContent]
       .filter(Boolean).join(" · ");
     layoutDetails.open = true;
+  }
+
+  function updatePhotoMode() {
+    const kind = form.elements.kind.value;
+    const character = kind === "character";
+    const converting = character && characterPhoto.files.length === 1;
+    characterPhotoOptions.hidden = !character;
+    characterPhoto.disabled = !character || button.disabled;
+    promptField.required = !converting;
+    promptField.placeholder = converting ? "사진에 덧붙일 설명이 있으면 입력하세요." : layouts[kind].example;
+    document.querySelector("#prompt-label").textContent = layouts[kind].label + (converting ? " 설명 (선택)" : " 설명");
+    if (!button.disabled) button.textContent = converting ? "사진을 디자인 시트로 변환" : "디자인 시트 생성";
   }
 
   function setStatus(message, error = false) {
@@ -369,6 +388,7 @@
   }
 
   types.addEventListener("change", showLayout);
+  characterPhoto.addEventListener("change", updatePhotoMode);
   styleSelect.addEventListener("change", showLayout);
   promptField.addEventListener("input", () => {
     document.querySelector("#prompt-count").textContent = promptField.value.length.toLocaleString("ko-KR") + " / 4,000자";
@@ -615,7 +635,12 @@
     if (button.disabled) return;
     const kind = form.elements.kind.value;
     const prompt = promptField.value.trim();
-    if (!prompt) {
+    const photo = kind === "character" ? characterPhoto.files[0] : null;
+    if (photo && photo.size > 8 * 1024 * 1024) {
+      setStatus("캐릭터 사진은 8MB 이하로 첨부하세요.", true);
+      return;
+    }
+    if (!photo && !prompt) {
       setStatus("이미지 설명을 입력하세요.", true);
       promptField.focus();
       return;
@@ -630,19 +655,26 @@
     document.querySelector("#model-payload").textContent = "요청 중";
     document.querySelector("#model-response").textContent = "응답 대기 중";
     button.disabled = true;
-    button.textContent = editing ? "수정 중" : "생성 중";
+    button.textContent = photo ? "변환 중" : editing ? "수정 중" : "생성 중";
     types.disabled = true;
     styleSelect.disabled = true;
-    setStatus(editing ? "기존 배경 이미지를 수정하고 있습니다." : "이미지를 생성하고 있습니다.");
+    characterPhoto.disabled = true;
+    setStatus(photo ? "사진을 검사하고 캐릭터 시트를 만들고 있습니다." :
+      editing ? "기존 배경 이미지를 수정하고 있습니다." : "이미지를 생성하고 있습니다.");
     try {
-      const response = await fetch(apiUrl("/api/assets/generate"), {
+      const settings = {
+        kind, ...(prompt ? {prompt} : {}), style: styleSelect.value, db_name, chatbotid,
+        ...(editing ? {sourceAssetId: latestBackground.id} : {}),
+        ...(memberId.value.trim() ? {mb_id: memberId.value.trim()} : {}), usageLogEnabled: usageLogEnabled.checked,
+      };
+      const upload = photo ? new FormData() : null;
+      if (upload) {
+        upload.append("settings", JSON.stringify(settings));
+        upload.append("photo", photo);
+      }
+      const response = await fetch(apiUrl(upload ? "/api/assets/character-from-photo" : "/api/assets/generate"), {
         method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({
-          kind, prompt, style: styleSelect.value, db_name, chatbotid,
-          ...(editing ? {sourceAssetId: latestBackground.id} : {}),
-          ...(memberId.value.trim() ? {mb_id: memberId.value.trim()} : {}), usageLogEnabled: usageLogEnabled.checked,
-        }),
+        ...(upload ? {body: upload} : {headers: {"Content-Type": "application/json"}, body: JSON.stringify(settings)}),
       });
       const result = await response.json().catch(() => ({}));
       showDiagnostics(result);
@@ -650,13 +682,15 @@
         throw new Error(typeof result.detail === "string" ? result.detail : "이미지 생성에 실패했습니다.");
       }
       showResult(result);
+      if (photo) characterPhoto.value = "";
       if (kind === "background") latestBackground = {id: result.id, prompt, db_name, chatbotid};
       if (result.publicUploadStatus === "failed") {
         setStatus("이미지는 저장했지만 운영 업로드 폴더에 복사하지 못했습니다.", true);
       } else if (result.publicUploadStatus === "saved") {
         setStatus("운영 업로드 폴더에 이미지를 저장했습니다.");
       } else {
-        setStatus(editing ? "수정한 배경을 새 이미지로 저장했습니다." : "로컬에 이미지를 저장했습니다.");
+        setStatus(photo ? "변환한 캐릭터 시트를 저장했습니다." :
+          editing ? "수정한 배경을 새 이미지로 저장했습니다." : "로컬에 이미지를 저장했습니다.");
       }
       loadHistory();
     } catch (error) {
@@ -668,7 +702,7 @@
       types.disabled = false;
       styleSelect.disabled = false;
       button.disabled = false;
-      button.textContent = "디자인 시트 생성";
+      updatePhotoMode();
     }
   });
 </script>

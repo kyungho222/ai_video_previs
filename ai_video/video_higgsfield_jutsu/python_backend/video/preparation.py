@@ -1049,7 +1049,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
     protected=tuple(s['text'] for s in delivery['sections'] if s['protected'])
     if not spatial or spatial_input=='references':
         from ..assets.character_direction import project_identity_references
-        from .replicate import HAPPYWAN_MODEL
+        from .adapters.replicate import HAPPYWAN_MODEL
         subjects = ((contract or {}).get('execution') or {}).get('subjects') or [
             {'id': ident, 'kind': 'human'} for actor in direction['cast']
             if actor.get('casting_kind', 'human') == 'human'

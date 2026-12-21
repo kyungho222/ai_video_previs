@@ -1264,6 +1264,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     let loadedModelChoice = providerSelect.value;
     const referenceMode = select([
       ['auto', '자동 · 모델 기본값'],
+      ['text', '텍스트만'],
+      ['spatial', '시작·종료 이미지 또는 공간 참조'],
       ['text_endpoints', '시작 이미지 고정 + 카메라·마무리 텍스트'],
       ['text_continuity', '첫 씬 기준 · 후속 씬 연속 연결 (테스트)'],
       ['camera_mp4', '카메라·배치 MP4 + 시작 구도 참조'],
@@ -1306,6 +1308,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     autoWardrobeField.title = '프리비즈의 배역 중 요청과 에셋에 의상이 지정되지 않은 인물만 적용합니다.';
     const photorealistic = document.createElement('input');
     photorealistic.type = 'checkbox';
+    photorealistic.checked = true;
     const photorealisticField = field('실사화 지시', photorealistic);
     settings.append(field('영상모델', providerSelect), field('생성 방식', referenceMode), field('생성 길이(초)', duration), field('해상도', resolution), voiceField, musicField, photorealisticField, autoWardrobeField);
     const note = document.createElement('p');
@@ -1559,8 +1562,13 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       else if (Number(duration.value) > Number(duration.max)) duration.value = duration.max;
       const audioCount = countAssets(true);
       for (const option of referenceMode.options) {
-        const modeName = ['text_endpoints', 'text_continuity'].includes(option.value) ? 'spatial' : ['auto', 'compare_references'].includes(option.value) ? 'video' : ['compare_first_frame', 'camera_mp4'].includes(option.value) ? 'spatial_motion' : option.value;
+        const modeName = option.value === 'auto' ? (config.defaultReferenceMode ?? 'video') :
+          ['text_endpoints', 'text_continuity'].includes(option.value) ? 'spatial' :
+          option.value === 'compare_references' ? 'video' :
+          ['compare_first_frame', 'camera_mp4'].includes(option.value) ? 'spatial_motion' : option.value;
+        const format = {text_endpoints: 'first_frame', text_continuity: 'references', camera_mp4: 'references'}[option.value];
         option.disabled = Boolean(config.referenceModes && !config.referenceModes.includes(modeName)) ||
+          Boolean(format && config.spatialInputFormats && !config.spatialInputFormats.includes(format)) ||
           (option.value.startsWith('compare_') && !(config.identityComparisonModes ?? []).includes(option.value));
       }
       if (referenceMode.selectedOptions[0]?.disabled && [...referenceMode.options].some(option => !option.disabled)) {
@@ -1571,9 +1579,17 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       const available = !(spatial || comparing) || config.spatialGuidesConfigured;
       submit.disabled = locked || !config.configured || !available;
       if (endpoints && !config.spatialInputFormats?.includes('first_frame')) submit.disabled = true;
+      if (mode === 'text' && (countAssets(false) || countAssets(true))) submit.disabled = true;
       note.textContent = !config.configured ? config.message : !available ? '공간 가이드에는 서버의 OPENAI_API_KEY 설정이 필요합니다.' : mode === 'spatial' ? '에셋을 적용한 공간 이미지만 전달합니다. MP4는 영상모델에 보내지 않고 세부 동작은 모델이 구성합니다.' : mode === 'spatial_motion' ? '공간 이미지는 외형·구도, MP4는 동작 참고로 전달합니다. 동작이 더 강하게 고정될 수 있습니다.' : mode === 'images' ? '에셋과 텍스트를 전달합니다. MP4와 공간 가이드는 전달하지 않습니다.' : '원본 3D 장면으로 카메라·배치 전용 MP4를 만들고 에셋과 함께 전달합니다. 캐릭터의 세부 동작은 영상모델이 생성합니다.';
       if (endpoints) note.textContent = '프리비즈를 카메라·동선 타임라인으로 분석하고 에셋을 적용한 시작 이미지 1장을 고정하고 마무리 구도는 텍스트로 전달합니다. 캐릭터 세부 동작은 영상모델이 구성합니다.';
-      submit.textContent = locked ? '생성 대기·진행 중' : activeCount() >= maxConcurrentJobs ? '대기열에 추가' : spatial ? '공간 가이드 생성 후 영상 생성' : mode === 'images' ? '에셋과 텍스트로 생성' : 'MP4 전달하고 생성';
+      if (mode === 'text' || mode === 'auto' && config.defaultReferenceMode === 'text') {
+        note.textContent = countAssets(false) || countAssets(true)
+          ? '텍스트 전용으로 생성하려면 첨부 에셋을 해제하세요.'
+          : '프리비즈의 장면 지시를 텍스트로 전달합니다.';
+        if (countAssets(false) || countAssets(true)) submit.disabled = true;
+      }
+      submit.textContent = locked ? '생성 대기·진행 중' : activeCount() >= maxConcurrentJobs ? '대기열에 추가' : spatial ? '공간 가이드 생성 후 영상 생성' : mode === 'images' ? '에셋과 텍스트로 생성' :
+        mode === 'text' || mode === 'auto' && config.defaultReferenceMode === 'text' ? '텍스트로 영상 생성' : 'MP4 전달하고 생성';
       for (const control of panel.querySelectorAll('textarea,input,select,button'))
         if (control !== submit && !control.closest('.stylesheet-picker')) control.disabled = locked;
       stylesheetPicker?.update();
@@ -1624,6 +1640,10 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       } else {
         note.textContent += ' 영상모델이 배경음악과 보이스를 생성합니다.';
       }
+      for (const option of spatialInput.options)
+        option.disabled = Boolean(config.spatialInputFormats && !config.spatialInputFormats.includes(option.value));
+      if (spatialInput.selectedOptions[0]?.disabled)
+        spatialInput.value = [...spatialInput.options].find(option => !option.disabled)?.value ?? '';
       spatialInput.disabled = locked || !spatial || mode === 'spatial_motion' || opening || endpoints || cameraMp4;
       if (spatialInput.value === 'first_frame') guideCount.value = '1';
       if (spatialInput.value === 'first_last') guideCount.value = '2';

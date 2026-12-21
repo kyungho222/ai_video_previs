@@ -41,7 +41,7 @@ from .models import (registered_video_models, resolve_video_model, supports_vide
 from .seedance_assembly import uses_seedance_user_template
 from ..previs.previs_timeline import bind_source_identity
 from ..policy.prompt_filter import check_local_terms, filter_user_prompts, PromptFilterError
-from ..integrations.wan import WAN_FIRST_FRAME_DURATION
+from .adapters.wan import WAN_FIRST_FRAME_DURATION
 from ..integrations.openai_accounts import ACCOUNT_DB_FIELD, AccountRoutingError, openai_accounts, request_account_db
 
 
@@ -50,7 +50,8 @@ from .results import TERMINAL
 
 
 def _default_reference_mode(capabilities):
-    return "video" if "video" in capabilities.reference_modes else "images"
+    return next((mode for mode in ("video", "images", "text", "spatial")
+                 if mode in capabilities.reference_modes), "images")
 
 
 def create_video_router(service):
@@ -540,7 +541,7 @@ def create_video_router(service):
             audio_mode = "bgm" if audio_options["musicEnabled"] else "generated"
         voice_reference = body.get('audioMode', saved_options.get('audioMode')) == 'voice_reference'
         if voice_reference:
-            from .replicate import HAILUO_MODEL
+            from .adapters.replicate import HAILUO_MODEL
 
             if (capabilities.model != HAILUO_MODEL or len(audio_assets) != 1
                     or not audio_options.get('voiceEnabled') or audio_options.get('musicEnabled')
@@ -563,9 +564,9 @@ def create_video_router(service):
             raise HTTPException(400, detail='의상 자동 생성 설정은 켜기 또는 끄기로 지정하세요.')
         if auto_wardrobe:
             options['autoWardrobe'] = True
-        from .replicate import HAPPYWAN_MODEL
+        from .adapters.replicate import HAPPYWAN_MODEL
         if capabilities.model == HAPPYWAN_MODEL:
-            photorealistic = body.get("photorealistic", saved_options.get("photorealistic", False))
+            photorealistic = body.get("photorealistic", saved_options.get("photorealistic", True))
             if not isinstance(photorealistic, bool):
                 raise HTTPException(400, detail="실사화 설정은 켜기 또는 끄기로 지정하세요.")
             options["photorealistic"] = photorealistic
@@ -628,6 +629,7 @@ def create_video_router(service):
         if not isinstance(requested_mode, str) or requested_mode not in (
             "auto",
             CAMERA_MP4_MODE,
+            "text",
             "images",
             "video",
             "spatial",
@@ -763,7 +765,7 @@ def create_video_router(service):
                 "references" if camera_mp4 or requested_mode == "text_continuity" else
                 ("references" if include_video else "first_frame")
                 if options.get("identityComparison") == "B"
-                else body.get("spatialInput", saved_options.get("spatialInput", "references"))
+                else body.get("spatialInput", saved_options.get("spatialInput", capabilities.spatial_inputs[0]))
             )
             if opening is not None and spatial_input != "first_frame":
                 raise HTTPException(400, detail="콘티 첫 프레임은 다른 참조 모드와 함께 설정할 수 없습니다.")
@@ -846,6 +848,8 @@ def create_video_router(service):
                     log_message(resolution), log_message(region),
                 )
             raise HTTPException(400, detail=str(error)) from None
+        if mode == "text" and (assets or options.get("storyboardFrame") or audio_assets):
+            raise HTTPException(400, detail="텍스트 전용 생성에서는 참조 에셋을 해제하세요.")
         excluded = set((context or {}).get("excludedAssetIds", ()))
         if excluded:
             assets = [asset for asset in assets if asset['id'] not in excluded]
