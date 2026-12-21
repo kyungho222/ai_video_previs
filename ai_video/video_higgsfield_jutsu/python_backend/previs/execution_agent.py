@@ -171,6 +171,8 @@ async def review_execution(request, job, design, emit, prepare_execution):
              'Check whether reach, hold and ownership refer to the object actually handled in the source. '
              'Proximity or gaze at an object does not justify contact. Cite the source phrase that identifies '
              'the actual interaction or describes the object as a visual or spatial reference. '
+             'For a small control, check the host prop, holding hand, pose and timed cut or result. '
+             'Check the control action itself only if the user explicitly requests a close-up of that action. '
              'If one phrase contains both gross blocking and details, review only the gross blocking. '
              'If you classify a detail, its scope is proxy_detail; use essential only for the '
              'blocking-level requirements above. Return matched when those requirements are satisfied. '

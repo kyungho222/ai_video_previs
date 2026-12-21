@@ -5,7 +5,7 @@ import re
 from ..resources.scene_props import CATALOG, scene_prop_parts
 from .object_union import _mentions, REFERENCE_NOUNS
 from .scene_contract import action_channel
-from ..resources.scene_motion import PROP_ACTIONS, sample_track, human_pose, face_camera_yaw, scene_is_gaze
+from ..resources.scene_motion import PROP_ACTIONS, sample_track, human_pose, face_camera_yaw, scene_is_gaze, rebase_motion_position
 
 
 def _history_rows(history):
@@ -224,6 +224,77 @@ def initial_direction_evidence(source, cards, registry):
     if entrances:
         result["laterEntrances"] = [{"actor": actor, "firstEntranceCard": card} for actor, card in entrances.items()]
     return result
+
+
+def source_required_events(source, subjects):
+    """Trace explicit actions and named prop use without inventing a wearer or prerequisite."""
+    from ..scenario.sections import mask_dialogue
+    from .scene_intent import operation_closeup_requested, source_scene_sections
+    from .scene_relations import object_reference_candidates
+
+    events = list(source_blocking_requirements(source, subjects))
+    people = [row for row in subjects if row.get("kind") == "human" and row.get("required", True)]
+    for card, section in enumerate(source_scene_sections(source)):
+        body = _SOURCE_STAGING.split(section["text"], maxsplit=1)[0]
+        detail_closeup = operation_closeup_requested(section["text"])
+        for clause in re.finditer(r"[^.!?。;\n]+", mask_dialogue(body)):
+            text = clause[0]
+            if _SOURCE_NEGATION.search(text):
+                continue
+            for use in re.finditer(
+                    r"(?<![가-힣])(?P<prop>[가-힣A-Za-z0-9_-]+)(?:을|를)\s*"
+                    r"(?P<operation>누른다|누르며|누르고|눌러|조작한다|조작하며|조작하고)", text):
+                if not detail_closeup and not use["operation"].startswith("조작"):
+                    continue
+                props = object_reference_candidates(subjects, use["prop"], kind="prop")
+                if len(props) != 1:
+                    continue
+                owners = [ids for match in _SOURCE_ACTOR.finditer(text[:use.start()])
+                          if (ids := object_reference_candidates(people, match[1], kind="human"))]
+                actors = owners[-1] if owners else {row["id"] for row in people}
+                if len(actors) == 1:
+                    quote_end = clause.start() + use.end()
+                    events.append({"sourceCard": card, "subject": next(iter(actors)), "target": next(iter(props)),
+                                   "action": "prop_use", "acceptableActions": ["press_button", "hold", "reach", "push"],
+                                   "sourceQuote": body[clause.start():quote_end].strip()})
+    return [{"eventId": f"event_{index}", **row} for index, row in enumerate(events, 1)]
+
+
+def required_event_coverage(events, direction, execution, *, source=""):
+    """Track proxy coverage from the proposed beat to the compiled timeline."""
+    beats = direction.get("beats", ())
+    tracks = execution.get("tracks", ())
+    represented = set()
+    compiled = set()
+    results = []
+    possession_gaps = {(row["sourceCard"], row["subject"], row["target"])
+                       for row in _planned_possession_gaps(source, execution)}
+    held_goals = {(shot.get("sourceCard", 0), goal["owner"], goal["prop"])
+                  for shot in execution.get("scenes", ()) for goal in (shot.get("continuity") or {}).get("heldAfter", ())}
+    for event in events:
+        def matches(action):
+            return (action.get("subject") == event["subject"] and action.get("action") in event["acceptableActions"]
+                    and ("target" not in event or event["target"] in (action.get("target"), action.get("interactionTarget"))))
+
+        design_hit = next(((index, action) for index, beat in enumerate(beats)
+                           if beat.get("card", 0) == event["sourceCard"]
+                           for action, entry in enumerate(beat.get("actions", ()))
+                           if (index, action) not in represented and matches(entry)), None)
+        track_hit = next((index for index, track in enumerate(tracks)
+                          if index not in compiled and track.get("sourceCard", 0) == event["sourceCard"]
+                          and matches(track)), None)
+        if design_hit is not None:
+            represented.add(design_hit)
+        if track_hit is not None:
+            compiled.add(track_hit)
+        goal = event["sourceCard"], event["subject"], event.get("target")
+        possession = ("missing" if goal in possession_gaps else "represented") if goal in held_goals else None
+        results.append({**event, "design": "represented" if design_hit is not None else "missing",
+                        "execution": "represented" if track_hit is not None else "missing",
+                        **({"executionPossession": possession} if possession else {}),
+                        **({"sourceBeat": design_hit[0]} if design_hit is not None else {}),
+                        **({"interval": [tracks[track_hit]["start"], tracks[track_hit]["end"]]} if track_hit is not None else {})})
+    return results
 
 
 def source_blocking_gaps(source, design):
@@ -638,8 +709,25 @@ def audit_execution_measurements(plan, runtime, *, direction=None, source=''):
             record(kind if angles else 'required_measurement_missing',
                    'unverified' if len(angles)!=len(values) or not angles else 'matched' if max(angles)<=limit else 'mismatch',
                    subject=ident,start=shot['start'],end=shot['end'],maximumAngle=max(angles,default=None), limit=limit, field=field)
+    root_anchors = {}
+    for anchor in runtime.get('rootContinuity', ()):
+        key = (anchor['subject'], anchor['start'], anchor['end'])
+        root_anchors.setdefault(key, []).append(anchor)
     for track in plan.get('tracks',[]):
         values=[(row,s) for row in frames if track['start']<=row['time']<track['end'] for s in row['subjects'] if s['id']==track['subject']]
+        if (track.get('motion') or {}).get('mode') == 'drop':
+            ordered = sorted(values, key=lambda item: item[0]['time'])
+            heights = [obj['worldPosition'][2] for _, obj in ordered
+                       if isinstance(obj.get('worldPosition'), (list, tuple))
+                       and len(obj['worldPosition']) == 3 and _measurement_number(obj['worldPosition'][2])]
+            rise = max((end - start for start, end in zip(heights, heights[1:])), default=0.)
+            descent = heights[0] - heights[-1] if heights else 0.
+            status = ('unverified' if len(heights) < 2 else
+                      'mismatch' if rise > .005 or descent <= .005 else 'matched')
+            record('gravity_drop_direction', status, subject=track['subject'], target=track.get('target'),
+                   start=track['start'], end=track['end'], measuredSamples=len(heights),
+                   maximumRise=round(rise, 5), verticalDescent=round(descent, 5))
+            continue
         if (track.get('motion') or {}).get('mode') == 'pass_by':
             actor, target = track['subject'], track['target']
             paired = []
@@ -680,6 +768,14 @@ def audit_execution_measurements(plan, runtime, *, direction=None, source=''):
                 desired=list(state['position'])
                 if kind=='human':
                     pose=human_pose(state);desired[2]+=pose['jump']+.1*pose['fall']
+                interval = state.get('rootMotion')
+                if interval:
+                    anchors = root_anchors.get((track['subject'], *interval), ())
+                    anchor = next((item for item in reversed(anchors) if item['firstFrameTime'] <= row['time']), None)
+                    if anchor:
+                        first = anchor['firstFrameTime']
+                        progress = min(1., (row['time'] - first) / max(1 / 24, anchor['end'] - first - 1 / 24))
+                        desired = rebase_motion_position(desired, anchor['plannedStart'], anchor['executedStart'], progress)
                 errors.append(math.dist(position,desired))
                 camera_facing=any(t['subject']==track['subject'] and t.get('faceCamera')
                     and t['action']=='turn' and t.get('bodyPart')!='head'

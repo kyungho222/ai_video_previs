@@ -409,14 +409,14 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
                 next_targets = following['camera'].get('focus', ())
                 if len(next_targets) == 1 and next_targets[0] not in targets:
                     destination = next_targets[0]
-            handoff = {'kind': 'camera', 'stage': 'previs', 'purpose': 'structure',
+            camera_handoff = {'kind': 'camera', 'stage': 'previs', 'purpose': 'structure',
                        'reason': finding['kind'], 'completionTarget': 'final_video_model',
                        'validationStatus': 'mismatch', 'sourceCard': shot.get('sourceCard'),
                        'time': [shot['start'], shot['end']], 'subjects': list(targets)}
             if destination:
-                handoff['target'] = destination
-            if handoff not in deferred:
-                deferred.append(handoff)
+                camera_handoff['target'] = destination
+            if camera_handoff not in deferred:
+                deferred.append(camera_handoff)
         if path == 'camera' or kind in ('face_direction', 'body_direction', 'framing'):
             category = 'camera'
         elif path == 'contacts' or kind in ('character_contact', 'hold_contact', 'prop_interaction', 'prop_final_state'):

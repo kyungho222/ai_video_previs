@@ -352,9 +352,10 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         ]
     gemma_initial = not repairing and model in ('gemma4-26b-a4b-it', 'google/gemma-4-26B-A4B-it')
     if not repairing and cards:
-        from ..scene.scene_execution_audit import initial_direction_evidence, source_blocking_requirements
+        from ..scene.scene_execution_audit import initial_direction_evidence, source_required_events
 
-        requirements = list(source_blocking_requirements(registry_source, registry['objects']))
+        requirements = source_required_events(registry_source, registry['objects'])
+        job['sourceRequiredEvents'] = requirements
         if requirements:
             payload['sourceBlockingRequirements'] = requirements
         if gemma_initial and (evidence := initial_direction_evidence(registry_source, cards, registry['objects'])):
@@ -449,7 +450,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                 value = {key: item for key, item in value.items() if key != 'assetBindings'}
             job['rawSceneDirection'] = value
             candidate = deepcopy(value)
-            hand_details = omit_previs_hand_details(candidate)
+            hand_details = omit_previs_hand_details(candidate, registry_source)
             if hand_details:
                 job.setdefault('directionAdjustments', []).extend(hand_details)
                 emit('log', f'[previs-design] 세부 손동작 영상 연출 위임 · {len(hand_details)}건')

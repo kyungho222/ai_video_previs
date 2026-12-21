@@ -80,7 +80,10 @@ def _seat_reference_resolutions(text):
 
 
 def _mentions(text, *, include_unmodeled=False, include_context=False):
+    from .scene_intent import attached_control_offsets
+
     text = _visual_inventory_source(text)
+    attached_controls = set(attached_control_offsets(text))
     matches = []
     vocabulary={key:value[0] for key,value in CATALOG.items()}
     if include_unmodeled:vocabulary.update(REFERENCE_NOUNS)
@@ -115,6 +118,8 @@ def _mentions(text, *, include_unmodeled=False, include_context=False):
     selected = []
     for start, end, key, word in sorted(matches, key=lambda m: (m[0], -(m[1] - m[0]))):
         context = text[max(0, start - 32):start]
+        if start in attached_controls:
+            continue
         if (key == 'button' and has_capture_device
                 and re.search(r'(?:셔터|shutter)\s*$', context, re.I)
                 and not re.search(r'(?:별도|독립형|리모컨|원격|\bremote\b|\bseparate\b)[^.!?\n]*$', context, re.I)):
@@ -255,15 +260,18 @@ def _known_person(subject):
     return category, int(match.group(2))
 
 
-def _registry_source(source):
+def _registry_source(source, *, keep_scene_boundaries=False):
     """Inventory evidence excludes titles and spoken/printed quotation contents."""
     text = re.sub(r'"(?:\\.|[^"\\])*"|“[^”]*”', '', str(source or ''))
     lines=[]
+    kinds = r'장면|scene|shot|씬' if keep_scene_boundaries else r'장면|scene|shot'
     for line in text.splitlines():
         if re.match(r'^\s*(?:#{1,6}\s*)?(?:제목|title)\s*[:：]',line,re.I):continue
-        heading=re.match(r'^\s*(?:#{1,6}\s*)?(?:장면|scene|shot)\s*\d+\s*[.:：)\-]?\s*(.*)',line,re.I)
+        heading = re.match(rf'^\s*(?:#{{1,6}}\s*)?(?:{kinds})\s*(\d+)\s*[.:：)\-]?\s*(.*)', line, re.I)
         if heading:
-            tail=heading[1]
+            if keep_scene_boundaries:
+                lines.append(f'## 씬 {heading[1]}')
+            tail = heading[2]
             # A heading-only title is not an object declaration; inline action
             # sentences and explicitly labeled directions remain source evidence.
             if not (re.search(r'다[.!?。]?\s*$',tail) or
@@ -454,7 +462,7 @@ def normalize_previs_cast(value):
 def build_object_registry(source, *, baseline=None, assets=(), confirmed_cast=(), fixed_cast=False):
     """Freeze supported identity facts, never fabricate execution geometry."""
     from .scene_contract import KINDS, SceneValidationError, cast_capacity_issues
-    text = _visual_inventory_source(_registry_source(source))
+    text = _visual_inventory_source(_registry_source(source, keep_scene_boundaries=True))
     rows = []
     for row in (baseline or {}).get('subjects', []):
         if not isinstance(row, dict) or not isinstance(row.get('id'), str) or row.get('kind') not in KINDS:

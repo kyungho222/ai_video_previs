@@ -201,3 +201,37 @@ def test_gemma_first_design_request_binds_continuous_prop_gaze_and_camera():
     assert by_kind[0]["gaze"]["target"] == "requested_window"
     assert by_kind[0]["camera"]["sourceQuote"] == "정면 고정."
     assert by_kind[1]["camera"]["sourceQuote"] == "나침반 클로즈업."
+
+
+def test_required_events_distinguish_missing_design_from_missing_compilation():
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.object_union import build_object_registry
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_execution_audit import (
+        required_event_coverage, source_required_events,
+    )
+
+    source = (
+        '## 씬 1. 작동\n남성이 리모컨을 조작한다.\n'
+        '## 씬 2. 정지\n남성은 리모컨을 누르지 않는다.'
+    )
+    registry = build_object_registry(source)['objects']
+    events = source_required_events(source, registry)
+    assert len(events) == 1
+    event = events[0]
+    assert (event['sourceCard'], event['subject'], event['target']) == (0, 'requested_male_1', 'requested_remote')
+    wrong = {'subject': event['subject'], 'target': 'other_prop', 'action': 'reach'}
+    action = {**wrong, 'target': event['target']}
+    direction = {'beats': [{'card': 0, 'actions': [wrong]}, {'card': 1, 'actions': [action]}]}
+    assert required_event_coverage(events, direction, {})[0]['design'] == 'missing'
+    direction['beats'][0]['actions'].append(action)
+    assert required_event_coverage(events, direction, {})[0]['execution'] == 'missing'
+    tracks = {'tracks': [{**action, 'sourceCard': 0, 'start': 2.0, 'end': 3.0}]}
+    result, = required_event_coverage(events, direction, tracks)
+    assert (result['design'], result['execution'], result['interval']) == ('represented', 'represented', [2, 3])
+    tracks['scenes'] = [{'end': 2, 'sourceCard': 0, 'continuity': {'heldAfter': [
+        {'owner': event['subject'], 'prop': event['target'], 'sourceQuote': event['sourceQuote']},
+    ]}}]
+    result, = required_event_coverage(events, direction, tracks, source=source)
+    assert result['executionPossession'] == 'missing'
+    tracks['initialOwnership'] = [{'owner': event['subject'], 'prop': event['target']}]
+    result, = required_event_coverage(events, direction, tracks, source=source)
+    assert result['executionPossession'] == 'represented'

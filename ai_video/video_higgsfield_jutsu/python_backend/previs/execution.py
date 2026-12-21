@@ -272,6 +272,16 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         if (job.get('executionPreflight') or {}).get('patchedPaths'):
             issues = source_design_gaps(blocking_source, design)
             coverage.update(status='issues_found' if issues else 'no_gaps_detected', issues=issues)
+        from ..scene.scene_execution_audit import required_event_coverage
+        raw_direction = job.get('rawSceneDirection') or job.get('sceneDirection') or {}
+        events = required_event_coverage(job.get('sourceRequiredEvents', ()), raw_direction, design, source=blocking_source)
+        if events:
+            coverage['requiredEvents'] = events
+            raw_missing = sum(row['design'] == 'missing' for row in events)
+            execution_missing = sum(row['execution'] == 'missing' for row in events)
+            possession_missing = sum(row.get('executionPossession') == 'missing' for row in events)
+            emit('log', f'[previs-design-coverage] 필수 사건 {len(events)}건 · 최초 설계 누락 {raw_missing}건'
+                        f' · 실행 트랙 누락 {execution_missing}건 · 소지 조건 누락 {possession_missing}건')
         emit('log', f"[previs-design-coverage] Blender 실행 전 원문 대조 · 설계 누락 {len(coverage['issues'])}건")
     from ..scene.scene_measurement_requirements import (
         extract_measurement_requirements, preserves_pickup_actions, realize_cradle_goals,
@@ -283,7 +293,16 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     emit('checkpoint', None)
     from .hybrid_motion import prepare_motion
     motion_code = await prepare_motion(review_request, job, design, emit)
-    compile_options = {'motion_code': motion_code} if motion_code else {}
+    from ..scene.scene_intent import control_shot_actor_focus, previs_control_holds, previs_display_changes
+    display_changes = previs_display_changes(job.get('sceneDirection'), design, blocking_source)
+    control_holds = previs_control_holds(job.get('sceneDirection'), design, blocking_source)
+    control_shot_actor_focus(job.get('sceneDirection'), design, blocking_source, control_holds)
+    compile_options = {'motion_code': motion_code, 'display_changes': display_changes, 'control_holds': control_holds}
+    job['previsControlHolds'] = control_holds
+    if display_changes:
+        job['previsDisplayChanges'] = display_changes
+    else:
+        job.pop('previsDisplayChanges', None)
     code = compile_scene(design, job['duration'], job['aspect'], job_id=job['id'], **compile_options)
     # Parse/compile locally before any project mutation; model strings are literals only.
     compile(code, '<server-owned-scene>', 'exec')
@@ -299,7 +318,8 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                     f'{len(prepared_code.encode("utf-8"))}바이트')
     if motion_code and len(prepared_code.encode('utf-8')) > HIGGSFIELD_PYTHON_BYTES:
         job['hybridMotion']['status'] = 'skipped_size_limit'
-        code = compile_scene(design, job['duration'], job['aspect'], job_id=job['id'], compact_data=True)
+        code = compile_scene(design, job['duration'], job['aspect'], job_id=job['id'],
+                             compact_data=True, display_changes=display_changes, control_holds=control_holds)
         prepared_code = prepare_cloud_python(code)
     job['sceneAdapter']['executionBytes'] = len(prepared_code.encode('utf-8'))
     job.setdefault('pipelineTiming',{})['python_execution_preparation']=time.monotonic()-prepared_started

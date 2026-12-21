@@ -798,6 +798,51 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
             'background': deepcopy(source.get('background')), 'tracks': tracks, 'scenes': scenes}
 
 
+_FALLING = re.compile(r'떨어(?:진|지|져|졌|뜨리)|낙하|추락|\b(?:falls?|fell|falling|drop(?:s|ped|ping)?)\b', re.I)
+_LAUNCHED = re.compile(r'던지|던진|던져|차서|발로\s*차|튀어|튕|\b(?:throws?|threw|thrown|toss\w*|kick\w*|bounc\w*)\b', re.I)
+
+
+def normalize_gravity_drops(tracks, subjects, source, adjustments=None):
+    """Keep source-backed passive falls out of the endpoint-fit throw solver."""
+    from .scene_execution_links import _mentions_entity
+    from .scene_intent import source_quote_match, source_scene_sections
+    from ..scenario.sections import mask_dialogue
+
+    props = {row['id']: row for row in subjects if row.get('kind') == 'prop'}
+    sections = source_scene_sections(source)
+    for row in tracks:
+        motion = row.get('motion') or {}
+        ident = row.get('subject')
+        if (ident not in props or row.get('action') not in ('move', 'fly')
+                or motion.get('mode') not in (None, 'linear', 'ballistic', 'drop')):
+            continue
+        quote = motion.get('evidence') or ''
+        card = row.get('sourceCard')
+        context = sections[card]['text'] if type(card) is int and 0 <= card < len(sections) else str(source or '')
+        if (not source_quote_match(quote, context) or not _mentions_entity(quote, props[ident])
+                or not _FALLING.search(quote) or re.search(r'않|말고|\b(?:not|never)\b', quote, re.I)
+                or any(_LAUNCHED.search(line) and _mentions_entity(line, props[ident])
+                       for line in re.split(r'[.!?;\n]+', mask_dialogue(context)))):
+            continue
+        if any(t.get('target') == ident and t.get('action') in ('throw_arm', 'kick', 'kick_left', 'swing_equipment')
+               and t['start'] <= row['start'] < t['end'] for t in tracks):
+            continue
+        before = deepcopy(row)
+        row.update(action='move', motion={**motion, 'mode': 'drop'})
+        row.pop('motionPath', None)
+        for release in tracks:
+            if (release.get('target') == ident and release.get('ownership') == 'release'
+                    and abs(release['start'] - row['start']) <= 1 / 24 and release.get('releaseTarget')):
+                support = release['releaseTarget']
+                release['releaseTarget'] = None
+                if adjustments is not None:
+                    adjustments.append({'reason': 'gravity_drop_replaces_placement', 'subject': ident,
+                                        'before': support, 'sourceQuote': quote})
+        if adjustments is not None and row != before:
+            adjustments.append({'reason': 'source_backed_gravity_drop', 'subject': ident,
+                                'before': before, 'after': deepcopy(row), 'sourceQuote': quote})
+
+
 def _resolve_object_actions(tracks, subjects, ownership, adjustments, *, source_text=None):
     """Compile object paths and leave controlled placement to the confirmed grip."""
     from .scene_relations import source_has_coordinates
@@ -805,6 +850,7 @@ def _resolve_object_actions(tracks, subjects, ownership, adjustments, *, source_
     from ..resources.scene_props import scene_anchor_definitions, scene_support_is_planar
     from ..resources.scene_motion import _scene_rotate_xy
 
+    normalize_gravity_drops(tracks, subjects, source_text, adjustments)
     by_id = {row['id']: row for row in subjects}
     redundant = set()
     for index, row in enumerate(tracks):

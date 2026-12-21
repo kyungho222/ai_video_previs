@@ -4,7 +4,26 @@ import math as _scene_math
 if globals().get('__package__'):
     from .object_motion import previs_ballistic_between, previs_bounce_sample
 
-OBJECT_FLIGHT_MODES = ('ballistic', 'bounce', 'roll')
+OBJECT_FLIGHT_MODES = ('ballistic', 'drop', 'bounce', 'roll')
+
+
+def gravity_drop_position(origin, destination, elapsed, available):
+    """Drop from rest and stop at the first lower endpoint."""
+    height = origin[2] - destination[2]
+    if height <= 0:
+        return list(origin)
+    travel = min(available, (2 * height / 9.81) ** .5)
+    if travel <= 0 or elapsed >= travel:
+        return list(destination)
+    progress = (max(0., elapsed) / travel) ** 2
+    return [start + (end - start) * progress for start, end in zip(origin, destination)]
+
+
+def rebase_motion_position(position, planned_start, executed_start, progress):
+    """Join the previous evaluated pose to the authored path and endpoint."""
+    weight = 1. - progress * progress * (3. - 2. * progress)
+    return [point + (actual - planned) * weight
+            for point, planned, actual in zip(position, planned_start, executed_start)]
 
 
 EXPRESSION_ACTIONS = ('smile','laugh','sad','cry','angry','surprised','embarrassed','thoughtful','tense','neutral')
@@ -167,6 +186,8 @@ def _scene_segment_position(plan, actor, track, origin, destination, u, trail=()
         duration=track['end']-track['start']
         if mode=='ballistic':
             return list(previs_ballistic_between(origin,destination,duration,u*duration)['position'])
+        if mode == 'drop':
+            return gravity_drop_position(origin, destination, u * duration, duration)
         if mode=='bounce' and abs(origin[2]-destination[2])<=1e-6:
             radius=max(.005,actor['size'][2]*.5)
             restitution=.55
@@ -231,11 +252,11 @@ def _sample_single_track(plan, subject_id, time, release=None):
             continue
         if track['action']=='idle':
             continue
+        if time < track['start']:
+            break
         if release and track['start']>=release[0]:
             position,yaw=release[1:]
             release=None
-        if time < track['start']:
-            break
         span = track['end'] - track['start']
         u = min(1., max(0., (time - track['start']) / span))
         smooth = u * u * (3 - 2 * u)
@@ -260,6 +281,7 @@ def _sample_single_track(plan, subject_id, time, release=None):
         locomotion_posture = track.get('locomotionPosture') if track['action'] in ('walk', 'move', 'run') else None
         if time < track['end']:
             return {'position': current, 'yaw': current_yaw, 'action': track['action'],
+                    'rootMotion': (track['start'], track['end']),
                     'phase': 1. if track.get('initialPosture') else u, 'seconds': time - track['start'], 'target': track['target'],
                     'posture': locomotion_posture or (None if track['action'] in ('move','walk','run','jump','fly') else posture),
                     **({'locomotionPosture': locomotion_posture} if locomotion_posture else {}),

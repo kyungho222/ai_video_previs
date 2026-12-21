@@ -48,6 +48,9 @@ what should remain unchanged. For visible actions specify the working joints, su
 or contact point and the key poses. Keep hand and finger articulation out of action checks.
 Plan coarse arm movement and meaningful contact, with simple hands and neutral fingers.
 Leave conversational hand gestures, hand hearts and finger choreography for the final video.
+For small prop controls, plan the host prop, the holding hand, posture and timed visible state
+change or cut. Include the fine operation itself only when the user explicitly requests a
+close-up of operating that control. Do not model built-in controls as separate owned props.
 Choose a readable palette for the requested outfits, identifying props and setting.
 Specify the camera subject, framing, angle, motion and cut timing independently from actor motion.
 Classify authored words by scene context in textRequirements. Use dialogue for intentionally audible
@@ -270,6 +273,9 @@ including when revising old scripts. Show gaze with head orientation and body fa
 For articulated movement distinguish root travel, torso facing, head turn and limb direction.
 Use rigid hands with neutral fingers. Omit conversational hand gestures, hand hearts and finger
 choreography. Keep coarse arm movement, prop ownership and required contact poses.
+For small controls, preserve the holding hand, posture and screen or cut timing from the analysis.
+Show the physical operation only in an explicit close-up of that operation. Use simple contact
+and movement of the control on the host prop in that shot.
 Use previs_point_bone(rig, bone_name, direction_world, frame) for unconstrained limbs: its vector
 aims the bone from joint to tip in world space. Key parent before child, alternate hip/knee and
 shoulder/elbow motion during steps and settle on arrival. For interiors build floor and intersecting

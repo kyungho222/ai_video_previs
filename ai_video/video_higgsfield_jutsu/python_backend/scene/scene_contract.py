@@ -108,7 +108,7 @@ SCENE_SCHEMA['properties']['tracks']['items']['properties']['locomotionPosture']
     'type': 'string', 'enum': ['crouch'],
 }
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['motion']['properties']['mode']={
-    'type':['string','null'],'enum':[None,'approach','follow','alongside','pass_by','retreat','slow','backward','sideways','detour','stairs_up','stairs_down','ramp','linear','ballistic','bounce','roll','dribble']}
+    'type':['string','null'],'enum':[None,'approach','follow','alongside','pass_by','retreat','slow','backward','sideways','detour','stairs_up','stairs_down','ramp','linear','ballistic','drop','bounce','roll','dribble']}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['motionPath'] = {
     **array({'type':'array','items':{'type':'number','minimum':-50,'maximum':50},'minItems':3,'maxItems':3}),
     'minItems':1,'maxItems':32,
@@ -364,7 +364,7 @@ def validate_scene(value, duration, scene_count=None):
         if t.get('action') in PAIR_ACTIONS + ('listen',) and (not isinstance(target,str) or kinds.get(target)!='human' or target==actor):
             fail(path+'.target','character interaction requires a registered human partner')
         mode=(t.get('motion') or {}).get('mode') if isinstance(t.get('motion'),dict) else None
-        if mode in ('ballistic','bounce','roll') and (kinds.get(actor)!='prop' or t.get('action') not in ('move','fly')
+        if mode in ('ballistic','drop','bounce','roll') and (kinds.get(actor)!='prop' or t.get('action') not in ('move','fly')
                 or (t.get('motion') or {}).get('reference')!='absolute' or t.get('motionPath')):
             fail(path+'.motion','object physics requires a prop, absolute endpoints and no intermediate path')
         if mode=='dribble' and (kinds.get(actor)!='prop' or kinds.get(target)!='human'

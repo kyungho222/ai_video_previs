@@ -1,4 +1,6 @@
 """Previs generation ordering and stable legacy pipeline entry points."""
+import asyncio
+import os
 import time
 import httpx
 from copy import deepcopy
@@ -124,6 +126,8 @@ async def _build_scene_attempt(request, client, job, history, emit):
         design = await plan_scene(request, job, history, emit)
     except SceneObjectLinkError as error:
         _record_validation_warning(job, {'issues': error.issues}, 'subject_handoff')
+        if job.get('gemmaOnlyEvaluation'):
+            raise
         design = fallback_previs_scene(job, prefer_existing=False)
         emit('log', '[previs-validation] 객체 검증 미확정 · 최소 장면으로 렌더링 · 원문 연출은 영상에 위임')
     except recoverable as error:
@@ -136,6 +140,8 @@ async def _build_scene_attempt(request, client, job, history, emit):
             record(error, 'planning')
             raise
         record(error,'planning')
+        if job.get('gemmaOnlyEvaluation'):
+            raise
         design=fallback_previs_scene(job)
         emit('log',f"[previs-fallback] 설계 오류 기록 · 대체 방식={job['previsFallback']['mode']} · 추가 AI 호출 없음")
     resumed_before_submission = False
@@ -175,8 +181,8 @@ async def _build_scene_attempt(request, client, job, history, emit):
                 except recoverable as final_error:
                     record(final_error,'finalization')
                     raise
-            if job.get('previsFallback',{}).get('used'):
-                # Bounded recovery, no repeated scene rebuilding on the same fault.
+            if job.get('gemmaOnlyEvaluation') or job.get('previsFallback',{}).get('used'):
+                # Bounded recovery, no repeated or placeholder rebuilding on the same fault.
                 raise
             if (job.get('projectCreation') or {}).get('state') in ('submitted','unconfirmed'):
                 raise
@@ -194,7 +200,12 @@ async def run(agent, job, history, emit):
     job['chatModel'] = model
     job['initialDesignRequestedModel'] = (model if direct_script or gemma_json
                                           else getattr(agent, 'initial_design_model', DEFAULT_INITIAL_DESIGN_MODEL))
-    job['repairModel'] = model if direct_script else getattr(agent, 'repair_model', DEFAULT_REPAIR_MODEL)
+    gemma_only = (gemma_json and os.environ.get('PREVIS_GEMMA_ONLY') == '1'
+                  and canonical_model(model) == canonical_model(DEFAULT_INITIAL_DESIGN_MODEL))
+    job['repairModel'] = model if direct_script or gemma_only else getattr(agent, 'repair_model', DEFAULT_REPAIR_MODEL)
+    if gemma_only:
+        job['gemmaOnlyEvaluation'] = True
+        emit('log', '[previs-mode] Gemma 단독 검증 · 대체 모델 차단 · 최초 설계 요청 최대 180초')
     job['designBudget'] = {'used': 0, 'limit': DESIGN_ATTEMPT_LIMIT}
     # Keep the current scene pipeline and record quality findings without blocking the render.
     if not direct_script:
@@ -213,6 +224,8 @@ async def run(agent, job, history, emit):
                 '프리비즈 손 점유 설계 보정': 'ownershipDesignRepair',
                 PREFLIGHT_REPAIR_STAGE: 'executionPreflight',
             }.get(stage_label)
+            if gemma_only and path == 'responses' and not admission:
+                body = {**body, 'model': model}
             if path == 'responses' and not admission:
                 if not repair_record and not execution_review and not direct_stage and stage_label != INITIAL_DESIGN_STAGE:
                     body = {**body, 'model': model}
@@ -238,11 +251,17 @@ async def run(agent, job, history, emit):
                 emit('log', f"[previs-feedback] 게이트웨이 호출 · {stage_label} · 요청 모델={body.get('model')}"
                      f" · 최초 설계 모델={job.get('initialDesignRequestedModel')}")
             try:
-                response = await request_openai(http, agent.api_key, path, body, emit,
-                                        stage_label=stage_label, allow_fallback=not (admission or repair_record or execution_review or direct_stage),
-                                        gemma_fallback_read_timeout=(90 if stage_label == INITIAL_DESIGN_STAGE else None),
-                                        usage_sink=record_usage,
-                                        job_id=job['id'], session_id=job.get('sessionId'))
+                timeout = 180 if gemma_only and stage_label == INITIAL_DESIGN_STAGE else None
+                async with asyncio.timeout(timeout):
+                    response = await request_openai(
+                        http, agent.api_key, path, body, emit, stage_label=stage_label,
+                        allow_fallback=not (gemma_only or admission or repair_record or execution_review or direct_stage),
+                        gemma_fallback_read_timeout=90 if stage_label == INITIAL_DESIGN_STAGE and not gemma_only else None,
+                        usage_sink=record_usage, job_id=job['id'], session_id=job.get('sessionId'))
+            except TimeoutError:
+                if timeout is None:
+                    raise
+                raise RuntimeError('Gemma 단독 최초 설계 요청이 180초 내 완료되지 않았습니다.') from None
             except Exception as error:
                 if traced:
                     emit('log', f'[previs-feedback] 게이트웨이 호출 실패 · {stage_label} · {type(error).__name__}')

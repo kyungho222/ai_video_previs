@@ -532,3 +532,192 @@ def test_unverified_movement_and_other_link_findings_remain_warnings():
               {'path': 'tracks[0].subject', 'message': 'unknown subject'}]
     reject_invalid_object_links(job, issues, 'execution_preparation')
     assert job['pythonValidationWarnings'][0]['issues'] == issues
+
+
+@pytest.mark.parametrize('held_prop', ['리모컨', '스마트폰'])
+def test_small_control_preserves_hold_posture_and_cut_without_registering_the_part(held_prop):
+    from copy import deepcopy
+
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_execution_audit import source_required_events
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_intent import omit_previs_hand_details
+
+    source = (f'## 씬 1. 착석\n남성이 오른손에 {held_prop}을 든 채 앉아 있다.\n'
+              f'## 씬 2. 전환\n남성이 {held_prop}의 전원 버튼을 누른다. 얼굴 클로즈업.\n')
+    registry = build_object_registry(source)['objects']
+    assert all(row.get('role') != 'button' for row in registry)
+    assert all(event['action'] != 'prop_use' for event in source_required_events(source, registry))
+
+    prop = next(row['id'] for row in registry if row['kind'] == 'prop')
+    actor = 'requested_male_1'
+    hold = {'subject': actor, 'action': 'hold', 'target': prop, 'hand': 'right', 'ownership': 'keep'}
+    sit = {'subject': actor, 'action': 'sit'}
+    press = {'subject': actor, 'action': 'press_button', 'target': 'requested_button', 'hand': 'right'}
+    direction = {
+        'initialOwnership': [{'prop': prop, 'owner': actor, 'hand': 'right'}],
+        'beats': [{'card': 0, 'seconds': 2, 'actions': [hold, sit], 'camera': {'framing': 'medium'}},
+                  {'card': 1, 'seconds': 3, 'actions': [press], 'camera': {'framing': 'close', 'transition': 'cut'}}],
+    }
+    expected = deepcopy(direction)
+    expected['beats'][1]['actions'] = []
+    removed, = omit_previs_hand_details(direction, source)
+    assert removed['before'] == press
+    assert direction == expected
+
+
+def test_explicit_control_insert_does_not_enable_pressing_in_other_scenes():
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_intent import omit_previs_hand_details
+
+    source = ('## 씬 1. 준비\n남성이 스위치를 누른다. 얼굴 클로즈업.\n'
+              '## 씬 2. 삽입\n남성이 스위치를 누르는 손을 클로즈업한다.\n')
+    press = {'subject': 'requested_male_1', 'action': 'press_button', 'target': 'requested_button'}
+    direction = {'beats': [
+        {'card': 0, 'actions': [press.copy()]},
+        {'card': 1, 'actions': [press.copy()]},
+    ]}
+    omit_previs_hand_details(direction, source)
+    assert direction['beats'][0]['actions'] == []
+    assert direction['beats'][1]['actions'] == [press]
+
+
+def test_display_markers_follow_only_source_linked_timing():
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_intent import previs_display_changes
+
+    quote = '새로운 제목이 나타난다.'
+    source = ('## 씬 1. 대기\n남성이 모니터를 본다.\n## 씬 2. 전환\n' + quote
+              + '\n## 씬 3. 데모\n모니터 화면에 데모가 재생된다.')
+    plan = {'subjects': [{'id': 'screen', 'label': '모니터', 'kind': 'prop'}],
+            'scenes': [{'sourceBeat': 0, 'start': 0}, {'sourceBeat': 2, 'start': 3.125},
+                       {'sourceBeat': 3, 'sourceCard': 2, 'start': 4.5}]}
+    direction = {'requirements': [
+        {'kind': 'screen_text', 'sourceQuote': quote, 'subjects': ['screen'], 'beats': [2, 3]},
+        {'kind': 'action', 'sourceQuote': '재생이 시작된다.', 'subjects': ['screen'], 'beats': [0]},
+    ]}
+    assert previs_display_changes(direction, plan, source) == [
+        {'subject': 'screen', 'time': 3.125}, {'subject': 'screen', 'time': 4.5}]
+
+
+def test_display_marker_is_packaged_for_blender_in_both_compilation_modes():
+    from ai_video.video_higgsfield_jutsu.python_backend.integrations.cloud_python import prepare_cloud_python
+    from ai_video.video_higgsfield_jutsu.python_backend.previs.compiler import compile_scene
+
+    plan = fallback_previs_scene({'duration': 5, 'request': '남성이 모니터를 바라본다.'})
+    monitor, = [row['id'] for row in plan['subjects'] if row['kind'] == 'prop']
+    marker = {'subject': monitor, 'time': 2.125}
+    for compact in (False, True):
+        code = compile_scene(plan, 5, '16:9', compact_data=compact, display_changes=[marker])
+        compile(prepare_cloud_python(code), '<previs-display-change>', 'exec')
+
+
+@pytest.mark.parametrize('name', ['손전등', '스마트폰'])
+@pytest.mark.parametrize('pickup', [False, True])
+def test_control_proxy_preserves_the_authored_hand_without_inventing_a_pickup(name, pickup):
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_intent import previs_control_holds
+
+    body = f'남성이 자세를 유지한 채 왼손으로 {name}의 버튼을 누른다.'
+    if pickup:
+        body = f'남성이 탁자에서 {name}을 집어 든다. ' + body
+    source = '## 씬 1. 준비\n남성이 걸어온다.\n## 씬 2. 조작\n' + body
+    plan = {'subjects': [{'id': 'a', 'label': '남성', 'kind': 'human'},
+                         {'id': 'p', 'label': name, 'kind': 'prop', 'size': [.12, .06, .1],
+                          'sizeMode': 'dimensions'}],
+            'scenes': [{'sourceCard': 0, 'sourceBeat': 0, 'start': 0},
+                       {'sourceCard': 1, 'sourceBeat': 1, 'start': 3}],
+            'tracks': [{'sourceCard': 1, 'sourceBeat': 1, 'subject': 'a', 'target': 'p',
+                        'action': 'reach', 'hand': 'right'}]}
+    holds = previs_control_holds({}, plan, source)
+    if pickup:
+        assert holds == []
+    else:
+        assert [(h['prop'], h['owner'], h['hand'], h['time']) for h in holds] == [('p', 'a', 'left', 3)]
+        assert plan['tracks'][0]['hand'] == 'right'
+
+
+def test_unlinked_display_change_uses_the_event_beat_instead_of_the_opening_shot():
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_intent import previs_display_changes
+
+    source = '## 씬 1. 소개\n인물이 걸어온 뒤, 화면에 제목이 나타난다.'
+    direction = {'beats': [
+        {'intent': 'Walk into the room.'},
+        {'intent': 'Change the screen to the title.', 'continuity': {'outcome': 'The title is displayed.'}},
+    ]}
+    plan = {'subjects': [{'id': 'screen', 'label': '모니터', 'kind': 'prop'}],
+            'scenes': [{'sourceCard': 0, 'sourceBeat': 0, 'start': 0},
+                       {'sourceCard': 0, 'sourceBeat': 1, 'start': 2.125}]}
+    assert previs_display_changes(direction, plan, source) == [{'subject': 'screen', 'time': 2.125}]
+
+
+def test_camera_runtime_finding_does_not_replace_the_scene_handoff_list():
+    from ai_video.video_higgsfield_jutsu.python_backend.previs.previs_reference import build_execution_contract
+
+    plan = fallback_previs_scene({'duration': 5, 'request': '남성이 서 있다.'})
+    source = {'sceneDesign': plan, 'sceneRenderGate': {'issues': [
+        {'kind': 'pan_motion_unobserved', 'shot': 0, 'path': 'camera'}]},
+        'sceneAdapter': {'unresolved': [{'reason': 'source_name_and_explicit_role_missing', 'path': 'subjects[0]'}]}}
+    contract = build_execution_contract(source, {})
+    assert any(row.get('reason') == 'pan_motion_unobserved' for row in contract['deferred'])
+    assert any((row.get('detail') or {}).get('reason') == 'source_name_and_explicit_role_missing'
+               for row in contract['deferred'])
+
+
+@pytest.mark.parametrize('label', ['책', '공'])
+def test_literal_prop_drop_uses_gravity_without_changing_an_authored_throw(label):
+    from copy import deepcopy
+    from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_direction import normalize_gravity_drops
+
+    quote = f'{label}이 바닥으로 툭 떨어진다.'
+    source = '## 씬 1. 낙하\n' + quote
+    subjects = [{'id': 'prop', 'label': label, 'kind': 'prop'}]
+    ballistic = {'action': 'move', 'subject': 'prop', 'sourceCard': 0, 'start': 1., 'end': 5.,
+                 'motion': {'mode': 'ballistic', 'reference': 'absolute', 'evidence': quote}}
+    drop = deepcopy(ballistic)
+    normalize_gravity_drops([drop], subjects, source)
+    assert drop['motion']['mode'] == 'drop'
+    launched = deepcopy(ballistic)
+    normalize_gravity_drops([launched], subjects, source + f' 남성이 {label}을 위로 던진다.')
+    assert launched == ballistic
+    no_evidence = deepcopy(ballistic)
+    normalize_gravity_drops([no_evidence], subjects, '## 씬 1. 이동\n물건이 옆으로 움직인다.')
+    assert no_evidence == ballistic
+
+
+def test_drop_height_is_monotonic_and_landing_ignores_extra_shot_time():
+    from ai_video.video_higgsfield_jutsu.python_backend.resources.scene_motion import gravity_drop_position
+
+    origin, landing = [1., 2., 1.], [1.1, 2., .5]
+    z = [gravity_drop_position(origin, landing, frame / 24, 5.)[2] for frame in range(121)]
+    assert z[0] == 1. and z[2] < z[0]
+    assert all(a >= b for a, b in zip(z, z[1:]))
+    assert gravity_drop_position(origin, landing, 1., 5.) == landing
+    assert gravity_drop_position(origin, [1., 2., 3.], 1., 5.) == origin
+
+
+def test_new_motion_starts_at_the_last_executed_pose_and_keeps_the_destination():
+    from ai_video.video_higgsfield_jutsu.python_backend.resources.scene_motion import rebase_motion_position
+
+    planned = [2., 0., .7]
+    previous = [2.5, -.4, .9]
+    destination = [4., 0., .5]
+    assert rebase_motion_position(planned, planned, previous, 0.) == previous
+    assert rebase_motion_position(destination, planned, previous, 1.) == destination
+    assert rebase_motion_position([3., 0., .6], planned, previous, .5) == [3.25, -.2, .7]
+
+
+def test_sampling_a_second_motion_keeps_its_preceding_endpoint_across_camera_cuts():
+    from ai_video.video_higgsfield_jutsu.python_backend.resources.scene_motion import sample_track
+
+    plan = {
+        'subjects': [{'id': 'a', 'kind': 'human', 'position': [0., 0., 0.], 'yaw': 0.}],
+        'tracks': [
+            {'subject': 'a', 'action': 'walk', 'position': [2., 0., 0.], 'yaw': 0.,
+             'target': None, 'start': 0., 'end': 2., 'channel': 'movement'},
+            {'subject': 'a', 'action': 'walk', 'position': [2., 3., 0.], 'yaw': 0.,
+             'target': None, 'start': 3., 'end': 5., 'channel': 'movement'},
+        ],
+        'scenes': [{'start': 0., 'end': 3., 'camera': {'transition': 'continuous'}},
+                   {'start': 3., 'end': 5., 'camera': {'transition': 'cut'}}],
+    }
+    assert sample_track(plan, 'a', 2.5)['position'] == [2., 0., 0.]
+    second = sample_track(plan, 'a', 3.)
+    assert second['position'] == [2., 0., 0.]
+    assert second['rootMotion'] == (3., 5.)
+    assert sample_track(plan, 'a', 5.)['position'] == [2., 3., 0.]

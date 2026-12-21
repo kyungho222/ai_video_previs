@@ -684,25 +684,237 @@ def _restore_requirement_quotes(direction, sections, request):
 
 
 PREVIS_HAND_DETAIL_ACTIONS = ('hand_heart',)
+_PREVIS_CONTROL_ACTIONS = ('press_button', 'zoom_phone')
+_CONTROL = r'(?:버튼|스위치|다이얼|조작부|키패드|레버|buttons?|switch(?:es)?|dials?|keypads?|levers?|controls?)'
+_FINE_OPERATION = re.compile(
+    rf'{_CONTROL}[^.!?\n]{{0,30}}(?:누르|누른|누름|눌러|돌리|돌린|조작|당기|밀어)|'
+    rf'(?:press(?:es|ing)?|push(?:es|ing)?|turn(?:s|ing)?|flip(?:s|ping)?|tap(?:s|ping)?)'
+    rf'\s+(?:[\w-]+\s+){{0,5}}{_CONTROL}\b|'
+    r'(?:손가락|엄지)[^.!?\n]{0,25}(?:누르|누른|누름|눌러|벌려)|'
+    r'\b(?:pinch(?:es|ing)? to zoom|finger tap(?:s|ping)?)\b', re.I)
+_DETAIL_FRAMING = re.compile(r'클로즈\s*업|극근접|접사|\b(?:close[\s-]*up|macro shot|insert shot)\b', re.I)
+_ATTACHED_CONTROL = re.compile(
+    rf'(?P<host>[가-힣A-Za-z0-9_-]+)의[ \t]+(?:[가-힣]+[ \t]+)?(?P<part>{_CONTROL})(?=[가-힣\W]|$)|'
+    rf'\b(?P<english>{_CONTROL})\s+(?:on|of)\s+(?:the\s+|a\s+)?[A-Za-z][\w-]*', re.I)
 
 
-def omit_previs_hand_details(direction):
+def operation_closeup_requested(source):
+    from ..scenario.sections import mask_dialogue
+
+    return any(_DETAIL_FRAMING.search(clause) and _FINE_OPERATION.search(clause)
+               for clause in re.split(r'[.!?;\n]+', mask_dialogue(str(source or ''))))
+
+
+def attached_control_offsets(source):
+    """Inventory excludes built-in controls unless their operation is filmed in detail."""
+    sections = source_scene_sections(source)
+    if not sections:
+        sections = [{'text': source}]
+    end = 0
+    for section in sections:
+        local = section['text']
+        start = source.find(local, end)
+        end = start + len(local)
+        if not operation_closeup_requested(local):
+            for match in _ATTACHED_CONTROL.finditer(local):
+                yield start + match.start('part' if match['part'] else 'english')
+
+
+def operation_only_measurement(value, quote):
+    """Operating a control does not establish acquisition or ongoing possession."""
+    return (value in ('acquire', 'initial_hold', 'retain') and _FINE_OPERATION.search(str(quote or ''))
+            and not re.search(r'꺼내|집어|쥐|소지|들고|손에|잡은|\b(?:holds?|held|holding|pick\w* up|tak\w*|grip\w*|carr\w*)\b',
+                              str(quote), re.I))
+
+
+_DISPLAY_EFFECT = re.compile(
+    r'전환|바뀌|바뀐|켜지|켜진|꺼지|꺼진|나타나|나타난|재생|'
+    r'\b(?:changes?|switch(?:es)?|turns? (?:on|off)|appears?|lights? up|starts? playing)\b', re.I)
+_DISPLAY_NOUN = re.compile(r'화면|스크린|모니터|텔레비전|전광판|\b(?:screen|display|monitor|television|tv)\b', re.I)
+_DISPLAY_NEGATED = re.compile(r'않|그대로|\b(?:not|unchanged)\b', re.I)
+_CONTROL_USE = re.compile(
+    r'(?<![\w])(?P<prop>[가-힣A-Za-z0-9_-]+)(?:을|를)\s*(?:누른|누르|눌러|조작하)|'
+    r'\b(?:press(?:es|ing)?|operate(?:s|d)?|operating)\s+(?:the\s+|a\s+)?'
+    r'(?P<english>[\w-]+(?:[ \t]+[\w-]+){0,3})(?=[.,;!?]|$)', re.I)
+_POSSESSION_CHANGE = re.compile(
+    r'꺼내|집어|줍|주워|건네|받아|내려놓|놓여|놓인|올려져|얹혀|손에서|'
+    r'\b(?:pick\w* up|take\w* out|hands? over|receives?|sets? down|rests? on|on the table)\b', re.I)
+
+
+def previs_display_changes(direction, execution, source):
+    """Time a visible display change from a linked beat or a unique authored display."""
+    from ..resources.scene_props import scene_prop_key
+    from ..scenario.sections import mask_dialogue
+    from .scene_execution_links import _mentions_entity
+
+    displays = {row['id']: row for row in execution.get('subjects', ()) if row.get('kind') == 'prop'
+                and scene_prop_key(row.get('label')) in ('display', 'monitor', 'blackboard', 'tv', 'phone', 'laptop')}
+    if not displays:
+        return []
+    shots = {}
+    cards = {}
+    for shot in execution.get('scenes', ()):
+        if type(shot.get('sourceBeat')) is int:
+            shots.setdefault(shot['sourceBeat'], shot)
+        cards.setdefault(shot.get('sourceCard', 0), shot)
+    linked = set()
+    changes = set()
+    beat_transitions = {}
+    for index, beat in enumerate((direction or {}).get('beats', ())):
+        if index not in shots:
+            continue
+        outcome = str((beat.get('continuity') or {}).get('outcome') or '')
+        intent = str(beat.get('intent') or '')
+        if (_DISPLAY_NOUN.search(intent + ' ' + outcome)
+                and (_DISPLAY_EFFECT.search(intent + ' ' + outcome)
+                     or re.search(r'is (?:displayed|played|shown)', outcome, re.I))
+                and not _DISPLAY_NEGATED.search(intent + ' ' + outcome)):
+            shot = shots[index]
+            beat_transitions.setdefault(shot.get('sourceCard', 0), []).append(shot)
+    for requirement in (direction or {}).get('requirements', ()):
+        quote = requirement.get('sourceQuote') or ''
+        if (requirement.get('kind') not in ('action', 'screen_text') or not source_quote_match(quote, source)
+                or not _DISPLAY_EFFECT.search(quote) or _DISPLAY_NEGATED.search(quote)):
+            continue
+        # The subject ID supplies the display reference even when the quote only mentions the result.
+        referenced = displays.keys() & set(requirement.get('subjects') or ())
+        linked_shots = [shots[index] for index in requirement.get('beats', ()) if index in shots]
+        if len(referenced) == 1 and linked_shots:
+            shot = min(linked_shots, key=lambda item: item['start'])
+            ident = next(iter(referenced))
+            linked.add((shot.get('sourceCard', 0), ident))
+            changes.add((shot['start'], ident))
+    for card, section in enumerate(source_scene_sections(source)):
+        if card not in cards:
+            continue
+        body = section['text'].partition('\n')[2]
+        for clause in re.split(r'[.!?;\n]+', mask_dialogue(body)):
+            if not (_DISPLAY_NOUN.search(clause) and _DISPLAY_EFFECT.search(clause)) or _DISPLAY_NEGATED.search(clause):
+                continue
+            # Camera cuts and shooting directions are independent of what the physical display shows.
+            if re.search(r'카메라|씬 연출|클로즈업|(?:\b(?:camera|shot|close-up)\b)', clause, re.I):
+                continue
+            named = {ident for ident, row in displays.items() if _mentions_entity(clause, row)}
+            visible = named or displays.keys()
+            if len(visible) == 1:
+                ident = next(iter(visible))
+                if (card, ident) not in linked:
+                    alternatives = beat_transitions.get(card, ())
+                    # A unique designed display event takes precedence over the first shot of the card.
+                    timed_shot = alternatives[0] if len(alternatives) == 1 else cards[card]
+                    changes.add((timed_shot['start'], ident))
+    return [{'time': time, 'subject': subject} for time, subject in sorted(changes)]
+
+
+def previs_control_holds(direction, execution, source):
+    """Approximate a small prop already in hand at its first use when no pickup is authored."""
+    from ..resources.scene_props import scene_local_prop_parts, scene_part_bounds
+    from ..scenario.sections import mask_dialogue
+    from .scene_execution_links import _mentions_entity
+    from .scene_relations import object_reference_candidates
+
+    subjects = execution.get('subjects', ())
+    people = [row for row in subjects if row.get('kind') == 'human']
+    props = {row['id']: row for row in subjects if row.get('kind') == 'prop'
+             and not re.fullmatch(_CONTROL, row.get('label', '').strip(), re.I)}
+    handles = {row['prop'] for row in execution.get('initialOwnership', ())}
+    blocked = {row.get('target') for row in execution.get('tracks', ())
+               if row.get('ownership') in ('transfer', 'release') or row.get('pickupSupport')}
+    blocked.update(row.get('subject') for row in (direction or {}).get('relations', ())
+                   if row.get('kind') in ('supported_by', 'on_top_of') and row.get('scope') == 'initial')
+    tracks = execution.get('tracks', ())
+    changes = []
+    sections = source_scene_sections(source) or [{'text': source}]
+    for card, section in enumerate(sections):
+        shots = [shot for shot in execution.get('scenes', ()) if shot.get('sourceCard', 0) == card]
+        if not shots:
+            continue
+        for clause in re.split(r'[.!?;\n]+', mask_dialogue(section['text'])):
+            operation = _CONTROL_USE.search(clause)
+            if _DISPLAY_NEGATED.search(clause):
+                continue
+            candidates = (object_reference_candidates(list(props.values()), operation['prop'] or operation['english'], kind='prop')
+                          if operation else set())
+            if not candidates and _FINE_OPERATION.search(clause):
+                attachment = _ATTACHED_CONTROL.search(clause)
+                candidates = (object_reference_candidates(list(props.values()), attachment['host'], kind='prop')
+                              if attachment and attachment['host'] else
+                              {ident for ident, row in props.items() if _mentions_entity(clause, row)})
+            if len(candidates) != 1:
+                continue
+            prop = candidates.pop()
+            if prop in handles or prop in blocked or any(
+                    _mentions_entity(line, props[prop]) and _POSSESSION_CHANGE.search(line)
+                    for line in re.split(r'[.!?;\n]+', mask_dialogue(source))):
+                continue
+            item = props[prop]
+            low, high = scene_part_bounds(scene_local_prop_parts(item))
+            if max((high[i] - low[i]) * item['size'][i] for i in range(3)) > .45:
+                continue
+            authored = [row for row in tracks if row.get('sourceCard', 0) == card and row.get('target') == prop
+                        and row.get('action') in ('hold', 'reach', *_PREVIS_CONTROL_ACTIONS)]
+            actors = {row['id'] for row in people if _mentions_entity(clause, row)}
+            actors = actors or {row['subject'] for row in authored} or {row['id'] for row in people}
+            if len(actors) != 1:
+                continue
+            owner = actors.pop()
+            authored = [row for row in authored if row['subject'] == owner]
+            explicit = set(re.findall(r'왼손|오른손|left hand|right hand', clause, re.I))
+            hands = ({'left' if hand.casefold() in ('왼손', 'left hand') else 'right' for hand in explicit}
+                     or {row['hand'] for row in authored if row.get('hand') in ('left', 'right')})
+            if len(hands) > 1:
+                continue
+            beats = {row.get('sourceBeat') for row in authored}
+            timed = [shot for shot in shots if shot.get('sourceBeat') in beats] or shots
+            # A linked display result in this card pins the operation when the model omitted a hand track.
+            if not authored:
+                display_times = {row['time'] for row in previs_display_changes(direction, execution, source)}
+                timed = [shot for shot in shots if shot['start'] in display_times] or timed
+            time = min(shot['start'] for shot in timed)
+            changes.append({'prop': prop, 'owner': owner, 'hand': next(iter(hands), None),
+                            'time': time, 'sourceQuote': clause.strip()})
+            handles.add(prop)
+    return sorted(changes, key=lambda row: row['time'])
+
+
+def control_shot_actor_focus(direction, execution, source, holds):
+    shots = {shot['start']: shot for shot in execution.get('scenes', ())}
+    for hold in holds:
+        shot = shots.get(hold['time'])
+        if not shot or hold['owner'] in shot['camera']['focus']:
+            continue
+        requirements = [row for row in (direction or {}).get('requirements', ())
+                        if row.get('kind') == 'camera' and shot.get('sourceBeat') in (row.get('beats') or ())
+                        and source_quote_match(row.get('sourceQuote'), source) and row.get('subjects')]
+        # Only an agreed source-backed camera focus can authorize this correction.
+        if requirements and all(hold['owner'] in row['subjects'] for row in requirements):
+            shot['camera']['focus'] = [hold['owner'], *shot['camera']['focus']]
+
+
+def omit_previs_hand_details(direction, request=''):
     from .scene_contract import action_channel
 
     changes = []
     if not isinstance(direction, dict):
         return changes
+    sections = source_scene_sections(request)
     for i, beat in enumerate(_rows(direction.get('beats'))):
         if not isinstance(beat, dict) or not isinstance(beat.get('actions'), list):
             continue
+        card = beat.get('card', 0)
+        local = sections[card]['text'] if type(card) is int and 0 <= card < len(sections) else (
+            request if not sections else '')
+        detail_closeup = operation_closeup_requested(local)
         occupied_arms = {
             action.get('subject') for action in beat['actions']
             if isinstance(action, dict) and action.get('action') not in ('gesture', *PREVIS_HAND_DETAIL_ACTIONS)
+            and (action.get('action') not in _PREVIS_CONTROL_ACTIONS or detail_closeup)
             and action_channel(action.get('action'), action.get('bodyPart')) == 'gesture'
         }
         retained = []
         for n, action in enumerate(beat['actions']):
             if isinstance(action, dict) and (action.get('action') in PREVIS_HAND_DETAIL_ACTIONS
+                    or action.get('action') in _PREVIS_CONTROL_ACTIONS and not detail_closeup
                     or action.get('action') == 'gesture' and action.get('subject') in occupied_arms):
                 changes.append({'path': f'beats[{i}].actions[{n}]', 'before': deepcopy(action),
                                 'after': None, 'reason': 'hand_detail_delegated_to_video'})
@@ -739,7 +951,7 @@ def prepare_authored_direction(value, request, *, duration=None):
         changes.extend(identity_changes)
     from .scene_relations import object_reference_candidates
     subjects=_rows(result.get('subjects'))
-    changes.extend(omit_previs_hand_details(result))
+    changes.extend(omit_previs_hand_details(result, request))
     changes.extend(normalize_initial_facing_references(subjects))
     source_sections = source_scene_sections(request)
     changes.extend(_restore_requirement_quotes(result, source_sections, request))

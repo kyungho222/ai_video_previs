@@ -171,8 +171,13 @@ def _interaction_source(path, actions):
     }, {'ENVIRONMENT_PROP_ACTIONS': ENVIRONMENT_PROP_ACTIONS, '_BODY_CONTROLLED': _BODY_CONTROLLED})
 
 
-def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _expression_preview=False, motion_code=""):
+def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _expression_preview=False,
+                  motion_code="", display_changes=(), control_holds=()):
     plan = validate_scene(plan, duration)
+    if display_changes:
+        plan['displayChanges'] = display_changes
+    if control_holds:
+        plan['controlHolds'] = control_holds
     resources = Path(__file__).resolve().parents[1] / 'resources'
     actions = {track['action'] for track in plan['tracks']}
     modes = {(track.get('motion') or {}).get('mode') for track in plan['tracks']}

@@ -420,3 +420,15 @@ def test_one_character_reference_and_multiple_wearable_references(authored_links
         assert any("재킷" in row["appearance"].get("clothing", "") and
                    "모자" in row["appearance"].get("clothing", "")
                    for row in result["appearanceTimeline"]["states"])
+
+
+@pytest.mark.parametrize('provider', ['wan', 'replicate_video', 'seedance'])
+def test_prop_control_detail_is_preserved_in_video_without_a_previs_press_track(provider):
+    body = '남성이 오른손에 스마트폰을 든 채 앉아 있다. 스마트폰의 버튼을 누르자 화면이 바뀐다.'
+    options = {'duration': 5, 'scenarioDirection': {'title': '전환', 'summary': '',
+               'scenes': [{'title': '조작', 'prompt': body, 'direction': '정면 구도'}]}}
+    execution = {'scenes': [{'start': 0, 'end': 5}], 'tracks': [],
+                 'subjects': [{'id': 'actor', 'label': '남성', 'kind': 'human'},
+                              {'id': 'phone', 'label': '스마트폰', 'kind': 'prop'}]}
+    result = build_event_delivery(options, {'execution': execution}, provider=provider, mode='video')
+    assert '스마트폰의 버튼을 누르자 화면이 바뀐다.' in result['prompt']

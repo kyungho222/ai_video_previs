@@ -25,6 +25,18 @@ camera subjects separate. For each object operation, decide whether the item sta
 on screen, changes owner, is released or simply stays held. Represent the prerequisite and resulting
 state with executable beats and carry the same IDs across cuts. Use initialDesignEvidence and
 sourceBlockingRequirements as source-backed aids, including their explicit camera constraints.
+When an event specifies a target ID, include it on the executable action. For prop_use, use a
+supported proxy action directed at that prop. When the actor holds the item during use, put
+the actual acquisition before use unless the source establishes opening possession. Do not
+put acquisition only in outcome or heldAfter. Picking up an unowned prop uses hold with
+ownership=keep. Use transfer only when another registered actor already owns that same item.
+For small controls, block the named prop, the holding hand, body pose and the timing of the
+result or cut. Defer finger articulation and fine operations to the final video. Use press_button
+only when the user explicitly asks for a close-up of the operation itself. In other shots a built-in
+control is part of its host prop. Do not create a separate button or acquire a control.
+Use a separate timed beat when a screen visibly changes. For each such event, link the display ID
+to that beat using a source-backed action or screen_text requirement. Keep the actor and holding hand
+visible in the action shot when requested. Preserve pickups, posture, and opening possession.
 If evidence is absent, read the original request; the aids are not exhaustive.
 Use one beat per necessary change in action/state or camera view. Combine compatible simultaneous actions;
 avoid extra beats for properties that carry forward. Return only the existing direction JSON schema."""
@@ -177,7 +189,9 @@ For contact, author the selected actor, partner or prop IDs, hands, and action w
 actual space. Keep forbidden actions out of the scene and respect explicit times and ordering.
 Use aligned reciprocal actions for synchronized two-sided contact. For ball play, keep the same ball ID
 through strike, release, travel and reception. Use prop move endpoints for contact-driven trajectory phases;
-motion.mode ballistic gives flight, bounce a ground rebound, and roll grounded travel. Separate changes
+motion.mode ballistic represents a thrown or kicked object, bounce a ground rebound, and roll grounded travel.
+Use drop for passive falling or an item slipping from a grip. Start at release, then descend to the
+source-backed destination. Do not infer upward launch or a throw from falling alone. Separate changes
 of direction or ownership into their own phases. For a tool strike, target names the actor's own held
 tool and interactionTarget names the struck object. Register separate tools and ownership for each actor.
 Use explicit blocking geometry for requested play areas and boundaries, and distinct actor destinations.
@@ -308,7 +322,9 @@ ownership=release and releaseTarget=the destination surface.
 For handing/receiving use a receiver hold with ownership=transfer, the registered prop and receiving
 hand; establish the donor's ownership first. For moving a prop by push/pull, target the prop and use
 motion.distance for a requested distance. Establish contact before it moves.
-Use open_door/close_door, open_drawer/close_drawer and press_button with the registered mechanism.
+Use open_door/close_door and open_drawer/close_drawer for visible state changes.
+For a small control use press_button only for an explicitly requested close-up of operating it;
+otherwise preserve the hold, posture, and any visible result or cut at the requested time.
 Use use_phone, answer_phone, read_book, turn_page, write, type_keyboard, use_mouse, drink, eat, pour
 or wear_bag with the registered prop as target. The writing surface or pour recipient goes in
 interactionTarget. Establish the required held tool, cup, phone or bag first. Allow clearance and physical reach.

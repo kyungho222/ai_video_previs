@@ -1,7 +1,7 @@
 """Evaluate source-backed physical goals against Blender samples."""
 import math
 
-from .scene_intent import source_quote_match, source_scene_sections
+from .scene_intent import operation_only_measurement, source_quote_match, source_scene_sections
 
 
 KINDS = ('gaze', 'initial_hold', 'acquire', 'retain', 'open', 'hold_to_chest')
@@ -17,6 +17,7 @@ async def extract_measurement_requirements(request, job, plan, source, emit):
 
     direction = job.get('sceneDirection') or {}
     authored = [row for row in direction.get('requirements', ()) if row.get('kind') == 'measurement']
+    authored = [row for row in authored if not operation_only_measurement(row.get('value'), row.get('sourceQuote'))]
     if authored and 'measurementExtraction' not in job:
         return {'requirements': authored}
     if not direction or not source:
@@ -43,6 +44,7 @@ async def extract_measurement_requirements(request, job, plan, source, emit):
                     'named target, initial_hold for an item already in hand at the start of the video, '
                     'acquire for a transition into possession, retain for the same item carried across a cut, '
                     'open for visibly opening an item, and hold_to_chest for cradling an item against the body. '
+                    'Never infer possession of a control from pressing it. '
                     'For retain, include both sides of the cut and any continuing handling cards. '
                     'Copy a short verbatim sourceQuote. Use only the registered actor and target IDs. '
                     'Keep separate predicates for distinct requested outcomes. Return an empty list only '
@@ -72,6 +74,7 @@ async def extract_measurement_requirements(request, job, plan, source, emit):
              if shot.get('sourceCard', 0) in row['sourceCards'] and 'sourceBeat' in shot}),
          'sourceCards': row['sourceCards']}
         for row in state['conditions']
+        if not operation_only_measurement(row['predicate'], row['sourceQuote'])
     ]}
 
 

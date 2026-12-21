@@ -208,11 +208,15 @@ def _scene_posture_support(plan, subjects, ident, time, sample):
     sample['leanAngle'] = -(low + high) / 2
 
 
+def _scene_human_root_height(rig, sample, pose):
+    return (pose['jump'] + pose['rootLift'] * rig['root'].scale.z
+            + sample.get('lyingSurface', 0.) * pose['supportProgress'])
+
+
 def _scene_human_root(rig, sample, pose):
     root = rig['root']
     root.location = sample['position']
-    root.location.z += (pose['jump'] + pose['rootLift'] * root.scale.z
-                        + sample.get('lyingSurface', 0.) * pose['supportProgress'])
+    root.location.z += _scene_human_root_height(rig, sample, pose)
     root.rotation_euler = (pose['pitch'], 0, _scene_math.radians(sample['yaw']))
 
 
@@ -327,7 +331,7 @@ def _scene_key_index(index, frame, hand, elbow, target, *, touch=False):
     return _scene_math.degrees(direction.angle(aim))
 
 
-def _scene_apply_human(rig, sample, frame, target=None):
+def _scene_apply_human(rig, sample, frame, target=None, *, preserve_root=False):
     from mathutils import Vector
     arm_action=sample.get('gesture_action') or sample['action']
     lowering=arm_action=='lower_arms' and sample.get('gesture_start') is not None
@@ -348,8 +352,9 @@ def _scene_apply_human(rig, sample, frame, target=None):
             history[interval]={side:(parts[side+'_Hand'].location.copy(),tuple(parts[side+'_Hand'].rotation_euler))
                                for side in ('L','R')} if frame>1 else {}
         lower_from=history[interval]
-    _scene_human_root(rig, sample, pose)
-    _pv_key(root, frame)
+    if not preserve_root:
+        _scene_human_root(rig, sample, pose)
+        _pv_key(root, frame)
     parts['Torso'].location.z = 1.25 - pose['crouch']
     parts['Pelvis'].location.x = pose['pelvisShift']
     parts['Pelvis'].location.y = pose['pelvisBack']
@@ -1642,6 +1647,30 @@ def _scene_measure_object_contacts(scene,rigs,plan,scopes):
     return reports
 
 
+def _scene_drop_landing(scene, rigs, track, origin):
+    import re
+
+    rig = rigs[track['subject']]
+    target = rigs.get(track.get('target'))
+    quote = (track.get('motion') or {}).get('evidence') or ''
+    target_points = ()
+    if target and target['root'].get('previs_kind') == 'human':
+        if re.search(r'(?:얼굴|이마|머리)\s*(?:위|쪽|에|로)|\b(?:face|forehead|head)\b', quote, re.I):
+            head = target['parts'].get('Head')
+            if head:
+                from mathutils import Vector
+                target_points = [head.matrix_world @ Vector(corner) for corner in head.bound_box]
+    elif target:
+        target_points = _scene_bounds([target['root']], scene, 'full')
+    if not target_points:
+        return track['position']
+    points = _scene_bounds([rig['root']], scene, 'full')
+    root_z = rig['root'].matrix_world.translation.z
+    bottom_offset = root_z - min((point.z for point in points), default=root_z)
+    return [(min(p[i] for p in target_points) + max(p[i] for p in target_points)) / 2 for i in (0, 1)] + [
+        max(p[2] for p in target_points) + bottom_offset]
+
+
 def build_declarative_scene(plan, duration, aspect, *, expression_preview=False):
     import bpy
     import time as _phase_clock
@@ -1670,8 +1699,8 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
             if expression_preview and any(t['subject']==s['id'] and t['action'] in EXPRESSION_ACTIONS for t in plan['tracks']):
                 rig['face']=_scene_face_create(s['id'],rig['parts']['Head'])
                 _scene_face_key(rig['face'],{},_EXPRESSION_POSES['neutral'],1)
-            point_sides={'L' if t.get('hand')=='left' else 'R' for t in plan['tracks']
-                         if t['subject']==s['id'] and t['action']=='point'}
+            point_sides={side for t in plan['tracks'] if t['subject']==s['id'] and t['action']=='point'
+                         for side in ({'left': ('L',), 'right': ('R',)}.get(t.get('hand'), ('L', 'R')))}
             if any(t['subject']==s['id'] and t['action'] in ('press_button','use_phone','zoom_phone','type_keyboard','use_mouse')
                    for t in plan['tracks']):
                 point_sides.update(('L','R'))
@@ -1716,6 +1745,28 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
             rig['root'].scale=(1,1,1)
         rig['root'].location = s['position']
         rigs[s['id']] = rig
+    if plan.get('displayChanges'):
+        # A flat color change marks the preview event without fabricating screen contents.
+        screen_parts = {'display': 'part_1', 'phone': 'part_1', 'laptop': 'part_2',
+                        'tv': 'part_0', 'monitor': 'part_0', 'blackboard': 'part_0'}
+        states = {}
+        for change in plan['displayChanges']:
+            rig = rigs[change['subject']]
+            surface = rig['parts'].get(screen_parts.get(scene_prop_key(rig['root']['previs_label'])))
+            if surface is None:
+                continue
+            material = surface.data.materials[0]
+            ident = change['subject']
+            frame = min(scene.frame_end, _scene_math.ceil(change['time'] * scene.render.fps - 1e-9) + 1)
+            if ident not in states:
+                states[ident] = (tuple(material.diffuse_color), False)
+                material.keyframe_insert(data_path='diffuse_color', frame=1)
+            initial, active = states[ident]
+            if frame > 1:
+                material.keyframe_insert(data_path='diffuse_color', frame=frame - 1)
+            material.diffuse_color = initial if active else (.24, .65, .86, 1.)
+            material.keyframe_insert(data_path='diffuse_color', frame=frame)
+            states[ident] = (initial, not active)
     bpy.context.view_layer.update()
     def world_positions():
         bpy.context.view_layer.update()
@@ -1761,6 +1812,9 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                     part.keyframe_insert(data_path='location',frame=frame)
             fixture_timing.append({'id':fixture['id'],'kind':role,'openingStartsAt':start,'openAt':end})
     grips, released_props, grip_history = {}, {}, []
+    previous_roots, motion_starts, root_continuity = {}, {}, []
+    scene_resets = {_scene_math.ceil(shot['start'] * 24 - 1e-9) + 1 for shot in plan['scenes']
+                    if (shot.get('continuity') or {}).get('mode') in ('time_jump', 'location_change')}
     rebound_tracks = [track for track in plan['tracks'] if (track.get('motion') or {}).get('mode') == 'dribble']
     interaction_report, worn, placement_goals = {}, {}, {}
     placement_ready=set()
@@ -1771,6 +1825,11 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
     grip_targets = {t['target'] for t in plan['tracks'] if t['action']=='hold'
                     and any(s['id']==t.get('target') and s['kind']=='prop' for s in plan['subjects'])}
     grip_targets.update(link['prop'] for link in plan.get('initialOwnership',[]))
+    control_starts = {}
+    for link in plan.get('controlHolds', ()):
+        frame = min(scene.frame_end, _scene_math.ceil(link['time'] * scene.render.fps - 1e-9) + 1)
+        control_starts.setdefault(frame, []).append(link)
+        grip_targets.add(link['prop'])
     vocal_grip_props = {prop for prop in grip_targets if 'vocal_grip' in rigs[prop].get('anchors', {})}
     vocal_grip_intervals = {}
     if vocal_grip_props:
@@ -1805,6 +1864,10 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
     pedal_tracks=[track for track in plan['tracks'] if track['action']=='press_pedal']
     for frame in range(1, scene.frame_end + 1):
         t = (frame - 1) / 24
+        if frame in scene_resets:
+            previous_roots.clear()
+            motion_starts.clear()
+            released_props.clear()
         samples = {s['id']: sample_track(plan, s['id'], t) for s in plan['subjects']}
         if len(scopes[0])>1:
             for ident,sample in samples.items():
@@ -1827,34 +1890,71 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                 if sample.get('leanIssue'):
                     posture_issues.add((ident, sample.get('target') or sample.get('postureTarget') or '', sample['leanIssue']))
         rebounds = {track['subject']:track for track in rebound_tracks if track['start'] <= t < track['end']}
-        for ident in grips:
+        falling = {track['subject']: track for track in plan['tracks']
+                   if (track.get('motion') or {}).get('mode') == 'drop' and track['start'] <= t < track['end']}
+        for ident in grips.keys() | falling.keys():
             if ident not in rebounds and ident not in released_props and any(
                     x['subject']==ident and x['action'] in ('move','walk','run','fly','jump','fall','turn')
                     and x['start'] <= t < x['end'] for x in plan['tracks']):
                 root = rigs[ident]['root']
-                released_props[ident] = {'position':list(root.location), 'yaw':_scene_math.degrees(root.rotation_euler.z), 'time':t}
+                origin, yaw = previous_roots.get(ident, (list(root.location), _scene_math.degrees(root.rotation_euler.z)))
+                released_props[ident] = {'position': origin, 'yaw': yaw, 'time': t}
         # A released prop keeps its last actual pose until a new explicit root action.
         for ident, released in list(released_props.items()):
             motions = [x for x in plan['tracks'] if x['subject']==ident and x['action'] in ('move','walk','run','fly','jump','fall','turn')
                        and x['start'] <= t < x['end']]
+            if released.get('motionEnd', float('inf')) <= t:
+                # A following movement inherits the last keyed endpoint, including contact corrections.
+                if ident in previous_roots:
+                    released['position'], released['yaw'] = previous_roots[ident]
+                released.update(time=t)
+                for key in ('motionEnd', 'dropStart', 'dropLanding'):
+                    released.pop(key, None)
             if motions:
                 track = motions[0]
                 begin = max(track['start'], released['time'])
-                u = min(1., max(0., (t-begin)/max(1e-9,track['end']-begin)))
-                if (track.get('motion') or {}).get('mode') == 'ballistic':
-                    samples[ident]['position'] = list(previs_ballistic_between(
-                        released['position'], track['position'], track['end']-begin, t-begin)['position'])
+                available = max(1 / 24, track['end'] - begin - 1 / 24)
+                u = min(1., max(0., (t - begin) / available))
+                if (track.get('motion') or {}).get('mode') == 'drop':
+                    if released.get('dropStart') != track['start']:
+                        released['dropStart'] = track['start']
+                        released['dropLanding'] = _scene_drop_landing(scene, rigs, track, released['position'])
+                    samples[ident]['position'] = gravity_drop_position(
+                        released['position'], released['dropLanding'], t - begin, available)
                 else:
-                    samples[ident]['position'] = _scene_mix(released['position'], track['position'], u*u*(3-2*u))
+                    start_pose = released['position']
+                    destination = _scene_action_destination(start_pose, track)
+                    samples[ident]['position'] = _scene_segment_position(
+                        plan, subject_by_id[ident], track, start_pose, destination, u)
                 delta = track['yaw']-released['yaw']
                 if abs(track['yaw']) <= 180:
                     delta = (delta+180)%360-180
                 samples[ident]['yaw'] = released['yaw'] + delta*u
                 released['motionEnd'] = track['end']
-            elif released.get('motionEnd') is not None and t >= released['motionEnd']:
-                del released_props[ident]
             else:
                 samples[ident].update(position=released['position'][:], yaw=released['yaw'])
+        for ident, sample in samples.items():
+            interval = sample.get('rootMotion')
+            if (not interval or ident in grips or ident in worn
+                    or ident in released_props or sample.get('parentId')):
+                motion_starts.pop(ident, None)
+                continue
+            rig = rigs[ident]
+            lift = (_scene_human_root_height(rig, sample, human_pose(sample))
+                    if rig['root'].get('previs_kind') == 'human' else 0.)
+            planned = list(sample['position'])
+            planned[2] += lift
+            if ident not in motion_starts or motion_starts[ident][0] != interval:
+                evaluated_start = previous_roots[ident][0] if ident in previous_roots else planned
+                motion_starts[ident] = (interval, t, planned, evaluated_start)
+                root_continuity.append({'subject': ident, 'start': interval[0], 'end': interval[1],
+                                        'firstFrameTime': t, 'plannedStart': planned,
+                                        'executedStart': evaluated_start})
+            _, first_frame_time, planned_start, executed_start = motion_starts[ident]
+            progress = min(1., (t - first_frame_time) / max(1 / 24, interval[1] - first_frame_time - 1 / 24))
+            corrected = rebase_motion_position(planned, planned_start, executed_start, progress)
+            corrected[2] -= lift
+            sample['position'] = corrected
         # Resolve every root before contact targets; actor order cannot affect interaction.
         for s in plan['subjects']:
             rig, sample = rigs[s['id']], samples[s['id']]
@@ -1875,12 +1975,23 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                 samples[ident].update(position=list(anchor),yaw=_scene_math.degrees(wearer.rotation_euler.z))
             bpy.context.view_layer.update()
         live = {key:{**samples[key], 'position':list(rig['root'].matrix_world.translation)} for key,rig in rigs.items()}
-        if frame==1:
+        grip_starts = list(plan.get('initialOwnership', ())) if frame == 1 else []
+        for link in control_starts.get(frame, ()):
+            owner, prop = link['owner'], link['prop']
+            if prop in grips or any(row['prop'] == prop for row in grip_starts):
+                continue
+            occupied = {entry['hand'] for item in grips.values()
+                        if (entry := item['holders'].get(owner))}
+            occupied.update(row['hand'] for row in grip_starts if row['owner'] == owner)
+            hand = link['hand'] or next((side for side in ('right', 'left') if side not in occupied), None)
+            if hand and hand not in occupied:
+                grip_starts.append({**link, 'hand': hand})
+        if grip_starts:
             from mathutils import Vector
             initial_owners={}
-            for link in plan.get('initialOwnership',[]):
+            for link in grip_starts:
                 initial_owners.setdefault(link['prop'],[]).append(link)
-            for link in plan.get('initialOwnership',[]):
+            for link in grip_starts:
                 owner,prop,hand=link['owner'],link['prop'],link['hand']
                 actor=rigs[owner]['root'];root=rigs[prop]['root']
                 two_handed = {row['hand'] for row in initial_owners[prop] if row['owner'] == owner} == {'left', 'right'}
@@ -1914,7 +2025,9 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                 grips.setdefault(prop,{'initial':True,'holders':{}})['holders'][owner]=holder
                 if handle:
                     grips[prop]['contactOffset']=list(center-grip_point)
-                grip_history.append({'frame':1,'time':0,'prop':prop,'before':[],'after':[owner],'hand':hand,'evidence':'source_initial_ownership'})
+                grip_history.append({'frame':frame,'time':t,'prop':prop,'before':[],'after':[owner],
+                                     'hand':hand,'evidence':('previs_control_hold_proxy' if 'time' in link
+                                                            else 'source_initial_ownership')})
             bpy.context.view_layer.update()
         for ident, target_pose in held_prop_targets(plan, live, grips,t).items():
             # Explicit prop motion has priority; never cancel an authored throw/path.
@@ -2095,6 +2208,12 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                     sample['pairHands']=pair_goals[s['id']]
                 if prop_interactions:
                     _scene_apply_interaction_request(requests.get(s['id']),sample,rig,scene)
+                if ((sample.get('gesture_action') or sample['action']) == 'point'
+                        and not sample.get('gesture_hand_specified') and len(sample['heldHands']) == 1):
+                    held = next(iter(sample['heldHands']))
+                    free = 'left' if held == 'right' else 'right'
+                    if free not in sample.get('pairHands', {}):
+                        sample['gesture_hand'] = free
                 _scene_apply_human(rig, sample, frame, target)
             else:
                 root, parts = rig['root'], rig['parts']
@@ -2297,6 +2416,10 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                     rigs[s['id']].setdefault('attachmentHands',{})[frame] = {
                         actor:grip.get('hand','right') for actor,grip in grips.get(s['id'],{}).get('holders',{}).items()}
                     rigs[s['id']].setdefault('attachmentContactOffsets',{})[frame]=list(grips.get(s['id'],{}).get('contactOffset',[0,0,0]))
+        bpy.context.view_layer.update()
+        previous_roots = {ident: (list(rig['root'].matrix_world.translation),
+                                  _scene_math.degrees(rig['root'].rotation_euler.z))
+                          for ident, rig in rigs.items()}
     for rig in rigs.values():
         _pv_linear([rig['root'], *rig['parts'].values()])
     scene.frame_set(1)
@@ -2312,6 +2435,10 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
         from mathutils import Vector
         from bpy_extras.object_utils import world_to_camera_view
         updated_projection = []
+        held_corrections, release_corrections = {}, {}
+        root_motion_by_prop = {s['id']: [t for t in plan['tracks'] if t['subject'] == s['id']
+                                       and t['action'] in ('move', 'fly', 'fall', 'turn')]
+                               for s in plan['subjects'] if s['kind'] == 'prop'}
         for frame in range(scene.frame_start, scene.frame_end + 1):
             scene.frame_set(frame)
             bpy.context.view_layer.update()
@@ -2321,9 +2448,11 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                 for actor in held_actors for side,part in [('left','L_Hand'),('right','R_Hand')]}
             yaw_before = {actor:rigs[actor]['root'].rotation_euler.z for actor in held_actors}
             centers_before={}
+            roots_before = {}
             facing_head_yaws={}
             for ident,rig in rigs.items():
                 if rig.get('attachmentSamples',{}).get(frame):
+                    roots_before[ident] = rig['root'].location.copy()
                     bounds=_scene_bounds([rig['root']],scene,'full')
                     centers_before[ident]=[(min(p[i] for p in bounds)+max(p[i] for p in bounds))/2 for i in range(3)]
             for track in facing_tracks:
@@ -2387,13 +2516,45 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                         state.setdefault('vocalGrips', {})[binding[1]] = binding[2]
                         state.setdefault('compactGrips', []).append(binding[1])
                 apply_locomotion_pose(plan, actor, time, state)
-                _scene_apply_human(rigs[actor],state,frame,None)
+                _scene_apply_human(rigs[actor], state, frame, preserve_root=True)
             bpy.context.view_layer.update()
             for prop in vocal_grip_props:
                 binding = rigs[prop].get('vocalGripSamples', {}).get(frame)
                 if binding:
                     owner, side, weight = binding
                     _scene_pin_vocal_prop(scene, rigs[prop], rigs[owner], side, weight, frame)
+            if frame in scene_resets:
+                held_corrections.clear()
+                release_corrections.clear()
+            for ident, tracks in root_motion_by_prop.items():
+                root = rigs[ident]['root']
+                if ident in roots_before:
+                    held_corrections[ident] = list(root.location - roots_before[ident])
+                    release_corrections.pop(ident, None)
+                    continue
+                offset = held_corrections.pop(ident, None)
+                if offset and any(abs(value) > 1e-6 for value in offset):
+                    placed = any(number == frame for number, _ in rigs[ident].get('placementEvents', ()))
+                    if not placed:
+                        release_corrections[ident] = (offset, time)
+                if ident not in release_corrections:
+                    continue
+                offset, released_at = release_corrections[ident]
+                track = next((row for row in tracks if row['start'] <= time < row['end']), None)
+                progress = 0.
+                if track:
+                    start = max(track['start'], released_at)
+                    if not track.get('motion') or track['motion'].get('mode') != 'drop':
+                        interval = max(1 / 24, track['end'] - start - 1 / 24)
+                    else:
+                        interval = min(.25, max(1 / 24, track['end'] - start - 1 / 24))
+                    progress = min(1., (time - start) / interval)
+                if progress >= 1.:
+                    release_corrections.pop(ident)
+                    continue
+                root.location = rebase_motion_position(list(root.location), (0., 0., 0.), offset, progress)
+                _pv_key(root, frame)
+            bpy.context.view_layer.update()
             # Facing changes evaluated geometry: do not reuse pre-correction
             # projection evidence as if it measured the final actor orientation.
             shot = samples[frame - scene.frame_start]
@@ -2436,7 +2597,7 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                     sample['heldHands']={name:list(rig['parts'][side+'_Hand'].matrix_world.translation)
                                          for side,name in (('L','left'),('R','right'))
                                          if evidence.get(side,{}).get('status')=='hand_occupied'}
-                    _scene_apply_human(rig, sample, frame, scene.camera.matrix_world.translation.copy())
+                    _scene_apply_human(rig, sample, frame, scene.camera.matrix_world.translation.copy(), preserve_root=True)
         for ident in camera_targets:
             _pv_linear([rigs[ident]['root'], *rigs[ident]['parts'].values()])
     _actions_at=_phase_clock.perf_counter()
@@ -2506,6 +2667,7 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                              'cameraSamples': samples,
                              'cameraDirection':json.loads(scene.camera.get('previs_direction_diagnostics','[]')),
                              'propGripDiagnostics': grip_history,
+                             'rootContinuity': root_continuity,
                              'propInteractions':list(interaction_report.values()),'fixtureTiming':fixture_timing,
                              'characterInteractions':pair_reports,'objectContacts':object_contacts,
                              'projectionWarnings': json.loads(scene.camera.get('previs_projection_warnings', '[]'))},
