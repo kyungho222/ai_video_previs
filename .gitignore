@@ -14,7 +14,10 @@
 
 # Development, backups, and unused reference folders
 /# backup/
+# Keep local test sources and fixtures under the repository root's tests/ directory.
 /tests/
+/ai_video/video_higgsfield_jutsu/tests/
+/ai_video/video_higgsfield_jutsu/python_backend/tests/
 **/.pytest_cache/
 /ai_video/refactor_whoami_final/
 /ai_video/video_generate/
