@@ -18,9 +18,11 @@ from dotenv import dotenv_values
 from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from PIL import Image, ImageOps
+from PIL.PngImagePlugin import PngInfo
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from ai_video.video_higgsfield_jutsu.python_backend.assets.character_provenance import character_png_metadata
 from ai_video.video_higgsfield_jutsu.python_backend.integrations.openai_accounts import (
     AccountRoutingError, openai_accounts,
 )
@@ -210,9 +212,9 @@ def environment_config() -> dict:
     }
 
 
-def encode_asset_png(image: Image.Image) -> bytes:
+def encode_asset_png(image: Image.Image, *, pnginfo: PngInfo | None = None) -> bytes:
     with BytesIO() as output:
-        image.save(output, format="PNG", optimize=True)
+        image.save(output, format="PNG", optimize=True, pnginfo=pnginfo)
         smallest = output.getvalue()
         if len(smallest) <= TARGET_PNG_BYTES:
             return smallest
@@ -222,7 +224,7 @@ def encode_asset_png(image: Image.Image) -> bytes:
             output.seek(0)
             output.truncate()
             with image.point(levels * 3) as reduced:
-                reduced.save(output, format="PNG", optimize=True)
+                reduced.save(output, format="PNG", optimize=True, pnginfo=pnginfo)
             candidate = output.getvalue()
             if len(candidate) <= TARGET_PNG_BYTES:
                 return candidate
@@ -231,7 +233,8 @@ def encode_asset_png(image: Image.Image) -> bytes:
         return smallest
 
 
-def save_png(path: Path, contents: bytes, profile: ImageProfile) -> tuple[int, int]:
+def save_png(path: Path, contents: bytes, profile: ImageProfile, *,
+             photo_reference_character: UUID | None = None) -> tuple[int, int]:
     with Image.open(BytesIO(contents)) as image:
         native_size = image.size
         if image.format != "PNG":
@@ -246,7 +249,8 @@ def save_png(path: Path, contents: bytes, profile: ImageProfile) -> tuple[int, i
     with Image.open(BytesIO(contents)) as image, image.convert("RGB") as rgb:
         rgb.info.clear()
         with ImageOps.pad(rgb, profile.size, Image.Resampling.LANCZOS, color="white") as sheet:
-            contents = encode_asset_png(sheet)
+            metadata = character_png_metadata(photo_reference_character) if photo_reference_character else None
+            contents = encode_asset_png(sheet, pnginfo=metadata)
 
     write_file(path, contents)
     return native_size
@@ -379,6 +383,7 @@ def create_asset_router(
         asset_id = uuid4()
         filename = asset_filename(asset_id)
         path = directory / payload.kind / filename
+        photo_character_id = asset_id if photo is not None and payload.style == "photo" else None
         style = {"id": payload.style, "label": RENDER_STYLES[payload.style]["label"]}
         details = None
         description_usage = None
@@ -469,7 +474,10 @@ def create_asset_router(
                 )
                 try:
                     async with storage_lock:
-                        native_width, native_height = await asyncio.to_thread(save_png, path, contents, profile)
+                        native_width, native_height = await asyncio.to_thread(
+                            save_png, path, contents, profile,
+                            photo_reference_character=photo_character_id,
+                        )
                         public_url = await asyncio.to_thread(
                             publish_design_asset_png, config, work["db_name"], chatbot_id, str(asset_id), path,
                         )

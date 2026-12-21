@@ -42,10 +42,14 @@ from .seedance_assembly import uses_seedance_user_template
 from ..previs.previs_timeline import bind_source_identity
 from ..policy.prompt_filter import check_local_terms, filter_user_prompts, PromptFilterError
 from .adapters.wan import WAN_FIRST_FRAME_DURATION
+from ..assets.character_provenance import PHOTO_REFERENCE_CHARACTER_WARNING, photo_reference_character_id
 from ..integrations.openai_accounts import ACCOUNT_DB_FIELD, AccountRoutingError, openai_accounts, request_account_db
 
 
 from .results import TERMINAL
+
+
+SHORTFORM_PHOTO_CHARACTER_LIMIT_ENABLED = True
 
 
 
@@ -855,6 +859,12 @@ def create_video_router(service):
             assets = [asset for asset in assets if asset['id'] not in excluded]
             asset_groups = {role: [asset for asset in items if asset['id'] not in excluded]
                             for role, items in asset_groups.items()}
+        if SHORTFORM_PHOTO_CHARACTER_LIMIT_ENABLED and not context and not (previous_job or {}).get("provider_id"):
+            photo_reference_characters = {
+                character_id for asset in assets if (character_id := photo_reference_character_id(asset))
+            }
+            if len(photo_reference_characters) > 1:
+                raise HTTPException(422, detail=PHOTO_REFERENCE_CHARACTER_WARNING)
         if assets:
             options["assets"] = assets
         if sheet_request:

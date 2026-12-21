@@ -286,6 +286,7 @@ class VideoAssets:
     def save(self, content, role, name, *, source_object_id=None, label=None, appearance=None, purpose=None,
              background_coverage=None):
         from ..assets.asset_roles import canonical_asset_role
+        from ..assets.character_provenance import PHOTO_REFERENCE_CHARACTER_ID, photo_reference_character_id
         role=canonical_asset_role(role)
         if purpose not in (None, '', 'wear') or purpose == 'wear' and role != 'object':
             raise AssetError('착용 용도는 사물 에셋에만 지정할 수 있습니다.')
@@ -323,6 +324,8 @@ class VideoAssets:
                     )
                 image_format = original.format
                 original.verify()
+                if image_format == "PNG" and (character_id := photo_reference_character_id(original.info)):
+                    extras[PHOTO_REFERENCE_CHARACTER_ID] = character_id
         except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
             raise AssetError("유효한 이미지 파일을 읽을 수 없습니다.") from None
         extension = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "BMP": ".bmp"}[image_format]
