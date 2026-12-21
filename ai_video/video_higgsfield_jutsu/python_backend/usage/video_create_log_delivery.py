@@ -2,9 +2,7 @@
 
 import logging
 
-import pymysql
-
-from .usage_database import insert_log_row, usage_database_allowed
+from .usage_database import insert_log_row, lookup_member_name, usage_database_allowed
 
 logger = logging.getLogger('uvicorn.error')
 VIDEO_CREATE_LOG_TABLE = 'chatbot_video_create_log'
@@ -39,19 +37,6 @@ def _video_log_receipt(open_queue, queue_id, log_id=None):
         return row[0] if row else None
     finally:
         db.close()
-
-
-def _lookup_member_name(cursor, member_id):
-    try:
-        cursor.execute('SELECT name FROM chatty.chatty_apply_list '
-                       'WHERE user_id = %s AND BINARY user_id = BINARY %s LIMIT 2',
-                       (member_id, member_id))
-        members = cursor.fetchall()
-        if len(members) == 1:
-            return (members[0][0] or '').strip()[:100]
-    except pymysql.MySQLError as error:
-        logger.warning('[영상 완료 로그] 회원 이름 조회 실패 · %s', type(error).__name__)
-    return ''
 
 
 def insert_video_creation(cursor, item, open_queue):
@@ -94,7 +79,7 @@ def insert_video_creation(cursor, item, open_queue):
             )
         changes = {}
         if not member_name and member_id and member_id == data.get('mb_id'):
-            if name := _lookup_member_name(cursor, member_id):
+            if name := lookup_member_name(cursor, member_id):
                 changes['mb_name'] = name
         if not credits:
             if amount := data.get('credits') or next((row[4] for row in existing if row[4]), None):
@@ -111,7 +96,7 @@ def insert_video_creation(cursor, item, open_queue):
         return bool(changes)
 
     member_id = data.get('mb_id')
-    data['mb_name'] = _lookup_member_name(cursor, member_id) if member_id else ''
+    data['mb_name'] = lookup_member_name(cursor, member_id) if member_id else ''
 
     insert_log_row(cursor, VIDEO_CREATE_LOG_TABLE, data)
     # Keep the generated ID before MariaDB commit so a lost acknowledgment is recoverable.

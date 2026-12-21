@@ -131,7 +131,8 @@ def submit_usage_log(outbox, row, context):
         if row.get('created_at'):
             data['created_at'] = datetime.fromisoformat(row['created_at']).astimezone(
                 timezone.utc).replace(tzinfo=None).isoformat(sep=' ')
-        outbox.enqueue(ident, database, table, data, context.get('usageLogOverride') is True)
+        paired = {'image_creation': context['imageCreation']} if 'imageCreation' in context else {}
+        outbox.enqueue(ident, database, table, data, context.get('usageLogOverride') is True, **paired)
     except Exception as error:
         logger.warning('[사용량 DB] 등록 대기 기록 실패 · job=%s · %s',
                        context.get('job_id'), type(error).__name__)

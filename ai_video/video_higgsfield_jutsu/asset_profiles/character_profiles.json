@@ -37,13 +37,13 @@
   },
   "57": {
     "name": "정수진", "label": "40대 여자", "gender": "female", "age": 43,
-    "appearance": {"description": "어깨 길이의 짙은 갈색 웨이브 머리와 작은 금색 링 귀걸이", "clothing": "연베이지 칼라 블라우스 위에 짙은 갈색 블레이저와 검은 바지"},
+    "appearance": {"description": "어깨 길이의 짙은 갈색 웨이브 머리와 작은 금색 링 귀걸이", "clothing": "브라운 블레이저, 아이보리 블라우스, 블랙 슬랙스, 가죽 벨트와 검은색 펌프스 힐을 매치한 세미정장."},
     "persona": "전문성과 추진력을 갖추고 유연하게 소통하는 관리자",
     "voice": {"range": "중음 알토", "timbre": "선명하고 힘이 있음", "resonance": "앞쪽에 모이는 단단한 울림", "texture": "매끄러우면서 여운이 있음", "speakingStyle": "요점과 근거를 짚는 명확한 화법", "language": "ko"}
   },
   "58": {
     "name": "이성호", "label": "50대 남자", "gender": "male", "age": 55,
-    "appearance": {"description": "흰머리가 섞인 짙은 머리", "clothing": "회색 칼라 셔츠 위에 짙은 남색 재킷과 옅은 베이지색 바지"},
+    "appearance": {"description": "흰머리가 섞인 짙은 머리", "clothing": "네이비 블루종 재킷, 회색 셔츠, 베이지 면바지와 짙은 갈색 캐주얼 구두."},
     "persona": "사회 경험이 풍부하고 현실적인 판단을 하는 신뢰감 있는 인물",
     "voice": {"range": "저음", "timbre": "깊고 묵직함", "resonance": "넓고 진한 가슴 울림", "texture": "약간 거칠고 두꺼움", "speakingStyle": "경험에서 나온 설명을 명료하게 전함", "language": "ko"}
   },
@@ -55,13 +55,13 @@
   },
   "46": {
     "name": "김도윤", "label": "8세 남자", "gender": "male", "age": 8,
-    "appearance": {"description": "짧은 짙은 갈색 머리", "clothing": "아이보리색 몸판과 남색 소매의 상의, 남색 바지"},
+    "appearance": {"description": "짧은 짙은 갈색 머리", "clothing": "아이보리·네이비 배색 맨투맨, 진청 카고 데님 팬츠와 흰색 운동화를 매치한 캐주얼 복장."},
     "persona": "새로운 것을 발견하고 직접 경험하기 좋아하는 활발하고 호기심 많은 아이",
     "voice": {"range": "어린이 중고음", "timbre": "밝고 힘 있음", "resonance": "입 앞쪽에 모이는 단단한 울림", "texture": "맑고 탄력 있음", "speakingStyle": "발견을 신나게 설명하고 궁금한 점을 솔직히 질문함", "language": "ko"}
   },
   "47": {
     "name": "이서아", "label": "8세 여자", "gender": "female", "age": 8,
-    "appearance": {"description": "앞머리와 양갈래로 묶은 짙은 머리", "clothing": "남색 세일러 칼라가 달린 크림색 상의와 남색 치마"},
+    "appearance": {"description": "앞머리와 양갈래로 묶은 짙은 머리", "clothing": "아이보리 세일러 칼라 상의, 네이비 리본, 플리츠스커트, 줄무늬 니삭스와 흰색 운동화."},
     "persona": "상상력이 풍부하고 밝은 에너지로 주변 사람들을 즐겁게 만드는 아이",
     "voice": {"range": "어린이 고음", "timbre": "청량하고 선명함", "resonance": "가볍게 앞쪽으로 퍼지는 울림", "texture": "고르고 가벼움", "speakingStyle": "상상한 장면을 생기 있게 이야기함", "language": "ko"}
   },
@@ -79,49 +79,49 @@
   },
   "56": {
     "name": "오재현", "label": "40대 남자", "gender": "male", "age": 45,
-    "appearance": {"description": "옆으로 넘긴 짙은 머리와 안경", "clothing": "남색 재킷 위주의 단정한 차림과 연한 베이지색 바지"},
+    "appearance": {"description": "옆으로 넘긴 짙은 머리와 안경", "clothing": "네이비 블레이저, 하늘색 셔츠, 베이지 치노 팬츠, 갈색 가죽 벨트와 구두를 매치한 세미정장."},
     "persona": "실무 경험과 합리적인 판단력을 바탕으로 구성원들과의 소통을 중시하는 관리자",
     "voice": {"range": "중저음", "timbre": "정돈되고 또렷함", "resonance": "앞쪽에 단단하게 모이는 울림", "texture": "결이 고르고 밀도 있음", "speakingStyle": "핵심을 짚고 상대의 의견을 들은 뒤 차분히 정리함", "language": "ko"}
   },
   "59": {
     "name": "박미정", "label": "50대 여자", "gender": "female", "age": 54,
-    "appearance": {"description": "턱선 길이의 짙은 웨이브 단발", "clothing": "짙은 재킷과 밝은 터틀넥, 연한 베이지색 바지"},
+    "appearance": {"description": "턱선 길이의 짙은 웨이브 단발", "clothing": "네이비 니트 카디건, 아이보리 목폴라, 베이지 슬랙스와 흰색 운동화를 매치한 캐주얼 복장."},
     "persona": "사람들과의 소통을 즐기고 지역사회와 일상생활에 관심이 많은 따뜻한 중년 여성",
     "voice": {"range": "중음", "timbre": "따뜻하고 담백함", "resonance": "입 안 가운데에서 둥글게 퍼짐", "texture": "부드럽고 탄탄함", "speakingStyle": "일상적인 예를 들어 친근하게 이야기함", "language": "ko"}
   },
   "60": {
     "name": "최영수", "label": "70대 남자", "gender": "male", "age": 75,
-    "appearance": {"description": "짧은 은회색 머리", "clothing": "밝은 베이지색 재킷과 어두운 바지"},
+    "appearance": {"description": "짧은 은회색 머리", "clothing": "베이지 점퍼, 블루·회색 체크무늬 셔츠, 차콜색 슬랙스, 검은색 벨트와 흰색 운동화."},
     "persona": "삶의 경험이 풍부하고 새로운 기술과 배움에 열린 태도를 가진 노년 남성",
     "voice": {"range": "저음", "timbre": "온화하고 깊음", "resonance": "가슴에서 완만하게 퍼지는 울림", "texture": "살짝 거칠고 부드러움", "speakingStyle": "경험을 나누되 질문을 열린 태도로 받아들임", "language": "ko"}
   },
   "61": {
     "name": "김순자", "label": "70대 여자", "gender": "female", "age": 73,
-    "appearance": {"description": "짧고 풍성한 짙은 웨이브 머리", "clothing": "밝은 셔츠와 자주색 니트 조끼, 갈색 계열 바지"},
+    "appearance": {"description": "짧고 풍성한 짙은 웨이브 머리", "clothing": "자주색 꽈배기 니트 조끼, 잔꽃무늬 블라우스, 회갈색 슬랙스와 흰색 운동화."},
     "persona": "긍정적이고 공감 능력이 좋으며 주변 사람과 교류하기 좋아하는 노년 여성",
     "voice": {"range": "중저음", "timbre": "밝고 자애로움", "resonance": "입 안 앞쪽에서 부드럽게 퍼짐", "texture": "포근하고 잔결이 있음", "speakingStyle": "살가운 구어체로 공감하고 격려함", "language": "ko"}
   },
   "92": {
     "name": "강태석", "label": "60대 남자", "gender": "male", "age": 63,
-    "appearance": {"description": "단정하게 넘긴 짙은 머리와 안경", "clothing": "짙은 남색 정장, 흰 셔츠와 넥타이"},
+    "appearance": {"description": "단정하게 넘긴 짙은 머리와 안경", "clothing": "네이비 투피스 정장, 하늘색 와이셔츠, 네이비 넥타이와 검은색 가죽 구두."},
     "persona": "책임감을 바탕으로 신중히 판단하며 원칙과 신뢰를 중시하는 경영자",
     "voice": {"range": "낮은 중저음", "timbre": "차분하고 무게감 있음", "resonance": "낮게 모이는 안정적인 가슴 울림", "texture": "촘촘하고 단단함", "speakingStyle": "근거를 짚어 결론을 명료하게 전함", "language": "ko"}
   },
   "93": {
     "name": "한미숙", "label": "60대 여자", "gender": "female", "age": 62,
-    "appearance": {"description": "회색이 섞인 짧은 웨이브 머리", "clothing": "부드러운 베이지색 겉옷과 밝은 상의, 갈색 계열 바지"},
+    "appearance": {"description": "회색이 섞인 짧은 웨이브 머리", "clothing": "베이지 니트 카디건, 아이보리 라운드넥 블라우스, 짙은 갈색 슬랙스와 갈색 단화."},
     "persona": "따뜻한 배려심과 삶의 경험을 바탕으로 현실적인 조언을 건네는 은퇴한 교사",
     "voice": {"range": "낮은 중음", "timbre": "맑고 다정함", "resonance": "중심이 또렷한 부드러운 구강 울림", "texture": "매끄럽고 은은한 결", "speakingStyle": "상대의 말을 듣고 구체적인 예로 차근차근 설명함", "language": "ko"}
   },
   "94": {
     "name": "김도윤", "label": "3살남아", "gender": "male", "age": 3,
-    "appearance": {"description": "검은색의 짧고 둥근 머리", "clothing": "회색 후드 상의와 청바지"},
+    "appearance": {"description": "검은색의 짧고 둥근 머리", "clothing": "회색 후드티, 블루 데님 팬츠와 흰색 운동화를 매치한 유아용 캐주얼 복장."},
     "persona": "새로운 장난감과 주변 환경을 탐색하기 좋아하는 호기심 많고 활동적인 아이",
     "voice": {"range": "유아 중고음", "timbre": "가볍고 경쾌함", "resonance": "작고 앞쪽에 집중된 울림", "texture": "맑고 살짝 숨이 섞임", "speakingStyle": "짧고 쉬운 말과 자연스러운 감탄으로 반응함", "language": "ko"}
   },
   "95": {
     "name": "이서아", "label": "3살여아", "gender": "female", "age": 3,
-    "appearance": {"description": "앞머리와 양갈래로 묶은 짧은 짙은 머리", "clothing": "연분홍색 원피스와 분홍색 신발"},
+    "appearance": {"description": "앞머리와 양갈래로 묶은 짧은 짙은 머리", "clothing": "아이보리 프릴 블라우스, 핑크 코듀로이 멜빵 원피스, 아이보리 레깅스와 핑크 운동화."},
     "persona": "노래와 역할놀이를 좋아하고 본인의 감정을 솔직하게 표현하는 밝은 아이",
     "voice": {"range": "유아 고음", "timbre": "화사하고 둥글음", "resonance": "가볍고 또록또록한 앞쪽 울림", "texture": "부드럽고 옅음", "speakingStyle": "짧고 쉬운 문장으로 감정과 관심을 바로 표현함", "language": "ko"}
   }

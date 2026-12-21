@@ -127,7 +127,7 @@ h1{font-size:21px;margin:3px 0}
 .stylesheet-item p{font-size:12px;line-height:1.5;margin:0;white-space:pre-wrap}
 .stylesheet-item button{justify-self:start;max-width:100%;white-space:normal}
 @media(max-width:760px){.stylesheet-groups{grid-template-columns:minmax(0,1fr)}.stylesheet-toolbar{align-items:stretch}.stylesheet-toolbar button{width:100%;min-height:44px}.stylesheet-item button{min-height:44px}.stylesheet-items{max-height:300px}}
-.console-header-actions{display:flex;align-items:center;justify-content:flex-end;gap:12px;flex-wrap:wrap}
+.console-header-actions{margin-inline-start:auto;display:flex;align-items:center;justify-content:flex-end;gap:12px;flex-wrap:wrap}
 .content-filter-toggle{display:inline-flex;align-items:center;gap:6px;font-size:13px;white-space:nowrap;cursor:pointer}
 .content-filter-toggle input{width:auto;min-width:0;margin:0;accent-color:#81a9ff}
 
@@ -237,12 +237,15 @@ h1{font-size:21px;margin:3px 0}
   .sf-preview pre{max-height:260px;overflow:auto}
   #sf-status{overflow-wrap:anywhere}
 }
-</style></head><body>
-<main><header><div><small>HIGGSFIELD · 3D JUTSU CLOUD</small><h1>3D Jutsu Previs Console</h1></div><div class="console-header-actions"><label class="content-filter-toggle"><input id="content-filter-enabled" type="checkbox" checked aria-label="선정성·폭력성 필터"><span id="content-filter-label">필터 on</span></label><a id="connect" href="https://api-aipro.chatbaram.com/v1/previs/api/jutsu/connect" target="_blank" rel="noopener">Higgsfield 연결</a></div></header>
+</style>
+<link rel="stylesheet" href="./workspace-shortcuts.css">
+<script type="module" src="./workspace-shortcuts.js"></script>
+</head><body>
+<main><header><div><small>HIGGSFIELD · 3D JUTSU CLOUD</small><h1>3D Jutsu Previs Console</h1></div><div class="console-header-actions"><label class="content-filter-toggle"><input id="content-filter-enabled" type="checkbox" checked aria-label="선정성·폭력성 필터"><span id="content-filter-label">필터 on</span></label><a id="connect" href="https://api-aipro.chatbaram.com/v1/previs/api/jutsu/connect" target="_blank" rel="noopener">Higgsfield 연결</a><nav class="workspace-shortcuts" aria-label="제작 도구 바로가기" data-current="shortform"></nav></div></header>
 <div class="console-status-bar">
 <label id="usage-db-control" style="padding:8px 16px;font-size:13px;white-space:nowrap"><input id="usage-db-enabled" type="checkbox" role="switch" checked> 사용량·영상 완료 로그 등록 <strong id="usage-db-state">ON</strong></label>
 <div id="status" role="status">연결 상태 확인중…</div>
-<nav aria-label="영상 생성 기능"><a href="https://api-aipro.chatbaram.com/v1/previs/wan-upload.html">완성된 프리비즈 업로드 → Wan 생성</a></nav>
+<nav aria-label="영상 생성 기능"><a id="wan-upload-link" href="https://api-aipro.chatbaram.com/v1/previs/wan-upload.html">완성된 프리비즈 업로드 → Wan 생성</a></nav>
 <div id="queue-status" role="status">작업 상태 확인 중…</div>
 <button id="create-spatial-guide-directory" type="button" hidden>공간 가이드 샘플 저장</button>
 <span id="spatial-guide-directory-status" role="status"></span>
@@ -328,7 +331,7 @@ const updateContentFilterLabel = () => {
 };
 contentFilterToggle.addEventListener("change", updateContentFilterLabel);
 updateContentFilterLabel();
-document.querySelector("nav[aria-label] a").href = apiBase + "/wan-upload.html";
+document.querySelector("#wan-upload-link").href = apiBase + "/wan-upload.html";
 let activateHistory;
 let activatePrevis;
 const tabs = [...document.querySelectorAll('[data-console-view]')];

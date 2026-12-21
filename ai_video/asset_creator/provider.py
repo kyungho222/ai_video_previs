@@ -1,0 +1,128 @@
+"""OpenAI image request and response diagnostics for the asset console."""
+import base64
+import binascii
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import httpx
+from ai_video.video_higgsfield_jutsu.python_backend.usage.ai_usage import usage_row
+
+MODEL = "gpt-image-2"
+IMAGE_API = "https://api.openai.com/v1/images/generations"
+MAX_IMAGE_BYTES = 12 * 1024 * 1024
+_style_catalog = json.loads(Path(__file__).with_name("styles.json").read_text(encoding="utf-8"))
+DEFAULT_STYLE = _style_catalog["default"]
+RENDER_STYLES = _style_catalog["styles"]
+
+_SHEET_CANVAS = (
+    "Use a pure white outer canvas margin and white gutters between the panels. "
+    "Studio character and product panels also have a pure white backdrop. "
+    "Environment panels retain the described location inside each frame, with white margins outside the frames."
+)
+
+
+class AssetProviderError(ValueError):
+    """A safe image-provider error for the local console."""
+
+
+@dataclass
+class ImageAttempt:
+    payload: dict
+    response: dict = field(default_factory=dict)
+    latency_ms: int = 0
+    error_code: str | None = None
+
+    def diagnostics(self) -> dict:
+        return {"payload": self.payload, "response": {**self.response, "latency_ms": self.latency_ms}}
+
+    def usage(self, job_id: str) -> dict:
+        row = usage_row(
+            "openai", MODEL, self.response, job_id=job_id,
+            provider_request_id=self.response.get("request_id"),
+            status="failed" if self.error_code else "completed", error_code=self.error_code,
+            latency_ms=self.latency_ms,
+        )
+        row["modality"] = "image"
+        row["raw_usage"] = {**(row.get("raw_usage") or {}), "call_stage": "asset_image_generation"}
+        return row
+
+
+def image_attempt(prompt: str, profile, style_id: str = DEFAULT_STYLE) -> ImageAttempt:
+    style = RENDER_STYLES[style_id]
+    return ImageAttempt({
+        "model": MODEL,
+        "prompt": (
+            f"{profile.direction}\n\n{_SHEET_CANVAS}\n\nSubject description:\n{prompt}"
+            f"\n\nMandatory rendering style for every panel: {style['direction']}"
+        ),
+        "size": profile.generation_size,
+        "quality": "medium",
+        "n": 1,
+        "output_format": "png",
+    })
+
+
+def public_usage(data: dict) -> dict:
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return {}
+    metric_names = ("input_tokens", "output_tokens", "total_tokens", "cached_tokens", "text_tokens",
+                    "image_tokens", "reasoning_tokens")
+    result = {key: usage[key] for key in metric_names if type(usage.get(key)) is int}
+    for key in ("input_tokens_details", "output_tokens_details"):
+        details = usage.get(key)
+        if isinstance(details, dict):
+            result[key] = {name: details[name] for name in metric_names if type(details.get(name)) is int}
+    return result
+
+
+async def generate_png(client: httpx.AsyncClient, token: str, attempt: ImageAttempt) -> bytes:
+    started = time.monotonic()
+    try:
+        response = await client.post(IMAGE_API, headers={"Authorization": f"Bearer {token}"}, json=attempt.payload)
+        attempt.response = {
+            "http_status": response.status_code,
+            "request_id": response.headers.get("x-request-id") or response.headers.get("request-id"),
+        }
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        data = data if isinstance(data, dict) else {}
+        if type(data.get("created")) is int:
+            attempt.response["created"] = data["created"]
+        if usage := public_usage(data):
+            attempt.response["usage"] = usage
+        if not response.is_success:
+            error = data.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            attempt.error_code = (code if isinstance(code, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", code)
+                                  else f"http_{response.status_code}")
+            response.raise_for_status()
+
+        rows = data.get("data")
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            raise AssetProviderError("OpenAI 응답에 이미지 한 장이 필요합니다.")
+        encoded = rows[0].get("b64_json")
+        if not isinstance(encoded, str) or not encoded:
+            raise AssetProviderError("OpenAI 응답에 PNG 데이터가 없습니다.")
+        if len(encoded) > 4 * ((MAX_IMAGE_BYTES + 2) // 3):
+            raise AssetProviderError("생성 이미지가 저장 크기 제한을 초과했습니다.")
+        try:
+            contents = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError):
+            raise AssetProviderError("OpenAI 응답의 PNG 데이터를 읽을 수 없습니다.") from None
+        if len(contents) > MAX_IMAGE_BYTES:
+            raise AssetProviderError("생성 이미지가 저장 크기 제한을 초과했습니다.")
+        attempt.response["data"] = [{"b64_json": "[PNG 데이터 생략]", "bytes": len(contents)}]
+        return contents
+    except (TimeoutError, httpx.TimeoutException, httpx.RequestError, AssetProviderError) as error:
+        attempt.error_code = ("invalid_image_response" if isinstance(error, AssetProviderError) else type(error).__name__)
+        raise
+    finally:
+        if attempt.error_code:
+            attempt.response["error_code"] = attempt.error_code
+        attempt.latency_ms = round((time.monotonic() - started) * 1000)

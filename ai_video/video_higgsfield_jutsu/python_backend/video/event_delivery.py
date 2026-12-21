@@ -210,6 +210,7 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
     )
     by_character = {row['characterId']: row['objectIds'] for row in bindings}
     identities, descriptions, image_targets = {}, [], {}
+    profile_wardrobe = set()
     cast_by_asset = {row['assetId']: row['objectId'] for row in scene_bindings if row['purpose'] == 'cast'}
     asset_objects = set(cast_by_asset.values())
     for actor in cast:
@@ -218,6 +219,8 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
             continue
         ident = objects[0]
         descriptions.append({'id': ident, 'appearance': actor.get('appearance', '')})
+        if actor.get('hasProfileClothing'):
+            profile_wardrobe.add(ident)
         for ref in actor.get('asset_refs', ()):
             matches = [i for i, asset in enumerate(assets, 1)
                        if ref.get('asset_id') and ref['asset_id'] == asset.get('id')
@@ -311,20 +314,24 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
     if refs:
         refs.append(
             'Maintain identity and resolved styling across shots and re-entry. Never reproduce reference panels.'
-            if wan else 'Use character views for identity and unchanged styling. Apply directed styling to the same person. '
+            if wan else 'Use character views for identity. Apply the resolved styling to the same person. '
             'Never reproduce reference panels.')
     if execution.get('scenes'):
         _, timeline, _ = project_cast_appearance(design, descriptions, duration,
-                                                identity_references=identities, asset_objects=asset_objects)
-    if wan and identities and design.get('scenes'):
+                                                identity_references=identities, asset_objects=asset_objects,
+                                                profile_wardrobe=profile_wardrobe)
+    if identities and design.get('scenes'):
         bound_wearers = {ident for owners in wearers.values() for ident in owners}
-        directed_wardrobe = {state['object'] for state in authored['states'] if state['appearance'].get('clothing')}
-        directed_wardrobe.update(automatic_wardrobe or ())
+        directed_wardrobe = {state['object'] for state in timeline['states']
+                             if state['object'] in profile_wardrobe and state['appearance'].get('clothing')}
+        if wan:
+            directed_wardrobe.update(state['object'] for state in authored['states'] if state['appearance'].get('clothing'))
+            directed_wardrobe.update(automatic_wardrobe or ())
         text_wardrobe = [ident for ident in identities
                          if ident in directed_wardrobe and ident not in bound_wearers]
         if text_wardrobe:
-            refs.append('Generate the requested clothing from the scene directions for '
-                        + ', '.join(text_wardrobe) + '; character images provide identity and unchanged features.')
+            refs.append('Generate the requested clothing from the scene directions or resolved defaults for '
+                        + ', '.join(text_wardrobe) + '; use their character images for face, hair and build only.')
     if wan and images_sent and wearers:
         refs.append('Character images define face, age, hair and build. For each scene, follow the resolved clothing; '
                     'use character-image clothing only when the scene has no wardrobe direction.')

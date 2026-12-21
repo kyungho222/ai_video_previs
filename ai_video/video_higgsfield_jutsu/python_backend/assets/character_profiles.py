@@ -197,6 +197,7 @@ def apply_cast_profile(actor, profile, request, *, cast=(), authored_age=None):
     return {**actor, 'appearance': profile_appearance(actor.get('appearance'), profile),
             'defaultPersona': profile['persona'], 'voice_language': voice['language'],
             'voice_description': description, 'voice_age': age, 'usesCharacterProfile': True,
+            'hasProfileClothing': bool(profile['appearance'].get('clothing', '').strip()),
             **({'authoredVoiceSource': [speaker, direction]} if direction else {})}
 
 

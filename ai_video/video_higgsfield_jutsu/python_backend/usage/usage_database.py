@@ -63,6 +63,21 @@ def resolve_member_id(context, config, *, allow_lookup=True):
             or config.get('AI_USAGE_MB_ID') or None)
 
 
+def lookup_member_name(cursor, member_id):
+    import pymysql
+
+    try:
+        cursor.execute('SELECT name FROM chatty.chatty_apply_list '
+                       'WHERE user_id = %s AND BINARY user_id = BINARY %s LIMIT 2',
+                       (member_id, member_id))
+        members = cursor.fetchall()
+        if len(members) == 1:
+            return (members[0][0] or '').strip()[:100]
+    except pymysql.MySQLError as error:
+        logger.warning('[사용량 DB] 회원 이름 조회 실패 · %s', type(error).__name__)
+    return ''
+
+
 def token_count(value):
     return int(value) if type(value) in (int, float) and math.isfinite(value) and value >= 0 else 0
 
@@ -111,15 +126,23 @@ class UsageDatabase:
 
         submit_usage_log(self, row, context)
 
-    def enqueue(self, ident, database, table, data, override):
-        payload = json.dumps({'database': database, 'table': table, 'data': data,
-                              'overrideExcludedDatabase': override}, allow_nan=False)
+    def enqueue(self, ident, database, table, data, override, *, image_creation=None):
+        delivery = {'database': database, 'table': table, 'data': data, 'overrideExcludedDatabase': override}
+        if image_creation is not None:
+            delivery['imageCreation'] = image_creation
+        payload = json.dumps(delivery, allow_nan=False)
         db = self._db()
         try:
             with db:
                 db.execute('INSERT OR IGNORE INTO deliveries(id,data) VALUES(?,?)', (ident, payload))
         finally:
             db.close()
+
+    def has_delivery(self, ident):
+        if not self.path.exists():
+            return False
+        with closing(self._db()) as db:
+            return db.execute("SELECT 1 FROM deliveries WHERE id=?", (ident,)).fetchone() is not None
 
     def pending(self, *, after=0):
         if not self.path.exists():
@@ -190,6 +213,10 @@ class UsageDatabase:
                     inserted = (insert_video_creation(cur, item, self._db) if video_creation
                                 else insert_usage_log(cur, item))
                     if inserted:
+                        if (image_creation := item.get('imageCreation')) is not None:
+                            from .image_create_log import insert_image_creation
+
+                            insert_image_creation(cur, image_creation, member_id=item['data'].get('mb_id'))
                         conn.commit()
                 finally:
                     cur.execute('SELECT RELEASE_LOCK(%s)', (lock,))

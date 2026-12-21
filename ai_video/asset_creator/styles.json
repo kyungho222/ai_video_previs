@@ -1,0 +1,9 @@
+{
+  "default": "photo",
+  "styles": {
+    "photo": {
+      "label": "실사",
+      "direction": "Render every panel as photorealistic photography with natural optical perspective, physically realistic materials and textures, and credible lighting. Use the same realism for overhead and cutaway views. Exclude illustration, cartoon, anime, stylized 3D imagery, and painterly effects."
+    }
+  }
+}

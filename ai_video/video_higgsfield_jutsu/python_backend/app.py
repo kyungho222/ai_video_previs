@@ -36,6 +36,8 @@ UUID = r"[a-f0-9-]{36}"
 MOVIE_ASSETS = ("movie-creator.html", "movie-creator.css", "movie-creator.js")
 
 CONSOLE_ASSETS = (
+    "workspace-shortcuts.css",
+    "workspace-shortcuts.js",
     "api-client.js",
     "video-validation.js",
     "usage-history.js",

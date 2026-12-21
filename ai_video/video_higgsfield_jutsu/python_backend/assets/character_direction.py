@@ -758,7 +758,8 @@ def style_attribute(name):
     return STYLE_ATTRIBUTE_NAMES.get(key)
 
 
-def project_cast_appearance(design, objects, output_duration, *, identity_references, asset_objects=()):
+def project_cast_appearance(design, objects, output_duration, *, identity_references, asset_objects=(),
+                            profile_wardrobe=()):
     """Project delivery copies; source descriptions and execution stay untouched.
 
     Resolve explicit per-state attributes before delivery. Preserve the original
@@ -818,7 +819,9 @@ def project_cast_appearance(design, objects, output_duration, *, identity_refere
             state_overrides.setdefault(entry['state'],set()).update(names)
     for state in timeline['states']:
         if state['object'] in asset_objects:
-            state['appearanceAuthority'] = ('asset_identity_prompt_style' if state_overrides.get(state['id'])
+            profile_clothing = state['object'] in profile_wardrobe and state['appearance'].get('clothing')
+            state['appearanceAuthority'] = ('asset_identity_prompt_style'
+                                            if profile_clothing or state_overrides.get(state['id'])
                                             else 'registered_asset')
     notes = []
     for row in rows:

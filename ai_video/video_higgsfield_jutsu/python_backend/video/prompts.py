@@ -957,9 +957,14 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     if automatic_wardrobe:
         from ..assets.automatic_wardrobe import apply_automatic_wardrobe
         appearance_design = apply_automatic_wardrobe(appearance_design, automatic_wardrobe, wardrobe.values())
+    profile_wardrobe = {cast_ids[actor['character_id']] for actor in cast if actor.get('hasProfileClothing')}
     cast_rows, appearance_timeline, appearance_projection = project_cast_appearance(
         appearance_design, cast_rows, output_duration, identity_references=identity_references,
-        asset_objects=asset_objects)
+        asset_objects=asset_objects, profile_wardrobe=profile_wardrobe)
+    if profile_wardrobe & identity_references.keys() & asset_objects:
+        reference_section = next(section for section in sections if section['name'] == 'references')
+        reference_section['text'] += ('\x5cnFor cast with profile outfits, use character images for identity. '
+                                      'Use the resolved wardrobe, including any assigned wardrobe image.')
     conflicts.extend({'kind': item['reason'], 'object': item['object'], 'status': 'unverified'}
                      for item in appearance_projection if item['status'] == 'unresolved')
     from ..audio.character_voice import character_delivery_defaults

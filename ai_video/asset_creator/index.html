@@ -1,0 +1,614 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>에셋 생성 스튜디오</title>
+<style>
+  :root {
+    color-scheme: light;
+    font-family: "Malgun Gothic", system-ui, sans-serif;
+    color: #192529;
+    background: #f5f6f2;
+    --surface: #fff;
+    --line: #dde3dc;
+    --muted: #50605f;
+    --accent: #174f41;
+    --soft: #e7efe7;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; }
+  .page { max-width: 86rem; margin: auto; padding: 0 clamp(1rem, 4vw, 3.5rem) 3rem; }
+  header {
+    display: flex; justify-content: space-between; align-items: center; gap: 1rem;
+    border-bottom: 1px solid var(--line); padding: 1.35rem 0;
+  }
+  .header-tools { display: flex; gap: .7rem; align-items: center; margin-inline-start: auto; flex-wrap: wrap; justify-content: flex-end; }
+  header { flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: .75rem; }
+  .mark { width: 2rem; height: 2rem; border: 6px solid var(--accent); border-radius: 35% 35% 48% 35%; }
+  h1, h2, p, figure { margin: 0; }
+  h1 { font-size: clamp(1.1rem, 3vw, 1.4rem); letter-spacing: -.06em; }
+  h2 { font-size: 1.15rem; letter-spacing: -.04em; }
+  .model { color: var(--accent); background: var(--soft); padding: .45rem .75rem; border-radius: .4rem; font-size: .8rem; }
+  .workspace { display: grid; grid-template-columns: minmax(19rem, .72fr) minmax(0, 1.45fr); gap: 1.5rem; padding-top: 2rem; align-items: start; }
+  .card { border: 1px solid var(--line); background: var(--surface); border-radius: .9rem; padding: clamp(1rem, 3vw, 1.75rem); }
+  fieldset { border: 0; padding: 0; margin: 1.5rem 0; min-width: 0; }
+  legend, label[for="prompt"], label[for="image-style"] { font-size: .9rem; font-weight: 700; margin-bottom: .65rem; display: block; }
+  .types { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .4rem; }
+  .choice { cursor: pointer; position: relative; }
+  .choice input { position: absolute; opacity: 0; }
+  .choice span { display: block; text-align: center; border: 1px solid var(--line); border-radius: .45rem; padding: .65rem .2rem; font-size: .86rem; }
+  .choice input:checked + span { border-color: var(--accent); background: var(--soft); color: var(--accent); font-weight: 700; }
+  .choice input:focus-visible + span, textarea:focus-visible, button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  textarea { width: 100%; min-height: 10rem; resize: vertical; border: 1px solid #bfcac1; color: inherit; border-radius: .45rem; padding: .85rem; font: inherit; line-height: 1.55; }
+  #image-style { display: block; width: 100%; margin-bottom: 1.25rem; padding: .6rem .75rem;
+    border: 1px solid #bfcac1; color: inherit; background: var(--surface); border-radius: .45rem; font: inherit; }
+  textarea::placeholder { color: #667470; }
+  .input-note, .caption { color: var(--muted); font-size: .8rem; line-height: 1.55; }
+  .input-note { text-align: right; margin: .35rem 0 1.2rem; }
+  button, .link-button { font: inherit; font-weight: 700; border: 1px solid transparent; border-radius: .48rem; padding: .72rem 1rem; cursor: pointer; }
+  .submit { background: var(--accent); color: white; width: 100%; }
+  .submit:disabled { opacity: .65; cursor: wait; }
+  .status { margin-top: .85rem; color: var(--accent); font-size: .86rem; line-height: 1.5; }
+  .status.error { color: #9a2a22; }
+  .viewer-header, .result-footer { display: flex; justify-content: space-between; align-items: center; gap: .8rem; flex-wrap: wrap; }
+  .viewer-header { margin-bottom: 1.15rem; }
+  .frame { border: 1px solid var(--line); padding: .55rem; background: #f3f5ee; border-radius: .6rem; }
+  .sheet { aspect-ratio: 16 / 9; display: grid; gap: .25rem; }
+  .sheet-panel { display: grid; place-items: center; background: #dfe9de; color: #36534a; text-align: center; font-weight: 700; font-size: clamp(.54rem, 1.6vw, .85rem); line-height: 1.2; padding: .18rem; min-width: 0; }
+  .character { grid-template-columns: repeat(10, minmax(0, 1fr)); grid-template-rows: 1fr 1fr; }
+  .character .sheet-panel:first-child { grid-column: span 4; grid-row: span 2; }
+  .character .sheet-panel:nth-child(2), .character .sheet-panel:nth-child(3) { grid-column: span 3; }
+  .character .sheet-panel:nth-child(n+4) { grid-column: span 2; }
+  .background { grid-template-columns: repeat(4, minmax(0, 1fr)); grid-template-rows: 3fr 2fr; }
+  .background .sheet-panel:first-child { grid-column: 1 / -1; }
+  .object { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .sheet-panel:first-child { background: #cbdccd; }
+  figcaption { margin-top: .7rem; }
+  .result-image { width: 100%; height: auto; display: block; background: #f3f5ee; border-radius: .5rem; border: 1px solid var(--line); }
+  .result-footer { margin-top: 1rem; }
+  .link-button { color: var(--accent); text-decoration: none; background: var(--soft); font-size: .85rem; }
+  details { margin-top: 1rem; color: var(--accent); }
+  summary { cursor: pointer; font-size: .86rem; }
+  details figure { margin-top: .7rem; }
+  .db-settings, .history, .diagnostics { grid-column: 1 / -1; }
+  .db-grid { display: grid; grid-template-columns: minmax(8rem, .65fr) minmax(15rem, 1.3fr) auto; gap: .8rem; align-items: end; margin-top: .85rem; }
+  .db-grid label { display: block; color: var(--muted); font-size: .83rem; }
+  .db-grid input[type="text"] { display: block; width: 100%; margin-top: .32rem; padding: .55rem .65rem; font: inherit; color: #192529; background: #fff; border: 1px solid #bfcac1; border-radius: .4rem; }
+  .db-grid .db-toggle { display: flex; gap: .4rem; align-items: center; min-height: 2.35rem; }
+  .db-toggle input { accent-color: var(--accent); }
+  .db-state { margin-top: .55rem; }
+  .result-work { margin-top: .55rem; overflow-wrap: anywhere; }
+  .diagnostics-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9rem; margin-top: 1rem; }
+  .diagnostics h3 { margin: 0 0 .5rem; font-size: .92rem; }
+  .diagnostics pre { margin: 0; padding: .8rem; overflow: auto; min-height: 9rem; max-height: 23rem; background: #f3f5ee; color: #263832; border: 1px solid var(--line); border-radius: .5rem; font-size: .8rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+  .history-toolbar { display: flex; align-items: center; justify-content: space-between; gap: .65rem; flex-wrap: wrap; }
+  .history-actions { display: flex; align-items: center; gap: .65rem; }
+  .history-delete { color: #8b2722; background: #f9eae7; font-size: .85rem; }
+  .history-delete:disabled { opacity: .5; cursor: default; }
+  .history-grid > li { display: flex; flex-direction: column; gap: .4rem; }
+  .history-select { display: flex; align-items: center; gap: .4rem; color: var(--muted); font-size: .82rem; cursor: pointer; }
+  .history-select input { width: 1rem; height: 1rem; accent-color: var(--accent); }
+  .history-grid { list-style: none; padding: 0; margin: 1rem 0; display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 13rem), 1fr)); gap: .85rem; }
+  .history-item { width: 100%; height: 100%; border: 1px solid var(--line); background: #f9faf7;
+    color: inherit; text-align: start; padding: .55rem; }
+  .history-item:hover, .history-item[aria-pressed="true"] { border-color: var(--accent); background: var(--soft); }
+  .history-thumb { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain;
+    border-radius: .3rem; background: #edf1eb; }
+  .history-type { display: block; margin-top: .55rem; }
+  .history-date, .history-description { display: block; font-weight: 400; overflow-wrap: anywhere; }
+  .history-description { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; margin-top: .2rem; }
+  .result-prompt { margin-top: .75rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+  @media (max-width: 760px) {
+    .workspace, .db-grid, .diagnostics-grid { grid-template-columns: minmax(0, 1fr); }
+    .workspace { padding-top: 1.2rem; gap: 1rem; }
+  }
+</style>
+<link rel="stylesheet" href="./workspace-shortcuts.css">
+<script type="module" src="./workspace-shortcuts.js"></script>
+</head>
+<body>
+<div class="page">
+  <header>
+    <div class="brand"><span class="mark" aria-hidden="true"></span><h1>에셋 생성 스튜디오</h1></div>
+    <div class="header-tools">
+      <span class="model" id="model">모델 확인 중</span>
+      <nav class="workspace-shortcuts" aria-label="제작 도구 바로가기" data-current="asset"></nav>
+    </div>
+  </header>
+  <main class="workspace">
+    <section class="card db-settings" aria-labelledby="db-heading">
+      <h2 id="db-heading">DB 기록 설정</h2>
+      <div class="db-grid">
+        <label for="db-name">DB 이름
+          <input type="text" id="db-name" name="db_name" form="asset-form" list="db-history" required maxlength="64" pattern="[A-Za-z0-9_]+">
+          <datalist id="db-history"></datalist>
+        </label>
+        <label for="chatbot-id">챗봇 ID
+          <input type="text" id="chatbot-id" name="chatbotid" form="asset-form" list="chatbot-history" required maxlength="36">
+          <datalist id="chatbot-history"></datalist>
+        </label>
+        <label class="db-toggle"><input type="checkbox" id="usage-log-enabled" autocomplete="off">
+          사용량·이미지 생성 로그 등록
+        </label>
+      </div>
+      <p id="db-state" class="caption db-state" role="status"></p>
+    </section>
+    <form class="card" id="asset-form">
+      <h2>새 디자인 시트</h2>
+      <fieldset id="types">
+        <legend>에셋 유형</legend>
+        <div class="types">
+          <label class="choice"><input type="radio" name="kind" value="character" checked><span>캐릭터</span></label>
+          <label class="choice"><input type="radio" name="kind" value="background"><span>배경</span></label>
+          <label class="choice"><input type="radio" name="kind" value="object"><span>사물</span></label>
+        </div>
+      </fieldset>
+      <label for="image-style">이미지 스타일</label>
+      <select id="image-style" name="style"><option value="photo">실사</option></select>
+      <label for="prompt" id="prompt-label">캐릭터 설명</label>
+      <textarea id="prompt" name="prompt" required maxlength="4000" aria-describedby="prompt-count"></textarea>
+      <p class="input-note" id="prompt-count">0 / 4,000자</p>
+      <button class="submit" type="submit">디자인 시트 생성</button>
+      <p class="status" id="status" role="status" hidden></p>
+    </form>
+    <section class="card" aria-labelledby="viewer-title">
+      <div class="viewer-header">
+        <h2 id="viewer-title" tabindex="-1">미리보기</h2>
+        <p class="caption" id="format"></p>
+      </div>
+      <div id="result" hidden>
+        <img id="image" class="result-image" alt="">
+        <div class="result-footer">
+          <p id="result-format" class="caption"></p>
+          <a id="download" class="link-button" download>PNG 다운로드</a>
+        </div>
+        <p id="result-work" class="caption result-work" hidden></p>
+        <p id="result-job" class="caption result-work" hidden></p>
+        <details id="result-prompt-details" hidden>
+          <summary>입력 설명</summary>
+          <p id="result-prompt" class="result-prompt caption"></p>
+        </details>
+        <details id="result-summary-details">
+          <summary>한 줄 설명</summary>
+          <p id="result-summary" class="result-prompt caption"></p>
+        </details>
+      </div>
+      <details id="layout-details" open>
+        <summary>디자인 시트 구성</summary>
+        <figure>
+          <div class="frame"><div id="sheet" class="sheet" aria-label="패널 배치"></div></div>
+          <figcaption id="layout-caption" class="caption"></figcaption>
+        </figure>
+      </details>
+    </section>
+    <section class="card history" aria-labelledby="history-heading">
+      <div class="history-toolbar">
+        <h2 id="history-heading">생성 이력</h2>
+        <div class="history-actions">
+          <span id="history-selection" class="caption" aria-live="polite">0개 선택</span>
+          <button class="history-delete" id="history-delete" type="button" disabled>선택 삭제</button>
+        </div>
+      </div>
+      <p id="history-action-status" class="status" role="status" hidden></p>
+      <p id="history-status" class="status" role="status">이력을 불러오고 있습니다.</p>
+      <ul class="history-grid" id="history-list"></ul>
+      <button class="link-button" type="button" id="history-more" hidden>더 보기</button>
+    </section>
+    <section class="card diagnostics" aria-labelledby="diagnostics-heading">
+      <h2 id="diagnostics-heading">이미지 모델 요청·응답</h2>
+      <div class="diagnostics-grid">
+        <section aria-labelledby="payload-heading">
+          <h3 id="payload-heading">Payload</h3>
+          <pre id="model-payload" tabindex="0">이미지를 생성하면 요청을 표시합니다.</pre>
+        </section>
+        <section aria-labelledby="response-heading">
+          <h3 id="response-heading">Response</h3>
+          <pre id="model-response" tabindex="0">이미지를 생성하면 응답을 표시합니다.</pre>
+        </section>
+      </div>
+    </section>
+  </main>
+</div>
+<script>
+  const layouts = {
+    character: {
+      label: "캐릭터",
+      example: "예: 20대 여성, 어깨까지 오는 검은 머리, 차분한 인상",
+      panels: ["정면 얼굴", "측면 얼굴", "후면 머리", "정면 의상", "측면 의상", "후면 의상"],
+      caption: "하단 세 칸은 옷깃부터 신발까지 담습니다.",
+    },
+    background: {
+      label: "배경",
+      example: "예: 오전 햇빛이 들어오는 카페, 왼쪽 테이블과 오른쪽 카운터",
+      panels: ["전체 와이드샷", "왼쪽 공간", "오른쪽 공간", "반대 방향", "위에서 본 구조"],
+      caption: "모든 컷에서 같은 공간의 구조와 소품 배치를 유지합니다.",
+    },
+    object: {
+      label: "사물",
+      example: "예: 무광 검정 헤드폰, 은색 연결부와 둥근 이어패드",
+      panels: ["정면", "측면", "후면"],
+      caption: "세 방향에서 사물 전체를 같은 크기와 바닥선으로 담습니다.",
+    },
+  };
+
+  const form = document.querySelector("#asset-form");
+  const button = form.querySelector("button");
+  const types = document.querySelector("#types");
+  const promptField = document.querySelector("#prompt");
+  const status = document.querySelector("#status");
+  const sheet = document.querySelector("#sheet");
+  const resultPanel = document.querySelector("#result");
+  const layoutDetails = document.querySelector("#layout-details");
+  const historyList = document.querySelector("#history-list");
+  const historyStatus = document.querySelector("#history-status");
+  const historyMore = document.querySelector("#history-more");
+  let profiles = {};
+  const styleSelect = document.querySelector("#image-style");
+  const historyDelete = document.querySelector("#history-delete");
+  const historySelection = document.querySelector("#history-selection");
+  const historyActionStatus = document.querySelector("#history-action-status");
+  const selectedForDeletion = new Map();
+  let deletingHistory = false;
+  let nextOffset = null;
+  let selectedAsset = null;
+  let historyRequest;
+  const formatText = ({width, height, aspectRatio, format}) =>
+    [width + " × " + height, aspectRatio, format].join(" · ");
+
+  const dbName = document.querySelector("#db-name");
+  const chatbotId = document.querySelector("#chatbot-id");
+  const usageLogEnabled = document.querySelector("#usage-log-enabled");
+  const registrationState = document.querySelector("#db-state");
+  const settingsKey = "asset-creator.work-history.v1";
+  let workHistory = [];
+  let writesEnabled = false;
+  try {
+    const saved = JSON.parse(localStorage.getItem(settingsKey) || "[]");
+    if (Array.isArray(saved)) {
+      workHistory = saved.filter((item) => typeof item?.db_name === "string" && typeof item?.chatbotid === "string");
+    }
+  } catch {}
+  usageLogEnabled.checked = false;
+
+  function updateDbState() {
+    registrationState.textContent = !usageLogEnabled.checked ? "DB 기록 꺼짐"
+      : writesEnabled ? "DB 기록 켜짐" : "DB 쓰기가 비활성화되어 있습니다.";
+  }
+
+  function renderWorkHistory() {
+    for (const [id, key, other] of [["db-history", "db_name", "chatbotid"], ["chatbot-history", "chatbotid", "db_name"]]) {
+      document.querySelector("#" + id).replaceChildren(...workHistory.map((item) => {
+        const option = document.createElement("option");
+        option.value = item[key];
+        option.label = item[other];
+        return option;
+      }));
+    }
+  }
+
+  function rememberWork() {
+    const db_name = dbName.value.trim();
+    const chatbotid = chatbotId.value.trim();
+    if (!db_name || !chatbotid) return;
+    workHistory = [{db_name, chatbotid}, ...workHistory.filter(
+      (item) => item.db_name !== db_name || item.chatbotid !== chatbotid,
+    )].slice(0, 20);
+    try { localStorage.setItem(settingsKey, JSON.stringify(workHistory)); } catch {}
+    renderWorkHistory();
+  }
+
+  function showDiagnostics(result) {
+    const trace = result.diagnostics;
+    document.querySelector("#model-payload").textContent = trace ? JSON.stringify(trace.payload, null, 2)
+      : "이미지 모델로 제출된 요청이 없습니다.";
+    document.querySelector("#model-response").textContent = JSON.stringify({
+      ...(trace?.response || {detail: result.detail || "응답을 확인할 수 없습니다."}),
+      ...(result.jobId ? {jobId: result.jobId} : {}),
+      ...(result.databaseRegistration ? {databaseRegistration: result.databaseRegistration} : {}),
+      ...(trace && result.detail ? {detail: result.detail} : {}),
+    }, null, 2);
+  }
+
+  [dbName, chatbotId].forEach((field) => field.addEventListener("change", () => {
+    const other = field === dbName ? chatbotId : dbName;
+    const match = workHistory.find((item) => item[field.name] === field.value.trim());
+    if (match) other.value = match[other.name];
+    rememberWork();
+  }));
+  usageLogEnabled.addEventListener("change", updateDbState);
+  updateDbState();
+
+  function showLayout() {
+    const kind = form.elements.kind.value;
+    const layout = layouts[kind];
+    sheet.className = "sheet " + kind;
+    sheet.replaceChildren(...layout.panels.map((name) => {
+      const panel = document.createElement("div");
+      panel.className = "sheet-panel";
+      panel.textContent = name;
+      return panel;
+    }));
+    document.querySelector("#prompt-label").textContent = layout.label + " 설명";
+    document.querySelector("#layout-caption").textContent = layout.caption;
+    promptField.placeholder = layout.example;
+    const format = profiles[kind] ? formatText(profiles[kind]) : "";
+    document.querySelector("#format").textContent = [format, layout.panels.length + "분할", styleSelect.selectedOptions[0]?.textContent]
+      .filter(Boolean).join(" · ");
+    layoutDetails.open = true;
+  }
+
+  function setStatus(message, error = false) {
+    status.textContent = message;
+    status.hidden = !message;
+    status.classList.toggle("error", error);
+  }
+
+  types.addEventListener("change", showLayout);
+  styleSelect.addEventListener("change", showLayout);
+  promptField.addEventListener("input", () => {
+    document.querySelector("#prompt-count").textContent = promptField.value.length.toLocaleString("ko-KR") + " / 4,000자";
+  });
+  showLayout();
+
+  fetch("/api/assets/profiles")
+    .then((response) => {
+      if (!response.ok) throw new Error();
+      return response.json();
+    })
+    .then((config) => {
+      profiles = config.profiles;
+      if (config.styles?.length) {
+        styleSelect.replaceChildren(...config.styles.map(({id, label}) => new Option(label, id)));
+        styleSelect.value = config.defaultStyle;
+      }
+      document.querySelector("#model").textContent = config.model;
+      if (config.database) {
+        const defaults = config.database;
+        const saved = workHistory[0] || defaults;
+        if (!dbName.value) dbName.value = saved.db_name;
+        if (!chatbotId.value) chatbotId.value = saved.chatbotid;
+        writesEnabled = defaults.writesEnabled;
+        if (!workHistory.some((item) => item.db_name === defaults.db_name && item.chatbotid === defaults.chatbotid)) {
+          workHistory.push({db_name: defaults.db_name, chatbotid: defaults.chatbotid});
+        }
+        renderWorkHistory();
+        updateDbState();
+      }
+      showLayout();
+    })
+    .catch(() => {
+      document.querySelector("#model").textContent = "모델 정보 확인 실패";
+    });
+
+  function showResult(result) {
+    selectedAsset = result.id;
+    const label = layouts[result.kind].label;
+    const image = document.querySelector("#image");
+    image.alt = label + " 디자인 시트";
+    image.src = result.imageUrl;
+    const metadata = result.metadata;
+    const parts = [label, result.style?.label, result.model, formatText(metadata)];
+    if (typeof metadata.fileSizeBytes === "number") {
+      const bytes = metadata.fileSizeBytes;
+      parts.push(bytes < 1000000 ? Math.round(bytes / 1000) + " KB" : (bytes / 1000000).toFixed(2) + " MB");
+    }
+    if (metadata.nativeWidth && (metadata.width !== metadata.nativeWidth || metadata.height !== metadata.nativeHeight)) {
+      parts.push("모델 원본 " + metadata.nativeWidth + " × " + metadata.nativeHeight);
+    }
+    document.querySelector("#result-format").textContent = parts.filter(Boolean).join(" · ");
+    const link = document.querySelector("#download");
+    link.href = result.imageUrl;
+    link.download = result.downloadFilename || result.filename;
+    const promptDetails = document.querySelector("#result-prompt-details");
+    promptDetails.hidden = !result.prompt;
+    promptDetails.open = false;
+    document.querySelector("#result-prompt").textContent = result.prompt || "";
+    document.querySelector("#result-summary-details").open = false;
+    const oneLine = document.querySelector("#result-summary");
+    oneLine.textContent = result.description || "저장된 이미지 설명이 없습니다.";
+    const resultWork = document.querySelector("#result-work");
+    resultWork.hidden = !result.work;
+    resultWork.textContent = result.work ? result.work.db_name + " · " + result.work.chatbotid : "";
+    const resultJob = document.querySelector("#result-job");
+    resultJob.hidden = !result.jobId;
+    resultJob.textContent = result.jobId ? "Job ID " + result.jobId : "";
+    resultPanel.hidden = false;
+    layoutDetails.open = false;
+    markSelectedHistory();
+  }
+
+  function markSelectedHistory() {
+    for (const item of historyList.querySelectorAll("button")) {
+      item.setAttribute("aria-pressed", String(item.dataset.assetId === selectedAsset));
+    }
+  }
+
+  function historyItem(record) {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "history-item";
+    button.dataset.assetId = record.id;
+    const image = document.createElement("img");
+    image.className = "history-thumb";
+    image.loading = "lazy";
+    image.src = record.imageUrl;
+    image.alt = "";
+
+    const type = document.createElement("strong");
+    type.className = "history-type";
+    type.textContent = layouts[record.kind].label;
+    const date = document.createElement("time");
+    date.className = "caption history-date";
+    if (record.createdAt) {
+      date.dateTime = record.createdAt;
+      date.textContent = new Date(record.createdAt).toLocaleString("ko-KR");
+    }
+    const description = document.createElement("span");
+    description.className = "caption history-description";
+    description.textContent = record.description || record.prompt || "저장된 이미지";
+    button.append(image, type, date, description);
+    button.addEventListener("click", () => {
+      showResult(record);
+      document.querySelector("#viewer-title").focus();
+    });
+    const label = document.createElement("label");
+    label.className = "history-select";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    const key = record.kind + "/" + record.id;
+    checkbox.checked = selectedForDeletion.has(key);
+    checkbox.disabled = deletingHistory;
+    checkbox.setAttribute("aria-label", layouts[record.kind].label + " 이력 삭제 선택");
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) selectedForDeletion.set(key, {kind: record.kind, id: record.id});
+      else selectedForDeletion.delete(key);
+      updateSelection();
+    });
+    label.append(checkbox, "삭제 선택");
+    item.append(button, label);
+    return item;
+  }
+
+  async function loadHistory(reset = true) {
+    const offset = reset ? 0 : nextOffset;
+    if (offset === null) return;
+    historyRequest?.abort();
+    const controller = new AbortController();
+    historyRequest = controller;
+    historyMore.disabled = true;
+    historyStatus.hidden = false;
+    historyStatus.textContent = "이력을 불러오고 있습니다.";
+    try {
+      const response = await fetch("/api/assets/history?offset=" + offset, {
+        cache: "no-store", signal: controller.signal,
+      });
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      if (controller.signal.aborted) return;
+      if (reset) historyList.replaceChildren();
+      const displayed = new Set([...historyList.querySelectorAll("button")].map(
+        (item) => item.dataset.assetId,
+      ));
+      historyList.append(...data.items.filter((record) => !displayed.has(record.id)).map(historyItem));
+      markSelectedHistory();
+      nextOffset = data.nextOffset;
+      historyMore.hidden = nextOffset === null;
+      historyStatus.textContent = "저장된 생성 이력이 없습니다.";
+      historyStatus.hidden = historyList.children.length > 0;
+    } catch (error) {
+      if (error.name === "AbortError") return;
+      historyStatus.textContent = "생성 이력을 불러오지 못했습니다.";
+    } finally {
+      if (historyRequest === controller) historyMore.disabled = false;
+    }
+  }
+
+  function updateSelection() {
+    historySelection.textContent = selectedForDeletion.size + "개 선택";
+    historyDelete.disabled = deletingHistory || selectedForDeletion.size === 0;
+  }
+
+  function clearDeletedPreview() {
+    selectedAsset = null;
+    resultPanel.hidden = true;
+    document.querySelector("#image").removeAttribute("src");
+    document.querySelector("#download").removeAttribute("href");
+    layoutDetails.open = true;
+  }
+
+  historyDelete.addEventListener("click", async () => {
+    const items = [...selectedForDeletion.values()];
+    if (!items.length || deletingHistory) return;
+    if (!window.confirm("선택한 " + items.length + "개의 이미지와 생성 이력을 삭제하시겠습니까?")) return;
+    deletingHistory = true;
+    updateSelection();
+    for (const checkbox of historyList.querySelectorAll('input[type="checkbox"]')) checkbox.disabled = true;
+    historyActionStatus.hidden = false;
+    historyActionStatus.classList.remove("error");
+    historyActionStatus.textContent = "선택한 이력을 삭제하고 있습니다.";
+    try {
+      const response = await fetch("/api/assets/history", {
+        method: "DELETE",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({items}),
+      });
+      if (!response.ok) throw new Error();
+      const result = await response.json();
+      for (const {kind, id} of result.deleted) {
+        selectedForDeletion.delete(kind + "/" + id);
+        if (id === selectedAsset) clearDeletedPreview();
+      }
+      historyActionStatus.textContent = result.deleted.length + "개 삭제 완료"
+        + (result.failed.length ? " · " + result.failed.length + "개 삭제 실패" : "");
+      historyActionStatus.classList.toggle("error", Boolean(result.failed.length));
+      await loadHistory();
+    } catch {
+      historyActionStatus.textContent = "선택한 이력을 삭제하지 못했습니다.";
+      historyActionStatus.classList.add("error");
+    } finally {
+      deletingHistory = false;
+      for (const checkbox of historyList.querySelectorAll('input[type="checkbox"]')) checkbox.disabled = false;
+      updateSelection();
+    }
+  });
+
+  historyMore.addEventListener("click", () => loadHistory(false));
+  loadHistory();
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (button.disabled) return;
+    const kind = form.elements.kind.value;
+    const prompt = promptField.value.trim();
+    if (!prompt) {
+      setStatus("이미지 설명을 입력하세요.", true);
+      promptField.focus();
+      return;
+    }
+
+    rememberWork();
+    document.querySelector("#model-payload").textContent = "요청 중";
+    document.querySelector("#model-response").textContent = "응답 대기 중";
+    button.disabled = true;
+    button.textContent = "생성 중";
+    types.disabled = true;
+    styleSelect.disabled = true;
+    setStatus("이미지를 생성하고 있습니다.");
+    try {
+      const response = await fetch("/api/assets/generate", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          kind, prompt, style: styleSelect.value, db_name: dbName.value.trim(), chatbotid: chatbotId.value.trim(),
+          usageLogEnabled: usageLogEnabled.checked,
+        }),
+      });
+      const result = await response.json().catch(() => ({}));
+      showDiagnostics(result);
+      if (!response.ok) {
+        throw new Error(typeof result.detail === "string" ? result.detail : "이미지 생성에 실패했습니다.");
+      }
+      showResult(result);
+      setStatus("로컬에 이미지를 저장했습니다.");
+      loadHistory();
+    } catch (error) {
+      if (document.querySelector("#model-response").textContent === "응답 대기 중") {
+        showDiagnostics({detail: error.message});
+      }
+      setStatus(error.message, true);
+    } finally {
+      types.disabled = false;
+      styleSelect.disabled = false;
+      button.disabled = false;
+      button.textContent = "디자인 시트 생성";
+    }
+  });
+</script>
+</body>
+</html>

@@ -243,8 +243,8 @@ def guide_scene_context(scene_brief, user_request, mapping, requested_appearance
         'scope': 'Story supplies actions, location, props and camera. For the listed object IDs, '
                  'use the assigned asset for face, apparent age, gender and other physical traits. '
                  'Role IDs, labels and story descriptions cannot override asset age or gender. '
-                 'Apply only the resolved styling attributes changes in requestedAppearance; '
-                 'the remaining requestedAppearance attributes describe asset defaults.'},
+                 'Apply resolved styling in requestedAppearance, including profile clothing defaults. '
+                 'Use linked character images for identity and any features unspecified by requestedAppearance.'},
         'userAppearanceRequest': {'scope': 'unassigned_roles_only',
                                   'source': 'sceneBrief.storyContext'}}
 
@@ -455,6 +455,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     "Authored offscreen exclusions override projected visibility. Remove those actors from this frame "
                     "even if the rough layout contains a partial proxy or an earlier reference shows them. "
                     "1. APPEARANCE: Preserve each linked character's face from its assigned asset image. Apply the resolved styling attributes in requestedAppearance from this frame; use the asset for other features. For a visible role without a character asset, create its appearance from requestedAppearance and sceneBrief. Keep its established look across guide frames. "
+                    "Use the resolved requestedAppearance clothing even if the character image shows a different outfit. "
                     "Apply supplied assetReferences/editImageNumbers to their assigned visible entities. "
                     "A wardrobe reference shows the named person's clothing. Dress that person in it; never stage it as a separate object or copy clothing from the identity reference. "
                     "Image 1 supplies NO final character appearance. "

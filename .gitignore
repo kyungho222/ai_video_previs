@@ -31,3 +31,6 @@
 
 # Local speech-recognition verification tools and models
 /.qa8/
+
+# Local asset generation outputs
+/generated-assets/

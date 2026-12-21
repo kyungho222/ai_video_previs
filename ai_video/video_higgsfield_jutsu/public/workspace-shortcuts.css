@@ -1,0 +1,38 @@
+nav.workspace-shortcuts {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: .35rem;
+  margin: 0 0 0 auto;
+  padding: 0;
+  border: 0;
+}
+.workspace-shortcuts a {
+  display: grid;
+  place-items: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  color: inherit;
+  border: 1px solid color-mix(in srgb, currentColor 26%, transparent);
+  border-radius: .5rem;
+  text-decoration: none;
+}
+.workspace-shortcuts a:hover,
+.workspace-shortcuts a[aria-current="page"] {
+  color: var(--accent, #9cc4ff);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  border-color: currentColor;
+}
+.workspace-shortcuts a:focus-visible {
+  outline: 2px solid var(--accent, #9cc4ff);
+  outline-offset: 3px;
+}
+.workspace-shortcuts svg {
+  width: 1.2rem;
+  height: 1.2rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
