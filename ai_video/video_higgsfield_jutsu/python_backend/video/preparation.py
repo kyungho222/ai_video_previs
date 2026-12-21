@@ -296,9 +296,11 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
     scene_asset_bindings = (confirmed or {}).get('assetBindings', scene_reference.get('previsAssetBindings', []))
     asset_files = []
     excluded = set((options.get('movieProductionContext') or {}).get('excludedAssetIds', ()))
-    for asset_id in dict.fromkeys(asset['id'] for asset in options.get('assets', []) if asset['id'] not in excluded):
+    selected_assets = {asset['id']: asset for asset in options.get('assets', []) if asset['id'] not in excluded}
+    for asset_id, selected in selected_assets.items():
         current, path = self.assets.get(asset_id)
-        asset_files.append({**current, 'path': path})
+        asset_files.append({**current, **({'backgroundCoverage': selected['backgroundCoverage']}
+                                         if 'backgroundCoverage' in selected else {}), 'path': path})
 
     if confirmed:
         from ..assets.asset_object_bindings import casting_role_order, resolve_scene_asset_bindings

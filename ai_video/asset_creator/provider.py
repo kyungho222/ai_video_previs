@@ -11,7 +11,7 @@ import httpx
 from ai_video.video_higgsfield_jutsu.python_backend.usage.ai_usage import usage_row
 
 MODEL = "gpt-image-2"
-IMAGE_API = "https://api.openai.com/v1/images/generations"
+IMAGE_API = "https://api.openai.com/v1/images"
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 _style_catalog = json.loads(Path(__file__).with_name("styles.json").read_text(encoding="utf-8"))
 DEFAULT_STYLE = _style_catalog["default"]
@@ -33,10 +33,14 @@ class ImageAttempt:
     payload: dict
     response: dict = field(default_factory=dict)
     latency_ms: int = 0
+    source_image: bytes | None = field(default=None, repr=False)
     error_code: str | None = None
 
     def diagnostics(self) -> dict:
-        return {"payload": self.payload, "response": {**self.response, "latency_ms": self.latency_ms}}
+        return {
+            "payload": {**self.payload, **({"image": "[기존 배경 PNG 첨부]"} if self.source_image is not None else {})},
+            "response": {**self.response, "latency_ms": self.latency_ms},
+        }
 
     def usage(self, job_id: str) -> dict:
         row = usage_row(
@@ -46,12 +50,19 @@ class ImageAttempt:
             latency_ms=self.latency_ms,
         )
         row["modality"] = "image"
-        row["raw_usage"] = {**(row.get("raw_usage") or {}), "call_stage": "asset_image_generation"}
+        stage = "asset_image_edit" if self.source_image is not None else "asset_image_generation"
+        row["raw_usage"] = {**(row.get("raw_usage") or {}), "call_stage": stage}
         return row
 
 
-def image_attempt(prompt: str, profile, style_id: str = DEFAULT_STYLE) -> ImageAttempt:
+def image_attempt(prompt: str, profile, style_id: str = DEFAULT_STYLE, *, source_image: bytes | None = None) -> ImageAttempt:
     style = RENDER_STYLES[style_id]
+    if source_image is not None:
+        prompt = (
+            "Edit the attached background design sheet using the updated location description below. "
+            "Apply the requested changes consistently to all five views. Preserve the panel layout, "
+            "camera viewpoints and all scene details unaffected by the changes.\n\nUpdated location description:\n" + prompt
+        )
     return ImageAttempt({
         "model": MODEL,
         "prompt": (
@@ -62,7 +73,7 @@ def image_attempt(prompt: str, profile, style_id: str = DEFAULT_STYLE) -> ImageA
         "quality": "medium",
         "n": 1,
         "output_format": "png",
-    })
+    }, source_image=source_image)
 
 
 def public_usage(data: dict) -> dict:
@@ -82,7 +93,14 @@ def public_usage(data: dict) -> dict:
 async def generate_png(client: httpx.AsyncClient, token: str, attempt: ImageAttempt) -> bytes:
     started = time.monotonic()
     try:
-        response = await client.post(IMAGE_API, headers={"Authorization": f"Bearer {token}"}, json=attempt.payload)
+        headers = {"Authorization": f"Bearer {token}"}
+        if attempt.source_image is None:
+            response = await client.post(f"{IMAGE_API}/generations", headers=headers, json=attempt.payload)
+        else:
+            response = await client.post(
+                f"{IMAGE_API}/edits", headers=headers, data=attempt.payload,
+                files={"image": ("background.png", attempt.source_image, "image/png")},
+            )
         attempt.response = {
             "http_status": response.status_code,
             "request_id": response.headers.get("x-request-id") or response.headers.get("request-id"),

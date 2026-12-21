@@ -454,6 +454,17 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             if hand_details:
                 job.setdefault('directionAdjustments', []).extend(hand_details)
                 emit('log', f'[previs-design] 세부 손동작 영상 연출 위임 · {len(hand_details)}건')
+            if not repairing and isinstance(candidate, dict) and (
+                gemma_initial or job.get('previsMode') == 'gemma_json'
+            ):
+                from .posture_support import posture_support_issues, repair_posture_support
+                findings = posture_support_issues(candidate, registry_source)
+                job['postureSupportDesign'] = {'issues': findings}
+                if findings:
+                    emit('log', f'[previs-support] 최초 설계 지지 누락·충돌 · {len(findings)}건')
+                    revision = await repair_posture_support(request, job, candidate, registry_source, findings, emit)
+                    if revision is not None:
+                        candidate = revision
             registered = _registered_direction(candidate, job, registry_source,stage='raw_registry',emit=emit,warning_only=True)
             adapter_source = current_request if revising else request_sources(current_request, history)
             adapter_args = {'duration': job['duration'], 'titles': job.get('scenarioTitles') or ()}
@@ -474,6 +485,13 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             value = adapted['direction']
             value = _registered_direction(value, job, registry_source,stage='adapted_registry',emit=emit,warning_only=True)
             _verify_execution(adapted['execution'],job,emit)
+            if 'postureSupportDesign' in job and not repairing:
+                from .posture_support import posture_support_issues
+                remaining_supports = posture_support_issues(value, registry_source)
+                job['postureSupportDesign']['remaining'] = remaining_supports
+                if (job.get('postureSupportRepairs') or {}).get('design', {}).get('status') == 'proposed':
+                    job['postureSupportRepairs']['design']['status'] = 'accepted' if not remaining_supports else 'partially_resolved'
+                emit('log', f'[previs-support] 렌더 전 설계 재검증 · 잔여 {len(remaining_supports)}건')
             job['normalizedSceneDirection'] = adapted['normalized']
             job['normalizationChanges'] = adapted['changes']
             job['canonicalSceneStatus'] = 'recovered' if adapted.get('errors') else 'normalized'

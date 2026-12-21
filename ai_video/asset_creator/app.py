@@ -1,34 +1,56 @@
 """Local asset image generation, independent of the video service."""
 import asyncio
+import json
+import logging
 import os
+import re
+import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import httpx
 from dotenv import dotenv_values
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from PIL import Image, ImageOps
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from ai_video.video_higgsfield_jutsu.python_backend.integrations.openai_accounts import (
+    AccountRoutingError, openai_accounts,
+)
 from ai_video.video_higgsfield_jutsu.python_backend.usage.usage_database import (
     UsageDatabase, usage_database_allowed,
+)
+from ai_video.video_higgsfield_jutsu.python_backend.usage.video_create_log_images import (
+    UPLOAD_DOMAIN_BY_DATABASE, publish_design_asset_png,
 )
 from .database import DEFAULT_CHATBOT_ID, DEFAULT_DB_NAME, register_generation
 from .description import describe_asset
 from .history import asset_filename, asset_paths, delete_history, list_history, save_history, write_file
 from .provider import (
-    DEFAULT_STYLE, MODEL, RENDER_STYLES, AssetProviderError, generate_png, image_attempt,
+    DEFAULT_STYLE, MAX_IMAGE_BYTES, MODEL, RENDER_STYLES, AssetProviderError, generate_png, image_attempt,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
+PUBLIC_DIR = ROOT / "ai_video/video_higgsfield_jutsu/public"
 AssetKind = Literal["character", "background", "object"]
 TARGET_PNG_BYTES = 1_000_000
+logger = logging.getLogger("uvicorn.error")
+ASSET_KIND_LABELS = {"character": "캐릭터", "background": "배경", "object": "사물"}
+REGISTRATION_LABELS = {
+    "disabled": "꺼짐", "writes_disabled": "쓰기 비활성",
+    "call_failed": "호출 실패로 생략", "queued": "등록 대기", "queue_error": "등록 대기 실패",
+}
+DEFAULT_CHATBOT_BY_DATABASE = {
+    DEFAULT_DB_NAME: DEFAULT_CHATBOT_ID,
+    "dev_user": "651ac4ef-9f0f-44d4-9f54-1062bd0194ea",
+}
 
 
 @dataclass(frozen=True)
@@ -100,7 +122,9 @@ class AssetRequest(BaseModel):
     prompt: str
     db_name: str = DEFAULT_DB_NAME
     chatbotid: str = DEFAULT_CHATBOT_ID
-    usageLogEnabled: bool = Field(default=False, strict=True)
+    mb_id: str | None = None
+    sourceAssetId: UUID | None = None
+    usageLogEnabled: bool = Field(default=True, strict=True)
     style: str = DEFAULT_STYLE
 
     @field_validator("style")
@@ -125,6 +149,16 @@ class AssetRequest(BaseModel):
         if not 1 <= len(value) <= 36:
             raise ValueError("챗봇 ID는 1~36자로 입력하세요.")
         return value
+
+    @field_validator("mb_id")
+    @classmethod
+    def validate_member_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if len(value) > 50:
+            raise ValueError("회원 ID는 50자 이내로 입력하세요.")
+        return value or None
 
     @field_validator("prompt")
     @classmethod
@@ -158,10 +192,6 @@ def environment_config() -> dict:
         **dotenv_values(ROOT / "ai_video/video_higgsfield_jutsu/.env"),
         **os.environ,
     }
-
-
-def openai_key() -> str:
-    return (environment_config().get("OPENAI_API_KEY") or "").strip()
 
 
 def encode_asset_png(image: Image.Image) -> bytes:
@@ -206,10 +236,33 @@ def save_png(path: Path, contents: bytes, profile: ImageProfile) -> tuple[int, i
     return native_size
 
 
-def create_app(*, output_root: Path | None = None, transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
-    folder = (output_root or ROOT / "generated-assets").resolve()
-    config = environment_config()
-    writes_enabled = config.get("ASSET_DB_WRITE_ENABLED") == "1" and all(
+def read_background_source(folder: Path, asset_id: UUID, work: dict) -> bytes:
+    for path in asset_paths(folder / "background", asset_id):
+        try:
+            if not path.is_file():
+                continue
+            record = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+            source_work = record.get("work") if isinstance(record, dict) else None
+            if not isinstance(source_work, dict) or any(
+                source_work.get(key) != work[key] for key in ("db_name", "chatbotid")
+            ):
+                continue
+            with path.open("rb") as stream:
+                content = stream.read(MAX_IMAGE_BYTES + 1)
+            if content.startswith(b"\x89PNG\r\n\x1a\n") and len(content) <= MAX_IMAGE_BYTES:
+                return content
+        except (OSError, ValueError):
+            continue
+    raise HTTPException(404, "수정할 배경 이미지를 찾을 수 없습니다.")
+
+
+def create_asset_router(
+    *, output_root: Path, config: dict, transport: httpx.AsyncBaseTransport | None = None,
+    integrated: bool = False,
+) -> APIRouter:
+    folder = output_root.resolve()
+    server_mode = integrated and config.get("PREVIS_STORAGE_MODE") == "server"
+    writes_enabled = config.get("ASSET_DB_WRITE_ENABLED", "1") == "1" and all(
         config.get(key) for key in ("MARIA_DB_HOST", "MARIA_DB_PORT", "MARIA_DB_USER", "MARIA_DB_PASSWORD")
     )
     outbox = UsageDatabase(config, folder / ".db-outbox.sqlite3") if writes_enabled else None
@@ -225,72 +278,122 @@ def create_app(*, output_root: Path | None = None, transport: httpx.AsyncBaseTra
                 with suppress(asyncio.CancelledError):
                     await worker
 
-    app = FastAPI(title="에셋 생성", lifespan=lifespan)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
+    router = APIRouter(lifespan=lifespan)
     generation_lock = asyncio.Lock()
     storage_lock = asyncio.Lock()
+    database_by_domain = {domain: db for db, domain in UPLOAD_DOMAIN_BY_DATABASE.items()}
 
-    @app.get("/", include_in_schema=False)
-    @app.get("/asset-creator.html", include_in_schema=False)
-    async def page():
-        return FileResponse(Path(__file__).with_name("index.html"))
+    def request_database(request: Request) -> str | None:
+        if not server_mode:
+            return None
+        tenant = getattr(request.state, "tenant_db_name", None)
+        if tenant is None:
+            origin = urlsplit(request.headers.get("origin", ""))
+            host = origin.hostname or ""
+            if origin.scheme == "https" and re.fullmatch(r"[a-z0-9][a-z0-9_-]*\.han\.kr", host):
+                tenant = database_by_domain.get(host, host.split(".", 1)[0])
+        if not usage_database_allowed(tenant, override=True):
+            raise HTTPException(403, "운영 에셋 페이지의 테넌트를 확인할 수 없습니다.")
+        return tenant
 
-    @app.get("/workspace-shortcuts.css", include_in_schema=False)
-    @app.get("/workspace-shortcuts.js", include_in_schema=False)
-    async def workspace_shortcuts(request: Request):
-        filename = request.url.path.rsplit("/", 1)[-1]
-        return FileResponse(ROOT / "ai_video/video_higgsfield_jutsu/public" / filename)
+    def asset_folder(database: str | None) -> Path:
+        return folder / database if database else folder
 
-    @app.get("/api/assets/profiles")
-    async def profiles():
+    def image_url(request: Request, kind: AssetKind, asset_id: str | UUID) -> str:
+        params = {"kind": kind, "asset_id": asset_id}
+        if integrated:
+            return str(request.app.url_path_for("asset_image", **params))
+        return str(request.url_for("asset_image", **params))
+
+    @router.get("/api/assets/profiles")
+    async def profiles(request: Request):
+        database = request_database(request)
         return {
             "model": MODEL,
             "profiles": {kind: profile.metadata() for kind, profile in PROFILES.items()},
             "style": RENDER_STYLES[DEFAULT_STYLE]["label"],
             "defaultStyle": DEFAULT_STYLE,
             "styles": [{"id": key, "label": value["label"]} for key, value in RENDER_STYLES.items()],
-            "database": {"db_name": DEFAULT_DB_NAME, "chatbotid": DEFAULT_CHATBOT_ID, "writesEnabled": writes_enabled},
+            "database": {"db_name": database or DEFAULT_DB_NAME,
+                         "chatbotid": DEFAULT_CHATBOT_BY_DATABASE.get(database or DEFAULT_DB_NAME, ""),
+                         "tenantLocked": database is not None, "writesEnabled": writes_enabled},
         }
 
-    @app.get("/api/assets/history")
+    @router.get("/api/assets/history")
     async def asset_history(request: Request, offset: int = Query(0, ge=0), limit: int = Query(10, ge=1, le=48)):
+        directory = asset_folder(request_database(request))
         async with storage_lock:
-            records, next_offset = await asyncio.to_thread(list_history, folder, PROFILES, offset, limit)
+            records, next_offset = await asyncio.to_thread(list_history, directory, PROFILES, offset, limit)
         for record in records:
-            record["imageUrl"] = str(request.url_for("asset_image", kind=record["kind"], asset_id=record["id"]))
+            record["imageUrl"] = image_url(request, record["kind"], record["id"])
         return {"items": records, "nextOffset": next_offset}
 
-    @app.delete("/api/assets/history")
+    @router.delete("/api/assets/history")
     async def remove_history(payload: HistoryDeletion, request: Request):
-        require_same_origin(request)
+        if not server_mode:
+            require_same_origin(request)
+        directory = asset_folder(request_database(request))
         entries = [(item.kind, item.id) for item in payload.items]
         async with storage_lock:
-            deleted, failed = await asyncio.to_thread(delete_history, folder, entries)
+            deleted, failed = await asyncio.to_thread(delete_history, directory, entries, config=config)
         return {"deleted": deleted, "failed": failed}
 
-    @app.post("/api/assets/generate", status_code=201)
+    @router.post("/api/assets/generate", status_code=201)
     async def generate(payload: AssetRequest, request: Request):
-        require_same_origin(request)
-        token = openai_key()
-        if not token:
-            raise HTTPException(503, "서버에 OPENAI_API_KEY을 설정하세요.")
+        if not server_mode:
+            require_same_origin(request)
+        database = request_database(request)
+        if database and "db_name" in payload.model_fields_set and payload.db_name != database:
+            raise HTTPException(403, "운영 페이지의 DB와 요청에 지정한 DB가 다릅니다.")
+        chatbot_id = payload.chatbotid
+        if database and "chatbotid" not in payload.model_fields_set:
+            chatbot_id = DEFAULT_CHATBOT_BY_DATABASE.get(database)
+            if chatbot_id is None:
+                raise HTTPException(422, "이 테넌트의 챗봇 ID를 입력하세요.")
+        directory = asset_folder(database)
         if generation_lock.locked():
             raise HTTPException(429, "이미지를 생성 중입니다. 완료 후 다시 요청하세요.")
+        if payload.sourceAssetId is not None and payload.kind != "background":
+            raise HTTPException(422, "기존 이미지 수정은 배경 에셋에서 사용할 수 있습니다.")
         profile = PROFILES[payload.kind]
         work = {
-            "db_name": payload.db_name,
-            "chatbotid": payload.chatbotid,
+            "db_name": database or payload.db_name,
+            "chatbotid": chatbot_id,
             "usageLogEnabled": payload.usageLogEnabled,
         }
         asset_id = uuid4()
         filename = asset_filename(asset_id)
-        path = folder / payload.kind / filename
+        path = directory / payload.kind / filename
         style = {"id": payload.style, "label": RENDER_STYLES[payload.style]["label"]}
-        attempt = image_attempt(payload.prompt, profile, payload.style)
         details = None
         description_usage = None
         failure = None
+        operation = "수정" if payload.sourceAssetId is not None else "생성"
+        started = time.monotonic()
+        logger.info("[에셋] %s 시작 · 작업 %s · %s · DB %s",
+                    operation, asset_id, ASSET_KIND_LABELS[payload.kind], work["db_name"])
         async with generation_lock:
+            try:
+                async with openai_accounts.scope(database):
+                    token = await openai_accounts.resolve_openai_key((config.get("OPENAI_API_KEY") or "").strip())
+            except AccountRoutingError:
+                logger.warning("[에셋] %s 실패 · 작업 %s\n  OpenAI 계정 조회 또는 설정 실패",
+                               operation, asset_id)
+                raise HTTPException(503, "에셋 생성에 사용할 OpenAI 계정 설정을 확인하세요.") from None
+            if not token:
+                logger.warning("[에셋] %s 실패 · 작업 %s\n  OpenAI API 키 미설정", operation, asset_id)
+                raise HTTPException(503, "서버에 OpenAI API 키를 설정하세요.")
+            source_image = None
+            if payload.sourceAssetId is not None:
+                async with storage_lock:
+                    try:
+                        source_image = await asyncio.to_thread(
+                            read_background_source, directory, payload.sourceAssetId, work,
+                        )
+                    except HTTPException:
+                        logger.info("[에셋] 수정 실패 · 작업 %s\n  수정할 배경 이미지 없음", asset_id)
+                        raise
+            attempt = image_attempt(payload.prompt, profile, payload.style, source_image=source_image)
             try:
                 async with asyncio.timeout(220):
                     async with httpx.AsyncClient(
@@ -304,7 +407,11 @@ def create_app(*, output_root: Path | None = None, transport: httpx.AsyncBaseTra
                     attempt.error_code = "TimeoutError"
                     attempt.response["error_code"] = attempt.error_code
             except httpx.HTTPStatusError as error:
-                failure = (502, f"이미지 공급사 요청에 실패했습니다 (HTTP {error.response.status_code}).")
+                status = error.response.status_code
+                message = ("이미지 공급사가 OpenAI 인증을 거부했습니다 (HTTP 401). "
+                           "선택된 계정의 서버 키를 확인하세요." if status == 401 else
+                           f"이미지 공급사 요청에 실패했습니다 (HTTP {status}).")
+                failure = (502, message)
             except AssetProviderError as error:
                 failure = (502, str(error))
             except (httpx.RequestError, ValueError):
@@ -312,13 +419,17 @@ def create_app(*, output_root: Path | None = None, transport: httpx.AsyncBaseTra
 
             if failure is None:
                 description, description_usage = await describe_asset(
-                    contents, payload.kind, token, str(asset_id), transport,
+                    contents, payload.kind, str(asset_id), transport,
                 )
                 try:
                     async with storage_lock:
                         native_width, native_height = await asyncio.to_thread(save_png, path, contents, profile)
+                        public_url = await asyncio.to_thread(
+                            publish_design_asset_png, config, work["db_name"], chatbot_id, str(asset_id), path,
+                        )
                         details = await asyncio.to_thread(
-                            save_history, path, prompt=payload.prompt, model=MODEL, work=work, style=style, description=description,
+                            save_history, path, prompt=payload.prompt, model=MODEL, work=work, style=style,
+                            description=description, public_url=public_url,
                             metadata={
                                 **profile.metadata(),
                                 "nativeWidth": native_width,
@@ -333,7 +444,8 @@ def create_app(*, output_root: Path | None = None, transport: httpx.AsyncBaseTra
 
         registration = await asyncio.to_thread(
             register_generation, outbox, requested=payload.usageLogEnabled,
-            work=work, job_id=str(asset_id), usage=attempt.usage(str(asset_id)), saved=details,
+            work={**work, "mb_id": payload.mb_id}, job_id=str(asset_id),
+            usage=attempt.usage(str(asset_id)), saved=details,
             description_usage=description_usage,
         )
         trace = {
@@ -342,27 +454,67 @@ def create_app(*, output_root: Path | None = None, transport: httpx.AsyncBaseTra
             "diagnostics": attempt.diagnostics(),
             "databaseRegistration": registration,
         }
+        db_status = REGISTRATION_LABELS[registration]
+        elapsed = time.monotonic() - started
         if failure is not None:
             status, message = failure
+            provider_status = attempt.response.get("http_status")
+            code = f" · {attempt.error_code}" if attempt.error_code else ""
+            request_id = attempt.response.get("request_id")
+            request_ref = (f" · 공급사 요청 {request_id}" if isinstance(request_id, str)
+                           and re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", request_id) else "")
+            phase = "이미지 저장" if status == 500 else "이미지 생성"
+            upstream = f" · 공급사 HTTP {provider_status}" if provider_status and provider_status >= 400 else ""
+            logger.warning("[에셋] %s 실패 · 작업 %s · %.2f초\n  %s · HTTP %s%s%s%s · DB %s",
+                           operation, asset_id, elapsed, phase, status, upstream, code, request_ref, db_status)
             return JSONResponse({"detail": message, **trace}, status_code=status)
 
+        upload_status = ("운영 저장 완료" if details.get("publicUrl") else "운영 저장 실패"
+                         if config.get("PREVIS_STORAGE_MODE") == "server" else "로컬 저장 완료")
+        logger.info("[에셋] %s 완료 · 작업 %s · %.2f초\n  %s · 한 줄 설명 %s · DB %s",
+                    operation, asset_id, elapsed, upload_status,
+                    "완료" if details.get("description") else "미생성", db_status)
         return {
+            **({"publicUploadStatus": "saved" if details.get("publicUrl") else "failed"}
+               if config.get("PREVIS_STORAGE_MODE") == "server" else {}),
             "id": asset_id,
             "kind": payload.kind,
             "filename": filename,
             **details,
             **trace,
-            "imageUrl": str(request.url_for("asset_image", kind=payload.kind, asset_id=str(asset_id))),
+            "imageUrl": image_url(request, payload.kind, asset_id),
         }
 
-    @app.get("/api/assets/images/{kind}/{asset_id}", name="asset_image")
-    async def asset_image(kind: AssetKind, asset_id: UUID):
-        for path in asset_paths(folder / kind, asset_id):
+    @router.get("/api/assets/images/{kind}/{asset_id}", name="asset_image")
+    async def asset_image(kind: AssetKind, asset_id: UUID, request: Request):
+        directory = asset_folder(request_database(request))
+        for path in asset_paths(directory / kind, asset_id):
             if path.is_file():
                 return FileResponse(
                     path, media_type="image/png", filename=asset_filename(asset_id),
                     content_disposition_type="inline",
                 )
         raise HTTPException(404, "저장된 이미지를 찾지 못했습니다.")
+
+    return router
+
+
+def create_app(*, output_root: Path | None = None, transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
+    app = FastAPI(title="에셋 생성")
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
+    app.include_router(create_asset_router(
+        output_root=output_root or ROOT / "generated-assets", config=environment_config(), transport=transport,
+    ))
+
+    @app.get("/", include_in_schema=False)
+    @app.get("/asset-creator.html", include_in_schema=False)
+    async def page():
+        return FileResponse(PUBLIC_DIR / "asset-creator.html", headers={"Cache-Control": "no-store"})
+
+    @app.get("/workspace-shortcuts.css", include_in_schema=False)
+    @app.get("/workspace-shortcuts.js", include_in_schema=False)
+    async def frontend_asset(request: Request):
+        filename = request.url.path.rsplit("/", 1)[-1]
+        return FileResponse(PUBLIC_DIR / filename)
 
     return app

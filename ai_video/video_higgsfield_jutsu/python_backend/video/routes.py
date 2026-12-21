@@ -77,7 +77,8 @@ def create_video_router(service):
     @router.post("/api/video/assets", status_code=201)
     async def upload_asset(file: UploadFile = File(...), role: str = Form("object"),
                            sourceObjectId: str | None = Form(None), label: str | None = Form(None),
-                           appearance: str | None = Form(None), purpose: str | None = Form(None)):
+                           appearance: str | None = Form(None), purpose: str | None = Form(None),
+                           backgroundCoverage: str | None = Form(None)):
         try:
             limit = MAX_AUDIO_BYTES if role == "audio" else MAX_IMAGE_BYTES
             content = await file.read(limit + 1)
@@ -86,6 +87,7 @@ def create_video_router(service):
             if label is not None: options['label'] = label
             if appearance is not None: options['appearance'] = appearance
             if purpose is not None: options['purpose'] = purpose
+            if backgroundCoverage is not None: options['background_coverage'] = backgroundCoverage
             asset = await asyncio.to_thread(manager.assets.save, content, role, file.filename, **options)
             return {**asset, "url": "/api/video/assets/" + asset["id"]}
         except AssetError as error:
@@ -509,6 +511,16 @@ def create_video_router(service):
         asset_groups=partition_assets(resolved_assets)
         # Preserve visual image numbering; audio belongs only to the audio path.
         assets = [asset for asset in resolved_assets if asset['role'] != 'audio']
+        partial_backgrounds = body.get('partialBackgroundAssetIds')
+        if partial_backgrounds is not None:
+            background_ids = {asset['id'] for asset in asset_groups['background']}
+            if not isinstance(partial_backgrounds, list) or any(
+                not isinstance(ident, str) or ident not in background_ids for ident in partial_backgrounds
+            ):
+                raise HTTPException(400, detail='부분 배경 ID는 선택한 배경 에셋에서 지정하세요.')
+            partial_backgrounds = set(partial_backgrounds)
+            assets = [{**asset, 'backgroundCoverage': 'partial' if asset['id'] in partial_backgrounds else 'full'}
+                      if asset['role'] == 'background' else asset for asset in assets]
         from ..assets.asset_diagnostics import asset_rows, log_asset_event
         log_asset_event('request_assets',requestId=request_id,originalAssetCount=len(assets),
                         registeredAssetCount=len(resolved_assets),assets=asset_rows(assets))

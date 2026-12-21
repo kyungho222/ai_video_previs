@@ -252,25 +252,24 @@ class ReplicateVideoAdapter:
             raise VideoError("Replicate 작업 조회 응답의 ID가 일치하지 않습니다.")
         state = data.get("status")
         result = {"task_status": STATES.get(state, "UNKNOWN") if isinstance(state, str) else "UNKNOWN"}
-        if self.capabilities.model == HAILUO_MODEL:
-            raw_usage = data.get("usage")
-            usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
-            metrics = data.get("metrics")
-            metrics = metrics if isinstance(metrics, dict) else {}
-            output_seconds = metrics.get("video_output_duration_seconds")
-            if result["task_status"] == "SUCCEEDED" and _numeric_measurement(output_seconds) and output_seconds > 0:
-                usage.update(output_video_duration=output_seconds, duration=output_seconds)
-            result["_usage"] = usage
-            runtime = metrics.get("total_time")
-            if not _numeric_measurement(runtime):
-                try:
-                    started = datetime.fromisoformat(data["created_at"])
-                    completed = datetime.fromisoformat(data["completed_at"])
-                    runtime = (completed - started).total_seconds()
-                except (KeyError, ValueError, TypeError):
-                    pass
-            if _numeric_measurement(runtime):
-                result["_latency_ms"] = round(runtime * 1000)
+        raw_usage = data.get("usage")
+        usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
+        metrics = data.get("metrics")
+        metrics = metrics if isinstance(metrics, dict) else {}
+        output_seconds = metrics.get("video_output_duration_seconds")
+        if result["task_status"] == "SUCCEEDED" and _numeric_measurement(output_seconds) and output_seconds > 0:
+            usage.update(output_video_duration=output_seconds, duration=output_seconds)
+        result["_usage"] = usage
+        runtime = metrics.get("total_time")
+        if not _numeric_measurement(runtime):
+            try:
+                started = datetime.fromisoformat(data["created_at"])
+                completed = datetime.fromisoformat(data["completed_at"])
+                runtime = (completed - started).total_seconds()
+            except (KeyError, ValueError, TypeError):
+                pass
+        if _numeric_measurement(runtime):
+            result["_latency_ms"] = round(runtime * 1000)
         if result["task_status"] == "SUCCEEDED":
             url = data.get("output")
             if not isinstance(url, str):

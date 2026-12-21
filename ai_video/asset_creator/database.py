@@ -1,8 +1,10 @@
-"""Register an asset's metering and completion through one opt-in outbox."""
+"""Register an asset's metering and completion through the shared database outbox."""
+import json
 import logging
 import sqlite3
 from datetime import datetime
 
+from ai_video.video_higgsfield_jutsu.python_backend.usage.ai_usage import SUCCESS
 from ai_video.video_higgsfield_jutsu.python_backend.usage.usage_database import resolve_member_id
 
 JOB_TYPE = "design_asset"
@@ -19,6 +21,8 @@ def register_generation(
         return "disabled"
     if outbox is None:
         return "writes_disabled"
+    if usage.get("call_status") not in SUCCESS:
+        return "call_failed"
 
     context = {
         **work,
@@ -39,18 +43,19 @@ def register_generation(
                 "ratio": saved["metadata"]["aspectRatio"],
                 "model": saved["model"],
                 "device": "p",
-                "image_title": None,
+                "token": usage.get("total_tokens"),
+                "image_title": saved.get("description"),
                 "created_at": datetime.fromisoformat(saved["createdAt"]).strftime("%Y-%m-%d %H:%M:%S"),
-                "create_images": "",
+                "create_images": json.dumps([saved["publicUrl"]]) if saved.get("publicUrl") else "",
                 "type": "image",
                 "session_id": None,
             }
         outbox.submit(usage, context)
-        if description_usage is not None:
+        deliveries = [usage["id"]]
+        if description_usage is not None and description_usage.get("call_status") in SUCCESS:
             outbox.submit(description_usage, {key: value for key, value in context.items() if key != "imageCreation"})
-        if outbox.has_delivery(usage["id"]) and (
-            description_usage is None or outbox.has_delivery(description_usage["id"])
-        ):
+            deliveries.append(description_usage["id"])
+        if all(outbox.has_delivery(id_) for id_ in deliveries):
             return "queued"
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
         logger.warning("[에셋 기록] 등록 준비 실패 · job=%s · %s", job_id, type(error).__name__)

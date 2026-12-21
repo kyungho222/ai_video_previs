@@ -671,6 +671,12 @@ def resolve_scene_state(design, supports, *, repaired_seats=None, source_section
                         'after':support['id'] if support else None,'start':t['start'],
                         'reason':'initial_seat_support_released'})
                     seat_only=False
+                target_support = objects.get(t.get('target')) if action in ('stand_up', 'kneel', 'crouch') else None
+                if (target_support and target_support['kind'] == 'prop'
+                        and scene_support_is_planar(target_support)):
+                    support = target_support
+                    surface = support_top(support)
+                    base = max(0, surface)
             elif seated:
                 mode = 'seated'
             if action in ('sit_up','press_pedal'):

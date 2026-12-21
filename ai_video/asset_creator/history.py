@@ -8,6 +8,7 @@ from uuid import UUID
 
 from PIL import Image
 
+from ai_video.video_higgsfield_jutsu.python_backend.usage.video_create_log_images import design_asset_upload_path
 from .description import normalize_description
 
 
@@ -39,7 +40,7 @@ def write_file(path: Path, contents: bytes) -> None:
 
 def save_history(
     path: Path, *, prompt: str, model: str, metadata: dict, work: dict, style: dict,
-    description: str | None = None,
+    description: str | None = None, public_url: str = "",
 ) -> dict:
     details = {
         "createdAt": datetime.now(timezone.utc).isoformat(),
@@ -50,6 +51,7 @@ def save_history(
         "model": model,
         "metadata": metadata,
         "work": work,
+        **({"publicUrl": public_url} if public_url else {}),
     }
     write_file(path.with_suffix(".json"), json.dumps(details, ensure_ascii=False).encode("utf-8"))
     return details
@@ -110,11 +112,12 @@ def list_history(root: Path, kinds, offset: int, limit: int) -> tuple[list[dict]
             "model": details.get("model"),
             "metadata": {**details["metadata"], "fileSizeBytes": file_size},
             "work": details.get("work"),
+            **({"publicUrl": details["publicUrl"]} if details.get("publicUrl") else {}),
         })
     return records, index if index < len(images) else None
 
 
-def delete_history(root: Path, entries) -> tuple[list[dict], list[dict]]:
+def delete_history(root: Path, entries, *, config=None) -> tuple[list[dict], list[dict]]:
     deleted, failed = [], []
     for kind, asset_id in dict.fromkeys(entries):
         record = {"kind": kind, "id": str(asset_id)}
@@ -123,9 +126,23 @@ def delete_history(root: Path, entries) -> tuple[list[dict], list[dict]]:
             if directory.resolve().parent != root:
                 raise OSError("Asset directory is outside the output root")
             for path in asset_paths(directory, asset_id):
+                sidecar = path.with_suffix(".json")
+                if config and config.get("PREVIS_STORAGE_MODE") == "server":
+                    try:
+                        details = json.loads(sidecar.read_text(encoding="utf-8"))
+                    except (FileNotFoundError, ValueError):
+                        details = None
+                    if isinstance(details, dict) and details.get("publicUrl"):
+                        work = details.get("work") or {}
+                        target, url = design_asset_upload_path(
+                            config, work.get("db_name"), work.get("chatbotid"), str(asset_id),
+                        )
+                        if url != details["publicUrl"]:
+                            raise ValueError("Asset upload URL does not match its saved location")
+                        target.unlink(missing_ok=True)
                 path.unlink(missing_ok=True)
-                path.with_suffix(".json").unlink(missing_ok=True)
-        except OSError:
+                sidecar.unlink(missing_ok=True)
+        except (OSError, ValueError):
             failed.append(record)
         else:
             deleted.append(record)

@@ -74,7 +74,7 @@
   summary { cursor: pointer; font-size: .86rem; }
   details figure { margin-top: .7rem; }
   .db-settings, .history, .diagnostics { grid-column: 1 / -1; }
-  .db-grid { display: grid; grid-template-columns: minmax(8rem, .65fr) minmax(15rem, 1.3fr) auto; gap: .8rem; align-items: end; margin-top: .85rem; }
+  .db-grid { display: grid; grid-template-columns: minmax(8rem, .65fr) minmax(15rem, 1.3fr) minmax(8rem, .65fr) auto; gap: .8rem; align-items: end; margin-top: .85rem; }
   .db-grid label { display: block; color: var(--muted); font-size: .83rem; }
   .db-grid input[type="text"] { display: block; width: 100%; margin-top: .32rem; padding: .55rem .65rem; font: inherit; color: #192529; background: #fff; border: 1px solid #bfcac1; border-radius: .4rem; }
   .db-grid .db-toggle { display: flex; gap: .4rem; align-items: center; min-height: 2.35rem; }
@@ -132,7 +132,10 @@
           <input type="text" id="chatbot-id" name="chatbotid" form="asset-form" list="chatbot-history" required maxlength="36">
           <datalist id="chatbot-history"></datalist>
         </label>
-        <label class="db-toggle"><input type="checkbox" id="usage-log-enabled" autocomplete="off">
+        <label for="member-id">회원 ID (선택)
+          <input type="text" id="member-id" name="mb_id" form="asset-form" maxlength="50" value="kyunghol">
+        </label>
+        <label class="db-toggle"><input type="checkbox" id="usage-log-enabled" autocomplete="off" checked>
           사용량·이미지 생성 로그 등록
         </label>
       </div>
@@ -256,24 +259,30 @@
   let deletingHistory = false;
   let nextOffset = null;
   let selectedAsset = null;
+  let latestBackground = null;
   let historyRequest;
   const formatText = ({width, height, aspectRatio, format}) =>
     [width + " × " + height, aspectRatio, format].join(" · ");
 
+  const apiBase = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)
+    ? "" : "https://api-aipro.chatbaram.com/v1/previs";
+  const apiUrl = (path) => path.startsWith("/api/") ? apiBase + path : path;
   const dbName = document.querySelector("#db-name");
   const chatbotId = document.querySelector("#chatbot-id");
+  const memberId = document.querySelector("#member-id");
   const usageLogEnabled = document.querySelector("#usage-log-enabled");
   const registrationState = document.querySelector("#db-state");
   const settingsKey = "asset-creator.work-history.v1";
   let workHistory = [];
   let writesEnabled = false;
+  let tenantLocked = false;
   try {
     const saved = JSON.parse(localStorage.getItem(settingsKey) || "[]");
     if (Array.isArray(saved)) {
       workHistory = saved.filter((item) => typeof item?.db_name === "string" && typeof item?.chatbotid === "string");
     }
   } catch {}
-  usageLogEnabled.checked = false;
+  usageLogEnabled.checked = true;
 
   function updateDbState() {
     registrationState.textContent = !usageLogEnabled.checked ? "DB 기록 꺼짐"
@@ -281,8 +290,9 @@
   }
 
   function renderWorkHistory() {
+    const visibleHistory = tenantLocked ? workHistory.filter((item) => item.db_name === dbName.value) : workHistory;
     for (const [id, key, other] of [["db-history", "db_name", "chatbotid"], ["chatbot-history", "chatbotid", "db_name"]]) {
-      document.querySelector("#" + id).replaceChildren(...workHistory.map((item) => {
+      document.querySelector("#" + id).replaceChildren(...visibleHistory.map((item) => {
         const option = document.createElement("option");
         option.value = item[key];
         option.label = item[other];
@@ -291,11 +301,18 @@
     }
   }
 
+  function restoreMemberId() {
+    const saved = workHistory.find((item) =>
+      item.db_name === dbName.value.trim() && item.chatbotid === chatbotId.value.trim(),
+    );
+    memberId.value = typeof saved?.mb_id === "string" ? saved.mb_id : memberId.defaultValue;
+  }
+
   function rememberWork() {
     const db_name = dbName.value.trim();
     const chatbotid = chatbotId.value.trim();
     if (!db_name || !chatbotid) return;
-    workHistory = [{db_name, chatbotid}, ...workHistory.filter(
+    workHistory = [{db_name, chatbotid, mb_id: memberId.value.trim()}, ...workHistory.filter(
       (item) => item.db_name !== db_name || item.chatbotid !== chatbotid,
     )].slice(0, 20);
     try { localStorage.setItem(settingsKey, JSON.stringify(workHistory)); } catch {}
@@ -316,10 +333,13 @@
 
   [dbName, chatbotId].forEach((field) => field.addEventListener("change", () => {
     const other = field === dbName ? chatbotId : dbName;
-    const match = workHistory.find((item) => item[field.name] === field.value.trim());
-    if (match) other.value = match[other.name];
+    const match = workHistory.find((item) => item[field.name] === field.value.trim() &&
+      (!tenantLocked || item.db_name === dbName.value));
+    if (match && !(tenantLocked && other === dbName)) other.value = match[other.name];
+    restoreMemberId();
     rememberWork();
   }));
+  memberId.addEventListener("change", rememberWork);
   usageLogEnabled.addEventListener("change", updateDbState);
   updateDbState();
 
@@ -355,7 +375,7 @@
   });
   showLayout();
 
-  fetch("/api/assets/profiles")
+  fetch(apiUrl("/api/assets/profiles"))
     .then((response) => {
       if (!response.ok) throw new Error();
       return response.json();
@@ -369,9 +389,19 @@
       document.querySelector("#model").textContent = config.model;
       if (config.database) {
         const defaults = config.database;
-        const saved = workHistory[0] || defaults;
-        if (!dbName.value) dbName.value = saved.db_name;
-        if (!chatbotId.value) chatbotId.value = saved.chatbotid;
+        tenantLocked = defaults.tenantLocked === true;
+        const saved = (tenantLocked
+          ? workHistory.find((item) => item.db_name === defaults.db_name && item.chatbotid)
+          : workHistory[0]) || defaults;
+        if (tenantLocked) {
+          dbName.value = defaults.db_name;
+          dbName.readOnly = true;
+          chatbotId.value = saved.chatbotid;
+        } else {
+          if (!dbName.value) dbName.value = saved.db_name;
+          if (!chatbotId.value) chatbotId.value = saved.chatbotid;
+        }
+        restoreMemberId();
         writesEnabled = defaults.writesEnabled;
         if (!workHistory.some((item) => item.db_name === defaults.db_name && item.chatbotid === defaults.chatbotid)) {
           workHistory.push({db_name: defaults.db_name, chatbotid: defaults.chatbotid});
@@ -390,7 +420,8 @@
     const label = layouts[result.kind].label;
     const image = document.querySelector("#image");
     image.alt = label + " 디자인 시트";
-    image.src = result.imageUrl;
+    if (apiBase) image.crossOrigin = "anonymous";
+    image.src = apiUrl(result.imageUrl);
     const metadata = result.metadata;
     const parts = [label, result.style?.label, result.model, formatText(metadata)];
     if (typeof metadata.fileSizeBytes === "number") {
@@ -402,7 +433,7 @@
     }
     document.querySelector("#result-format").textContent = parts.filter(Boolean).join(" · ");
     const link = document.querySelector("#download");
-    link.href = result.imageUrl;
+    link.href = apiUrl(result.imageUrl);
     link.download = result.downloadFilename || result.filename;
     const promptDetails = document.querySelector("#result-prompt-details");
     promptDetails.hidden = !result.prompt;
@@ -437,7 +468,8 @@
     const image = document.createElement("img");
     image.className = "history-thumb";
     image.loading = "lazy";
-    image.src = record.imageUrl;
+    if (apiBase) image.crossOrigin = "anonymous";
+    image.src = apiUrl(record.imageUrl);
     image.alt = "";
 
     const type = document.createElement("strong");
@@ -485,7 +517,7 @@
     historyStatus.hidden = false;
     historyStatus.textContent = "이력을 불러오고 있습니다.";
     try {
-      const response = await fetch("/api/assets/history?offset=" + offset, {
+      const response = await fetch(apiUrl("/api/assets/history?offset=" + offset), {
         cache: "no-store", signal: controller.signal,
       });
       if (!response.ok) throw new Error();
@@ -533,7 +565,7 @@
     historyActionStatus.classList.remove("error");
     historyActionStatus.textContent = "선택한 이력을 삭제하고 있습니다.";
     try {
-      const response = await fetch("/api/assets/history", {
+      const response = await fetch(apiUrl("/api/assets/history"), {
         method: "DELETE",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({items}),
@@ -542,6 +574,7 @@
       const result = await response.json();
       for (const {kind, id} of result.deleted) {
         selectedForDeletion.delete(kind + "/" + id);
+        if (kind === "background" && id === latestBackground?.id) latestBackground = null;
         if (id === selectedAsset) clearDeletedPreview();
       }
       historyActionStatus.textContent = result.deleted.length + "개 삭제 완료"
@@ -558,6 +591,22 @@
     }
   });
 
+  document.querySelector("#download").addEventListener("click", async (event) => {
+    if (!apiBase) return;
+    event.preventDefault();
+    const link = event.currentTarget;
+    const filename = link.download;
+    try {
+      const response = await fetch(link.href);
+      if (!response.ok) throw new Error();
+      const url = URL.createObjectURL(await response.blob());
+      const download = Object.assign(document.createElement("a"), {href: url, download: filename});
+      download.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      setStatus("이미지를 다운로드하지 못했습니다.", true);
+    }
+  });
   historyMore.addEventListener("click", () => loadHistory(false));
   loadHistory();
 
@@ -572,21 +621,27 @@
       return;
     }
 
+    const db_name = dbName.value.trim();
+    const chatbotid = chatbotId.value.trim();
+    const editing = kind === "background" && latestBackground &&
+      latestBackground.prompt !== prompt && latestBackground.db_name === db_name &&
+      latestBackground.chatbotid === chatbotid;
     rememberWork();
     document.querySelector("#model-payload").textContent = "요청 중";
     document.querySelector("#model-response").textContent = "응답 대기 중";
     button.disabled = true;
-    button.textContent = "생성 중";
+    button.textContent = editing ? "수정 중" : "생성 중";
     types.disabled = true;
     styleSelect.disabled = true;
-    setStatus("이미지를 생성하고 있습니다.");
+    setStatus(editing ? "기존 배경 이미지를 수정하고 있습니다." : "이미지를 생성하고 있습니다.");
     try {
-      const response = await fetch("/api/assets/generate", {
+      const response = await fetch(apiUrl("/api/assets/generate"), {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({
-          kind, prompt, style: styleSelect.value, db_name: dbName.value.trim(), chatbotid: chatbotId.value.trim(),
-          usageLogEnabled: usageLogEnabled.checked,
+          kind, prompt, style: styleSelect.value, db_name, chatbotid,
+          ...(editing ? {sourceAssetId: latestBackground.id} : {}),
+          ...(memberId.value.trim() ? {mb_id: memberId.value.trim()} : {}), usageLogEnabled: usageLogEnabled.checked,
         }),
       });
       const result = await response.json().catch(() => ({}));
@@ -595,7 +650,14 @@
         throw new Error(typeof result.detail === "string" ? result.detail : "이미지 생성에 실패했습니다.");
       }
       showResult(result);
-      setStatus("로컬에 이미지를 저장했습니다.");
+      if (kind === "background") latestBackground = {id: result.id, prompt, db_name, chatbotid};
+      if (result.publicUploadStatus === "failed") {
+        setStatus("이미지는 저장했지만 운영 업로드 폴더에 복사하지 못했습니다.", true);
+      } else if (result.publicUploadStatus === "saved") {
+        setStatus("운영 업로드 폴더에 이미지를 저장했습니다.");
+      } else {
+        setStatus(editing ? "수정한 배경을 새 이미지로 저장했습니다." : "로컬에 이미지를 저장했습니다.");
+      }
       loadHistory();
     } catch (error) {
       if (document.querySelector("#model-response").textContent === "응답 대기 중") {

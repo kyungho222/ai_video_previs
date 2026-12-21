@@ -94,6 +94,15 @@ and performers in their requested order; later performers may wait for their own
 When a baseline is provided, the latest request is a revision: interpret questions about
 missing behavior as a request to correct it. Change the requested beats while
 preserving unrelated baseline details, and prioritize this revision over earlier text.
+Plan support before positions, motion, and camera. Use registered physical support IDs in an initial
+supported_by relation for every explicitly authored grounded posture (standing, seated, floor-seated,
+crouched, kneeling, lying or prone). For a later posture change, put the support ID in that action's
+target. Lean uses the contact object as its target. Keep the ground or platform through its authored
+interval and release the previous support on a real transition. Never bind a work table as the seat.
+When sitting at a table entails a seat but none is named, use a reserved candidate chair, bind it
+with supported_by to the actor and cite the exact sitting-at-the-table phrase as evidence.
+Frame the actor and work surface together when the opening establishes that relationship, while
+honoring explicitly restricted framing. Ordinary ground can be a single source-backed floor candidate.
 Plan initial spatial relations before numeric positions, actions or camera. Use registered IDs.
 For every person already sitting around a table, emit a separate seated_around relation to that table.
 For people sharing a sofa or bench, emit seated_along for each occupant. These are object-local
@@ -275,7 +284,12 @@ When the source directs a performer to look at an object, author an actual head 
 that object. A camera focus or an arm action does not establish gaze.
 Distinguish simultaneous speech from an interruption after a speaker begins.
 Listening requires an actual human speaker. For a silent pause or breath before speaking, preserve the pause
-and use only the requested gaze. Direct eye contact with the lens uses one head gaze with target=camera.
+and use only the requested gaze. In the source beat, direct eye contact with the lens uses
+action=turn, bodyPart=head, target=camera, tracking=continuous unless the user specifies a fixed glance.
+This is an independent gaze channel, compatible with concurrent speech, gestures and body motion.
+Never put the virtual camera in relations or subjects, set a distance to express gaze,
+or use initialState.facingTarget for lens gaze. Camera.focus tells the camera whom to film,
+not where the actor looks. Keep separate authored body turns and camera settings.
 Facial reactions do not create speech or audio. Specify separately only when the source requests it.
 Actions last for their enclosing beat. Compose concurrent root, arm, speech and gaze channels;
 include a locomotion action when talking or gesturing while moving. Only root actions move the root.

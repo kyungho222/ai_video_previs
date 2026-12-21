@@ -3,7 +3,7 @@
 import json
 import logging
 import re
-from .policy import BACKGROUND_USE, BACKGROUND_WIDE_USE, submitted_unreferenced_objects
+from .policy import (BACKGROUND_FULL_USE, BACKGROUND_USE, BACKGROUND_WIDE_USE, submitted_unreferenced_objects)
 from ..assets.asset_roles import canonical_asset_role
 
 
@@ -18,7 +18,8 @@ def _log_wan_visual_references(job_id, metadata, images, attachments, segment):
     reference = metadata.get("referenceDelivery") or {}
     backgrounds = [row["imageIndex"] for row, image in zip(attachments, images)
                    if canonical_asset_role(image.get("role")) == "background"]
-    directed = [row["imageIndex"] for row in attachments if row["sceneBackground"]]
+    full = [row["imageIndex"] for row in attachments if row["backgroundUse"] == "full"]
+    directed = [row["imageIndex"] for row in attachments if row["backgroundUse"] in ("partial", "expanded")]
     identity_owners = {}
     bindings = {row.get("characterId"): row.get("objectIds") for row in metadata.get("executionAssetBindings", ())
                 if row.get("status") == "linked" and row.get("characterId")}
@@ -33,13 +34,14 @@ def _log_wan_visual_references(job_id, metadata, images, attachments, segment):
     lines = [f"작업 {job_id}{scope} · 제출 참조 이미지 {len(images)}장"]
     if segment is None and reference.get("startingImageCount"):
         lines.append(f"시작 프레임 {reference['startingImageCount']}장")
+    if full:
+        lines.append(f"전체 공간 원본 참조 이미지 {full}")
     if directed:
-        missing = sorted(set(backgrounds) - set(directed))
-        lines.append(f"공간 일부·확장 참조 이미지 {directed}"
-                     + (f" · 지시 미확인 이미지 {missing}" if missing else ""))
-    elif backgrounds:
-        lines.append(f"배경 이미지 {backgrounds} · 공간 참조 지시 미확인")
-    else:
+        lines.append(f"공간 일부·확장 참조 이미지 {directed}")
+    missing = sorted(set(backgrounds) - set(full) - set(directed))
+    if missing:
+        lines.append(f"배경 이미지 {missing} · 공간 참조 지시 미확인")
+    if not backgrounds:
         lines.append("별도 배경 참조 이미지 없음")
     for row, image in zip(attachments, images):
         asset_id = image.get("id")
@@ -168,7 +170,8 @@ def log_object_delivery(job_id, provider, model, prompt, metadata, images, *,
         for image in record["images"]:
             if image["sceneBackground"]:
                 lines.append(f"이미지 {image['imageIndex']} {image['label']} · 첨부")
-                lines.append("  공간 일부·확장 참조 지시")
+                lines.append("  전체 공간 원본 · 카메라 구도 재구성" if image["backgroundUse"] == "full"
+                             else "  공간 일부·확장 참조 지시")
             elif not image["promptLinks"]:
                 label = " " + image["label"] if image["label"] else ""
                 bindings = ', '.join(dict.fromkeys(
@@ -284,16 +287,30 @@ def _object_delivery_record(prompt, metadata, images, segment):
                     for row in contract.get("assetBindings", ()) if asset_id and row.get("assetId") == asset_id]
         for row in bindings:
             purpose = row["purpose"] or "reference"
-            if f"Image {index}: {asset.get('role', 'visual')} reference for {row['objectId']} ({purpose})." in prompt_lines:
+            if purpose != 'prop' and f"Image {index}: {asset.get('role', 'visual')} reference for {row['objectId']} ({purpose})." in prompt_lines:
                 prompt_links.append({"objectId": row["objectId"], "use": purpose})
+        prop_prefix = f"Image {index}: object reference for "
+        for line in prompt_lines:
+            if line.startswith(prop_prefix) and line.endswith('.'):
+                for target in line[len(prop_prefix):-1].split(', '):
+                    object_id, separator, _ = target.partition(' (prop)')
+                    if separator and object_id in subjects:
+                        link = {"objectId": object_id, "use": "prop"}
+                        if link not in prompt_links:
+                            prompt_links.append(link)
         label = " ".join((asset.get("label") or asset.get("name") or "").split())
-        background = canonical_asset_role(asset.get("role")) == "background" and (
-            any(line.startswith((f"Image {index}: {BACKGROUND_USE}.",
-                                 f"Image {index}: {BACKGROUND_WIDE_USE} for ")) for line in prompt_lines)
-            or any(row.get("image") == index and row.get("referenceUse") == BACKGROUND_USE for row in submitted_rows))
+        background_use = None
+        if canonical_asset_role(asset.get("role")) == "background":
+            for use, directive in (("full", BACKGROUND_FULL_USE), ("partial", BACKGROUND_USE),
+                                   ("expanded", BACKGROUND_WIDE_USE)):
+                if any(line.startswith(f"Image {index}: {directive}") for line in prompt_lines) or any(
+                    row.get("image") == index and row.get("referenceUse") == directive for row in submitted_rows
+                ):
+                    background_use = use
+                    break
         projection = projections.get((asset_id, asset.get("sha256")))
         attachments.append({"imageIndex": index, "label": label, "promptLinks": prompt_links,
-                            "sceneBackground": background, "identityProjection": projection,
+                            "sceneBackground": bool(background_use), "backgroundUse": background_use, "identityProjection": projection,
                             "wornStyleReferenceId": asset.get("wornStyleReferenceId"),
                             "contractBindings": bindings})
 

@@ -122,6 +122,8 @@ def build_previs_diagnostics(job):
             'previsFallback':deepcopy(job.get('previsFallback')),
             'executionPreflight':deepcopy(job.get('executionPreflight')),
             'designCoverage':deepcopy(job.get('designCoverage')),
+            'postureSupportDesign':deepcopy(job.get('postureSupportDesign')),
+            'postureSupportRepairs':deepcopy(job.get('postureSupportRepairs')),
             'sceneRenderGate':deepcopy(job.get('sceneRenderGate')),
             'canonicalNormalization': {'status': job.get('canonicalSceneStatus', 'not_started'),
                                        'changes': deepcopy(job.get('normalizationChanges')),

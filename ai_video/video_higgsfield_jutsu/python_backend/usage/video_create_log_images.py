@@ -119,6 +119,33 @@ def _log_upload_saved(job_id, label, target, written, *, log_existing=True):
                     label, '저장 완료' if written else '기존 파일 확인', job_id, target)
 
 
+def design_asset_upload_path(config, db_name, chatbot_id, job_id):
+    if str(UUID(job_id)) != job_id:
+        raise ValueError('작업 ID가 올바른 UUID 형식이 아닙니다.')
+    relative = _chatbot_upload_dir(db_name, chatbot_id) / 'design-asset' / f'asset-{job_id}.png'
+    return _upload_path(config, relative), _upload_public_url(relative)
+
+
+def publish_design_asset_png(config, db_name, chatbot_id, job_id, source):
+    if config.get('PREVIS_STORAGE_MODE') != 'server':
+        return ''
+    try:
+        target, url = design_asset_upload_path(config, db_name, chatbot_id, job_id)
+        if not target.parent.parent.is_dir():
+            raise FileNotFoundError('chatbotid의 상위 폴더 또는 운영 컨테이너 마운트를 확인하세요.')
+        content = source.read_bytes()
+        if not content.startswith(PNG_SIGNATURE):
+            raise ValueError('원본 파일이 PNG가 아닙니다.')
+        _create_upload_directory(target.parent)
+        written = _store_png(target, content)
+        _log_upload_saved(job_id, '디자인 에셋', target, written)
+        return url
+    except (OSError, ValueError) as error:
+        logger.warning('[FileUpload] 디자인 에셋 저장 실패 · job=%s · %s · %s',
+                       job_id, type(error).__name__, getattr(error, 'strerror', None) or str(error))
+        return ''
+
+
 def save_guide_image_sample(config, db_name, chatbot_id):
     relative_dir = _chatbot_upload_dir(db_name, chatbot_id) / 'guide-images'
     destination = _upload_path(config, relative_dir)

@@ -222,6 +222,7 @@ async def run(agent, job, history, emit):
                 PARTIAL_REPAIR_STAGE: 'sceneAdapterCompletion',
                 DESIGN_REPAIR_STAGE: 'runtimeRepairDesignBudget',
                 '프리비즈 손 점유 설계 보정': 'ownershipDesignRepair',
+                '프리비즈 자세 지지 보정': 'postureSupportRepairs',
                 PREFLIGHT_REPAIR_STAGE: 'executionPreflight',
             }.get(stage_label)
             if gemma_only and path == 'responses' and not admission:
@@ -238,6 +239,8 @@ async def run(agent, job, history, emit):
             record = job.get(repair_record) if repair_record else None
             if stage_label == PREFLIGHT_REPAIR_STAGE:
                 record = (record or {}).get('repair')
+            elif repair_record == 'postureSupportRepairs':
+                record = (record or {}).get('measured') or (record or {}).get('design')
             if record is not None:
                 record['request'] = guard_model_request(path, body)
 

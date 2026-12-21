@@ -8,7 +8,7 @@
 python -m uvicorn ai_video.asset_creator.app:create_app --factory --host 127.0.0.1 --port 9010
 ```
 
-[로컬 에셋 생성 페이지](http://127.0.0.1:9010/asset-creator.html)에서 유형과 설명을 입력합니다. 인증에는 기존 `OPENAI_API_KEY` 환경 변수를 사용합니다. 설정은 프로젝트 루트의 `.env`, 숏폼 기능 폴더의 `.env`, 프로세스 환경 순으로 적용됩니다.
+[로컬 에셋 생성 페이지](http://127.0.0.1:9010/asset-creator.html)에서 유형과 설명을 입력합니다. 프론트 파일은 `ai_video/video_higgsfield_jutsu/public/asset-creator.html`입니다. 인증에는 기존 `OPENAI_API_KEY` 환경 변수를 사용합니다. 설정은 프로젝트 루트의 `.env`, 숏폼 기능 폴더의 `.env`, 프로세스 환경 순으로 적용됩니다.
 
 기본 모델은 OpenAI [GPT Image 2](https://developers.openai.com/api/docs/guides/image-generation)입니다. Images API에 PNG 한 장을 중간 품질로 요청합니다.
 
@@ -24,9 +24,14 @@ python -m uvicorn ai_video.asset_creator.app:create_app --factory --host 127.0.0
 
 ## DB 기록과 요청·응답 확인
 
-새로 생성된 이미지에 대해 GPT-4.1 mini가 보이는 특징을 에셋 이름이나 종류로 끝나는 한국어 명사구 한 줄로 작성합니다. 설명은 생성 이력에 저장되며, 설명 생성 오류가 있더라도 이미지 저장을 계속합니다. 페이지 아래에서 OpenAI에 제출한 이미지 모델 요청과 응답을 확인할 수 있습니다. 인증 헤더와 이미지 Base64는 표시하지 않습니다. API 실패 시에도 공급사 응답 상태와 요청 ID가 있으면 함께 표시합니다.
+새로 생성된 이미지에 대해 Gemma 4 26B가 보이는 특징을 에셋 이름이나 종류로 끝나는 한국어 명사구 한 줄로 작성합니다. 설명은 생성 이력에 저장되며, 설명 생성 오류가 있더라도 이미지 저장을 계속합니다. 페이지 아래에서 OpenAI에 제출한 이미지 모델 요청과 응답을 확인할 수 있습니다. 인증 헤더와 이미지 Base64는 표시하지 않습니다. API 실패 시에도 공급사 응답 상태와 요청 ID가 있으면 함께 표시합니다.
 
-- 기본 DB와 챗봇 ID는 콘솔의 `aniestkh` 설정을 사용하며, 변경한 조합은 브라우저 입력 이력에 저장합니다. 생성된 이미지 이력에도 요청 당시 설정을 기록합니다.
-- DB 기록 체크박스는 페이지를 열 때마다 꺼져 있습니다. 서버의 `ASSET_DB_WRITE_ENABLED=1` 설정과 DB 연결 설정이 모두 있어야 DB 기록을 대기열에 추가합니다. 쓰기가 꺼진 상태의 요청은 대기열에 저장되거나 나중에 자동 등록되지 않습니다.
-- 등록을 켜면 성공·실패 이미지 호출을 콘솔 사용량 정책으로 기록하며 `job_type`은 `design_asset`입니다. 로컬 이미지 저장까지 성공한 경우 사용량과 `chatbot_img_create_log` 행을 같은 DB 트랜잭션에 넣습니다.
-- 이미지 로그는 `log_type=photo`, `type=image`, `device=p`, `count=1`로 기록합니다. `create_images`는 빈 문자열이며 이미지 제목과 세션 ID는 비워둡니다. 회원 ID와 이름은 콘솔의 기존 조회 규칙을 사용합니다.
+- 기본 DB와 챗봇 ID는 콘솔의 `aniestkh` 설정을 사용하며, 변경한 조합과 회원 ID는 브라우저 입력 이력에 저장합니다. 조합에 저장된 회원 ID가 없으면 기본값 `kyunghol`을 표시합니다. 생성된 이미지 이력에도 요청 당시 설정을 기록합니다.
+- DB 기록 체크박스는 기본으로 켜집니다. 서버에 DB 연결 설정이 있어야 등록되며, `ASSET_DB_WRITE_ENABLED=0`으로 서버 쓰기를 끌 수 있습니다. 체크를 해제한 요청은 대기열에 저장되지 않습니다.
+- 성공한 설명 호출의 사용량은 `job_type=design_asset`로 기록합니다. 로컬 이미지 저장까지 성공한 경우 이미지 생성 로그와 이미지 호출 사용량을 같은 DB 트랜잭션에 넣습니다. 이미지 호출은 목록 API가 조회하는 `job_type=image_gen`, `job_id=log_id`, `quantity=이미지 장수`로 저장하며 원본 작업 정보는 `raw_usage._tracking`에 남깁니다.
+- 이미지 로그에는 스타일, 실제 모델, 화면 비율, 한 줄 설명을 저장합니다. `token` 컬럼이 있는 DB에는 이미지 모델이 반환한 토큰을 저장합니다. 운영 저장이 성공하면 `create_images`에 공개 URL 배열을 저장합니다. 로컬에서는 `create_images`를 비워둡니다. 세션 ID는 비워둡니다. 회원 이름은 같은 DB의 `chatbot_setup`에서 조회합니다.
+
+
+## 운영 이미지 저장
+
+운영 API는 숏폼과 같은 테넌트별 OpenAI 계정 설정을 사용합니다. 에셋 서버의 `PREVIS_STORAGE_MODE=server`와 `VIDEO_LOG_IMAGE_WEB_ROOT`를 숏폼 운영 설정과 맞춥니다. 업로드 루트 기본값은 `/FileUpload`입니다. 기존 챗봇 폴더 아래에 `design-asset`을 만들고 `asset-<Job ID>.png`를 복사합니다. 공개 URL은 `https://<도메인>/study/uploaded_files/<챗봇 UUID 마지막 부분>/design-asset/<파일명>`입니다. 생성 이력과 후속 편집은 에셋 서버의 원본을 사용합니다. 업로드 폴더에 복사할 수 없으면 생성 결과는 에셋 이력에 보존되며 화면과 서버 로그에 실패가 표시됩니다.

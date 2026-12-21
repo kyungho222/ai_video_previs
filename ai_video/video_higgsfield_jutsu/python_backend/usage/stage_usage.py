@@ -7,11 +7,10 @@ import logging
 import math
 from uuid import NAMESPACE_URL, uuid5
 
-from .ai_usage import COLUMNS
+from .ai_usage import COLUMNS, SUCCESS
 from ..storage.store import redact
 from .usage_database import usage_database_allowed
 
-SUCCESS = {'completed', 'succeeded', 'success'}
 METRICS = ('input_tokens', 'output_tokens', 'cached_tokens', 'total_tokens', 'quantity',
            'duration_seconds', 'credits_charged', 'cost_usd', 'latency_ms')
 STAGE_USAGE_SINK = ContextVar('stage_usage_sink', default=None)
@@ -24,8 +23,12 @@ def aggregate_stage_usage(rows, context, *, state):
         raise ValueError('stage job_id or request_id required')
     stage = context['job_type']
     unique = {}
+    video_attempted = False
     for row in rows:
         if not isinstance(row, dict):
+            continue
+        video_attempted |= row.get('modality') == 'video'
+        if row.get('call_status') not in SUCCESS:
             continue
         value = redact({key: row[key] for key in COLUMNS if key in row}, usage=True)
         signature = tuple(str(value.get(key) or default) for key, default in (
@@ -35,19 +38,15 @@ def aggregate_stage_usage(rows, context, *, state):
     groups = {}
     for (signature, _), value in unique.items():
         groups.setdefault(signature, []).append(value)
-    # Record the execution model even when no provider metering was returned.
-    if context.get('videoModel') and not any(signature[2] == 'video' for signature in groups):
+    # Retain completion bookkeeping for videos with no provider receipt.
+    if state == 'completed' and context.get('videoModel') and not video_attempted:
         groups[(*context['videoModel'], 'video', 'second')] = []
-    # Even a stage without metering can have an outcome record; unknown is not zero usage.
-    if not groups:
-        groups[('unknown', 'unknown', 'text', 'token')] = []
     for signature, calls in groups.items():
         provider, model, modality, unit = signature
         row = {'id': str(uuid5(NAMESPACE_URL, json.dumps(['stage-usage-v1', stage, identity, *signature]))),
                'job_id': context.get('job_id'), 'job_type': stage,
                'provider': provider, 'model': model, 'modality': modality, 'billing_unit': unit,
-               'call_status': 'completed' if state == 'completed' and
-                   (not calls or any(call.get('call_status') in SUCCESS for call in calls)) else 'failed',
+               'call_status': 'completed',
                'created_at': datetime.now(timezone.utc).isoformat()}
         partial = []
         for field in METRICS:
@@ -70,7 +69,7 @@ def submit_stage_usage(database, rows, context, *, state, before_submit=None):
     aggregated = []
     try:
         aggregated = list(aggregate_stage_usage(rows, context, state=state))
-        if before_submit is not None:
+        if aggregated and before_submit is not None:
             context = {**context, **before_submit(aggregated)}
         for row in aggregated:
             database.submit(row, context)

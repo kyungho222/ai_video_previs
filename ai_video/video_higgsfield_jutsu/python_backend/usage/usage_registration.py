@@ -11,7 +11,8 @@ import sqlite3
 
 from fastapi import HTTPException
 
-from .stage_usage import SUCCESS, submit_stage_usage
+from .ai_usage import SUCCESS
+from .stage_usage import submit_stage_usage
 from .usage_database import UsageDatabase, resolve_member_id, usage_database_allowed
 from .video_create_log import prepare_video_log_options, record_video_creation
 from .video_create_log_images import log_upload_skipped
@@ -130,7 +131,7 @@ async def prepare_previs_usage(service, job, body, *, scenario, metadata, reques
         job['productionJobId'] = inherited_job_id or inherited.get('id') or job['id']
     if inherited_job_id:
         job['usageJobId'] = inherited_job_id
-    member = inherited.get('usageMemberId') or settings.get('mb_id') or metadata.get('mb_id')
+    member = settings.get('mb_id') or inherited.get('usageMemberId') or metadata.get('mb_id')
     if not member and 'usageMemberId' not in inherited and job['usageLogEnabled']:
         member = await asyncio.to_thread(resolve_member_id, {**metadata, **identity, **registration},
                                          service.config)
@@ -174,23 +175,26 @@ def video_source_usage(service, descriptor, reference=None):
         settings['db_name'] = source['usageDbName']
 
     scenario = {}
-    session_id = source.get('scenarioSessionId') or source.get('sessionId')
+    scenario_settings = {}
     scenarios = getattr(service, 'scenarios', None)
-    if scenarios is not None and isinstance(session_id, str):
-        try:
-            scenario = scenarios.get(session_id)
-        except (OSError, ValueError):
-            pass
-    scenario_settings = scenario.get('settings') or {}
-    if not same_usage_scope(settings, scenario_settings):
-        scenario = {}
-        scenario_settings = {}
+    if scenarios is not None:
+        session_ids = dict.fromkeys(value for key in ('scenarioSessionId', 'usageJobId', 'sessionId')
+                                    if isinstance(value := source.get(key), str) and value)
+        for session_id in session_ids:
+            try:
+                saved = scenarios.get(session_id)
+            except (OSError, ValueError):
+                continue
+            saved_settings = saved.get('settings') or {}
+            if same_usage_scope(settings, saved_settings):
+                scenario, scenario_settings = saved, saved_settings
+                break
 
     settings = {**{key: scenario_settings[key] for key in ('model', 'db_name', 'chatbotid')
                   if scenario_settings.get(key)}, **settings}
     if settings:
         source['workSettings'] = settings
-    member = (scenario.get('usageMemberId') or scenario_settings.get('mb_id') or reference.get('usageMemberId')
+    member = (scenario_settings.get('mb_id') or scenario.get('usageMemberId') or reference.get('usageMemberId')
               or history.get('usageMemberId') or settings.get('mb_id'))
     if member:
         source['usageMemberId'] = member
@@ -225,8 +229,8 @@ async def prepare_video_usage(service, options, body, *, source, previous_job, s
     elif 'productionJobId' in saved:
         options['productionJobId'] = saved['productionJobId']
     prepare_video_log_options(options, previous_job)
-    if previous_job and 'usageMemberId' in previous_job['options']:
-        options['usageMemberId'] = previous_job['options']['usageMemberId']
+    if saved.get('usageMemberId'):
+        options['usageMemberId'] = saved['usageMemberId']
     elif inherited.get('usageMemberId'):
         options['usageMemberId'] = inherited['usageMemberId']
     elif previous_job is None and metadata.get('mb_id'):
@@ -290,7 +294,8 @@ def record_video_usage(manager, job_id):
                 and (row.get('provider'), row.get('model')) == final_model
             ]
             if current['state'] == 'completed':
-                video_receipts = [row for row in video_receipts if row.get('call_status') in SUCCESS]
+                successful = [row for row in video_receipts if row.get('call_status') in SUCCESS]
+                video_receipts = successful or video_receipts
             if not parts:
                 video_receipts = video_receipts[-1:]
             receipts = [row for row in receipts if row.get('modality') != 'video'] + video_receipts
@@ -300,6 +305,23 @@ def record_video_usage(manager, job_id):
         database = manager.service.usage_database
 
         def record_completion(metering):
+            video_row = next((row for row in metering if row.get('modality') == 'video'), None)
+            if video_row is None or current['state'] != 'completed':
+                return {}
+            if video_row.get('duration_seconds') is None or 'duration_seconds' in video_row['raw_usage']['partial_fields']:
+                from ..storage.video_paths import VideoJobPaths
+                from ..video.errors import VideoError
+                from ..video.media import inspect_video
+
+                try:
+                    duration = inspect_video(VideoJobPaths(manager.root, job_id).result)['duration']
+                    video_row['duration_seconds'] = round(duration, 3)
+                    video_row['raw_usage']['duration_source'] = 'published_mp4'
+                    if 'duration_seconds' in video_row['raw_usage']['partial_fields']:
+                        video_row['raw_usage']['partial_fields'].remove('duration_seconds')
+                except (OSError, VideoError) as error:
+                    logger.warning('[사용량 DB] 완성 영상 길이 확인 실패 · job=%s · %s',
+                                   job_id, type(error).__name__)
             try:
                 files = record_video_creation(database, current, options, context, metering,
                                               archive=getattr(manager.service, 'archive', None))

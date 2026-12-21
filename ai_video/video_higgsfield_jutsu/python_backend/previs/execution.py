@@ -499,7 +499,34 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     semantic_gaps = [row for row in source_gaps if row.get('status') != 'unverified'
                      if row.get('kind') != 'source_pass_by_missing'
                      or (row['sourceCard'], row['subject'], row['target']) not in resolved_intents]
-    causal_feedback = semantic_gaps or causal_execution_feedback(critical, design)
+    support_feedback = []
+    if 'postureSupportDesign' in job and job.get('sceneDirection'):
+        from .posture_support import posture_support_issues
+        support_findings = posture_support_issues(
+            job['sceneDirection'], blocking_source,
+            measurements=(validation.get('environment') or {}).get('checks', ()),
+            frames=(runtime.get('screenComposition') or {}).get('samples', ()),
+            shots=design.get('scenes', ()),
+        )
+        support_feedback = [row for row in support_findings if row['status'] == 'mismatch']
+        job['postureSupportDesign']['measuredIssues'] = support_findings
+        measured_repair = (job.get('postureSupportRepairs') or {}).get('measured')
+        if measured_repair and measured_repair.get('status') == 'proposed':
+            measured_repair['status'] = ('revalidated_with_issues' if support_feedback else
+                                         'unverified' if support_findings else 'revalidated')
+        if support_findings:
+            critical.extend(support_feedback)
+            quality['issues'].extend(row for row in support_findings if row not in quality['issues'])
+            if support_feedback:
+                quality['status'] = 'mismatch'
+                validation['passed'] = False
+            emit('log', f'[previs-support] Blender 접촉·구도 검증 · 불일치 {len(support_feedback)}건'
+                        f' · 실측 미확인 {len(support_findings) - len(support_feedback)}건')
+        else:
+            emit('log', '[previs-support] Blender 접촉·구도 검증 · 보고된 불일치 없음')
+    amend_support = bool(support_feedback and 'measured' not in (job.get('postureSupportRepairs') or {}))
+    causal_feedback = (support_feedback if amend_support else
+                       semantic_gaps or causal_execution_feedback(critical, design))
     repair_limit = max(RUNTIME_CORRECTION_LIMIT, 1) if causal_feedback else RUNTIME_CORRECTION_LIMIT
     budget['limit'] = max(budget['limit'], repair_limit, budget['used'])
     regeneration_owns_repair = job.get('regenerateIncomplete') and not causal_feedback
@@ -584,7 +611,22 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         from .planning import plan_scene
         try:
             job.pop('semanticFinalization',None)
-            repaired=await plan_scene(correction_request,job,history,emit,feedback=feedback)
+            if amend_support:
+                from .posture_support import repair_posture_support
+                from .planning import _registered_direction
+                from ..scene.common_scene_adapter import adapt_scene_response
+                revision = await repair_posture_support(correction_request, job, job['sceneDirection'],
+                                                        blocking_source, support_feedback, emit, stage='measured')
+                if revision is None:
+                    raise ValueError('no targeted posture support repair adopted')
+                revision = _registered_direction(revision, job, blocking_source,
+                                                 stage='posture_support_repair', emit=emit, warning_only=True)
+                adapted = adapt_scene_response({'structuredContent': revision}, request=blocking_source,
+                                               duration=job['duration'], titles=job.get('scenarioTitles') or ())
+                job['sceneDirection'] = adapted['direction']
+                repaired = adapted['execution']
+            else:
+                repaired=await plan_scene(correction_request,job,history,emit,feedback=feedback)
             # A fallback to the unchanged design is not a successful repair.
             from ..scene.scene_contract import validate_scene
             validate_scene(repaired,job['duration'])
@@ -593,7 +635,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             repaired = bind_execution_assets(job, prepare_execution(repaired, job, emit))
             revised_measurements = await extract_measurement_requirements(None, job, repaired, blocking_source, emit)
             repaired = realize_cradle_goals(repaired, revised_measurements, blocking_source)
-            if source_gaps:
+            if source_gaps and not amend_support:
                 if job.get('previsAssetBindings') != snapshot.get('previsAssetBindings'):
                     raise ValueError('source_blocking_repair_changed_asset_bindings')
                 verify_source_blocking_repair(design, repaired, snapshot.get('sceneDirection') or {},
@@ -614,7 +656,11 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                 raise ValueError('runtime_repair_no_effective_change')
         except (ValueError,TypeError,KeyError,AttributeError,RuntimeError,OSError,httpx.HTTPError) as error:
             rejected={k:deepcopy(job.get(k)) for k in ('rawSceneModelResponse','rawSceneDirection','designValidation','runtimeRepairDesignBudget')}
+            support_attempts = job.get('postureSupportRepairs')
             job.clear();job.update(snapshot)
+            if amend_support and support_attempts:
+                support_attempts['measured'].update(status='rejected', error=str(error))
+                job['postureSupportRepairs'] = support_attempts
             if rejected.get('runtimeRepairDesignBudget'):
                 job['runtimeRepairDesignBudget'] = rejected['runtimeRepairDesignBudget']
             budget = job['runtimeCorrectionBudget']

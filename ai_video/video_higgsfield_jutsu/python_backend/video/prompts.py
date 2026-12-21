@@ -17,7 +17,8 @@ from ..audio.character_voice import (bind_voice_cues, verify_voice_bindings, pro
                                mark_offscreen_dialogue, render_wan_natural_dialogue, WAN_NATURAL_DIALOGUE, WAN_SYNCHRONIZED_DIALOGUE)
 from .prompt_sections import (WAN_OPENING_TEXT_REVISION, normalize_sections, cast_reference_summary,
                               project_direction_owners, compact_delivery_sections)
-from .policy import (BACKGROUND_USE, WAN_ASSET_RULE, delivery_common_policies, delivery_voice_rules,
+from .policy import (BACKGROUND_REBUILD_RULES, WAN_ASSET_RULE, background_reference_use,
+                     delivery_common_policies, delivery_voice_rules,
                      wan_common_policies, wan_silent_audio, wan_spoken_language, wan_voice_rules)
 
 from .errors import PromptLengthError
@@ -272,15 +273,17 @@ def build_video_prompt(
         references.append("The supplied image defines subject appearance and setting.")
     roles = {
         "character": "final character identity and appearance",
-        "background": BACKGROUND_USE,
         "object": "reference for the assigned object, prop or garment; use it as specified in the scene",
         "composition": "reference for scene composition and placement",
         "continuity": "reference for continuity with the preceding scene or clip",
     }
     for index, item in enumerate(reference_images or [], 1):
         role = canonical_asset_role(item.get("role"))
-        purpose = roles.get(role, "general visual reference; use only where relevant to the request")
+        purpose = (background_reference_use(item) if role == "background"
+                   else roles.get(role, "general visual reference; use only where relevant to the request"))
         references.append(f"Image {index}: {purpose}. Multiple views in one sheet describe the same asset.")
+    if any(item.get('backgroundCoverage') == 'partial' for item in reference_images or ()):
+        references.append(BACKGROUND_REBUILD_RULES)
     generation = [MOTION_RULES, INDEPENDENT_REACTION_RULES, CONTINUITY_RULES, SPEECH_LANGUAGE_RULES]
     if has_previs and reference_images:
         generation.insert(1, ASSET_REBUILD_RULES)
@@ -849,6 +852,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     if any(row.get('reason') == 'previs_runtime_validation_failed' for row in contract.get('deferred', [])):
         references.append('Reconstruct moments flagged by previs validation from the user request. '
                           'Use the preview only where it agrees with those directions.')
+    if any(asset.get('backgroundCoverage') == 'partial' for asset in asset_files):
+        references.append(BACKGROUND_REBUILD_RULES)
     add('references','\n'.join(references))
     if correction_text := _previs_correction_directions(contract, output_duration):
         sections.append({'name': 'previs_corrections', 'text': correction_text, 'protected': True})
@@ -864,13 +869,6 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
     scene_bindings, _ = resolve_scene_asset_bindings(
         asset_files, subjects_by_id.values(), saved=contract.get('assetBindings', ()), match_labels=False,
     )
-    bound_pairs = {(row['assetId'], row['objectId']) for row in scene_bindings}
-    for asset in asset_files:
-        asset_id, target = asset.get('id'), asset.get('sourceObjectId')
-        if (asset_id and canonical_asset_role(asset.get('role')) == 'object'
-                and subjects_by_id.get(target, {}).get('kind') == 'prop' and (asset_id, target) not in bound_pairs):
-            scene_bindings.append({'assetId': asset_id, 'objectId': target, 'purpose': 'prop'})
-            bound_pairs.add((asset_id, target))
     for binding in scene_bindings:
         object_id = binding.get('objectId')
         if (binding.get('purpose') == 'cast' or object_id not in known_ids
@@ -908,7 +906,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         # Unlinked references are identified as references, never invented actors.
         row={'referenceRole':asset.get('role','other'),'label':asset.get('label') or asset.get('name','')}
         if background:
-            row.update(referenceUse=BACKGROUND_USE)
+            row.update(referenceUse=background_reference_use(asset))
             if asset.get('appearance'):row['appearance']=asset['appearance']
         if asset_images:row['image']=index
         cast_rows.append(row)

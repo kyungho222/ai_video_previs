@@ -125,7 +125,13 @@ def resolve_scene_asset_bindings(assets, subjects, *, saved=(), proposals=(), re
     priority = {ident: index for index, ident in enumerate(dict.fromkeys([*role_order, *by_object]))}
     confirmed, issues = {}, []
     cast_assets, cast_objects = set(), set()
-    explicit_assets = {asset['id'] for asset in by_asset.values() if asset.get('sourceObjectId')}
+    declared_targets = {}
+    for asset_id, asset in by_asset.items():
+        if target := asset.get('sourceObjectId'):
+            declared_targets[asset_id] = (target,)
+        elif asset['role'] == 'object' and isinstance(asset.get('sourceObjectIds'), (list, tuple)):
+            declared_targets[asset_id] = asset['sourceObjectIds']
+    explicit_assets = declared_targets.keys()
 
     def candidate(row, origin):
         if not isinstance(row, dict):
@@ -169,11 +175,10 @@ def resolve_scene_asset_bindings(assets, subjects, *, saved=(), proposals=(), re
             cast_objects.add(object_id)
         confirmed[key] = row
 
-    for asset_id, asset in by_asset.items():
-        if asset_id not in explicit_assets:
-            continue
-        if row := candidate({'assetId': asset_id, 'objectId': asset['sourceObjectId']}, 'explicit'):
-            record(row)
+    for asset_id, targets in declared_targets.items():
+        for target in targets:
+            if row := candidate({'assetId': asset_id, 'objectId': target}, 'explicit'):
+                record(row)
     explicit_objects = {row['objectId'] for row in confirmed.values() if row['purpose'] != 'wear'}
     saved_cast = []
     for row in saved:
@@ -191,32 +196,43 @@ def resolve_scene_asset_bindings(assets, subjects, *, saved=(), proposals=(), re
 
         catalog_roles = {alias.casefold(): role for role, (aliases, _) in CATALOG.items() for alias in aliases}
 
-        def matches_label(subject, labels, *, catalog):
+        def label_roles(names, *, words):
+            tokens = set(names)
+            if words:
+                # Descriptive labels can end in a catalog name, e.g. a branded mug.
+                for name in names:
+                    parts = re.findall(r'[^\W_]+', name)
+                    if parts and parts[-1] in catalog_roles:
+                        tokens.update(parts)
+            return {catalog_roles[token] for token in tokens if token in catalog_roles}
+
+        def matches_label(subject, labels, mode):
             names = {name.casefold().strip() for name in (subject['id'], subject.get('label') or '')}
-            if not catalog:
+            if mode == 'exact':
                 return bool(names & labels)
-            roles = {catalog_roles[name] for name in labels if name in catalog_roles}
-            subject_roles = {catalog_roles[name] for name in names if name in catalog_roles}
-            return len(roles) == 1 and roles == subject_roles
+            roles = label_roles(labels, words=mode == 'words')
+            return len(roles) == 1 and roles == label_roles(names, words=mode == 'words')
 
         claimed_assets = explicit_assets | {row['assetId'] for row in confirmed.values()}
         claimed_objects = {row['objectId'] for row in confirmed.values()}
-        for catalog in (False, True):
+        for mode in ('exact', 'catalog', 'words'):
             candidates = {}
             for asset_id, asset in by_asset.items():
                 if asset_id in claimed_assets or asset['role'] != 'object' or asset.get('purpose') == 'wear':
                     continue
-                labels = {name.casefold().strip() for name in [asset.get('label'), *(asset.get('aliases') or ())]
+                filename = Path(asset['name']).stem if isinstance(asset.get('name'), str) else ''
+                labels = {name.casefold().strip()
+                          for name in [asset.get('label') or filename, *(asset.get('aliases') or ())]
                           if isinstance(name, str) and name.strip()}
                 matches = [subject['id'] for subject in subjects if subject.get('kind') == 'prop'
-                           and matches_label(subject, labels, catalog=catalog)]
+                           and matches_label(subject, labels, mode)]
                 if len(matches) == 1 and matches[0] not in claimed_objects:
                     candidates.setdefault(matches[0], []).append(asset_id)
             for object_id, asset_ids in candidates.items():
                 if len(asset_ids) == 1:
                     record({'assetId': asset_ids[0], 'objectId': object_id, 'purpose': 'prop'})
                 else:
-                    reason = 'ambiguous_catalog_asset_labels' if catalog else 'ambiguous_exact_asset_labels'
+                    reason = 'ambiguous_exact_asset_labels' if mode == 'exact' else 'ambiguous_catalog_asset_labels'
                     issues.append({'objectId': object_id, 'reason': reason})
                 claimed_assets.update(asset_ids)
                 claimed_objects.add(object_id)

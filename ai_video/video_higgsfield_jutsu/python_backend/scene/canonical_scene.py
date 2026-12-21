@@ -153,6 +153,8 @@ def normalize_scene(value, *, request=''):
                 if key in props:
                     restore_paths(child, props[key], path+'.'+key if path else key)
     restore_paths(result, DIRECTION_SCHEMA)
+    from .scene_intent import restore_camera_gaze_relations
+    changes.extend(restore_camera_gaze_relations(result, request))
     relation_objects={s.get('id'):s for s in result.get('subjects',[]) if isinstance(s,dict)}
     for index, relation in enumerate(result.get('relations', []) if isinstance(result.get('relations'), list) else []):
         if isinstance(relation,dict):

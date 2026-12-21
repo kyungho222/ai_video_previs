@@ -29,8 +29,10 @@ async def prepare_location_backgrounds(service, reference, directory, contract, 
                                        output_duration, image_capacity, presentation, check_owner):
     scenes = ((contract or {}).get('execution') or {}).get('scenes', [])
     registered = [asset for asset in assets if canonical_asset_role(asset.get('role')) == 'background']
-    if (not scenes or (len(scenes) == 1 and not registered)
-            or (reference is None and not registered) or image_capacity + len(registered) < 1):
+    partial_backgrounds = [asset for asset in registered if asset.get('backgroundCoverage') == 'partial']
+    if (not scenes or registered and not partial_backgrounds
+            or not partial_backgrounds and (len(scenes) == 1 or reference is None)
+            or image_capacity + len(partial_backgrounds) < 1):
         return []
     key = await openai_accounts.resolve_openai_key(service.config.get('OPENAI_API_KEY'))
     if not key:
@@ -41,13 +43,13 @@ async def prepare_location_backgrounds(service, reference, directory, contract, 
     edit = OpenAIGuideImageEditor(key, model=model, transport=service.transport, presentation_rules=presentation)
     directory.mkdir(parents=True, exist_ok=True)
     backgrounds = []
-    replaced_ids = set()
+    replaced_count = 0
     for index, span in enumerate(location_spans(scenes)):
-        # An unscoped registered background describes the opening location.
-        partials = registered if index == 0 else []
+        # Registered partial views describe the opening location.
+        partials = partial_backgrounds if index == 0 else []
         if reference is None and not partials:
             continue
-        if len(backgrounds) >= image_capacity + len(replaced_ids) + len(partials):
+        if len(backgrounds) >= image_capacity + replaced_count + len(partials):
             break
         start, end = span[0]['start'], span[-1]['end']
         destination = directory / str(index)
@@ -101,7 +103,7 @@ async def prepare_location_backgrounds(service, reference, directory, contract, 
                 '[wan-background] 장소 배경 참조 생성 실패 · 장소 %s · %s', index + 1, type(error).__name__)
             continue
         source_ids = [asset['id'] for asset in partials]
-        replaced_ids.update(source_ids)
+        replaced_count += len(source_ids)
         backgrounds.append({
             'sourceBackgroundAssetIds': source_ids,
             'id': 'location-background-' + digest, 'path': target, 'name': target.name, 'role': 'background',

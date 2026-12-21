@@ -6,6 +6,7 @@ import hashlib
 from io import BytesIO
 import json
 import logging
+import re
 import time
 from pathlib import Path
 import httpx
@@ -163,7 +164,19 @@ class OpenAIGuideImageEditor:
             record(None, type(error).__name__)
             raise
         if not response.is_success:
-            record(response, f"http_{response.status_code}")
+            try:
+                rejected = response.json()
+            except ValueError:
+                rejected = None
+            error = rejected.get('error') if isinstance(rejected, dict) else None
+            code = error.get('code') or error.get('type') if isinstance(error, dict) else None
+            code = code if isinstance(code, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,50}', code) else None
+            record(response, code or f"http_{response.status_code}")
+            if response.status_code == 429:
+                logging.getLogger('uvicorn.error').warning(
+                    '[공간 가이드 이미지] OpenAI HTTP 429 · code=%s · request=%s',
+                    code or 'unknown', response.headers.get('x-request-id', '-'),
+                )
             raise GuideImageRequestError(response.status_code)
         try:
             content = base64.b64decode(response.json()["data"][0]["b64_json"], validate=True)

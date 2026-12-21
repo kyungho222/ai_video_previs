@@ -21,7 +21,8 @@ from .errors import VideoError
 from .prompt_sections import generated_character_direction
 from ..assets.asset_roles import canonical_asset_role
 from ..scene.scene_intent import authored_entrance_cards
-from .policy import BACKGROUND_REBUILD_RULES, BACKGROUND_USE, BACKGROUND_WIDE_USE, wan_unlinked_object_directions
+from .policy import (BACKGROUND_LAYOUT_RULES, BACKGROUND_REBUILD_RULES, BACKGROUND_WIDE_USE,
+                     background_reference_use, wan_unlinked_object_directions)
 
 
 def is_event_job(options, provider):
@@ -63,7 +64,7 @@ _WAN_EVENT_PACING = ('Allocate timing naturally while honoring requested event o
                      'Unless requested, avoid unnecessary pauses, stretched syllables and drawn-out endings.')
 _WAN_SEQUENCE_PACING = 'Honor event order, timing, overlaps and silence; pace other actions naturally.'
 _EVENT_BACKGROUND = (
-    'Extend the depicted area beyond the image edges into the same location and reframe from the directed viewpoint. '
+    'For partial location references, extend the depicted area beyond the image edges into the same location and reframe from the directed viewpoint. '
     'Keep architecture, landmarks and fixed furniture in place with natural parallax across shots. '
     'Honor directed cuts and location changes; avoid dissolving, morphing or sliding layouts within a continuous shot.'
 )
@@ -268,6 +269,7 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
                           'reason': 'wardrobe_without_confirmed_wearer'} for index in sorted(excluded)])
     refs = []
     has_background_reference = False
+    has_partial_background = False
     identity_images = {}
     for i, original_index in enumerate(retained if images_sent else (), 1):
         asset = assets[original_index - 1]
@@ -278,7 +280,8 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
                 refs.append(f'Image {i}: {BACKGROUND_WIDE_USE} for {start:g}–{end:g}s. '
                             'Reframe this space for each shot in the interval.')
             else:
-                refs.append(f"Image {i}: {BACKGROUND_USE}.")
+                refs.append(f"Image {i}: {background_reference_use(asset)}.")
+                has_partial_background |= asset.get('backgroundCoverage') == 'partial'
             has_background_reference = True
             continue
         if original_index in wearers:
@@ -310,7 +313,7 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
     if generated:
         refs.append(generated_character_direction(generated))
     if has_background_reference:
-        refs.append(BACKGROUND_REBUILD_RULES)
+        refs.append(BACKGROUND_REBUILD_RULES if has_partial_background else BACKGROUND_LAYOUT_RULES)
     if refs:
         refs.append(
             'Maintain identity and resolved styling across shots and re-entry. Never reproduce reference panels.'
@@ -937,7 +940,7 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
     if mode in ('video', 'spatial_motion'):
         if provider == 'wan':
             refs.append(_EVENT_MP4)
-            if _EVENT_BACKGROUND not in refs:
+            if _EVENT_BACKGROUND not in refs and BACKGROUND_LAYOUT_RULES not in refs:
                 refs.append('Keep the authored setting and layout until a requested change.')
         else:
             refs.append('Video 1 guides framing, camera moves, spatial layout, paths and verified support/contact. '
@@ -963,7 +966,9 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
         if provider == 'wan' and images_sent:
             opening_index = len(selection['indices']) + 1
             refs.append(f'Image {opening_index}: opening composition reference for visibility, placement and framing only. Use the resolved wardrobe for clothing.')
-            if mode not in ('video', 'spatial_motion') and _EVENT_BACKGROUND not in refs:
+            if mode not in ('video', 'spatial_motion') and not any(
+                line in refs for line in (_EVENT_BACKGROUND, BACKGROUND_LAYOUT_RULES)
+            ):
                 refs.append('Keep the opening setting until a requested change.')
         else:
             refs.append('Use the supplied guide frame(s) for their composition and framing.')

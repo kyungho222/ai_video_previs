@@ -125,6 +125,16 @@ def validate_environment_execution(plan, frames, *, excluded_by_frame=None, rest
                                  for o in objects.values() if o.get('placedOn') and
                                  not any(r['kind']=='supported_by' and r['subject']==o['id'] and r['target']==o['placedOn']
                                          and (r.get('scope')!='initial' or time<=1/24) for r in relations))
+        active_pairs = {(row['subject'], row['target']) for row in relations_at_time
+                        if row.get('kind') == 'supported_by' and (row.get('scope') != 'initial' or time <= 1/24)}
+        for actor_id, actor in objects.items():
+            state = actor.get('state') or {}
+            action = state.get('action')
+            target = state.get('target')
+            if (action in ('sit', 'sit_up', 'kneel', 'crouch', 'lie_down', 'lie_prone', 'stand_up')
+                    and target in declarations and declarations[target].get('kind') == 'prop'
+                    and state.get('phase', 1) >= .8 and (actor_id, target) not in active_pairs):
+                relations_at_time.append({'subject': actor_id, 'target': target, 'kind': 'supported_by'})
         excluded=excluded_by_frame.get(frame.get('frame'),()) if excluded_by_frame else ()
         for ident in roles['protected']:
             if ident in excluded:continue
@@ -171,8 +181,12 @@ def validate_environment_execution(plan, frames, *, excluded_by_frame=None, rest
             if declarations.get(relation['subject'],{}).get('kind')=='prop' and point:
                 base=(actor or {}).get('worldBounds',{}).get('min')
                 point=[*point[:2],base[2]] if base else None
-            posture_contact = ('sit','kneel','lie_down','lie_prone')
-            if state.get('action') in posture_contact or state.get('posture') in posture_contact:
+            posture_contact = ('sit','sit_up','kneel','lie_down','lie_prone')
+            if state.get('action') in ('crouch', 'stand_up') or state.get('posture') == 'crouch':
+                bounds = (actor or {}).get('meshBounds') or {}
+                point = [*point[:2], bounds['min'][2]] if point and bounds.get('min') else None
+            if (state.get('action') in posture_contact or state.get('posture') in posture_contact
+                    and state.get('action') not in ('crouch', 'stand_up')):
                 point=(actor or {}).get('postureContact')
                 if not point and (state.get('action')=='sit' or state.get('posture')=='sit'):
                     # Older recorded samples used the nominal pelvis as their seat point.

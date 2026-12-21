@@ -12,8 +12,19 @@ INDEPENDENT_REACTION_RULES = 'Characters react independently and causally. Prese
 
 BACKGROUND_USE = 'partial location reference for the depicted area, architecture and fixed objects'
 BACKGROUND_WIDE_USE = 'expanded location reference'
+BACKGROUND_FULL_USE = 'complete location reference; preserve the supplied layout and reframe it with the directed camera'
+BACKGROUND_LAYOUT_RULES = (
+    'Keep visible architecture, landmarks and fixed furniture placement across shots. '
+    'During camera movement, move the viewpoint through the same fixed room geometry with natural parallax. '
+    'Honor directed cuts and location changes; avoid morphing or sliding layouts in a continuous shot.'
+)
+
+
+def background_reference_use(asset):
+    return BACKGROUND_USE if asset.get('backgroundCoverage') == 'partial' else BACKGROUND_FULL_USE
+
 BACKGROUND_EXPANSION_RULE = (
-    'Use the depicted area as one part of the location. Extend beyond the image edges into the same physical space '
+    'For partial location references, use the depicted area as one part of the location. Extend beyond the image edges into the same physical space '
     'and compose each shot from its requested camera viewpoint.'
 )
 BACKGROUND_REBUILD_RULES = (
@@ -62,14 +73,14 @@ def wan_unlinked_object_directions(subjects, linked, assets, bindings, *, compac
     return [policy, *(f"Unreferenced object {s['id']}: {s.get('label') or s['id']}." for s in missing)]
 
 
-BACKGROUND_REFERENCE_RULES = 'BACKGROUND REFERENCE: Treat each supplied background image as a ' + BACKGROUND_USE + '. ' + BACKGROUND_REBUILD_RULES
+BACKGROUND_REFERENCE_RULES = 'BACKGROUND REFERENCE: ' + BACKGROUND_LAYOUT_RULES
 
 ASSET_AUTHORITY_RULES = 'CHARACTER REFERENCES: Linked assets define face, apparent age, gender and other physical traits over story labels and previs proxies. Apply resolved styling at their stated times. Default personas yield to the requested role and acting. Unbound roles follow prompt appearance. Follow user direction for actions, speech, timing, props and camera. Preserve current appearance across cuts.' + ' ' + BACKGROUND_REFERENCE_RULES
 
 NON_CHARACTER_ASSET_PRIORITY_RULES = (
     'Non-character assets take priority where an assigned asset and the brief specify the same attribute. '
     'Use matching prop or other non-character assets for their type, appearance and materials. '
-    + BACKGROUND_REBUILD_RULES + ' '
+    + BACKGROUND_LAYOUT_RULES + ' '
     'Use the brief for unassigned objects, actions, camera and timing. Preserve the image composition only '
     'when explicitly requested.'
 )
@@ -353,7 +364,7 @@ def compact_delivery_policy(section, body, *, concise=False):
         CONTINUITY_RULES: "Keep spatial, object, contact and camera continuity. Reach final framing through motion; honor explicit cuts/time jumps.",
         INDEPENDENT_REACTION_RULES: "React independently and causally; honor synchronization and stillness. Avoid unrequested repeats.",
         ASSET_REBUILD_RULES: "Replace proxies fully with matching assets. Each sheet shows one character across views. Asset face, age and gender override story labels. Keep other asset traits and resolved styling across shots. Default personas yield to requested roles and acting. Unbound roles follow prompt appearance. "
-            + BACKGROUND_EXPANSION_RULE + " Match perspective, scale and support.",
+            + BACKGROUND_LAYOUT_RULES + " Match perspective, scale and support.",
     }
     common[ASSET_REBUILD_BASE_RULES + ' ' + ASSET_AUTHORITY_RULES] = common[ASSET_REBUILD_RULES].replace(
         'Each sheet shows one character across views. ', '')
@@ -368,7 +379,7 @@ def compact_delivery_policy(section, body, *, concise=False):
         asset = (
             'Replace each proxy with its matching asset. Asset face, age, gender and other traits govern; '
             'keep resolved styling across shots. Use requested roles and acting. Unbound roles follow the prompt. '
-            + BACKGROUND_EXPANSION_RULE + ' Match perspective, scale and support.'
+            + BACKGROUND_LAYOUT_RULES + ' Match perspective, scale and support.'
         )
         common[ASSET_REBUILD_RULES] = asset + ' A sheet depicts one character across views.'
         common[ASSET_REBUILD_BASE_RULES + ' ' + ASSET_AUTHORITY_RULES] = asset

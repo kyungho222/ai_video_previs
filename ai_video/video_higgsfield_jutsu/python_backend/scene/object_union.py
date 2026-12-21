@@ -4,7 +4,7 @@ import re
 import hashlib
 import json
 import math
-from ..resources.scene_props import CATALOG, scene_prop_parts
+from ..resources.scene_props import CATALOG, scene_prop_key, scene_prop_parts
 from ..layout.prop_layout import default_prop_spec, prop_position, add_environment_backdrop
 
 # Camera terms usually describe the viewpoint, rather than a physical prop.
@@ -1558,11 +1558,32 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
                 and relation.get('target')==ident and relation.get('subject') in known
                 and isinstance(relation.get('evidence'),str) and relation['evidence'].strip()
                 and relation['evidence'] in _registry_source(source)]
+        seat_evidence = []
+        if row.get('kind') == 'prop' and scene_prop_key(label) == 'chair':
+            from .scene_intent import implicit_chair_evidence
+            owners = {relation.get('subject') for relation in result.get('relations', [])
+                      if isinstance(relation, dict) and relation.get('target') == ident
+                      and relation.get('kind') == 'supported_by' and relation.get('scope') == 'initial'
+                      and isinstance(relation.get('subject'), str)
+                      and known.get(relation['subject'], {}).get('kind') == 'human'
+                      and isinstance(relation.get('evidence'), str)
+                      and relation['evidence'] in visual_source and implicit_chair_evidence(relation['evidence'])}
+            if len(owners) == 1:
+                owner = next(iter(owners))
+                actor = next((item for item in rows if isinstance(item, dict) and item.get('id') == owner), {})
+                if (actor.get('initialState') or {}).get('posture') == 'sitting' and sum(
+                    relation.get('subject') == owner and relation.get('kind') == 'supported_by'
+                    for relation in result.get('relations', []) if isinstance(relation, dict)
+                ) == 1:
+                    seat_evidence = [relation['evidence'] for relation in result['relations']
+                                     if isinstance(relation, dict) and relation.get('subject') == owner
+                                     and relation.get('target') == ident and relation.get('kind') == 'supported_by'
+                                     and isinstance(relation.get('evidence'), str)]
         group_evidence = cast_groups.get(ident, [])
         accepted = (not (registry.get('fixedCast') and row.get('kind') == 'human')
                     and ident in registry['candidateIds'] and row.get('kind') in KINDS
                     and bool(evidence or group_evidence or linked_evidence or placement_evidence
-                             or ground_evidence or crowd_evidence)
+                             or ground_evidence or seat_evidence or crowd_evidence)
                     and isinstance(label, str) and label.strip() and label.casefold() not in MATERIAL_MODIFIERS)
         kind_compatible=None;instance_count=None;instance_limit=None
         if accepted:
@@ -1585,11 +1606,11 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
                 named_limit = max(_registry_instance_limit(name, 'human', visual_source, default=0)
                                   for name in ('군중', '인파', '보행자', '행인', 'crowd', 'pedestrians'))
                 instance_limit = named_limit or 4
-            if instance_count>instance_limit:
+            if instance_count>instance_limit and not seat_evidence:
                 accepted=False
         report['candidates'].append({'id':ident,'label':label,'kind':row.get('kind'),
-            'status':'source_evidence_checked' if accepted else 'unresolved','sourceQuotes':evidence or group_evidence or linked_evidence or placement_evidence or ground_evidence or crowd_evidence,
-            'evidenceKind':'literal_object_mention' if evidence else 'explicit_cast_group' if group_evidence else 'canonical_source_and_execution_link' if linked_evidence and canonical_literal else 'literal_source_and_execution_link' if linked_evidence else 'source_backed_static_placement' if placement_evidence else 'source_backed_default_support' if ground_evidence else 'requested_crowd' if crowd_evidence else 'missing',
+            'status':'source_evidence_checked' if accepted else 'unresolved','sourceQuotes':evidence or group_evidence or linked_evidence or placement_evidence or ground_evidence or seat_evidence or crowd_evidence,
+            'evidenceKind':'literal_object_mention' if evidence else 'explicit_cast_group' if group_evidence else 'canonical_source_and_execution_link' if linked_evidence and canonical_literal else 'literal_source_and_execution_link' if linked_evidence else 'source_backed_static_placement' if placement_evidence else 'source_backed_default_support' if ground_evidence or seat_evidence else 'requested_crowd' if crowd_evidence else 'missing',
             'validationChecks':{'reservedId':ident in registry['candidateIds'],'supportedKind':row.get('kind') in KINDS,
                 'literalVisualMention':bool(literal),'requirementEvidence':bool(evidence),'castGroupEvidence':bool(group_evidence),'linkedEvidence':bool(linked_evidence),
                 'canonicalVisualMention':bool(canonical_literal),
@@ -1624,6 +1645,10 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
     for beat_index, beat in enumerate(result.get('beats') or []):
         if isinstance(beat, dict) and isinstance(beat.get('actions'), list):
             _resolve_ballistic_roles(beat['actions'], kinds, report.setdefault('normalizationChanges', []), beat_index)
+    from .scene_intent import restore_camera_gaze_relations
+    repairs = restore_camera_gaze_relations(result, source)
+    if repairs:
+        report.setdefault('normalizationChanges', []).extend(repairs)
     check(result)
     # An unrelated missing registered prop must not suppress independent,
     # source-proven manipulation repair. Identity/type/unknown-reference errors

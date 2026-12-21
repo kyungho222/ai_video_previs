@@ -216,6 +216,12 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
 
     router = APIRouter(lifespan=lifespan, dependencies=[Depends(validate_origin)])
     router.service = service
+    from ai_video.asset_creator.app import create_asset_router
+
+    router.include_router(create_asset_router(
+        output_root=runtime_base(service.root) / "runtime/data/design-assets",
+        config=service.config, transport=service.transport, integrated=True,
+    ))
     router.include_router(create_shortform_router(service))
     router.include_router(create_previs_router(service))
     from .video.manager import create_video_router

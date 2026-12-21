@@ -3,14 +3,13 @@ import asyncio
 import base64
 import json
 import re
-import time
 
 import httpx
 
+from ai_video.model_gateway import routed_post
 from ai_video.video_higgsfield_jutsu.python_backend.usage.ai_usage import model_attempt_meter
 
-DESCRIPTION_MODEL = "gpt-4.1-mini"
-_DESCRIPTION_API = "https://api.openai.com/v1/responses"
+DESCRIPTION_MODEL = "google/gemma-4-26B-A4B-it"
 _FOCUS = {
     "character": "인물의 눈에 보이는 헤어스타일, 표정, 의상과 전반적인 인상",
     "background": "공간의 규모와 구조, 주요 재질과 가구, 조명과 분위기",
@@ -27,7 +26,7 @@ def normalize_description(value: str | None) -> str | None:
 
 
 async def describe_asset(
-    image: bytes, kind: str, token: str, job_id: str, transport: httpx.AsyncBaseTransport | None = None,
+    image: bytes, kind: str, job_id: str, transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[str | None, dict | None]:
     payload = {
         "model": DESCRIPTION_MODEL,
@@ -54,33 +53,22 @@ async def describe_asset(
 
     rows = []
     meter = model_attempt_meter("responses", payload, rows.append, job_id=job_id)
-    response = None
     description = None
-    failure = None
-    started = time.monotonic()
     try:
         async with asyncio.timeout(18):
             async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False, transport=transport) as client:
-                response = await client.post(_DESCRIPTION_API, headers={"Authorization": f"Bearer {token}"}, json=payload)
+                response = await routed_post(
+                    client, None, "responses", payload, allow_fallback=False, on_attempt=meter,
+                )
         response.raise_for_status()
         data = response.json()
         if data.get("status") != "completed":
             raise ValueError("Incomplete description")
-        rendered = "".join(
-            part["text"] for item in data["output"] if item.get("type") == "message"
-            for part in item["content"] if part.get("type") == "output_text"
-        )
-        phrase = normalize_description(json.loads(rendered)["description"])
+        phrase = normalize_description(json.loads(data["output_text"])["description"])
         if not phrase or len(phrase) > 240:
             raise ValueError("Invalid description")
         description = phrase
-    except httpx.HTTPStatusError as error:
-        failure = f"http_{error.response.status_code}"
-    except (TimeoutError, httpx.RequestError) as error:
-        failure = type(error).__name__
-    except (ValueError, TypeError, KeyError, AttributeError):
-        failure = "invalid_description_response"
-    meter("openai", DESCRIPTION_MODEL, response, failure, round((time.monotonic() - started) * 1000))
-    if rows and failure:
-        rows[0]["call_status"] = "failed"
+    except (TimeoutError, httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
+        if rows and rows[0]["call_status"] == "completed":
+            rows[0].update(call_status="failed", error_code="invalid_description_response")
     return description, rows[0] if rows else None

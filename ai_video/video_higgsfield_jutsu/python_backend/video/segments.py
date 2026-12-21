@@ -547,7 +547,7 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                     )
                 report_usage(save_usage, usage_row(
                     "dashscope" if provider == "wan" else provider, model,
-                    {"usage": metering}, video=model == HAILUO_MODEL,
+                    {"usage": metering}, video=True,
                     job_id=job_id, video_task_id=part["taskId"],
                     provider_request_id=result.get("_request_id") or part["taskId"],
                     status=state.lower(), error_code=result.get("code"), latency_ms=result.get("_latency_ms"),

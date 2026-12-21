@@ -1428,8 +1428,9 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports):
                             objects[-1]['placedOn']=places[-1]
                     elif declared['kind']=='human':
                         from mathutils import Vector
-                        posture = state['action'] if state['action'] in _HELD_POSTURES else state.get('posture')
-                        contact = {'sit':'Pelvis','kneel':'L_Knee','lie_down':'Torso','lie_prone':'Nose'}.get(posture)
+                        posture = state['action'] if state['action'] in (*_HELD_POSTURES, 'sit_up') else state.get('posture')
+                        contact = {'sit':'Pelvis','sit_up':'Pelvis','kneel':'L_Knee',
+                                   'lie_down':'Torso','lie_prone':'Nose'}.get(posture)
                         floor_transition = ({state['action'], state.get('posture')} == {'sit', 'kneel'}
                                             and state['phase'] < 1
                                             and next((scene_environment_type(obj.get('label')) == 'floor'

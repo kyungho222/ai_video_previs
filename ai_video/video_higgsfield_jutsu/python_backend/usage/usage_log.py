@@ -5,6 +5,7 @@ import json
 import logging
 import re
 
+from .ai_usage import SUCCESS
 from .usage_database import insert_log_row, resolve_member_id, token_count, usage_database_allowed
 
 logger = logging.getLogger('uvicorn.error')
@@ -72,8 +73,10 @@ def compact_usage(row, context, config):
     stage_status = original.get('stage_status') if isinstance(original, dict) else None
     if stage_status and stage_status != row.get('call_status'):
         raw['stage_status'] = stage_status
-    if isinstance(original, dict) and original.get('partial_fields'):
-        raw['partial_fields'] = original['partial_fields']
+    if isinstance(original, dict):
+        for key in ('partial_fields', 'duration_source'):
+            if original.get(key):
+                raw[key] = original[key]
     # Keep only the fields needed for replay protection and stage linkage.
     raw['_tracking'] = {key: value for key, value in {
         'usage_id': row['id'],
@@ -86,7 +89,7 @@ def compact_usage(row, context, config):
 
 
 def submit_usage_log(outbox, row, context):
-    if context.get('usageLogEnabled') is not True:
+    if context.get('usageLogEnabled') is not True or row.get('call_status') not in SUCCESS:
         return
     try:
         database = context.get('db_name')
@@ -116,8 +119,7 @@ def submit_usage_log(outbox, row, context):
                     modality='llm' if row.get('modality', 'text') == 'text' else row['modality'],
                     billing_unit=row.get('billing_unit', 'token'),
                     credits_charged=row.get('credits_charged') or 0,
-                    call_status=('success' if row.get('call_status') in
-                                 ('completed', 'succeeded', 'success') else 'failed'),
+                    call_status='success',
                     raw_usage=None)
         data['raw_usage'] = json.dumps(raw, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
         for key in ('input_tokens', 'output_tokens', 'cached_tokens', 'total_tokens'):
@@ -154,5 +156,14 @@ def insert_usage_log(cursor, item):
                    (data['request_id'], item['id']))
     if cursor.fetchone() is not None:
         return False
+    if (image_creation := item.get('imageCreation')) is not None:
+        from .image_create_log import insert_image_creation
+
+        log_id = insert_image_creation(cursor, image_creation, member_id=data.get('mb_id'))
+        raw = json.loads(data['raw_usage'] or '{}')
+        raw.setdefault('_tracking', {}).update(job_id=data['job_id'], job_type=data['job_type'])
+        data.update(job_id=str(log_id), job_type='image_gen', quantity=image_creation['count'],
+                    session_id=image_creation.get('session_id'),
+                    raw_usage=json.dumps(raw, ensure_ascii=False, allow_nan=False, separators=(',', ':')))
     insert_log_row(cursor, table, data)
     return True

@@ -151,6 +151,8 @@ def direction_wire_schema(*,source=None,object_registry=None,sections=None,asset
                 restrict(child)
             if isinstance(schema.get('items'),dict):restrict(schema['items'])
         restrict(result)
+        relation_target = result['properties']['relations']['items']['properties']['target']
+        relation_target['enum'] = ids[:]
     if assets and object_registry is not None:
         result['properties']['assetBindings'] = array(obj({
             'assetId': {'type': 'string', 'enum': [asset['id'] for asset in assets]},

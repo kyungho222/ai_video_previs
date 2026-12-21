@@ -13,6 +13,7 @@ COLUMNS = (
     "credits_charged", "cost_usd", "call_status", "error_code", "latency_ms",
     "provider_request_id", "raw_usage", "created_at",
 )
+SUCCESS = {'completed', 'succeeded', 'success'}
 TERMINAL_VIDEO_STATES = {"SUCCEEDED", "FAILED", "CANCELED", "UNKNOWN"}
 
 

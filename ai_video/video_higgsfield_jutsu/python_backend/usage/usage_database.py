@@ -63,16 +63,19 @@ def resolve_member_id(context, config, *, allow_lookup=True):
             or config.get('AI_USAGE_MB_ID') or None)
 
 
-def lookup_member_name(cursor, member_id):
+def lookup_member_name(cursor, member_id, chatbot_id):
+    if not member_id:
+        return ''
     import pymysql
 
     try:
-        cursor.execute('SELECT name FROM chatty.chatty_apply_list '
-                       'WHERE user_id = %s AND BINARY user_id = BINARY %s LIMIT 2',
-                       (member_id, member_id))
-        members = cursor.fetchall()
-        if len(members) == 1:
-            return (members[0][0] or '').strip()[:100]
+        cursor.execute('SELECT chat_name, (chat_bot_id = %s) AS current_bot FROM chatbot_setup '
+                       'WHERE linked_id = %s AND BINARY linked_id = BINARY %s '
+                       'ORDER BY current_bot DESC LIMIT 2',
+                       (chatbot_id, member_id, member_id))
+        matches = cursor.fetchall()
+        if len(matches) == 1 or (len(matches) == 2 and matches[0][1] and not matches[1][1]):
+            return (matches[0][0] or '').strip()[:100]
     except pymysql.MySQLError as error:
         logger.warning('[사용량 DB] 회원 이름 조회 실패 · %s', type(error).__name__)
     return ''
@@ -153,6 +156,7 @@ class UsageDatabase:
         try:
             return [{'id': r['id'], '_queue_sequence': r['queue_sequence'], **json.loads(r['data'])} for r in db.execute(
                 "SELECT rowid AS queue_sequence,id,data FROM deliveries WHERE delivered=0 AND rowid>? "
+                "AND json_extract(data,'$.data.call_status') IS NOT 'failed' "
                 "AND json_type(data,'$.database') = 'text' "
                 "AND length(json_extract(data,'$.database')) BETWEEN 1 AND 64 "
                 "AND json_extract(data,'$.database') NOT GLOB '*[^A-Za-z0-9_]*' "
@@ -213,10 +217,6 @@ class UsageDatabase:
                     inserted = (insert_video_creation(cur, item, self._db) if video_creation
                                 else insert_usage_log(cur, item))
                     if inserted:
-                        if (image_creation := item.get('imageCreation')) is not None:
-                            from .image_create_log import insert_image_creation
-
-                            insert_image_creation(cur, image_creation, member_id=item['data'].get('mb_id'))
                         conn.commit()
                 finally:
                     cur.execute('SELECT RELEASE_LOCK(%s)', (lock,))
@@ -237,7 +237,8 @@ class UsageDatabase:
                     video_creation = item['table'] == VIDEO_CREATE_LOG_TABLE
                     job = (item['id'].removeprefix('video-create:') if video_creation
                            else item['data'].get('job_id') or item['id'])
-                    target = '영상 완료 로그' if video_creation else '사용량 DB'
+                    target = ('영상 완료 로그' if video_creation else
+                              '이미지 생성 로그' if item.get('imageCreation') else '사용량 DB')
                     try:
                         await asyncio.to_thread(self._insert, item)
                     except Exception as error:

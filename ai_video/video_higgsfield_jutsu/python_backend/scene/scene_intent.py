@@ -235,6 +235,96 @@ def _faces_camera(text):
                           str(text or ''), re.I))
 
 
+_LENS_GAZE = re.compile(
+    r'(?:카메라|렌즈)(?:를|을)?\s*(?:(?:정면으로|직접|똑바로|곧장|가만히|계속)\s*)*'
+    r'(?:바라(?:보|본|볼|봤|봐)|응시|쳐다(?:보|본|볼|봤|봐)|(?:향해\s*)?시선을\s*(?:맞추|고정))'
+    r'|\b(?:look\w*|gaz\w*|star\w*)\s+(?:directly\s+)?(?:at|into|towards?)\s+(?:the\s+)?(?:camera|lens)\b',
+    re.I,
+)
+_LENS_NEGATION = re.compile(
+    r'(?:바라보|응시(?:하)?|쳐다보)지\s*(?:않|말)|(?:응시|시선)[^.!?\n]{0,8}금지'
+    r"|\b(?:never|do\s+not|does\s+not|don't|doesn't|avoid\w*)\s+(?:look\w*|gaz\w*|star\w*)",
+    re.I,
+)
+
+
+def restore_camera_gaze_relations(direction, source):
+    """Recover literal lens cues represented as invalid physical relationships."""
+    relations = direction.get('relations')
+    if not isinstance(relations, list):
+        return []
+    from .scene_contract import action_channel
+    from .scene_relations import object_reference_candidates
+
+    subjects = [row for row in _rows(direction.get('subjects')) if isinstance(row, dict)]
+    humans = {row['id']: row for row in subjects
+              if row.get('kind') in ('human', 'person') and isinstance(row.get('id'), str)}
+    beats = [(index, beat) for index, beat in enumerate(_rows(direction.get('beats')))
+             if isinstance(beat, dict) and isinstance(beat.get('actions'), list)]
+    # Dialogue can mention the camera without instructing the actor to look at it.
+    visual_source = re.sub(r'"[^"\n]*"|“[^”]*”', lambda match: ' ' * len(match[0]), str(source or ''))
+    sections = source_scene_sections(visual_source)
+
+    kept, changes = [], []
+    for index, relation in enumerate(relations):
+        if (not isinstance(relation, dict) or not isinstance(relation.get('target'), str)
+                or relation['target'].strip().casefold() != 'camera'
+                or relation.get('kind') not in ('unsupported', 'gaze', 'gaze_at', 'looks_at', 'look_at', 'facing')):
+            kept.append(relation)
+            continue
+        quote = relation.get('evidence')
+        if not source_quote_match(quote, visual_source) or not _LENS_GAZE.search(quote):
+            kept.append(relation)
+            continue
+        # Check the full clause so a truncated quote cannot drop a negation.
+        clauses = [clause for clause in re.split(r'(?<=[.!?。])\s+|\n', visual_source) if quote in clause]
+        if not clauses or any(_LENS_NEGATION.search(clause) for clause in clauses):
+            kept.append(relation)
+            continue
+        actor = relation.get('subject')
+        if not isinstance(actor, str):
+            kept.append(relation)
+            continue
+        if actor not in humans:
+            matches = object_reference_candidates(subjects, actor, kind='human')
+            actor = next(iter(matches)) if len(matches) == 1 else None
+        cards = [card for card, section in enumerate(sections) if source_quote_match(quote, section['text'])]
+        scoped = [(number, beat) for number, beat in beats if not sections
+                  or len(cards) == 1 and beat.get('card') == cards[0]]
+        if actor not in humans or not scoped:
+            kept.append(relation)
+            continue
+        exact = [(number, beat) for number, beat in scoped if source_quote_match(quote, beat.get('intent'))]
+        lens_beats = [(number, beat) for number, beat in scoped if _LENS_GAZE.search(str(beat.get('intent') or ''))]
+        found = exact or lens_beats or scoped
+        if len(found) > 1 and relation.get('scope') != 'initial':
+            kept.append(relation)
+            continue
+        beat_index, beat = found[0]
+        actions = beat['actions']
+        actor_actions = [row for row in actions if isinstance(row, dict) and row.get('subject') == actor]
+        gaze = [row for row in actor_actions if action_channel(row.get('action'), row.get('bodyPart')) == 'gaze']
+        if gaze and not any(row.get('target') == 'camera' and row.get('bodyPart') == 'head'
+                            and row.get('action') != 'avert_gaze' for row in gaze):
+            # A competing authored gaze requires a timed source distinction before it can move.
+            kept.append(relation)
+            continue
+        change = {'path': f'relations[{index}]', 'beat': beat_index, 'subject': actor,
+                  'target': 'camera', 'sourceQuote': quote}
+        if not gaze:
+            anchor = next((row for row in actor_actions if 'position' in row and 'yaw' in row), humans[actor])
+            actions.append({'subject': actor, 'action': 'turn', 'bodyPart': 'head', 'target': 'camera',
+                            'tracking': 'continuous', 'role': 'performer',
+                            'position': deepcopy(anchor.get('position')), 'yaw': anchor.get('yaw')})
+            change.update(reason='source_camera_gaze_restored', targetPath=f'beats[{beat_index}].actions[{len(actions)-1}]')
+        else:
+            change['reason'] = 'duplicate_camera_gaze_relation_removed'
+        changes.append(change)
+    if changes:
+        direction['relations'] = kept
+    return changes
+
+
 def _source_transition(text):
     text=str(text or '')
     no_cut=bool(re.search(r'컷\s*없이|without\s+(?:a\s+)?cut|no\s+cut',text,re.I))
@@ -1370,3 +1460,13 @@ def assess_intent(direction, design, runtime, request, *, corrections=(), measur
             'coverage': {'status': 'mismatch' if coverage_failed else ('matched' if expected['scenes'] else 'unknown')},
             'camera': measured or {'status': 'unknown'},
             'semanticStatus': 'unknown', 'reason': 'Geometry checks do not validate dialogue, appearance or setting semantics'}
+
+
+AT_TABLE = re.compile(
+    r'(?:테이블|탁자|식탁|책상)(?:에|\s*(?:앞|옆|가|주변)(?:에)?)\s*[^.!?\n]{0,22}앉'
+    r'|\b(?:sit(?:s|ting)?|sat|seated)\s+(?:at|around|beside)\b[^.!?\n]{0,40}\b(?:table|desk)\b', re.I)
+NEGATED = re.compile(r'앉지|앉을\s*수\s*없|의자\s*없이|\b(?:without|no) (?:a |any )?(?:seat|chair)\b', re.I)
+
+
+def implicit_chair_evidence(quote):
+    return bool(AT_TABLE.search(quote) and not NEGATED.search(quote))

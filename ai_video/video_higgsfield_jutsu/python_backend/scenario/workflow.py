@@ -51,6 +51,7 @@ async def create_scenario(service, body, *, model, request_id, admission_cache, 
             **({"movieProduction": movie_context} if movie_context is not None else {}),
             "settings": {"model": model, "db_name": body.get("db_name", ""),
                          "chatbotid": body.get("chatbotid", ""),
+                         **({"mb_id": usage.context["mb_id"]} if usage.context.get("mb_id") else {}),
                          **({'duration': body['duration']} if body.get('duration') is not None else {})},
         }, session_id=session_id)
         if movie_context is not None:

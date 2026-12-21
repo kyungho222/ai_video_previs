@@ -78,8 +78,12 @@ def insert_video_creation(cursor, item, open_queue):
                 job_id, item['database'], log_id, expected_model or '-', matches,
             )
         changes = {}
-        if not member_name and member_id and member_id == data.get('mb_id'):
-            if name := lookup_member_name(cursor, member_id):
+        supplied_member = data.get('mb_id')
+        if supplied_member and not member_id:
+            changes['mb_id'] = supplied_member
+            member_id = supplied_member
+        if not member_name and member_id and member_id == supplied_member:
+            if name := lookup_member_name(cursor, member_id, data['chatbot_id']):
                 changes['mb_name'] = name
         if not credits:
             if amount := data.get('credits') or next((row[4] for row in existing if row[4]), None):
@@ -96,7 +100,7 @@ def insert_video_creation(cursor, item, open_queue):
         return bool(changes)
 
     member_id = data.get('mb_id')
-    data['mb_name'] = lookup_member_name(cursor, member_id) if member_id else ''
+    data['mb_name'] = lookup_member_name(cursor, member_id, data['chatbot_id'])
 
     insert_log_row(cursor, VIDEO_CREATE_LOG_TABLE, data)
     # Keep the generated ID before MariaDB commit so a lost acknowledgment is recoverable.
