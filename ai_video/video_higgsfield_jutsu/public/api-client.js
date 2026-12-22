@@ -1,14 +1,14 @@
-const LOCAL_HOSTS = ['localhost', '127.0.0.1', '::1'];
+const LOCAL_HOSTS = ['localhost', '127.0.0.1', '::1', '[::1]'];
 const PRODUCTION_API = 'https://api-aipro.chatbaram.com/v1/previs';
 
 export function createApiClient({
   hostname = globalThis.location?.hostname ?? 'localhost',
+  baseUrl = LOCAL_HOSTS.includes(hostname) ? '' : PRODUCTION_API,
   errorOrder = ['error', 'detail'],
   defaultMessage = '요청 실패',
   attachStatus = false,
   fetchImpl = globalThis.fetch.bind(globalThis),
 } = {}) {
-  const baseUrl = LOCAL_HOSTS.includes(hostname) ? '' : PRODUCTION_API;
   let videoPrefix = '/api/video/';
 
   function apiUrl(raw) {

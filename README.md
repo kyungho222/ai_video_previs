@@ -131,6 +131,13 @@ bash deploy.sh push dev
 
 이미지는 API, 콘솔, FFmpeg, Playwright/Chromium을 포함합니다. 운영 설정과 생성 파일은 서버의 `.env`와 영구 마운트에서 읽습니다. 배포 명령과 로그 조회는 [배포 및 로그 명령어](배포_및_로그_명령어.md)를 참고합니다.
 
+### 개발 프리비즈 콘솔
+
+웹 서버에 `public/previs-console-dev.html`을 `/study/previs-console-dev.html`로 배치합니다.
+개발용과 운영용 콘솔은 같은 공개 API인 `https://api-aipro.chatbaram.com/v1/previs`를 사용합니다.
+Higgsfield 연결, 시나리오·프리비즈 생성, History 조회가 같은 백엔드에 연결됩니다.
+로컬에서 열면 브라우저가 현재 열어 둔 로컬 서버의 포트를 그대로 사용합니다.
+
 ### Higgsfield 인증
 
 저장된 OAuth 토큰을 재사용하거나 갱신합니다. 재승인이 필요하면 콘솔의 연결 버튼을 사용합니다. OAuth 콜백은 `JUTSU_OAUTH_REDIRECT_URL`과 배포 주소가 일치해야 합니다. 프리비즈의 인증 준비 대기는 `JUTSU_AUTH_READY_TIMEOUT_SECONDS`로 설정하며 기본 300초, 최대 600초입니다.

@@ -14,10 +14,10 @@ def create_stylesheet_router(config, assets):
 
     @router.get('/api/video/stylesheets')
     async def list_stylesheets(role: str | None = None, offset: int = Query(0, ge=0),
-                              limit: int = Query(60, ge=1, le=100)):
+                              limit: int = Query(60, ge=1, le=100), q: str = Query('', max_length=100)):
         try:
             async with slots:
-                return await asyncio.to_thread(catalog.list, role=role, offset=offset, limit=limit)
+                return await asyncio.to_thread(catalog.list, role=role, offset=offset, limit=limit, query=q)
         except StylesheetError as error:
             raise HTTPException(error.status, detail=str(error)) from None
 

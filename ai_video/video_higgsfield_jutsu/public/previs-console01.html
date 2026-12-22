@@ -121,6 +121,7 @@ h1{font-size:21px;margin:3px 0}
 .stylesheet-groups{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
 .stylesheet-groups section{min-width:0}
 .stylesheet-groups h4{font-size:13px;margin:0 0 8px;color:#b8c9e1}
+.stylesheet-search{box-sizing:border-box;width:100%;min-width:0;margin:0 0 8px;padding:8px;font-size:14px}
 .stylesheet-items{display:grid;gap:8px;max-height:320px;overflow:auto}
 .stylesheet-item{min-width:0;padding:10px;display:grid;gap:8px;align-content:start;border:1px solid #344155;border-radius:8px;background:#0d1726;overflow-wrap:anywhere}
 .stylesheet-item strong{font-size:13px}
@@ -239,9 +240,8 @@ h1{font-size:21px;margin:3px 0}
 }
 </style>
 <link rel="stylesheet" href="./workspace-shortcuts.css">
-<script type="module" src="./workspace-shortcuts.js"></script>
 </head><body>
-<main><header><div><small>HIGGSFIELD · 3D JUTSU CLOUD</small><h1>3D Jutsu Previs Console</h1></div><div class="console-header-actions"><label class="content-filter-toggle"><input id="content-filter-enabled" type="checkbox" checked aria-label="선정성·폭력성 필터"><span id="content-filter-label">필터 on</span></label><a id="connect" href="https://api-aipro.chatbaram.com/v1/previs/api/jutsu/connect" target="_blank" rel="noopener">Higgsfield 연결</a><nav class="workspace-shortcuts" aria-label="제작 도구 바로가기" data-current="shortform"></nav></div></header>
+<main><header><div><small id="console-environment">HIGGSFIELD · 3D JUTSU CLOUD</small><h1>3D Jutsu Previs Console</h1></div><div class="console-header-actions"><label class="content-filter-toggle"><input id="content-filter-enabled" type="checkbox" checked aria-label="선정성·폭력성 필터"><span id="content-filter-label">필터 on</span></label><a id="connect" href="https://api-aipro.chatbaram.com/v1/previs/api/jutsu/connect" target="_blank" rel="noopener">Higgsfield 연결</a><nav class="workspace-shortcuts" aria-label="제작 도구 바로가기" data-current="shortform"></nav></div></header>
 <div class="console-status-bar">
 <label id="usage-db-control" style="padding:8px 16px;font-size:13px;white-space:nowrap"><input id="usage-db-enabled" type="checkbox" role="switch" checked> 사용량·영상 완료 로그 등록 <strong id="usage-db-state">ON</strong></label>
 <div id="status" role="status">연결 상태 확인중…</div>
@@ -322,8 +322,14 @@ h1{font-size:21px;margin:3px 0}
   </template>
 </section>
 </main><script type="module">
-const apiBase = ["localhost", "127.0.0.1", "::1"].includes(location.hostname)
-  ? "" : "https://api-aipro.chatbaram.com/v1/previs";
+const localConsole = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+const devConsole = location.pathname.endsWith('/previs-console-dev.html');
+const apiBase = localConsole ? "" : "https://api-aipro.chatbaram.com/v1/previs";
+if (devConsole) {
+  document.getElementById('console-environment').textContent = '개발 콘솔 · 공용 API';
+  document.title = '개발 · ' + document.title;
+}
+void import(devConsole ? apiBase + '/workspace-shortcuts.js' : './workspace-shortcuts.js');
 document.getElementById("connect").href = apiBase + "/api/jutsu/connect";
 const contentFilterToggle = document.getElementById("content-filter-enabled");
 const updateContentFilterLabel = () => {
@@ -360,15 +366,15 @@ tabs.forEach((tab, index) => {
 });
 
 const [{initUsageHistory}, {renderVideoValidation}, {createApiClient}, {initPrevis, bindPrevisChatModel, bindUsageDatabaseToggle}] = await Promise.all([
-  import(apiBase + '/usage-history.js?v=20261217-console-job-id'),
+  import(apiBase + '/usage-history.js?v=development-console'),
   import(apiBase + '/video-validation.js?v=20261214-frame-layout'),
-  import(apiBase + '/api-client.js'),
-  import(apiBase + '/previs-console.js?v=previs-render-preview')
+  import(apiBase + '/api-client.js?v=shared-console-api'),
+  import(apiBase + '/previs-console.js?v=shared-db-settings')
 ]);
 const {
   apiUrl,
   request
-} = createApiClient({attachStatus: true});
+} = createApiClient({baseUrl: apiBase, attachStatus: true});
 const $ = id => document.getElementById(id);
 
 const modelSelects = [$('chat-model'), $('sf-model')];
@@ -379,19 +385,20 @@ const presetWorkSettings = [
   {db_name: 'aniestkh', chatbotid: '6a905a5e-e697-43da-b4ab-67484c292eb9'},
   {db_name: 'dev_user', chatbotid: '651ac4ef-9f0f-44d4-9f54-1062bd0194ea'}
 ];
-let workHistory = [];
-let lastWorkSettings;
-try {
-  const saved = JSON.parse(localStorage.getItem(workHistoryKey) || '{}');
-  workHistory = Array.isArray(saved.history) ? saved.history.filter(item =>
-    item && typeof item.db_name === 'string' && typeof item.chatbotid === 'string') : [];
-  lastWorkSettings = workHistory[0];
-} catch { /* Storage may be disabled; presets still work. */ }
-for (const preset of presetWorkSettings) {
-  if (!workHistory.some(item => item.db_name === preset.db_name && item.chatbotid === preset.chatbotid)) {
-    workHistory.push(preset);
-  }
+function readWorkHistory(raw) {
+  let saved = [];
+  try {
+    const history = JSON.parse(raw || '{}')?.history;
+    if (Array.isArray(history)) saved = history.filter(item =>
+      item && typeof item.db_name === 'string' && typeof item.chatbotid === 'string');
+  } catch { /* Invalid stored history can be replaced by the presets. */ }
+  return [...saved, ...presetWorkSettings.filter(preset => !saved.some(item =>
+    item.db_name === preset.db_name && item.chatbotid === preset.chatbotid))];
 }
+let workHistory = readWorkHistory(null);
+try {
+  workHistory = readWorkHistory(localStorage.getItem(workHistoryKey));
+} catch { /* Storage may be disabled; presets still work. */ }
 function renderWorkHistory() {
   for (const [id, key, other] of [['sf-db-history', 'db_name', 'chatbotid'],
                                 ['sf-chatbot-history', 'chatbotid', 'db_name']]) {
@@ -416,7 +423,7 @@ function saveWorkSettings() {
   try { localStorage.setItem(workHistoryKey, JSON.stringify({history: workHistory})); } catch {}
   renderWorkHistory();
 }
-const initialWorkSettings = lastWorkSettings || presetWorkSettings[0];
+const initialWorkSettings = workHistory[0];
 $('sf-db-name').value = query.get('db_name') ?? initialWorkSettings.db_name;
 $('sf-chatbotid').value = query.get('chatbotid') ??
   workHistory.find(item => item.db_name === $('sf-db-name').value)?.chatbotid ?? initialWorkSettings.chatbotid;
@@ -431,7 +438,19 @@ for (const [id, key, otherId, otherKey] of [
     saveWorkSettings();
   });
 }
-window.addEventListener('pagehide', saveWorkSettings);
+window.addEventListener('storage', event => {
+  if (event.key !== workHistoryKey || event.storageArea !== localStorage) return;
+  workHistory = readWorkHistory(event.newValue);
+  if (!query.has('db_name') && !query.has('chatbotid')) {
+    const settings = workHistory[0];
+    if ($('sf-db-name').value !== settings.db_name || $('sf-chatbotid').value !== settings.chatbotid) {
+      $('sf-db-name').value = settings.db_name;
+      $('sf-chatbotid').value = settings.chatbotid;
+      $('sf-mb-id').value = '';
+    }
+  }
+  renderWorkHistory();
+});
 renderWorkHistory();
 saveWorkSettings();
 const usageDbEnabled = bindUsageDatabaseToggle($('usage-db-enabled'), $('usage-db-state'));
@@ -447,7 +466,8 @@ const previs = initPrevis({request, apiUrl, renderVideoValidation, previsChatMod
   getWorkSettings: () => getWorkSettings('chat-model')});
 activatePrevis = previs.activateWorkspace;
 if (document.querySelector('[data-console-view="chat"][aria-selected="true"]')) activatePrevis();
-activateHistory = initUsageHistory({request, apiUrl, openHistoryJob:previs.openHistoryJob, openVideoJob:previs.openVideoJob});
+activateHistory = initUsageHistory({request, apiUrl, openHistoryJob:previs.openHistoryJob,
+  openVideoJob:previs.openVideoJob, storageScope:devConsole ? 'development' : ''});
 if (document.querySelector('[data-console-view="history"][aria-selected="true"]')) activateHistory();
 
 void import(apiBase + '/shortform.js?v=20261217-scenario-heading')

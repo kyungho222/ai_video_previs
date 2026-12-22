@@ -1,4 +1,4 @@
-export function initUsageHistory({request, apiUrl, openHistoryJob}) {
+export function initUsageHistory({request, apiUrl, openHistoryJob, storageScope = ''}) {
   const records = document.getElementById('usage-history-records');
   const status = document.getElementById('usage-history-status');
   const refresh = document.getElementById('usage-history-refresh');
@@ -7,7 +7,7 @@ export function initUsageHistory({request, apiUrl, openHistoryJob}) {
   let deleting = false;
   let nextOffset = null;
   let showHidden = false;
-  const batchStorageKey = 'usageHistory.deletionBatches';
+  const batchStorageKey = 'usageHistory.deletionBatches' + (storageScope ? ':' + storageScope : '');
   let deletionBatches = new Map();
   try {
     deletionBatches = new Map(JSON.parse(sessionStorage.getItem(batchStorageKey) || '[]'));

@@ -141,6 +141,7 @@ def create_app(*, video_router=None, python_client=None, agent=None, previs_root
     @app.get("/", include_in_schema=False)
     @app.get("/jutsu-remote.html", include_in_schema=False)
     @app.get("/previs-console01.html", include_in_schema=False)
+    @app.get("/previs-console-dev.html", include_in_schema=False)
     async def console():
         return FileResponse(public / "previs-console01.html", headers={"Cache-Control": "no-store"})
 

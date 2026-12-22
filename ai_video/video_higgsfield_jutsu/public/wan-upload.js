@@ -3,7 +3,7 @@ import {
 } from './video-validation.js';
 import {
   createApiClient
-} from './api-client.js';
+} from './api-client.js?v=shared-console-api';
 const {
   apiUrl,
   request

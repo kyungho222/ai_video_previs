@@ -1,4 +1,4 @@
-import {createStylesheetPicker} from './stylesheet-picker.js?v=20261202-stylesheet-groups';
+import {createStylesheetPicker} from './stylesheet-picker.js?v=stylesheet-search';
 
 // Per-tab recovery and independent polling state; execution limits belong to the server.
 export function createPrevisTasks(storage, key) {
@@ -140,6 +140,11 @@ export function bindUsageDatabaseToggle(toggle, label) {
     try {
       localStorage.setItem(key, String(toggle.checked));
     } catch {}
+    render();
+  });
+  window.addEventListener('storage', event => {
+    if (event.key !== key || event.storageArea !== localStorage) return;
+    toggle.checked = event.newValue !== 'false';
     render();
   });
   render();

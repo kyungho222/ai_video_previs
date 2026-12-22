@@ -72,7 +72,7 @@ class StylesheetCatalog:
         self.config, self.assets = config, assets
         self.connect, self.http_transport = connect, http_transport
 
-    def _rows(self, *, ident=None, role=None, offset=0, limit=60):
+    def _rows(self, *, ident=None, role=None, offset=0, limit=60, query=''):
         import pymysql
         keys = ('MARIA_DB_HOST', 'MARIA_DB_PORT', 'MARIA_DB_USER', 'MARIA_DB_PASSWORD')
         if not all(self.config.get(key) for key in keys):
@@ -101,6 +101,10 @@ class StylesheetCatalog:
                     kinds = tuple(TYPE_ROLES)
                     where += ' AND type IN (' + ','.join(['%s'] * len(kinds)) + ')'
                     params.extend(kinds)
+                if query:
+                    pattern = '%' + query.replace('!', '!!').replace('%', '!%').replace('_', '!_') + '%'
+                    where += " AND (category_name LIKE %s ESCAPE '!' OR intro LIKE %s ESCAPE '!')"
+                    params.extend((pattern, pattern))
                 cursor.execute('SELECT id, host, category_name, intro, type, image_path, updated_at '
                     'FROM `chatty`.`stylesheet` WHERE ' + where + ' ORDER BY order_num, id LIMIT %s OFFSET %s',
                     (*params, limit, offset))
@@ -117,10 +121,10 @@ class StylesheetCatalog:
                 finally:
                     connection.close()
 
-    def list(self, *, role=None, offset=0, limit=60):
+    def list(self, *, role=None, offset=0, limit=60, query=''):
         if role is not None and role not in ROLE_TYPES:
             raise StylesheetError('배경·사물·캐릭터 중에서 유형을 선택하세요.')
-        rows = self._rows(role=role, offset=offset, limit=limit + 1)
+        rows = self._rows(role=role, offset=offset, limit=limit + 1, query=query.strip())
         items = []
         for row in rows[:limit]:
             try:
