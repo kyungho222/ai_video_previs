@@ -314,11 +314,10 @@ async def repair_preflight(request, job, design, source, emit):
     audit = job.setdefault('scopedPreflight', {'attempts': []})
     while request is not None and job['aiRepairBudget']['used'] < REPAIR_LIMIT:
         definite = [issue for issue in findings if issue['status'] in ('mismatch', 'missing')]
-        if not definite:
+        if not definite or not _affected_beats(job['sceneDirection'], design, definite):
             break
         record = {'before': deepcopy(job.get('sceneDirection')), 'issuesBefore': deepcopy(definite)}
         audit['attempts'].append(record)
-        used = job['aiRepairBudget']['used']
         try:
             direction = await propose_scoped_repair(request, job, design, source, definite, emit)
             if direction is None or direction == job.get('sceneDirection'):
@@ -343,8 +342,9 @@ async def repair_preflight(request, job, design, source, emit):
         except (RuntimeError, ValueError, TypeError, KeyError, httpx.HTTPError) as error:
             record.update(status='rejected', error=str(error)[:300])
             emit('log', f'[previs-feedback] 구간 보정 미채택 · {record["error"]}')
-            if job['aiRepairBudget']['used'] == used:
-                break
+            # No design change means the next attempt would submit the same edits request.
+            emit('checkpoint', None)
+            break
         else:
             candidate['scopedPreflight'] = audit
             candidate['aiRepairBudget'] = job['aiRepairBudget']

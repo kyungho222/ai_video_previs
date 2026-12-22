@@ -18,6 +18,7 @@ from ..integrations.remote_tools import operation_recovery_needed
 from .execution import run_scene, SceneDesignError, SceneQualityGateError, execution_validation_issues
 from .projects import invoke, ensure_project
 from .jobs import execute_job
+from ..storage.media_archive import ArchiveError
 from .quality_control import REPAIR_LIMIT, REPAIR_STAGE
 from ..blender_previs.generation import (
     ANALYSIS_STAGE as BLENDER_ANALYSIS_STAGE, MODE as DIRECT_BLENDER,
@@ -191,6 +192,10 @@ async def _build_scene_attempt(request, client, job, history, emit):
             prepared = False
             emit('log','[previs-fallback] 실행 오류 기록 · 최소 구성으로 대체 후 렌더링 계속 · 대체 최대 1회')
 
+INITIAL_DESIGN_TIMEOUT = 110
+INITIAL_GEMMA_READ_TIMEOUT = 65
+
+
 async def run(agent, job, history, emit):
     started = time.monotonic()
     direct_script = job.get('previsMode') == DIRECT_BLENDER
@@ -271,23 +276,37 @@ async def run(agent, job, history, emit):
             if traced:
                 emit('log', f"[previs-feedback] 게이트웨이 호출 · {stage_label} · 요청 모델={body.get('model')}"
                      f" · 최초 설계 모델={job.get('initialDesignRequestedModel')}")
+            initial_design = stage_label == INITIAL_DESIGN_STAGE
+            previous_design_wait = (job.get('pipelineTiming') or {}).get('initial_design_total', 0)
+            timeout = None
+            gemma_read_timeout = None
+            if initial_design:
+                timeout = (180 if gemma_only else INITIAL_DESIGN_TIMEOUT) - previous_design_wait
+                if timeout <= 0:
+                    raise RuntimeError('최초 설계 누적 대기 한도에 도달했습니다.')
+                if not gemma_only:
+                    gemma_read_timeout = min(INITIAL_GEMMA_READ_TIMEOUT, timeout * 0.6)
+            call_started = time.monotonic()
             try:
-                timeout = 180 if gemma_only and stage_label == INITIAL_DESIGN_STAGE else None
                 async with asyncio.timeout(timeout):
                     response = await request_openai(
                         http, agent.api_key, path, body, emit, stage_label=stage_label,
                         allow_fallback=not (gemma_only or admission or repair_record or repair_stage or execution_review or direct_stage),
-                        gemma_fallback_read_timeout=90 if stage_label == INITIAL_DESIGN_STAGE and not gemma_only else None,
+                        gemma_fallback_read_timeout=gemma_read_timeout,
                         usage_sink=record_usage, job_id=job['id'], session_id=job.get('sessionId'),
-                        max_attempts=1 if repair_stage or response_format == 'previs_output_review' else 2)
+                        max_attempts=1 if initial_design or repair_stage or execution_review else 2)
             except TimeoutError:
                 if timeout is None:
                     raise
-                raise RuntimeError('Gemma 단독 최초 설계 요청이 180초 내 완료되지 않았습니다.') from None
+                raise RuntimeError(f'최초 설계 요청이 누적 {timeout}초 내 완료되지 않았습니다.') from None
             except Exception as error:
                 if traced:
                     emit('log', f'[previs-feedback] 게이트웨이 호출 실패 · {stage_label} · {type(error).__name__}')
                 raise
+            finally:
+                if initial_design:
+                    timings = job.setdefault('pipelineTiming', {})
+                    timings['initial_design_total'] = timings.get('initial_design_total', 0) + time.monotonic() - call_started
             if traced:
                 emit('log', f"[previs-feedback] 게이트웨이 응답 수신 · {stage_label} · 모델={response.get('model') or '미표기'}"
                      f" · 상태={response.get('status') or '미표기'}")
@@ -306,11 +325,25 @@ async def run(agent, job, history, emit):
             if archive is not None and any(item.get('mediaType') == 'video/mp4' for item in job.get('media', ())):
                 from .previs_visual_review import review_previs
 
+                preview_started = time.monotonic()
+                index, item = next((i, m) for i, m in enumerate(job['media']) if m.get('mediaType') == 'video/mp4')
+                try:
+                    saved = await archive.save(job['id'], index, item)
+                except (ArchiveError, OSError, httpx.HTTPError):
+                    emit('log', '[previs-render] MP4 미리보기 저장 지연 · 결과 저장 단계에서 재시도')
+                else:
+                    job['media'][index] = saved
+                    emit('checkpoint', None)
+                    emit('previs_preview', {'url': f"/api/jobs/{job['id']}/media/{index}"})
+                job.setdefault('pipelineTiming', {})['preview_storage'] = time.monotonic() - preview_started
+
                 async def visual_request(path, body):
                     return await request(path, {**body, 'max_output_tokens': 2400},
                                          stage_label='프리비즈 요청·영상 일치 검증')
 
+                review_started = time.monotonic()
                 review = await review_previs(visual_request, DEFAULT_INITIAL_DESIGN_MODEL, archive, job, emit, reuse_render=True)
+                job['pipelineTiming']['post_render_review'] = time.monotonic() - review_started
                 result['previsVisualReview'] = {
                     key: review[key] for key in ('status', 'summary', 'checks', 'issues', 'errorType') if key in review
                 }

@@ -91,7 +91,7 @@ async def read_text_diagnostics(client, operation, job, emit, info, invoke, dire
     transfer_chars = info['encodedChars'] if encoding else chars
     restored = None
     if (encoding == 'zlib-base64' and isinstance(inline, str)
-            and len(inline) == transfer_chars <= 32 * 1024):
+            and len(inline) == transfer_chars <= 48 * 1024):
         try:
             restored = restore_text_payload(inline, info)
         except ValueError:

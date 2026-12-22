@@ -163,7 +163,7 @@ def _jutsu_export_scene_diagnostics(value, *, name='previs-diagnostics.json'):
                              'sha256': hashlib.sha256(raw).hexdigest(), **transfer},
     }
     # The Blender text remains available when the operation envelope omits this field.
-    if transfer and len(encoded) <= 32 * 1024:
+    if transfer and len(encoded) <= 48 * 1024:
         result['sceneDiagnosticsInline'] = encoded
     return result
 

@@ -314,7 +314,8 @@ def create_previs_router(service):
             fingerprint=None if new_scene else sha256(json.dumps(
                 reuse_settings,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
             if fingerprint and (reused:=_reusable_submission(service,session_id,fingerprint)):
-                pipeline_logger.info("[요청 %s] 기존 프리비즈 재사용 · 작업 %s",request.state.pipeline_id,reused['jobId'])
+                pipeline_logger.info("[요청 %s] [작업 %s] 기존 프리비즈 재사용 · 제작 작업 %s",
+                                     request.state.pipeline_id, reused['jobId'], reused['job_id'])
                 return reused
             baseline_prompt = service.store.prompt_context(session_id, new_scene=new_scene)
             revision_base=None
@@ -368,6 +369,8 @@ def create_previs_router(service):
                              revision_instruction(baseline_prompt,message) if baseline_prompt else message)
             if fingerprint and (reused:=_reusable_submission(service,session_id,fingerprint)):
                 admission_state = 'completed'
+                pipeline_logger.info("[요청 %s] [작업 %s] 기존 프리비즈 재사용 · 제작 작업 %s",
+                                     request.state.pipeline_id, reused['jobId'], reused['job_id'])
                 return reused
             job, session, history = service.store.create(
                 store_message, session_id, duration, aspect, new_scene=new_scene,
@@ -443,8 +446,8 @@ def create_previs_router(service):
         for row in inspection_usage:
             report_usage(save_inspection_usage,
                          {**row, "job_id": job["id"], "session_id": session})
-        pipeline_logger.info("[요청 %s] [작업 %s] 프리비즈 실행 대기 · 모델 %s",
-                             request.state.pipeline_id, job["id"], model)
+        pipeline_logger.info("[요청 %s] [작업 %s] 프리비즈 실행 대기 · 제작 작업 %s · 모델 %s",
+                             request.state.pipeline_id, job["id"], _production_job_id(job, job["id"]), model)
         task = asyncio.create_task(service.execute(job, history))
         tracker = getattr(service.store, "track_execution", None)
         if tracker is not None:
@@ -531,7 +534,8 @@ def create_previs_router(service):
     @router.get("/api/jobs/{job_id}")
     async def job(job_id: str, request: Request, after: int = -1,
                   complete_only: bool = Query(True, alias="completeOnly"),
-                  wait_seconds: float = Query(25, alias="waitSeconds", ge=0, le=25)):
+                  wait_seconds: float = Query(25, alias="waitSeconds", ge=0, le=25),
+                  include_preview: bool = Query(False, alias="includePreview")):
         deadline = time.monotonic() + wait_seconds
         cursor = after
         while True:
@@ -555,6 +559,11 @@ def create_previs_router(service):
                             'events':[event] if complete_only or after<0 else [],
                             'ai_usage':service.usage_history.usage(job_id),'previsDiagnostics':{}}
                 raise HTTPException(404, detail="작업을 찾을 수 없습니다.")
+            if complete_only and include_preview and data['state'] == 'running':
+                previews = [event for event in data['events'] if event['type'] == 'previs_preview']
+                if previews:
+                    return {'state': 'running', 'job_id': _production_job_id(data['data'], job_id),
+                            'events': previews}
             if not complete_only or data['state'] != 'running':
                 if complete_only:
                     # Return the final output and complete usage, never progress snapshots.

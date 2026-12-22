@@ -670,6 +670,17 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     else previsTasks.complete(jobId);
   }
 
+  function appendPrevisJobIds(card, productionId, executionId) {
+    const renderId = executionId || productionId;
+    if (!renderId) return;
+    const ids = document.createElement('div');
+    ids.style.overflowWrap = 'anywhere';
+    ids.textContent = productionId && productionId !== renderId
+      ? `로그 검색용 작업 ID ${renderId} · 제작 작업 ID ${productionId}`
+      : `로그 검색용 작업 ID ${renderId}`;
+    card.append(ids);
+  }
+
   function pendingPrevis(label) {
     const pending = message('', 'pending');
     const spinner = document.createElement('span');
@@ -684,7 +695,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     if (job.version) log('v' + job.version + (job.baseVersion ? ' · v' + job.baseVersion + ' 기준 수정' : ' · 새 장면 생성'));
     if (activePrevis?.jobId === job.jobId) applyPrevisDuration(job.duration);
     for (;;) {
-      const data = await request('/api/jobs/' + encodeURIComponent(job.jobId) + '?after=' + tracker.cursor + '&completeOnly=true');
+      const data = await request('/api/jobs/' + encodeURIComponent(job.jobId) + '?after=' + tracker.cursor + '&completeOnly=true&includePreview=true');
       if (data === null) {
         await new Promise(resolve => setTimeout(resolve, 1000));
         continue;
@@ -695,7 +706,18 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         if (entry.type === 'payload' || entry.type === 'response') recordDebug(entry.type, entry.value, job.jobId);
         if (entry.type === 'error') {
           log(entry.value, true);
-          message(entry.value, 'error');
+          appendPrevisJobIds(message(entry.value, 'error'), data.job_id || job.job_id, job.jobId);
+        }
+        if (entry.type === 'previs_preview' && !tracker.preview) {
+          const card = message('프리비즈 렌더링 완료 · 영상 검수 중');
+          appendPrevisJobIds(card, data.job_id || job.job_id, job.jobId);
+          const player = document.createElement('video');
+          player.controls = true;
+          player.preload = 'metadata';
+          player.src = apiUrl(entry.value.url);
+          card.append(player);
+          tracker.preview = {card, player, url: entry.value.url};
+          tracker.pending?.remove();
         }
         if (entry.type === 'complete') {
           if (entry.value.media?.some(item => item.mediaType === 'video/mp4') && activePrevis?.jobId === job.jobId) {
@@ -704,7 +726,9 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
               mode: job.previsMode || (entry.value.blenderScript ? 'direct_blender' : 'declarative')};
             $('input').placeholder = '방금 생성한 프리비즈를 보정할 내용을 입력하세요.';
           }
-          renderOutput({...entry.value, job_id:data.job_id || job.job_id, initialVideoDuration:job.initialVideoDuration});
+          renderOutput({...entry.value, jobId:job.jobId, job_id:data.job_id || job.job_id,
+            initialVideoDuration:job.initialVideoDuration}, tracker.preview);
+          tracker.preview?.card.remove();
         }
         tracker.cursor = entry.sequence;
       }
@@ -720,6 +744,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     const tracker = previsTasks.begin(job.jobId);
     if (!tracker) { pending.remove(); return; }
     tracker.pending = pending;
+    appendPrevisJobIds(pending, job.job_id, job.jobId);
     updateBusy();
     try {
       await followPrevis(job, tracker);
@@ -876,7 +901,6 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         $('input').value = '';
         previsTasks.dismissRetry();
         saveActivePrevis({...job, retryDraft});
-        pending.append(document.createTextNode(' · 작업 ' + shortJobId(job)));
         void refreshJobPicker();
         setBusy(false);
         updateBusy();
@@ -921,7 +945,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     } : null;
   }
 
-  function renderOutput(output) {
+  function renderOutput(output, preview) {
     const items = (output.media ?? []).filter(media => {
       if (media.mediaType !== 'video/mp4') return true;
       const source = mediaSource(media),
@@ -941,6 +965,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       result.append(document.createElement('br'), link);
     }
     const firstSource = items.map(mediaSource).find(Boolean);
+    appendPrevisJobIds(result, output.job_id, output.jobId || firstSource?.jobId);
     if (firstSource) {
       result.dataset.previsJob = firstSource.jobId ?? firstSource.recoveredId ?? firstSource.uploadedId;
       const label = document.createElement('strong');
@@ -995,10 +1020,12 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         continue;
       }
       if (media.mediaType === 'video/mp4') {
-        const player = document.createElement('video');
-        player.controls = true;
-        player.preload = 'none';
-        player.src = apiUrl(media.url);
+        const player = preview?.url === media.url ? preview.player : document.createElement('video');
+        if (!player.src) {
+          player.controls = true;
+          player.preload = 'none';
+          player.src = apiUrl(media.url);
+        }
         result.append(player);
         const source = mediaSource(media);
         if (source?.jobId) {

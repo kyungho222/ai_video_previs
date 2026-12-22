@@ -548,7 +548,8 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         # Specialized posture repair already has scoped inputs and a measured recheck.
         causal_feedback = support_feedback if amend_support else runtime_findings
         remaining_calls = REPAIR_LIMIT - job['aiRepairBudget']['used']
-        repair_limit = budget['used'] + remaining_calls if causal_feedback else budget['used']
+        editable = bool(job.get('sceneDirection')) and (job.get('previsFallback') or {}).get('mode') != 'minimal'
+        repair_limit = budget['used'] + remaining_calls if causal_feedback and editable else budget['used']
     else:
         runtime_findings = []
         repair_limit = max(RUNTIME_CORRECTION_LIMIT, 1) if causal_feedback else RUNTIME_CORRECTION_LIMIT
@@ -711,6 +712,8 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                 error=str(error),rejectedCorrection=rejected)
             emit('log','[previs-runtime-repair] 보정안 미적용 · 이전 장면 보존')
             emit('checkpoint',None)
+            if scoped_quality:
+                break
         else:
             if (fallback := job.pop('previsFallback', None)) is not None:
                 attempt['previousFallback'] = deepcopy(fallback)
@@ -754,5 +757,8 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
          + ' · MP4 렌더링 시작')
     # Read-only queries can advance the tool's operation sequence. Refresh guards
     # before rendering instead of reusing the preceding mutation's sequence.
-    settled = None if (job.get('sceneDiagnosticsRef') or {}).get('transport') == 'blender_text_chunks' else operation
+    diagnostics = job.get('sceneDiagnosticsRef') or {}
+    transfer = diagnostics.get('transfer') or {}
+    needs_refresh = diagnostics.get('transport') == 'blender_text_chunks' and not transfer.get('inline')
+    settled = None if needs_refresh else operation
     return await finalize_current_previs(client, job, history, emit, settled_operation=settled)

@@ -321,7 +321,8 @@ def _log_failure(body, route, status, code, *, fallback_model=None, response=Non
 
 async def routed_post(http, openai_key, path, body, *, config=None, allow_fallback=True,
                       openai_key_resolver=None, on_attempt=None, failure_log_level=logging.WARNING,
-                      gemma_fallback_read_timeout=None, fallback_model=FALLBACK_MODEL):
+                      gemma_fallback_read_timeout=None, fallback_model=FALLBACK_MODEL,
+                      retry_primary_read_timeout=True):
     """Retry the selected model once, with optional early fallback on a Gemma read timeout."""
 
     async def post_attempt(payload, *, route=None, read_timeout=None):
@@ -414,7 +415,10 @@ async def routed_post(http, openai_key, path, body, *, config=None, allow_fallba
             error = caught
             code = type(caught).__name__
         selected_model = route.model if route else canonical_model(body.get('model'))
-        if attempt or not allow_fallback or selected_model == fallback_model or safety:
+        # A bounded primary read reserves the remaining time for the fallback.
+        if (attempt or not allow_fallback or selected_model == fallback_model or safety
+                or (not retry_primary_read_timeout and read_timeout is not None
+                    and isinstance(error, httpx.ReadTimeout))):
             break
         _log_failure(body, route, response.status_code if response is not None else '-',
                      code, response=response, level=logging.DEBUG,

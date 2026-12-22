@@ -55,6 +55,7 @@ async def request_openai(http, api_key, path, body, emit, *, stage_label=None, s
                 response = await routed_post(http, api_key, path, body, allow_fallback=allow_fallback,
                                              on_attempt=meter, fallback_model=fallback_model,
                                              gemma_fallback_read_timeout=gemma_fallback_read_timeout,
+                                             retry_primary_read_timeout=max_attempts > 1,
                                              failure_log_level=logging.DEBUG if may_retry_design else logging.WARNING,
                                              **openai_routing_options())
                 route_metadata = response.extensions.get('model_route', route_metadata)
