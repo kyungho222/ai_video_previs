@@ -92,11 +92,12 @@ def record_video_creation(database, current, options, context, metering, *, arch
         return
     job_id = current['id']
     token_totals = [row['total_tokens'] for row in metering if row.get('total_tokens') is not None]
+    chatbot_id = str(context.get('chatbotid') or '')
     token_total = str(sum(token_count(value) for value in token_totals)) if token_totals else None
 
     member_id = resolve_member_id(context, database.config, allow_lookup=False) or ''
     data = {
-        'chatbot_id': str(context.get('chatbotid') or ''),
+        'chatbot_id': chatbot_id,
         'mb_id': member_id,
         'mb_name': '',
         'img_input_type': 'shortform',

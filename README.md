@@ -122,6 +122,13 @@ bash deploy.sh status
 bash deploy.sh auth-status
 ```
 
+개발 이미지는 `registry.chatbaram.com/ai-pro-videocreate-dev:dev`로 빌드하고 푸시합니다. 개발용 저장소는 `DEV_IMAGE_REPOSITORY`로 변경할 수 있습니다.
+
+```bash
+bash deploy.sh dev
+bash deploy.sh push dev
+```
+
 이미지는 API, 콘솔, FFmpeg, Playwright/Chromium을 포함합니다. 운영 설정과 생성 파일은 서버의 `.env`와 영구 마운트에서 읽습니다. 배포 명령과 로그 조회는 [배포 및 로그 명령어](배포_및_로그_명령어.md)를 참고합니다.
 
 ### Higgsfield 인증

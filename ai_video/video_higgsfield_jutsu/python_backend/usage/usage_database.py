@@ -124,15 +124,109 @@ class UsageDatabase:
                     receipts[job_id] = {'delivered': bool(row['delivered']), 'logId': row['log_id']}
         return receipts
 
+    def _usage_table(self):
+        from .usage_log import USAGE_LOG_TABLE
+
+        table = self.config.get('AI_USAGE_TABLE_NAME', USAGE_LOG_TABLE)
+        if not re.fullmatch(r'[A-Za-z0-9_]+', table):
+            raise ValueError('invalid usage table')
+        return table
+
+    def _has_completed_video_for_previs(self, cursor, item, previs_id):
+        database, chatbot = item['database'], item['data']['chatbot_id']
+        table = self._usage_table()
+        cursor.execute(
+            f"SELECT 1 FROM `{table}` usage_log "
+            "JOIN chatbot_video_create_log video_log ON video_log.log_id=CAST(usage_log.job_id AS UNSIGNED) "
+            "WHERE usage_log.chatbot_id=%s AND video_log.chatbot_id=%s "
+            "AND usage_log.job_type='shortform_video' AND usage_log.job_id REGEXP '^[0-9]+$' "
+            "AND IF(JSON_VALID(usage_log.raw_usage), "
+            "JSON_UNQUOTE(JSON_EXTRACT(usage_log.raw_usage, '$._tracking.source_job_id')), NULL)=%s "
+            "AND IF(JSON_VALID(usage_log.raw_usage), "
+            "JSON_UNQUOTE(JSON_EXTRACT(usage_log.raw_usage, '$._tracking.execution_job_id')), NULL)<>%s LIMIT 1",
+            (chatbot, chatbot, previs_id, item['id'].removeprefix('video-create:')),
+        )
+        if cursor.fetchone() is not None:
+            return True
+
+        # The video log commits before its usage rows. The shared outbox receipt covers that window.
+        with closing(self._db()) as db:
+            receipts = db.execute(
+                "SELECT json_extract(data,'$.videoLogId') FROM deliveries "
+                "WHERE id<>? AND json_extract(data,'$.database')=? "
+                "AND json_extract(data,'$.data.chatbot_id')=? "
+                "AND json_extract(data,'$.videoSource.previsJobId')=? "
+                "AND json_extract(data,'$.videoLogId') IS NOT NULL",
+                (item['id'], database, chatbot, previs_id),
+            ).fetchall()
+        for (log_id,) in receipts:
+            # A receipt can exist before a failed MariaDB commit.
+            cursor.execute("SELECT 1 FROM chatbot_video_create_log WHERE chatbot_id=%s AND log_id=%s",
+                           (chatbot, log_id))
+            if cursor.fetchone() is not None:
+                return True
+        return False
+
+    def upstream_video_tokens(self, cursor, item):
+        scope = item.get('videoSource') or {}
+        previs_id = scope.get('previsJobId')
+        if not previs_id or self._has_completed_video_for_previs(cursor, item, previs_id):
+            return None
+        scenario_id = scope.get('scenarioJobId')
+        production_id = scope.get('productionJobId') or previs_id
+        chatbot = item['data']['chatbot_id']
+        ids = tuple(dict.fromkeys(key for key in (production_id, previs_id, scenario_id) if key))
+        table = self._usage_table()
+
+        def selected(job_id, job_type, execution_id):
+            if job_type == 'shortform_scenario':
+                return job_id == scenario_id
+            return execution_id == previs_id or (not execution_id and job_id == previs_id)
+
+        # Read the queue first so a receipt committed during the SQL read is counted once.
+        sqlite_params = ','.join('?' for _ in ids)
+        with closing(self._db()) as db:
+            queued = {
+                receipt_id: int(tokens) for receipt_id, tokens, job_id, job_type, execution_id in db.execute(
+                    "SELECT id, json_extract(data,'$.data.total_tokens'), json_extract(data,'$.data.job_id'), "
+                    "json_extract(data,'$.data.job_type'), "
+                    "json_extract(json_extract(data,'$.data.raw_usage'),'$._tracking.execution_job_id') "
+                    "FROM deliveries WHERE json_extract(data,'$.database')=? "
+                    "AND json_extract(data,'$.data.chatbot_id')=? "
+                    f"AND json_extract(data,'$.data.job_id') IN ({sqlite_params}) "
+                    "AND json_extract(data,'$.data.job_type') IN ('shortform_scenario','shortform_previs') "
+                    "AND json_extract(data,'$.data.call_status')='success' "
+                    "AND json_extract(data,'$.data.total_tokens') IS NOT NULL",
+                    (item['database'], chatbot, *ids),
+                ) if selected(job_id, job_type, execution_id)
+            }
+        sql_params = ','.join('%s' for _ in ids)
+        cursor.execute(
+            "SELECT id,total_tokens,job_id,job_type,CASE WHEN JSON_VALID(raw_usage) THEN "
+            "JSON_UNQUOTE(JSON_EXTRACT(raw_usage,'$._tracking.execution_job_id')) END, "
+            "CASE WHEN JSON_VALID(raw_usage) THEN JSON_UNQUOTE(JSON_EXTRACT(raw_usage,'$._tracking.usage_id')) END "
+            f"FROM `{table}` WHERE chatbot_id=%s AND job_id IN ({sql_params}) "
+            "AND job_type IN ('shortform_scenario','shortform_previs') "
+            "AND call_status='success' AND total_tokens IS NOT NULL",
+            (chatbot, *ids),
+        )
+        for row_id, tokens, job_id, job_type, execution_id, receipt_id in cursor.fetchall():
+            if selected(job_id, job_type, execution_id):
+                queued[receipt_id or ('persisted', row_id)] = int(tokens)
+        return sum(queued.values()) if queued else None
+
     def submit(self, row, context):
         from .usage_log import submit_usage_log
 
         submit_usage_log(self, row, context)
 
-    def enqueue(self, ident, database, table, data, override, *, image_creation=None):
+    def enqueue(self, ident, database, table, data, override, *, image_creation=None,
+                video_source=None):
         delivery = {'database': database, 'table': table, 'data': data, 'overrideExcludedDatabase': override}
         if image_creation is not None:
             delivery['imageCreation'] = image_creation
+        if video_source:
+            delivery['videoSource'] = video_source
         payload = json.dumps(delivery, allow_nan=False)
         db = self._db()
         try:
@@ -206,7 +300,10 @@ class UsageDatabase:
                                user=self.config['MARIA_DB_USER'], password=self.config['MARIA_DB_PASSWORD'],
                                database=item['database'], charset='utf8mb4',
                                connect_timeout=3, read_timeout=5, write_timeout=5)
-        lock = 'usage-' + hashlib.sha256((item['database'] + ':' + item['id']).encode()).hexdigest()[:48]
+        previs_id = (item.get('videoSource') or {}).get('previsJobId') if video_creation else None
+        lock_scope = (json.dumps(['video-source', item['database'], item['data']['chatbot_id'], previs_id])
+                      if previs_id else item['database'] + ':' + item['id'])
+        lock = 'usage-' + hashlib.sha256(lock_scope.encode()).hexdigest()[:48]
         try:
             with conn.cursor() as cur:
                 cur.execute("SET time_zone = '+00:00'")
@@ -214,6 +311,11 @@ class UsageDatabase:
                 if cur.fetchone()[0] != 1:
                     raise RuntimeError('usage lock unavailable')
                 try:
+                    if previs_id:
+                        upstream = self.upstream_video_tokens(cur, item)
+                        if upstream is not None:
+                            video_tokens = int(item['data'].get('token') or 0)
+                            item = {**item, 'data': {**item['data'], 'token': str(upstream + video_tokens)}}
                     inserted = (insert_video_creation(cur, item, self._db) if video_creation
                                 else insert_usage_log(cur, item))
                     if inserted:

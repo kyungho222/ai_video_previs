@@ -393,6 +393,24 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
             'validationStatus':'unverified','reason':'previs_fallback',
             'completionTarget':fallback.get('delegatedIntent') or scene_source,
             'implementation':'The proxy is an incomplete skeleton. Reconstruct omitted requested action, relationships and camera intent in the final video.'})
+    for row in (source.get('sceneRenderGate') or {}).get('placementDetails', []):
+        deferred.append({'kind':'action', 'stage':'previs', 'purpose':'structure',
+                         'reason':'released_prop_surface_detail', 'subjects':[row['subject']],
+                         'target':row['target'], 'start':row['time'],
+                         'detail':'Rest the released prop naturally on its support without mesh overlap.',
+                         'completionTarget':'final_video_model'})
+    for issue in (source.get('sceneRenderGate') or {}).get('videoGripDetails', []):
+        if not issue.get('subject') or not issue.get('target'):
+            continue
+        entry = {'kind': 'action', 'stage': 'previs', 'purpose': 'structure',
+                 'reason': 'grip_detail_delegated', 'completionTarget': 'final_video_model',
+                 'subjects': [issue['subject']], 'target': issue['target'],
+                 'detail': issue.get('sourceQuote') or issue.get('action') or 'hold',
+                 'validationStatus': 'unverified'}
+        if type(issue.get('sourceCard')) is int:
+            entry['sourceCards'] = [issue['sourceCard']]
+        if entry not in deferred:
+            deferred.append(entry)
     for issue in (source.get('sceneRenderGate') or {}).get('issues', []):
         kind, path = issue.get('kind'), issue.get('path')
         for finding in [issue, *((issue.get('details') or {}).get('issues') or ())]:
@@ -417,7 +435,9 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
                 camera_handoff['target'] = destination
             if camera_handoff not in deferred:
                 deferred.append(camera_handoff)
-        if path == 'camera' or kind in ('face_direction', 'body_direction', 'framing'):
+        if issue.get('category') == 'dialogue':
+            category = 'dialogue'
+        elif path == 'camera' or issue.get('category') == 'camera' or kind in ('face_direction', 'body_direction', 'framing'):
             category = 'camera'
         elif path == 'contacts' or kind in ('character_contact', 'hold_contact', 'prop_interaction', 'prop_final_state'):
             category = 'contact'
@@ -428,6 +448,10 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
         entry = {'kind': category, 'stage': 'previs', 'purpose': 'structure',
                  'validationStatus': issue.get('status', 'mismatch'),
                  'reason': 'previs_runtime_validation_failed', 'completionTarget': 'final_video_model'}
+        if type(issue.get('sourceCard')) is int and issue['sourceCard'] >= 0:
+            entry['sourceCards'] = [issue['sourceCard']]
+        if category != 'dialogue' and isinstance(issue.get('sourceQuote'), str):
+            entry['sourceQuote'] = issue['sourceQuote']
         if isinstance(issue.get('subject'), str):
             entry['subjects'] = [issue['subject']]
         if isinstance(issue.get('target'), str):

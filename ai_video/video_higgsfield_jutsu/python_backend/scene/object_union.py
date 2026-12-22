@@ -19,6 +19,36 @@ REFERENCE_NOUNS = {'document':('자료','서류','문서','document','paper'), '
 # require an extra executable object in every scene mentioning that location.
 CONTEXT_OBJECT_NOUNS = {'window':('창가','창밖')}
 
+# The registry tracks a shared prop role. The source label still selects a
+# specialized proxy when its geometry matters to execution.
+_BASE_PROP_ROLES = {
+    'swivel_chair': 'chair', 'driver_seat': 'chair', 'subway_seat': 'chair',
+    'beach_ball': 'ball', 'nightstand': 'table', 'table_tennis_table': 'table',
+    'billiard_table': 'table', 'flat_rock': 'rock', 'exercise_bench': 'bench',
+    'sliding_door': 'door', 'revolving_door': 'door', 'subway_door': 'door',
+    'basketball_hoop': 'goal', 'suitcase': 'bag',
+}
+_KOREAN_PROP_PARTICLES = (
+    r'(?:들)?(?:으로부터|으로|에서|에게|까지|부터|처럼|보다|하고|랑|와|과|의|이|가|을|를|은|는|도|에|로|만|다)?'
+    r'(?:은|는|도|만)?(?=[^가-힣A-Za-z0-9_]|$)'
+)
+_COMPOUND_PROP_HEADS = {
+    alias: key
+    for key, (aliases, _) in CATALOG.items()
+    if key not in _BASE_PROP_ROLES
+    for alias in aliases
+    if re.fullmatch(r'[가-힣]{2,}', alias) and alias not in EXCLUDED_ALIASES | MATERIAL_MODIFIERS
+}
+_COMPOUND_PROP = re.compile(
+    r'(?<![가-힣A-Za-z0-9_])[가-힣]+?(?P<head>'
+    + '|'.join(map(re.escape, sorted(_COMPOUND_PROP_HEADS, key=len, reverse=True)))
+    + r')(?=' + _KOREAN_PROP_PARTICLES + r')'
+)
+
+
+def _base_prop_role(key):
+    return _BASE_PROP_ROLES.get(key, key)
+
 
 def _visual_inventory_source(text):
     """Sound descriptions are preserved in the prompt, not visual prop declarations."""
@@ -100,8 +130,7 @@ def _mentions(text, *, include_unmodeled=False, include_context=False):
             else:
                 # A catalog noun embedded in another Korean word is not literal
                 # evidence of a separate object. Retain normal case particles.
-                particle=r'(?:들)?(?:으로부터|으로|에서|에게|까지|부터|처럼|보다|하고|랑|와|과|의|이|가|을|를|은|는|도|에|로|만|다)?(?:은|는|도|만)?'
-                pattern = r'(?<![가-힣A-Za-z])' + re.escape(alias) + r'(?='+particle+r'(?:[^가-힣A-Za-z0-9_]|$))'
+                pattern = r'(?<![가-힣A-Za-z])' + re.escape(alias) + r'(?=' + _KOREAN_PROP_PARTICLES + r')'
             for match in re.finditer(pattern, text, re.I):
                 if alias == '노' and text[match.end():].startswith('을'):
                     continue  # 노을 is sunset. The object-marker form for the oar is 노를.
@@ -113,6 +142,9 @@ def _mentions(text, *, include_unmodeled=False, include_context=False):
                     text[match.end():]):
                     continue
                 matches.append((match.start(), match.end(), key, match.group()))
+    for match in _COMPOUND_PROP.finditer(text):
+        key = _COMPOUND_PROP_HEADS[match['head']]
+        matches.append((match.start(), match.end(), key, match[0]))
     has_capture_device = any(key in ('phone', 'camera') for _, _, key, _ in matches)
     resolutions = {row['start']: row for row in _seat_reference_resolutions(text)}
     selected = []
@@ -142,7 +174,7 @@ def _mentions(text, *, include_unmodeled=False, include_context=False):
         if any(start < old[1] and end > old[0] for old in selected):
             continue
         resolved = resolutions.get(start) if key == 'chair' else None
-        selected.append((start, end, resolved['role'] if resolved else key,
+        selected.append((start, end, _base_prop_role(resolved['role'] if resolved else key),
                          resolved['label'] if resolved else word))
     # The last explicit mention is used for revisions; ambiguous negative phrases are ignored.
     result = {}
@@ -419,7 +451,8 @@ def _registry_role(subject):
         people=extract_requested_people(str(subject.get('label','')))
         return (people[0][0],None) if len(people)==1 else ('person',1) if _neutral_person(subject.get('label')) else None
     if subject.get('kind') == 'prop':
-        mentions = _mentions(str(subject.get('label', ''))+' '+str(subject.get('id', '')), include_unmodeled=True)
+        label = str(subject.get('label') or '')
+        mentions = _mentions(label, include_unmodeled=True) or _mentions(str(subject.get('id') or ''), include_unmodeled=True)
         return mentions[0][0] if len(mentions) == 1 else _literal_prop_role(subject.get('label')) if not mentions else None
     return None
 
@@ -833,7 +866,7 @@ def _restore_personal_props(result, registry, source):
             if role not in CATALOG:
                 continue
             label = entries[ident]['label']
-            if scene_prop_key(label) != role:
+            if _base_prop_role(scene_prop_key(label)) != role:
                 label = CATALOG[role][0][0]
             actor = objects[owner]
             position = actor.get('position')

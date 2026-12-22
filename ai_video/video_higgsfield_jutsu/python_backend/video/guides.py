@@ -95,6 +95,7 @@ async def _prepare_spatial_guides(
     scene_prompt,
     generation_prompt,
     appearance_repairs=None,
+    wardrobe_bindings=None,
     metadata,
     update,
 ):
@@ -249,6 +250,7 @@ async def _prepare_spatial_guides(
         input_format=spatial_input,
         appearance_contract=(confirmed or {}).get("execution"),
         appearance_repairs=appearance_repairs,
+        wardrobe_bindings=wardrobe_bindings,
         automatic_wardrobe=(metadata.get('automaticWardrobe') or {}).get('defaults'),
         casting_scope=casting_scope if confirmed and 'assetBindings' not in confirmed else None,
         casting_order=casting_role_order(confirmed["execution"]["subjects"], confirmed.get("samples", [])) if confirmed else None,

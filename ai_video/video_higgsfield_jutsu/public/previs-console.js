@@ -1274,6 +1274,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       ['compare_references', '멤버별 참조 이미지 + MP4']
     ]);
     referenceMode.value = config.defaultReferenceMode ?? 'video';
+    let referenceModeSelectedManually = false;
     if (!config.identityComparisonModes) {
       for (const option of [...referenceMode.options])
         if (option.value.startsWith('compare_')) option.remove();
@@ -1571,10 +1572,15 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
           Boolean(format && config.spatialInputFormats && !config.spatialInputFormats.includes(format)) ||
           (option.value.startsWith('compare_') && !(config.identityComparisonModes ?? []).includes(option.value));
       }
-      if (referenceMode.selectedOptions[0]?.disabled && [...referenceMode.options].some(option => !option.disabled)) {
-        referenceMode.value = [...referenceMode.options].find(option => !option.disabled)?.value ?? '';
-        updatePanel();
-        return;
+      if (referenceMode.selectedOptions[0]?.disabled) {
+        const enabledModes = [...referenceMode.options].filter(option => !option.disabled);
+        const defaultMode = enabledModes.find(option => option.value === config.defaultReferenceMode) ?? enabledModes[0];
+        if (defaultMode) {
+          referenceModeSelectedManually = false;
+          referenceMode.value = defaultMode.value;
+          updatePanel();
+          return;
+        }
       }
       const available = !(spatial || comparing) || config.spatialGuidesConfigured;
       submit.disabled = locked || !config.configured || !available;
@@ -1672,6 +1678,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       try {
         config = await request('/api/video/config?' + new URLSearchParams(target.request));
         loadedModelChoice = key;
+        if (!referenceModeSelectedManually) referenceMode.value = config.defaultReferenceMode ?? 'video';
         duration.min = String(Math.max(2, config.minDuration ?? 2));
         duration.max = String(config.maxDuration ?? 30);
         resolution.replaceChildren(...config.resolutions.map(value => new Option(value.toLowerCase(), value)));
@@ -1686,6 +1693,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       }
     };
     referenceMode.onchange = () => {
+      referenceModeSelectedManually = referenceMode.value !== 'auto';
       if (referenceMode.value === 'spatial_motion' && spatialInput.value !== 'references') guideCount.value = 'auto';
       updatePanel();
     };
@@ -1759,6 +1767,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         if (registered.length) body.assets = registered.map(asset => asset.id);
         const sheets = selection.filter(asset => asset.stylesheet && !asset.id);
         if (sheets.length) body.category = sheets.map(asset => ({type: asset.role, stylesheetid: asset.stylesheet.id}));
+        feedback.removeAttribute('role');
         trace = generationTrace('최종 영상 생성', '/api/video/generate', body);
         const job = await request('/api/video/generate', {
           method: 'POST',
@@ -1774,6 +1783,11 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         await watchWan(job, undefined, trace);
       } catch (error) {
         trace?.('response', debugError(error));
+        if (error.status === 422) {
+          feedback.setAttribute('role', 'alert');
+          feedback.textContent = error.message;
+          return;
+        }
         feedback.textContent = error.message + ' · 자동 재전송하지 않았습니다. 작업 목록에서 접수 여부를 확인하세요.';
         // The backend owns the ID; a lost response cannot safely be resubmitted.
         void refreshJobPicker();

@@ -26,6 +26,8 @@ _STAGES = {
     "guide-gate": "공간 가이드 사용 판단",
     "hailuo-prompt": "H3 제출 프롬프트 정리",
     "wan-reference": "WAN 참조 전달",
+    "video-reference": "영상 참조 준비",
+    "video-event-delivery": "장면 연출 준비",
     "voice-trace": "발화 큐 확인",
     "video-object-delivery": "영상 모델 입력 준비",
     "video-validation": "생성 영상 검증",

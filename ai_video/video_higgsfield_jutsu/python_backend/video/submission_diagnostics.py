@@ -4,6 +4,7 @@ import json
 import logging
 import re
 from .policy import (BACKGROUND_FULL_USE, BACKGROUND_USE, BACKGROUND_WIDE_USE, submitted_unreferenced_objects)
+from .errors import VideoError
 from ..assets.asset_roles import canonical_asset_role
 
 
@@ -12,6 +13,28 @@ logger = logging.getLogger("uvicorn.error")
 IMAGE_USE = {"identity": "외형", "wardrobe": "착용", "wear": "착용",
              "prop": "소품", "environment": "배경", "continuity": "이전 구간"}
 IMAGE_ROLE = {"character": "캐릭터", "background": "배경", "object": "사물·의상", "continuity": "이전 구간"}
+_WARDROBE_REFERENCE = re.compile(
+    r'^(?:Image |\[Image\s*|@image)(\d+)\]?: clothing worn by '
+    r'([^\r\n;]+?) (?:throughout|according to their resolved wardrobe timeline); do not stage it separately\.',
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def _submitted_wardrobe(prompt):
+    return {(int(match[1]), wearer) for match in _WARDROBE_REFERENCE.finditer(prompt)
+            for wearer in match[2].split(', ')}
+
+
+def verify_wardrobe_delivery(direction, prompt, image_assets):
+    bindings = direction.get('wardrobeBindings') or ()
+    if not bindings:
+        return
+    indices = {asset['id']: index for index, asset in enumerate(image_assets, 1) if asset.get('id')}
+    submitted = _submitted_wardrobe(prompt)
+    for row in bindings:
+        index = indices.get(row['assetId'])
+        if index is None or (index, row['objectId']) not in submitted:
+            raise VideoError(f"확정한 착용 에셋이 최종 이미지 또는 착용 지시와 일치하지 않습니다 · {row['objectId']}")
 
 
 def _log_wan_visual_references(job_id, metadata, images, attachments, segment):
@@ -158,7 +181,7 @@ def log_object_delivery(job_id, provider, model, prompt, metadata, images, *,
             lines.append(f"{label} ({ident})" if label and label != ident else ident)
             fields = list(obj["images"] or ["연결 이미지 없음"])
             if obj["generateAppearance"]:
-                fields.append("WAN 배경 내 동일 객체 우선 활용 · 필요 시 생성")
+                fields.append("배경 내 동일 객체 우선 활용 · 필요 시 생성")
             if obj["clothing"]:
                 fields.append("의상 " + " / ".join(obj["clothing"]))
             if obj["voiceStatus"]:
@@ -195,10 +218,11 @@ def log_object_delivery(job_id, provider, model, prompt, metadata, images, *,
             backgrounds = ", ".join(f"{row['imageIndex']}번" for row in record["images"] if row["sceneBackground"])
             policy = (f"배경 참조 이미지 {backgrounds} · 대응 객체 우선 활용, 없으면 생성"
                       if backgrounds else "배경 참조 이미지 없음 · 장면 지시에 따라 생성")
-            staging = {ident: (presence, position.split("/")) for ident, presence, position in re.findall(
-                r"\bopening ([\w-]+) ([\w-]+) ([\w/-]+)", prompt)}
+            staging = {ident: (presence, position.split("/") if position else ())
+                       for ident, presence, position in re.findall(
+                           r"\bopening ([\w-]+) ([\w-]+)(?: ([\w-]+/[\w-]+))?", prompt)}
             visibility = {"in_frame": "화면 안", "out_of_frame": "화면 밖", "offscreen": "화면 밖",
-                          "occluded": "가려짐", "partial": "일부 보임"}
+                          "occluded": "가려짐", "partial": "일부 보임", "unknown": "가시성 미확인"}
             positions = {"left": "왼쪽", "center": "중앙", "right": "오른쪽",
                          "upper": "상단", "middle": "중단", "lower": "하단"}
             entries = [policy]
@@ -208,7 +232,7 @@ def log_object_delivery(job_id, provider, model, prompt, metadata, images, *,
                 location = " ".join(positions[part] for part in position if part in positions)
                 opening = f"시작 {visible}" + (f", {location}" if location else "") if presence else "시작 배치 지시 없음"
                 entries.append(f"{label} ({ident}) · {opening}")
-            logger.info("[wan-unreferenced-object] 작업 %s%s · 제출 · 전용 에셋 없는 객체 %d개\n  %s",
+            logger.info("[video-unreferenced-object] 작업 %s%s · 제출 · 전용 에셋 없는 객체 %d개\n  %s",
                         job_id, scope, len(unreferenced), "\n  ".join(entries))
     except (AttributeError, KeyError, TypeError, ValueError) as error:
         logger.warning("[video-object-delivery] 작업 %s · 연결 로그 작성 실패 (%s)", job_id, type(error).__name__)
@@ -233,7 +257,7 @@ def log_unreferenced_object_review(job_id, prompt, checks):
     unmatched = len(objects) - len(findings)
     if unmatched:
         lines.append(f"객체 ID가 명시된 개별 문제 기록 없음 {unmatched}개")
-    logger.info("[wan-unreferenced-object] 작업 %s · 결과 검수 · 전용 에셋 없는 객체 %d개\n  %s",
+    logger.info("[video-unreferenced-object] 작업 %s · 결과 검수 · 전용 에셋 없는 객체 %d개\n  %s",
                 job_id, len(objects), "\n  ".join(lines))
 
 
@@ -259,9 +283,7 @@ def _object_delivery_record(prompt, metadata, images, segment):
 
     prompt_lines = set(prompt.splitlines())
     generated = submitted_unreferenced_objects(prompt)
-    wardrobe = {int(match[1]): set(match[2].split(', ')) for match in re.finditer(
-        r'^Image (\d+): clothing worn by ([^\r\n;]+?) (?:throughout|according to their resolved wardrobe timeline); do not stage it separately\.$',
-        prompt, re.MULTILINE)}
+    wardrobe = _submitted_wardrobe(prompt)
     identity_targets = {}
     for match in re.finditer(r'^Image (\d+): character reference for ([^\r\n]+)\.$', prompt, re.MULTILINE):
         identity_targets.setdefault(int(match[1]), set()).update(match[2].split(', '))
@@ -275,7 +297,7 @@ def _object_delivery_record(prompt, metadata, images, segment):
         for ident in subjects:
             cast_row = cast_rows.get(ident, {})
             use = None
-            if ident in wardrobe.get(index, ()):
+            if (index, ident) in wardrobe:
                 use = "wardrobe"
             elif ident in identity_targets.get(index, ()):
                 use = "identity"

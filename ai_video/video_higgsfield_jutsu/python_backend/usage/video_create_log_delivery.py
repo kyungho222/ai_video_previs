@@ -22,7 +22,11 @@ def submit_video_creation(outbox, job_id, data, context):
                ('MARIA_DB_HOST', 'MARIA_DB_PORT', 'MARIA_DB_USER', 'MARIA_DB_PASSWORD')):
         return
     outbox.enqueue(f'video-create:{job_id}', database, VIDEO_CREATE_LOG_TABLE, data,
-                   context.get('usageLogOverride') is True)
+                   context.get('usageLogOverride') is True, video_source={
+                       'previsJobId': context.get('source_job_id'),
+                       'scenarioJobId': context.get('scenario_job_id'),
+                       'productionJobId': context.get('job_id'),
+                   })
 
 
 def _video_log_receipt(open_queue, queue_id, log_id=None):
@@ -90,7 +94,7 @@ def insert_video_creation(cursor, item, open_queue):
                 changes['credits'] = amount
         if (address or '').endswith(route) and data['create_video']:
             changes.update({key: data[key] for key in (
-                'create_video', 'resolution', 'ratio', 'token',
+                'create_video', 'resolution', 'ratio',
             ) if data.get(key) not in (None, '')})
         if changes:
             columns = ','.join(f'`{key}`=%s' for key in changes)

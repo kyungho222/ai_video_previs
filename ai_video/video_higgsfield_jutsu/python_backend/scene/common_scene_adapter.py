@@ -101,6 +101,7 @@ def complete_authored_execution_values(direction, *, source='', recover_invalid=
     if not isinstance(subjects, list) or not isinstance(beats, list):
         return changes
     from ..resources.scene_motion import EXPRESSION_ACTIONS, face_camera_yaw
+    from ..resources.scene_props import scene_prop_key
     from .scene_relations import object_reference_candidates
     from .scene_intent import source_quote_match
 
@@ -693,6 +694,8 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     state['terrain']=terrain
     from ..layout.compound_layout import prepare_compound_layout
     execution, compound_layout = prepare_compound_layout(execution, effective_request)
+    from ..layout.initial_seating import place_seated_pickups
+    correction['seatedPickups'] = place_seated_pickups(execution, effective_request)
     correction['compoundLayout'] = compound_layout
     state['warnings'].extend(compound_layout['issues'])
     state['warnings'].extend(terrain['warnings'])

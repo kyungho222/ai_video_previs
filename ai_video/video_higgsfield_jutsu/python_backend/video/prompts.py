@@ -17,7 +17,7 @@ from ..audio.character_voice import (bind_voice_cues, verify_voice_bindings, pro
                                mark_offscreen_dialogue, render_wan_natural_dialogue, WAN_NATURAL_DIALOGUE, WAN_SYNCHRONIZED_DIALOGUE)
 from .prompt_sections import (WAN_OPENING_TEXT_REVISION, normalize_sections, cast_reference_summary,
                               project_direction_owners, compact_delivery_sections)
-from .policy import (BACKGROUND_REBUILD_RULES, WAN_ASSET_RULE, background_reference_use,
+from .policy import (BACKGROUND_ASSET_STAGING_RULE, BACKGROUND_REBUILD_RULES, WAN_ASSET_RULE, background_reference_use,
                      delivery_common_policies, delivery_voice_rules,
                      wan_common_policies, wan_silent_audio, wan_spoken_language, wan_voice_rules)
 
@@ -284,6 +284,8 @@ def build_video_prompt(
         references.append(f"Image {index}: {purpose}. Multiple views in one sheet describe the same asset.")
     if any(item.get('backgroundCoverage') == 'partial' for item in reference_images or ()):
         references.append(BACKGROUND_REBUILD_RULES)
+    elif any(canonical_asset_role(item.get('role')) == 'background' for item in reference_images or ()):
+        references.append(BACKGROUND_ASSET_STAGING_RULE)
     generation = [MOTION_RULES, INDEPENDENT_REACTION_RULES, CONTINUITY_RULES, SPEECH_LANGUAGE_RULES]
     if has_previs and reference_images:
         generation.insert(1, ASSET_REBUILD_RULES)
@@ -854,6 +856,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                           'Use the preview only where it agrees with those directions.')
     if any(asset.get('backgroundCoverage') == 'partial' for asset in asset_files):
         references.append(BACKGROUND_REBUILD_RULES)
+    elif asset_images and any(canonical_asset_role(asset.get('role')) == 'background' for asset in asset_files):
+        references.append(BACKGROUND_ASSET_STAGING_RULE)
     add('references','\n'.join(references))
     if correction_text := _previs_correction_directions(contract, output_duration):
         sections.append({'name': 'previs_corrections', 'text': correction_text, 'protected': True})
@@ -911,7 +915,8 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         if asset_images:row['image']=index
         cast_rows.append(row)
     from ..assets.character_direction import (apply_bound_wardrobe_defaults, match_wardrobe_references, project_cast_appearance,
-                                       recover_authored_appearance, resolve_scene_appearance, wardrobe_reference_line)
+                                       recover_authored_appearance, resolve_scene_appearance,
+                                       wardrobe_binding_rows, wardrobe_reference_line)
     identity_references = {}
     opening_ids = {item['id'] for item in data['opening'] if item.get('presence') == 'in_frame'
                    and (item.get('kind') != 'human' or item.get('facingCamera') in ('front', 'left profile', 'right profile'))}
@@ -937,7 +942,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         wardrobe = match_wardrobe_references(authored_appearance, asset_files,
             subjects=appearance_design['subjects'], bindings=scene_bindings,
             appearance_recovery=appearance_recovery, previs_samples=contract.get('samples', ()),
-            job_id=job_id, stage='fixed_delivery')
+            job_id=job_id, stage='fixed_delivery', resolved_bindings=(bundle or {}).get('wardrobeBindings'))
         appearance_design, wardrobe_defaults = apply_bound_wardrobe_defaults(
             appearance_design, authored_appearance, wardrobe, latest=user_prompt, original=scene_prompt, assets=asset_files)
         if wardrobe and asset_images:
@@ -980,9 +985,9 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             'or invent a transformation. Unlisted appearance details retain the assigned asset identity.')
     if scoped_wan_mp4:
         from ..assets.character_direction import authored_wardrobe_events
-        wardrobe = authored_wardrobe_events(contract['execution'], user_prompt, scene_prompt, output_duration)
-        if wardrobe:
-            appearance_timeline['wardrobeEvents'] = wardrobe
+        wardrobe_events = authored_wardrobe_events(contract['execution'], user_prompt, scene_prompt, output_duration)
+        if wardrobe_events:
+            appearance_timeline['wardrobeEvents'] = wardrobe_events
         state_by_id = {row['id']: row for row in appearance_timeline['states']}
         cast_ids_with_style = {row['id'] for row in cast_rows if row.get('appearance') and row.get('id')}
         uncatalogued = [
@@ -990,11 +995,11 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
             for scene in appearance_timeline['scenes'] for entry in scene['objects']
             if entry['object'] not in cast_ids_with_style
         ]
-        if appearance_timeline['changes'] or wardrobe or uncatalogued:
+        if appearance_timeline['changes'] or wardrobe_events or uncatalogued:
             add('appearance_timeline', {
                 'rule': 'Apply changes in their stated windows and preserve the resulting styling until changed. '
                         'Use CAST ASSETS for other appearance. Do not invent garment details or an exact change frame.',
-                'changes': appearance_timeline['changes'], 'wardrobeEvents': wardrobe,
+                'changes': appearance_timeline['changes'], 'wardrobeEvents': wardrobe_events,
                 **({'sceneStyles': uncatalogued} if uncatalogued else {}),
             })
     elif appearance_timeline['states']:
@@ -1687,6 +1692,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         elif name not in ('references','user_context'):proof['text'][name]=digest(item['text'])
     record['projectionProof']=proof
     record['appearanceTimeline'] = appearance_timeline
+    record['wardrobeBindings'] = wardrobe_binding_rows(asset_files, wardrobe)
     record['sha256']=digest({k:v for k,v in record.items() if k!='sha256'})
     if scoped_wan_mp4:
         # Verify the complete internal projection before excluding proxy acting from the payload.
@@ -1845,6 +1851,9 @@ def _wan_visual_completion(direction):
         instruction = _WAN_VISUAL_COMPLETION_BY_KIND.get(finding.get('kind'))
         if instruction is None or finding.get('implementation') in ('matched', 'implemented'):
             continue
+        if (finding.get('reason') == 'previs_runtime_validation_failed'
+                and isinstance(finding.get('detail'), str)):
+            instruction += ' ' + finding['detail']
         if finding.get('reason') == 'subject_delegated' and isinstance(finding.get('detail'), str):
             instruction = 'Follow the user request for this unverified subject and its actions only if requested: ' + finding['detail']
         if finding.get('reason') == 'subject_action_delegated' and isinstance(finding.get('detail'), dict):

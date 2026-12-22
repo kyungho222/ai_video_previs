@@ -227,9 +227,12 @@ def prepare_source_dialogue(design, source, duration, registry=(), *, text_requi
 
 
 def prepare_execution(design, job, emit):
-    scene_count = None if job.get('pipeline', {}).get('version') == 'direction-v2' else len(job.get('scenarioTitles') or []) or None
-    source = deduplicate_scenario_echo(job.get('scenePrompt') or job.get('request', ''))
     direction = job.get('sceneDirection')
+    # A recovered authored direction can contain several shots for one source card
+    # before the planner has recorded the pipeline version.
+    authored_direction = bool(direction) or (job.get('pipeline') or {}).get('version') == 'direction-v2'
+    scene_count = None if authored_direction else (len(job.get('scenarioTitles') or []) or None)
+    source = deduplicate_scenario_echo(job.get('scenePrompt') or job.get('request', ''))
     source_cards = job.get('scenarioSourceCards') if not job.get('baseSnapshot') else None
     if direction:
         reserved = reserve_source_scene_windows({'direction': direction, 'execution': design, 'adjustments': []},

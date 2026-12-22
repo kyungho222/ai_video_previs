@@ -196,6 +196,15 @@ def completion_outcome(job):
         issues.append({'kind': 'previs_fallback', 'status': 'mismatch', 'mode': fallback_mode,
                        'message': '요청 장면을 복구하지 못해 최소 프리비즈를 저장했습니다.'})
     issues.extend(deepcopy((job.get('executionPreflight') or {}).get('issues', [])))
+    issues.extend(deepcopy((job.get('scopedPreflight') or {}).get('issues', [])))
+    visual_reviews = job.get('previsVisualReviews') or ()
+    if visual_reviews:
+        issues.extend({**row, 'kind': 'previs_visual_review', 'stage': 'previs_visual_review',
+                       'status': 'mismatch' if row['status'] == 'issue' else 'unverified'}
+                      for row in visual_reviews[-1].get('issues', ()))
+        if visual_reviews[-1]['status'] == 'unavailable':
+            issues.append({'kind': 'previs_visual_review', 'status': 'unverified',
+                           'message': '완성 MP4 프레임 검수를 완료하지 못했습니다.'})
     gate_issues = (job.get('sceneRenderGate') or {}).get('issues', [])
     for row in gate_issues:
         issue = {**deepcopy(row), 'completionTarget': 'final_video_model'}
@@ -224,7 +233,9 @@ def completion_outcome(job):
         if issue not in issues:issues.append(issue)
     violated=bool(any(issue.get('status')!='unverified' for issue in issues)
                   or (quality or {}).get('status')=='mismatch')
-    completion_issues = [issue for issue in issues if issue.get('stage') != 'previs_runtime_validation']
+    from .quality_control import video_grip_detail
+    completion_issues = [issue for issue in issues if issue.get('stage') != 'previs_runtime_validation'
+                         and not video_grip_detail(issue)]
     incomplete = any(issue.get('status') != 'unverified' for issue in completion_issues) or any(
         issue.get('completionTarget') == 'final_video_model'
         for issue in completion_issues

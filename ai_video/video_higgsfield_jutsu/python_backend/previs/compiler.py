@@ -8,6 +8,7 @@ import tokenize
 import zlib
 from functools import lru_cache
 from pathlib import Path
+from ..integrations.cloud_python import select_runtime_dependencies
 from ..resources.scene_interaction import _BODY_CONTROLLED, _HELD_TASKS
 from ..resources.scene_motion import ENVIRONMENT_PROP_ACTIONS, PROP_INTERACTION_ACTIONS
 from ..resources.scene_props import scene_prop_key
@@ -139,7 +140,22 @@ class _UnusedBranchPruner(ast.NodeTransformer):
         return self.generic_visit(node)
 
 
-def _specialized_source(path, inputs, groups=None):
+def _omit_runtime_calls(source, unused):
+    """Drop calls to proven inactive features before resolving referenced functions."""
+    if not unused:
+        return source
+    tree = ast.parse(source)
+    statements = {node.value: node for node in ast.walk(tree) if isinstance(node, ast.Expr)}
+    replacements = [
+        (statements[node], 'pass') if node in statements else (node, unused[node.func.id])
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in unused
+    ]
+    replacements.sort(key=lambda pair: (pair[0].lineno, pair[0].col_offset))
+    return _replace_source_nodes(source, replacements)
+
+
+def _specialized_source(path, inputs, groups=None, *, unused=None):
     source = path.read_text('utf-8')
     replacements = []
     for node in ast.parse(source).body:
@@ -154,7 +170,8 @@ def _specialized_source(path, inputs, groups=None):
                 except SyntaxError:
                     continue  # Keep the reviewed definition if specialization leaves an invalid suite.
                 replacements.append((node, replacement))
-    return _pack_runtime(_replace_source_nodes(source, replacements))
+    source = _replace_source_nodes(source, replacements)
+    return _pack_runtime(_omit_runtime_calls(source, unused))
 
 
 def _interaction_source(path, actions):
@@ -164,11 +181,73 @@ def _interaction_source(path, actions):
         ease = next(node for node in ast.parse(source).body
                     if isinstance(node, ast.FunctionDef) and node.name == '_prop_ease')
         return _pack_runtime(ast.get_source_segment(source, ease) + '\n')
+    # These helpers consume operation rows emitted only by the listed actions.
+    operations = {
+        '_scene_commit_prop_actuator': {'steer', 'shift_gear'},
+        '_scene_commit_seat_belt': {'fasten_belt', 'unfasten_belt'},
+        '_scene_commit_detached_prop': {'remove_bag'},
+        '_scene_commit_worn_prop': {'wear_bag'},
+        '_scene_commit_prop_screen': {'use_phone', 'zoom_phone', 'show_phone'},
+        '_scene_commit_prop_component': {
+            'open_door', 'close_door', 'open_drawer', 'close_drawer',
+            'read_book', 'turn_page', 'press_button', 'open_slide', 'close_slide',
+        },
+        '_scene_commit_prop_translation': {'push', 'pull', 'remove_blanket'},
+        '_scene_validate_toast_partners': {'toast'},
+    }
+    unused = {name: 'None' for name, triggers in operations.items() if actions.isdisjoint(triggers)}
     return _specialized_source(path, {
         '_interaction_grip_goal': ('name', actions),
         '_scene_interaction_requests': ('action', actions),
-        '_scene_commit_interactions': ('name', actions),
-    }, {'ENVIRONMENT_PROP_ACTIONS': ENVIRONMENT_PROP_ACTIONS, '_BODY_CONTROLLED': _BODY_CONTROLLED})
+        '_scene_commit_prop_component': ('name', actions),
+    }, {'ENVIRONMENT_PROP_ACTIONS': ENVIRONMENT_PROP_ACTIONS, '_BODY_CONTROLLED': _BODY_CONTROLLED},
+        unused=unused)
+
+
+def _motion_source(path, plan, actions, modes):
+    unused = {}
+    if actions.isdisjoint({'walk', 'run'}):
+        unused['_scene_human_gait'] = '0'
+    if 'jump' not in actions:
+        unused['_scene_jump_pose'] = '(crouch, 0.)'
+    if not any(track['action'] in ('walk', 'run', 'turn') and track.get('channel') in (None, 'movement')
+               and not track.get('faceCamera') and track.get('target') != 'camera' for track in plan['tracks']):
+        unused['_scene_place_travel_feet'] = 'None'
+    return _specialized_source(path, {'_scene_segment_position': ('mode', modes)}, unused=unused)
+
+
+def _scene_runtime_source(path, plan):
+    source = path.read_text('utf-8')
+    tracks = plan['tracks']
+    # Keep the same diagnostic defaults when the corresponding pass cannot run.
+    unused = {}
+    if not plan.get('displayChanges'):
+        unused['_scene_animate_displays'] = 'None'
+    if not any('signalSwitchAt' in subject or 'doorOpenAt' in subject for subject in plan['subjects']):
+        unused['_scene_animate_fixtures'] = '[]'
+    if not any(track.get('faceCamera') and track['action'] == 'turn' and track.get('bodyPart') != 'head'
+               for track in tracks):
+        unused['_scene_apply_camera_facing'] = '[]'
+    if not any(track.get('target') == 'camera' and track['action'] in ('point', 'reach') for track in tracks):
+        unused['_scene_apply_camera_gestures'] = 'None'
+
+    if not any((track.get('motion') or {}).get('mode') == 'roll' for track in tracks):
+        unused['_scene_key_ball_roll'] = 'None'
+    props = {scene_prop_key(subject.get('label')) for subject in plan['subjects'] if subject['kind'] == 'prop'}
+    if 'butterfly' not in props:
+        unused['_scene_key_butterfly_wings'] = 'None'
+    if 'car' not in props:
+        unused['_scene_key_car_wheels'] = 'None'
+
+    movements = {shot['camera']['movement'] for shot in plan['scenes']}
+    if 'pan' not in movements:
+        unused['_scene_pan_focus'] = '(points, None)'
+        unused['_scene_pan_look_at'] = 'target'
+    if 'orbit' not in movements:
+        unused['_scene_camera_azimuth'] = "setup['azimuth']"
+    if 'pull' not in movements:
+        unused['_scene_camera_pull'] = 'distance'
+    return _pack_runtime(_omit_runtime_calls(source, unused))
 
 
 def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _expression_preview=False,
@@ -184,7 +263,7 @@ def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _e
     # Physics helpers come from the cloud dependency resolver once, through the
     # remaining calls in the mode-specific sampler.
     sources = [
-        _specialized_source(resources / 'scene_motion.py', {'_scene_segment_position': ('mode', modes)}),
+        _motion_source(resources / 'scene_motion.py', plan, actions, modes),
         _scene_prop_source(resources / 'scene_props.py', plan),
         _runtime_source(resources / 'scene_visibility_policy.py'),
         _interaction_source(resources / 'scene_interaction.py', actions),
@@ -200,12 +279,11 @@ def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _e
         sources.append(_runtime_source(resources / 'scene_expression.py'))
     if any(subject['kind'] in ('quadruped', 'bird') for subject in plan['subjects']):
         sources.append(_runtime_source(resources / 'scene_animals.py'))
-    runtime = _runtime_source(resources / 'scene_runtime.py')
+    runtime = _scene_runtime_source(resources / 'scene_runtime.py', plan)
     if motion_code:
-        sources.append(motion_code)
+        sources.append(motion_code + '\n')
         runtime = re.sub(r'\bsample_track(?=\()', '_hybrid_sample', runtime)
     sources.append(runtime)
-    source = '\n'.join(sources)
     # Scene data is always parsed as JSON; the remote tool receives reviewed Python source.
     payload = json.dumps(plan, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
     imports = 'import json\n'
@@ -217,8 +295,9 @@ def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _e
         if len(decoder) + len(codec_imports) < len(argument.encode('utf-8')):
             imports += codec_imports
             argument = decoder
-    return (imports + source + '\n_scene_plan=json.loads(' + argument + ')\n'
-            + 'result=_jutsu_export_scene_diagnostics(build_declarative_scene(_scene_plan,'
+    entry = ('_scene_plan=json.loads(' + argument + ')\n'
+             + 'result=_jutsu_export_scene_diagnostics(build_declarative_scene(_scene_plan,'
             + repr(duration) + ',' + repr(aspect)
             + (',expression_preview=True' if expression_preview else '')
             + '),name=' + repr(diagnostics_filename(job_id)) + ')\n')
+    return imports + select_runtime_dependencies(sources, entry) + entry

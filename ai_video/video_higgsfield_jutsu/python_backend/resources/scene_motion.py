@@ -710,26 +710,39 @@ def apply_locomotion_pose(plan, subject_id, time, sample, terrain_height=None, f
     subject = next(s for s in plan['subjects'] if s['id'] == subject_id)
     if subject['kind']!='human' or sample.get('posture'):
         return
-    sx,sy,sz=subject['size']
+    sz = subject['size'][2]
     sole_offset=.08*sz*_scene_math.hypot(1.,terrain_gradient)
     if action=='idle':
         if not terrain_height:
             return
-        feet={}
-        for side,sign in (('L',-1),('R',1)):
-            offset=_scene_rotate_xy([sign*.13*sx,0,0],sample['yaw'])
-            point=[a+b for a,b in zip(sample['position'],offset)]
-            if foot_anchor:
-                point[:2]=foot_anchor(point,.175*sz)
-            point[2]=terrain_height(*point[:2])+sole_offset
-            x,y,z=_scene_rotate_xy([a-b for a,b in zip(point,sample['position'])],-sample['yaw'])
-            feet[side]=[x/sx,y/sy,z/sz]
-        sample['locomotionFeet']=feet
+        _scene_place_idle_feet(sample, subject['size'], terrain_height, foot_anchor, sole_offset)
         return
     track = next((t for t in plan['tracks'] if t['subject'] == subject_id and t['action'] == action
                   and t['start'] <= time < t['end'] and t.get('channel') in (None, 'movement')), None)
     if track is None or track.get('faceCamera') or track.get('target') == 'camera':
         return
+    _scene_place_travel_feet(plan, subject_id, time, sample, track, subject['size'],
+                             terrain_height, foot_anchor, terrain_gradient, sole_offset)
+
+
+def _scene_place_idle_feet(sample, size, terrain_height, foot_anchor, sole_offset):
+    sx, sy, sz = size
+    feet={}
+    for side,sign in (('L',-1),('R',1)):
+        offset=_scene_rotate_xy([sign*.13*sx,0,0],sample['yaw'])
+        point=[a+b for a,b in zip(sample['position'],offset)]
+        if foot_anchor:
+            point[:2]=foot_anchor(point,.175*sz)
+        point[2]=terrain_height(*point[:2])+sole_offset
+        x,y,z=_scene_rotate_xy([a-b for a,b in zip(point,sample['position'])],-sample['yaw'])
+        feet[side]=[x/sx,y/sy,z/sz]
+    sample['locomotionFeet']=feet
+
+
+def _scene_place_travel_feet(plan, subject_id, time, sample, track, size, terrain_height,
+                             foot_anchor, terrain_gradient, sole_offset):
+    sx, sy, sz = size
+    action = sample['action']
     start, end = track['start'], track['end']
     duration = end - start
     initial = linked_root_sample(plan, subject_id, start)
@@ -967,6 +980,7 @@ def measured_contact_validation(plan, frames, pair_reports=()):
         measured=0;matched=0
         # A supported prop must stay on the surface until a later hold is
         # confirmed by the measured grip, even when it has no prop motion track.
+        contact_times = []
         observed_rows = 0
         for row in rows:
             objects={v['id']:v for v in row['subjects']}
@@ -985,8 +999,11 @@ def measured_contact_validation(plan, frames, pair_reports=()):
                 for a,b in zip(footprint,footprint[1:]+footprint[:1])]
             inside=all(v>=-.01 for v in crosses) or all(v<=.01 for v in crosses)
             measured+=1
-            matched+=bool(inside and abs(bounds['min'][2]-surface['height'])<=.06)
+            if inside and abs(bounds['min'][2]-surface['height'])<=.06:
+                matched+=1
+                contact_times.append(row['time'])
         checks.append({'kind':'release_support','subject':track['target'],'target':track['releaseTarget'],
+            'releaseTime':track['end'], 'contactTimes':contact_times,
             'measuredSamples':measured,'contactSamples':matched,
             'status':'unverified' if measured!=observed_rows or measured<2 else 'observed' if matched==measured else 'missing'})
     for link in plan.get('executionLinks',{}).get('contacts',[]):
@@ -1216,12 +1233,30 @@ def scene_arm_pose(action, side, rest, sample, crouch, seconds, phase):
     return _scene_mix(rest,goal,weight),[v*weight for v in wrist]
 
 
+def _scene_human_gait(action, u, seconds, treadmill):
+    gait = _scene_math.sin(seconds * (13 if action == 'run' else 8)) if action in ('walk', 'run') else 0
+    if treadmill:
+        gait*=max(0.,_scene_math.sin(_scene_math.pi*u))**.3
+    return gait
+
+
+def _scene_jump_pose(action, u, crouch):
+    jump = 0.
+    if action=='jump':
+        if .18<u<.82:
+            flight=(u-.18)/.64
+            jump=.45*4*flight*(1-flight)
+        elif u<=.18:
+            crouch+=.16*_scene_math.sin(_scene_math.pi*u/.18)
+        elif u<1:
+            crouch+=.18*_scene_math.sin(_scene_math.pi*(u-.82)/.18)
+    return crouch, jump
+
+
 def human_pose(sample):
     """Return connected joint targets in local metres; shoulders/hips never detach."""
     action, u, seconds = sample['action'], sample['phase'], sample['seconds']
-    gait = _scene_math.sin(seconds * (13 if action == 'run' else 8)) if action in ('walk', 'run') else 0
-    if sample.get('treadmill'):
-        gait*=max(0.,_scene_math.sin(_scene_math.pi*u))**.3
+    gait = _scene_human_gait(action, u, seconds, sample.get('treadmill'))
     previous = sample.get('posture')
     if action == 'sit_up':
         current = 'sit'
@@ -1251,15 +1286,7 @@ def human_pose(sample):
     prior_lowering = max(0., .93 - prior_seat - (.14 if prior_contact else 0.))
     crouch = before * (prior_lowering if previous == 'sit' else lowering.get(previous, 0.))
     crouch += after * lowering.get(current, 0.) + sample.get('locomotionLowering', 0.)
-    jump = 0.
-    if action=='jump':
-        if .18<u<.82:
-            flight=(u-.18)/.64
-            jump=.45*4*flight*(1-flight)
-        elif u<=.18:
-            crouch+=.16*_scene_math.sin(_scene_math.pi*u/.18)
-        elif u<1:
-            crouch+=.18*_scene_math.sin(_scene_math.pi*(u-.82)/.18)
+    crouch, jump = _scene_jump_pose(action, u, crouch)
     floor_sitting = before * (previous == 'sit' and prior_seat < .15) + after * (current == 'sit' and seat < .15)
     kneeling = before * (previous == 'kneel') + after * (current == 'kneel')
     seated = before * (previous == 'sit' and 'previousSeatHeight' in sample and prior_seat >= .15)

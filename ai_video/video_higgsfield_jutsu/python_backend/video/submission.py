@@ -23,7 +23,7 @@ from .camera_mp4 import REFERENCE_CLIP_SECONDS, wan_reference_trace
 from .segments import prepare_segments
 from .prompt_sections import compress_hailuo_submission, finalize_submission_prompt
 from .seedance_assembly import uses_seedance_user_template
-from .submission_diagnostics import log_object_delivery
+from .submission_diagnostics import log_object_delivery, verify_wardrobe_delivery
 from .event_delivery import (build_event_delivery, check_event_speech, dialogue_gap_rule,
                              dialogue_gaps, is_event_job, verify_event_delivery)
 
@@ -420,6 +420,8 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
             check_event_speech(direction['prompt'], submitted_prompt)
         except ValueError as error:
             raise VideoError(f'최종 제출 발화 검증 실패 · {error}') from error
+    if not spatial or spatial_input == 'references':
+        verify_wardrobe_delivery(direction, submitted_prompt, image_assets)
     if event_mode:
         delivery['voiceSource'] = ('audio_reference' if reference_audio and (
                                    voice_master or options.get('audioMode') == 'voice_reference'

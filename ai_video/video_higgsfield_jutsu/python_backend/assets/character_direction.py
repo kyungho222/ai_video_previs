@@ -995,11 +995,19 @@ def character_records(assets, bundle=None, *, parts=None):
 
 
 def match_wardrobe_references(timeline, assets, *, subjects, bindings=(), cast_by_asset=None,
-                              appearance_recovery=(), previs_samples=(), job_id=None, stage='guide'):
+                              appearance_recovery=(), previs_samples=(), job_id=None, stage='guide',
+                              resolved_bindings=None):
     """Link garment images to matching stable clothing states and supported wearers."""
     from .asset_object_bindings import character_role_terms, registered_character_gender
 
     people = {row['id']: row for row in subjects if row.get('kind') == 'human'}
+    if resolved_bindings is not None:
+        wearers_by_asset = {}
+        for row in resolved_bindings:
+            if row.get('objectId') in people and row.get('assetId'):
+                wearers_by_asset.setdefault(row['assetId'], []).append(row['objectId'])
+        return {index: tuple(dict.fromkeys(wearers_by_asset[asset['id']]))
+                for index, asset in enumerate(assets, 1) if asset.get('id') in wearers_by_asset}
     roles_by_person = {ident: character_role_terms(ident + ' ' + str(row.get('label') or ''))
                        for ident, row in people.items()}
     cast_objects = dict(cast_by_asset or {})
@@ -1031,6 +1039,7 @@ def match_wardrobe_references(timeline, assets, *, subjects, bindings=(), cast_b
     confirmed.update(row['id'] for sample in previs_samples for row in sample.get('subjects', ())
                      if row.get('projectionPresence') == 'in_frame' and row.get('bbox'))
     candidates = {}
+    unknown_role_matches = set()
     matches = {}
     compared_assets = {}
     role_mismatches = {}
@@ -1056,8 +1065,13 @@ def match_wardrobe_references(timeline, assets, *, subjects, bindings=(), cast_b
             roles = roles_by_person[ident]
             for title, qualifiers in _wardrobe_asset_names(asset):
                 matched_values = {value for value in values if _wardrobe_name_matches(title, value, qualifiers)}
-                if matched_values and qualifiers <= roles:
+                missing_roles = qualifiers - roles
+                unknown_gender = bool(missing_roles) and missing_roles <= {'male', 'female'} and not (
+                    roles & {'male', 'female'})
+                if matched_values and (not missing_roles or unknown_gender):
                     candidates.setdefault(index, {}).setdefault(ident, set()).add(title.casefold())
+                    if unknown_gender:
+                        unknown_role_matches.add((index, ident))
                 elif matched_values and job_id is not None:
                     role_mismatches.setdefault(index, set()).add(ident)
     asset_counts = {}
@@ -1068,6 +1082,7 @@ def match_wardrobe_references(timeline, assets, *, subjects, bindings=(), cast_b
                 asset_counts[key] = asset_counts.get(key, 0) + 1
     for index, owners in candidates.items():
         wearers = tuple(ident for ident, values in owners.items() if (len(owners) == 1 or ident in confirmed)
+                        and (len(owners) == 1 or (index, ident) not in unknown_role_matches)
                         and all(asset_counts[ident, value] == 1 for value in values))
         if wearers:
             matches[index] = wearers
@@ -1127,6 +1142,12 @@ def match_wardrobe_references(timeline, assets, *, subjects, bindings=(), cast_b
             job_id, stage_label, index, asset_label, asset.get('id'), result,
         )
     return matches
+
+
+def wardrobe_binding_rows(assets, matches):
+    return [{'assetIndex': index, 'assetId': assets[index - 1]['id'],
+             'objectId': wearer, 'purpose': 'wear'}
+            for index, wearers in matches.items() for wearer in wearers if assets[index - 1].get('id')]
 
 
 def apply_bound_wardrobe_defaults(design, authored, wardrobe, *, latest='', original='', assets=()):

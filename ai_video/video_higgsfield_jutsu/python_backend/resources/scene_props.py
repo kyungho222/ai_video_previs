@@ -6,12 +6,20 @@ import re
 
 def scene_seat_xy(support, desired, shared=False):
     """Shared seating preserves authored offsets inside the rotated seat surface."""
-    if not shared:return support['position'][:2]
+    long_seat = scene_prop_key(support.get('label')) in ('sofa', 'bench', 'subway_seat')
+    if not shared and not long_seat:
+        return support['position'][:2]
     import math
     angle=math.radians(support['yaw']);c,s=math.cos(angle),math.sin(angle)
     dx,dy=desired[0]-support['position'][0],desired[1]-support['position'][1]
     local=[c*dx+s*dy,-s*dx+c*dy]
     low,high=scene_support_bounds(support)
+    if long_seat:
+        # Keep the pelvis supported while leaving room for the bent legs at the front.
+        depth = (high[1] - low[1]) * support['size'][1]
+        local[1] = high[1] * support['size'][1] - min(.12, depth / 2)
+        if not shared:
+            local[0] = 0.
     local=[max(low[i]*support['size'][i],min(high[i]*support['size'][i],local[i])) for i in range(2)]
     return [support['position'][0]+c*local[0]-s*local[1],support['position'][1]+s*local[0]+c*local[1]]
 
@@ -47,7 +55,7 @@ CATALOG = {
         _box((0,0,.5),(1,.12,1)), _box((0,.08,.5),(.94,.04,.9),.8),
         _box((0,.13,.04),(1,.22,.06),1.2)]),
     'table': (('테이블','식탁','책상','탁자','table','desk'), [_box((0,0,.78),(1,1,.12))]+_legs(.72)),
-    'chair': (('의자','chair'), [_box((0,0,.48),(.9,.85,.12)), _box((0,-.38,.74),(.9,.1,.52))]+_legs(.42)),
+    'chair': (('의자','안락의자','안락 의자','chair','armchair'), [_box((0,0,.48),(.9,.85,.12)), _box((0,-.38,.74),(.9,.1,.52))]+_legs(.42)),
     'sofa': (('소파','쇼파','sofa','couch'), [_box((0,0,.31),(1,.9,.5)),_box((0,-.4,.72),(1,.18,.55),.85),_box((-.45,0,.55),(.1,.9,.4),.85),_box((.45,0,.55),(.1,.9,.4),.85)]),
     'bed': (('침대','bed'), [_box((0,0,.3),(1,1,.35)),_box((0,-.43,.65),(1,.14,.65),.8),_box((0,-.24,.52),(.6,.25,.12),1.15)]),
     'retail_shelf': (('진열대','상품 진열대','retail shelf','display shelf'), [
@@ -252,7 +260,10 @@ CATALOG = {
         _box((x,0,.5),(.06,.2,1),.7) for x in (-.46,.46)] + [
         _box((0,0,z),(1,.2,.04)) for z in (.04,.25,.5,.75,.96)]),
     'doll': (('인형','doll','teddy'), [_sphere((0,0,.44),(.5,.35,.5)),_sphere((0,0,.8),(.45,.4,.4),1.1)]+[_sphere((x,0,.35),(.2,.25,.45)) for x in (-.3,.3)]),
-    'ball': (('공','ball'), [_sphere((0,0,.5),(1,1,1)),_sphere((0,-.46,.5),(.2,.08,.2),.7)]),
+    'ball': (('공','축구공','축구 볼','농구공','배구공','야구공','테니스공','탁구공','골프공','볼링공',
+              'ball','soccer ball','tennis ball',
+              'ping pong ball','golf ball','bowling ball'),
+             [_sphere((0,0,.5),(1,1,1)),_sphere((0,-.46,.5),(.2,.08,.2),.7)]),
 }
 
 

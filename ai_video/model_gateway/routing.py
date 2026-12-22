@@ -414,8 +414,7 @@ async def routed_post(http, openai_key, path, body, *, config=None, allow_fallba
             error = caught
             code = type(caught).__name__
         selected_model = route.model if route else canonical_model(body.get('model'))
-        if (attempt or not allow_fallback or selected_model == fallback_model or safety
-                or (read_timeout is not None and isinstance(error, httpx.ReadTimeout))):
+        if attempt or not allow_fallback or selected_model == fallback_model or safety:
             break
         _log_failure(body, route, response.status_code if response is not None else '-',
                      code, response=response, level=logging.DEBUG,

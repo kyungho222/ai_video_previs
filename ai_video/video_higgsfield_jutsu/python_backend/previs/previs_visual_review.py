@@ -109,18 +109,20 @@ def validate_review(value):
         raise ValueError('프리비즈 영상 검토 필수 항목이 누락되었습니다.')
     issues = [{'path': 'renderedVideo.' + c['category'], 'message': c['detail'],
                'times': c['times'], 'status': c['status']} for c in checks if c['status'] != 'pass']
-    return {**value, 'issues': issues, 'status': 'issues_found' if issues else 'passed'}
+    status = ('issues_found' if any(row['status'] == 'issue' for row in issues)
+              else 'unverified' if issues else 'passed')
+    return {**value, 'issues': issues, 'status': status}
 
 
-async def review_previs(request, model, archive, job, emit):
+async def review_previs(request, model, archive, job, emit, *, reuse_render=False):
     attempts = job.setdefault('previsVisualReviews', [])
     record = {'attempt': len(attempts) + 1, 'status': 'reviewing'}
     attempts.append(record)
     emit('checkpoint', None)
     try:
-        item = next(m for m in job['media'] if m.get('mediaType') == 'video/mp4')
-        # Separate candidate keys prevent a repaired render from reusing an old MP4.
-        saved = await archive.save(str(uuid4()), 0, item)
+        index, item = next((i, m) for i, m in enumerate(job['media']) if m.get('mediaType') == 'video/mp4')
+        # The final render's archive is reused when the worker publishes its response.
+        saved = await archive.save(job['id'], index, item) if reuse_render else await archive.save(str(uuid4()), 0, item)
         record['candidateArchive'] = saved['archive']
         source = archive.path(saved['archive']['key'])
         directory = archive.root / 'runtime/previs-reviews' / job['id'] / str(record['attempt'])
@@ -134,11 +136,18 @@ async def review_previs(request, model, archive, job, emit):
                                [(f'Actual rendered previs chronological contact sheet {i + 1}', path)
                                 for i, path in enumerate(sheets)])
         record.update(validate_review(result))
+        for check in record['checks']:
+            if any(time < 0 or time > job['duration'] for time in check['times']):
+                raise ValueError('review time outside rendered clip')
     except Exception as error:
+        record.pop('issues', None)
+        record.pop('checks', None)
+        record.pop('summary', None)
         record['status'] = 'unavailable'
         record['errorType'] = type(error).__name__
         emit('checkpoint', None)
-        raise RuntimeError('프리비즈 영상과 요청의 일치 검증을 완료하지 못했습니다.') from None
-    emit('log', f"[previs-visual-review] 요청·영상 비교 {record['attempt']}/2 · {record['status']} · 문제 {len(record['issues'])}개")
+        emit('log', f"[previs-visual-review] 프레임 검수 미확인 · {record['errorType']}")
+        return record
+    emit('log', f"[previs-visual-review] 요청·영상 비교 {record['attempt']}차 · {record['status']} · 문제 {len(record['issues'])}개")
     emit('checkpoint', None)
     return record

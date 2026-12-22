@@ -185,7 +185,7 @@ class MediaArchive:
             if field in job:
                 data[field] = job[field]
         if job.get('pipelineTiming'):data['pipelineTiming']=job['pipelineTiming']
-        for field in ('initialDesignModel','repairModel','runtimeCorrectionBudget','runtimeCorrectionAttempts','runtimeRepairDesignBudget','pythonValidationWarnings','previsFallback','hybridMotion','executionPreflight','designCoverage','sceneRenderGate','previsRegeneration','previsControlHolds','previsDisplayChanges'):
+        for field in ('initialDesignModel','repairModel','runtimeCorrectionBudget','runtimeCorrectionAttempts','runtimeRepairDesignBudget','pythonValidationWarnings','previsFallback','hybridMotion','executionPreflight','designCoverage','sceneRenderGate','previsRegeneration','previsControlHolds','previsDisplayChanges','scopedPreflight','aiRepairBudget','previsVisualReviews'):
             if field in job:data[field]=job[field]
         target = self.safe_path(Path("runtime/archive") / ("scene-" + job_id + ".json"))
         target.parent.mkdir(parents=True, exist_ok=True)

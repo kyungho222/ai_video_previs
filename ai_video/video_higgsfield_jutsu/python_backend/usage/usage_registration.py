@@ -198,6 +198,8 @@ def video_source_usage(service, descriptor, reference=None):
               or history.get('usageMemberId') or settings.get('mb_id'))
     if member:
         source['usageMemberId'] = member
+    if scenario.get('job_id'):
+        source['scenarioSessionId'] = scenario['job_id']
     if not source.get('usageJobId'):
         source['usageJobId'] = history.get('usageJobId') or scenario.get('usageJobId') or scenario.get('job_id')
     return source
@@ -228,6 +230,9 @@ async def prepare_video_usage(service, options, body, *, source, previous_job, s
             options['productionJobId'] = root_id or body['requestId']
     elif 'productionJobId' in saved:
         options['productionJobId'] = saved['productionJobId']
+    scenario_id = saved.get('videoLogScenarioJobId') if previous_job is not None else inherited.get('scenarioSessionId')
+    if scenario_id:
+        options['videoLogScenarioJobId'] = scenario_id
     prepare_video_log_options(options, previous_job)
     if saved.get('usageMemberId'):
         options['usageMemberId'] = saved['usageMemberId']
@@ -273,6 +278,7 @@ def record_video_usage(manager, job_id):
                    'usageLogEnabled': True, 'usageLogOverride': options.get('usageLogOverride') is True,
                    'job_id': options.get('productionJobId') or options.get('usageJobId') or source.get('usageJobId') or source_id or job_id,
                    'execution_job_id': job_id, 'source_job_id': source_id,
+                   'scenario_job_id': options.get('videoLogScenarioJobId') or source.get('scenarioSessionId'),
                    'session_id': options.get('usageSessionId') or source.get('sessionId'), 'request_id': options.get('usageRequestId'), 'job_type': VIDEO}
         if report_upload and not usage_database_allowed(context['db_name'], override=context['usageLogOverride']):
             log_upload_skipped(job_id, '최종 영상', 'DB 등록 대상 아님')

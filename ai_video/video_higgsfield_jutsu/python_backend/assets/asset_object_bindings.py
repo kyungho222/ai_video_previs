@@ -201,7 +201,11 @@ def resolve_scene_asset_bindings(assets, subjects, *, saved=(), proposals=(), re
             if words:
                 # Descriptive labels can end in a catalog name, e.g. a branded mug.
                 for name in names:
-                    parts = re.findall(r'[^\W_]+', name)
+                    # Asset labels may end with an inventory sequence number.
+                    # Remove it only for catalog matching, never for exact name matches.
+                    without_sequence = re.sub(r'[\s_-]*[0-9]+$', '', name)
+                    tokens.add(without_sequence)
+                    parts = re.findall(r'[^\W_]+', without_sequence)
                     if parts and parts[-1] in catalog_roles:
                         tokens.update(parts)
             return {catalog_roles[token] for token in tokens if token in catalog_roles}

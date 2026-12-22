@@ -24,7 +24,7 @@ class MappingRequestInterrupted(RuntimeError):
 
 async def request_openai(http, api_key, path, body, emit, *, stage_label=None, sleep=asyncio.sleep,
                          usage_sink=None, job_id=None, session_id=None, allow_fallback=True,
-                         gemma_fallback_read_timeout=None, fallback_model=FALLBACK_MODEL):
+                         gemma_fallback_read_timeout=None, fallback_model=FALLBACK_MODEL, max_attempts=2):
     stage = body.get('text',{}).get('format',{}).get('name','')
     mapping_request = path == 'responses' and stage == 'spatial_asset_mapping'
     if path == 'responses' and not mapping_request and 'max_output_tokens' not in body:
@@ -48,9 +48,9 @@ async def request_openai(http, api_key, path, body, emit, *, stage_label=None, s
     meter = model_attempt_meter(path, body, usage_sink, job_id=job_id, session_id=session_id, stage_label=stage_label)
 
     try:
-        for attempt in range(2):
+        for attempt in range(max_attempts):
             delay = float(2**attempt)
-            may_retry_design = attempt == 0 and stage == 'previs_scene_design'
+            may_retry_design = attempt + 1 < max_attempts and stage == 'previs_scene_design'
             try:
                 response = await routed_post(http, api_key, path, body, allow_fallback=allow_fallback,
                                              on_attempt=meter, fallback_model=fallback_model,
@@ -89,7 +89,7 @@ async def request_openai(http, api_key, path, body, emit, *, stage_label=None, s
                 if response.is_success:
                     retry = True
                     reason = "INVALID_JSON_RESPONSE"
-                if not retry or attempt == 1:
+                if not retry or attempt + 1 == max_attempts:
                     if may_retry_design:
                         logging.getLogger('uvicorn.error').warning(
                             '[model-routing] 호출 실패 · stage=%s · provider=%s · model=%s · %s',
@@ -120,13 +120,13 @@ async def request_openai(http, api_key, path, body, emit, *, stage_label=None, s
                     route_metadata = fallback_route
                     body = {**body, 'model':fallback_route['model']}
                 reason = type(error).__name__
-                if attempt == 1:
+                if attempt + 1 == max_attempts:
                     raise RuntimeError(
-                        f"AI {label} 연결·응답 대기가 2회 실패했습니다 ({reason})."
+                        f"AI {label} 연결·응답 대기가 {max_attempts}회 실패했습니다 ({reason})."
                     ) from error
             emit(
                 "log",
-                f"[previs-recovery] AI {label} 일시 오류 ({reason}) · {delay:g}초 후 {attempt+2}/2차 재시도",
+                f"[previs-recovery] AI {label} 일시 오류 ({reason}) · {delay:g}초 후 {attempt+2}/{max_attempts}차 재시도",
             )
             await sleep(delay)
     finally:

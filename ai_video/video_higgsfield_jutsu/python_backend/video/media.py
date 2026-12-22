@@ -398,6 +398,17 @@ class VideoAssets:
         path = self.root / (asset_id + extension)
         if not path.is_file() or path.is_symlink():
             raise FileNotFoundError("선택한 에셋을 찾을 수 없습니다.")
+        if extension == ".png":
+            from ..assets.character_provenance import PHOTO_REFERENCE_CHARACTER_ID, photo_reference_character_id
+
+            # Older imports can have the original PNG marker without a matching sidecar field.
+            if not photo_reference_character_id(data):
+                try:
+                    with Image.open(path) as image:
+                        if image.format == "PNG" and (character_id := photo_reference_character_id(image.info)):
+                            data[PHOTO_REFERENCE_CHARACTER_ID] = character_id
+                except (OSError, Image.DecompressionBombError):
+                    raise AssetError("에셋 이미지의 정보를 읽을 수 없습니다.") from None
         return data, path
 
     def resolve(self, asset_ids):

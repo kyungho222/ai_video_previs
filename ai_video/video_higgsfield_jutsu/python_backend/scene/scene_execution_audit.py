@@ -378,7 +378,8 @@ def _planned_possession_gaps(source, design):
                     key=lambda track: (track['end'], track.get('ownership') == 'transfer'))
     gaps = []
     event = 0
-    for shot in sorted(shots, key=lambda row: row['end']):
+    ordered = sorted(shots, key=lambda row: row['end'])
+    for index, shot in enumerate(ordered):
         while event < len(events) and events[event]['end'] <= shot['end'] + 1e-6:
             track = events[event]
             event += 1
@@ -392,6 +393,15 @@ def _planned_possession_gaps(source, design):
             else:
                 holders.add((actor, prop))
         for goal in (shot.get('continuity') or {}).get('heldAfter', ()):
+            # A card-level outcome can be copied onto each of its camera beats.
+            # Evaluate a repeated outcome at the end of its contiguous run.
+            following = ordered[index + 1] if index + 1 < len(ordered) else {}
+            if (shot.get('sourceCard') is not None and following.get('sourceCard') == shot['sourceCard']
+                    and goal in (following.get('continuity') or {}).get('heldAfter', ())
+                    and any(track.get('subject') == goal['owner'] and track.get('target') == goal['prop']
+                            and track.get('ownership') != 'release' and shot['end'] <= track['start']
+                            and track['end'] <= following['end'] for track in events[event:])):
+                continue
             quote = goal['sourceQuote']
             if quote and quote in source and (goal['owner'], goal['prop']) not in holders:
                 gaps.append({'kind': 'source_possession_missing', 'status': 'mismatch',

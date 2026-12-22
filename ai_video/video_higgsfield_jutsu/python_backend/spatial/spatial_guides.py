@@ -1330,6 +1330,7 @@ class SpatialGuideBuilder:
         binding_source=None,
         appearance_contract=None,
         appearance_repairs=None,
+        wardrobe_bindings=None,
         automatic_wardrobe=None,
         casting_scope=None,
         casting_order=None,
@@ -1379,7 +1380,7 @@ class SpatialGuideBuilder:
             validate_cast(bundle)
         from ..assets.character_direction import (resolve_scene_appearance, recover_authored_appearance,
                                           guide_appearance_at, match_wardrobe_references,
-                                          unassigned_wardrobe_indices)
+                                          unassigned_wardrobe_indices, wardrobe_binding_rows)
         from ..previs.previs_reference import derive_execution_object_links
         from ..scene.scene_intent import authored_entrance_cards, source_scene_sections
         design = appearance_contract or {}
@@ -1411,7 +1412,7 @@ class SpatialGuideBuilder:
             subjects=appearance_design.get('subjects', []), bindings=[*mapped_objects,
                 *((execution_contract or {}).get('assetBindings') or []), *bundle.get('assetObjectBindings', [])],
             appearance_recovery=appearance_recovery, previs_samples=(execution_contract or {}).get('samples', ()),
-            job_id=job_id)
+            job_id=job_id, resolved_bindings=wardrobe_bindings)
         from ..assets.character_direction import apply_bound_wardrobe_defaults
         appearance_design, wardrobe_defaults = apply_bound_wardrobe_defaults(
             appearance_design, requested_timeline, wardrobe_links, latest=user_request or brief,
@@ -1422,9 +1423,7 @@ class SpatialGuideBuilder:
                 appearance_design, automatic_wardrobe, wardrobe_links.values())
         if appearance_scenes and (wardrobe_defaults or automatic_wardrobe):
             requested_timeline = resolve_scene_appearance(appearance_design, [], appearance_scenes[-1]['end'])
-        bundle['wardrobeBindings'] = [{'assetIndex': index, 'assetId': assets[index-1]['id'],
-                                      'objectId': wearer, 'purpose': 'wear'}
-                                     for index, wearers in wardrobe_links.items() for wearer in wearers]
+        bundle['wardrobeBindings'] = wardrobe_binding_rows(assets, wardrobe_links)
         omitted_wardrobe = unassigned_wardrobe_indices(assets, wardrobe_links, bindings=[
             *((execution_contract or {}).get('assetBindings') or []), *bundle.get('assetObjectBindings', [])])
         source_request = user_request or brief

@@ -14,7 +14,7 @@ from PIL import Image
 from ..video.errors import GuideError
 from ..policy.prompt_filter import MODEL_INPUT_GUARD, attach_presentation_rules
 from ..assets.character_asset_policy import SINGLE_CHARACTER_RULE
-from ..video.policy import ASSET_AUTHORITY_RULES, BACKGROUND_REFERENCE_RULES
+from ..video.policy import ASSET_AUTHORITY_RULES, BACKGROUND_ASSET_STAGING_RULE, BACKGROUND_REFERENCE_RULES
 from ..previs.previs_reference import scene_brief_for_frame
 from .spatial_guide_verification import geometry_warning_summary, guide_verification_diagnostic
 
@@ -271,6 +271,16 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
         ref['appearance'] for ref in bundle['mapping'].get('environmentReferences', ())
         if isinstance(ref.get('appearance'), str) and ref['appearance'].strip()
     ))
+    background_indices = {
+        index for index, asset in enumerate(assets, 1) if asset.get('role') in ('background', 'environment')
+    }
+    background_paths = [asset['path'] for index, asset in enumerate(assets, 1) if index in background_indices]
+    authority_rules = GUIDE_ASSET_AUTHORITY_RULES
+    if background_paths:
+        authority_rules = ASSET_AUTHORITY_RULES.replace(
+            BACKGROUND_REFERENCE_RULES,
+            'Use matching prop references for type, appearance and materials. ' + BACKGROUND_ASSET_STAGING_RULE,
+        )
     for frame in frames:
         index = frame["index"]
         entry = next((item for item in bundle["guides"] if item["index"] == index), None)
@@ -388,7 +398,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     max(16, round(height * scale / 16) * 16),
                 )
                 entities = []
-                visible_indices = set()
+                visible_indices = set(background_indices)
                 hidden = []
                 for entity in frame_mapping["entities"]:
                     sample = next(
@@ -462,8 +472,10 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     appearance_request = {'source': 'sceneBrief'}
                 prompt = (
                     (SINGLE_CHARACTER_RULE+' ' if self.character_layout=='single' else '') +
-                    GUIDE_ASSET_AUTHORITY_RULES + ' ' + ACTIVITY_SPACE_RULES +
-                    "Edit Image 1 as an exact camera-layout reconstruction at this SINGLE instant. "
+                    authority_rules + ' ' + ACTIVITY_SPACE_RULES +
+                    ("Reframe the supplied background using Image 1 as a staging guide at this SINGLE instant. "
+                     if background_paths else
+                     "Edit Image 1 as an exact camera-layout reconstruction at this SINGLE instant. ") +
                     "Resolve input conflicts by these separate authorities, before considering scene descriptions: "
                     "Authored offscreen exclusions override projected visibility. Remove those actors from this frame "
                     "even if the rough layout contains a partial proxy or an earlier reference shows them. "
@@ -473,8 +485,12 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     "A wardrobe reference shows the named person's clothing. Dress that person in it; never stage it as a separate object or copy clothing from the identity reference. "
                     "Image 1 supplies NO final character appearance. "
                     "Replace its neutral proxy bodies completely; do not retain proxy geometry with a texture applied. "
-                    "2. LAYOUT GEOMETRY: Image 1 alone is authoritative for camera viewpoint, framing, facing direction, subject centers, "
-                    "approximate bounding-box scale, poses, supports, contact and occlusion. "
+                    + ("2. LAYOUT GEOMETRY: Use backgroundReferenceImages for room geometry and furniture placement. "
+                       "Image 1 supplies shot intent, facing, subjects and action phase. Its projected positions and "
+                       "camera placement may shift for clearances and contacts in the supplied space. "
+                       if background_paths else
+                       "2. LAYOUT GEOMETRY: Image 1 alone is authoritative for camera viewpoint, framing, facing direction, subject centers, "
+                       "approximate bounding-box scale, poses, supports, contact and occlusion. ") +
                     "Never copy the asset images' subject scale, position or pose. "
                     "Keep a coherent support surface, human scale, perspective "
                     "and contact lighting around the established actors. Preserve Image 1's front/side/back view. "
@@ -482,8 +498,11 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                     "Do not execute later actions early. "
                     "Keep animals perched as shown and preserve the composition. "
                     "Maintain connected indoor/outdoor geography and persistent doorway, wall and prop structures across endpoints. "
-                    "The normalized bbox for each entity is a spatial constraint: retain its screen center and approximate extent with natural asset proportions. "
-                    "Rebuild this instant's environment from sceneBrief, replacing neutral proxy backgrounds. "
+                    + ("Use proxy boxes as a starting point for relative framing. Preserve the background asset’s "
+                       "architecture, furniture positions and their spatial relationships while adapting the staging. "
+                       if background_paths else
+                       "The normalized bbox for each entity is a spatial constraint: retain its screen center and approximate extent with natural asset proportions. "
+                       "Rebuild this instant's environment from sceneBrief, replacing neutral proxy backgrounds. ") +
                     "Only listed visible story entities may appear; environment dressing must not add foreground actors or interfere with their actions. "
                     "Excluded/offscreen story entities MUST remain absent, even when in the overall story. "
                     "No panels, labels, text annotations or reference sheets. "
@@ -500,6 +519,8 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                             "userAppearanceRequest": appearance_request,
                             "requestedAppearance": visible_appearance,
                             "visibleEntities": entities,
+                            **({"backgroundReferenceImages": sorted({edit_indices[i] for i in background_indices})}
+                               if background_paths else {}),
                             'environmentMood': environment_mood,
                             "excludedEntities": sorted(set(hidden) | hidden_objects),
                         },
@@ -534,15 +555,19 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                 if entry.get("verification"):
                     body["prompt"] += (
                         " REPAIR INSTRUCTIONS: Compare the original layout (Image 1) with the rejected last image. "
-                        "Fix each verification issue using the original camera angle, depth order, relative sizes, "
-                        "bounding boxes and occlusion. For an oblique lineup, keep its diagonal recession and "
-                        "overlap where shown. Preserve the asset identity and keep the original layout as the target. "
+                        + ("Use the numbered background images to correct room and furniture placement. "
+                           "Fit actors, props and camera into that space while preserving shot intent and contacts. "
+                           if background_paths else
+                           "Fix each verification issue using the original camera angle, depth order, relative sizes, "
+                           "bounding boxes and occlusion. For an oblique lineup, keep its diagonal recession and "
+                           "overlap where shown. Preserve the asset identity and keep the original layout as the target. ") +
                         "Verification issues: "
                         + json.dumps({'issues':entry["verification"]["issues"],
                                       'geometryReview':entry['verification'].get('geometryReview')}, ensure_ascii=False)
-                        + " Resolve uncertain composition against Image 1: retain its crop and subject size, "
-                          "and keep performers on their source support surface, never in front of it. "
-                          "Camera motion must not be replaced with actor locomotion."
+                        + ("" if background_paths else
+                           " Resolve uncertain composition against Image 1: retain its crop and subject size, "
+                           "and keep performers on their source support surface, never in front of it. "
+                           "Camera motion must not be replaced with actor locomotion.")
                     )
                     body["images"].append({"image_url": image_data_url(target)})
                 entry['inputBudget'] = {
@@ -585,10 +610,17 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                         max_sheets=2-int(previous_path is not None), exclude_roles=('background', 'environment'))
                     verification, verification_attempts = await verify_guide_response(
                         self.analyze,
-                        ACTIVITY_SPACE_RULES + GUIDE_ASSET_AUTHORITY_RULES + " " +
+                        ACTIVITY_SPACE_RULES + authority_rules + " " +
                         "Verify the edited guide: first image=rough layout, next "
                         + str(len(verify_sheets))
-                        + "=numbered asset contact sheets, then an optional previous-scene reference, final image=generated spatial guide. "
+                        + "=numbered asset contact sheets, then " + str(len(background_paths))
+                        + " background asset images, then an optional previous-scene reference, final image=generated spatial guide. "
+                        + ("Judge locationContinuityPreserved against the supplied background images. Compare visible "
+                           "architecture, relative furniture placement and newly revealed areas. Judge camera composition "
+                           "by shot intent and relative staging. Allow physically necessary reframing or repositioning "
+                           "while preserving facing, cast count, action phase and required contacts. "
+                           if background_paths else "")
+                        +
                         "Contact sheet regions and source references: " + json.dumps(verify_refs, ensure_ascii=False) + ". "
                         "For roles listed in appearanceAuthority, use the assigned image to judge face, apparent age and gender. "
                         "An age or gender difference between the asset and the role is a casting choice: asset matches that differ from the role description are valid. "
@@ -604,9 +636,13 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                         "Compare visible garment features against the assigned outfit image and any specified attributes. "
                         "Different generic labels for the same visually matching outfit are not a mismatch. "
                         +
-                        "A textured proxy or extra mannequin is a failure. Do not require an off-screen entity to appear. For each issue specify the correction needed from the original layout, including perspective and overlap when relevant. "
-                        "Check locationContinuityPreserved against the scene brief and source layout: retain the indoor/outdoor "
-                        "location and connected doorways at this timestamp. Use the previous-scene reference, when present, "
+                        "A textured proxy or extra mannequin is a failure. Do not require an off-screen entity to appear. "
+                        "For each issue specify the correction needed, including perspective and overlap when relevant. "
+                        + ("Check that newly visible areas connect naturally to the depicted location. "
+                           if background_paths else
+                           "Check locationContinuityPreserved against the scene brief and source layout: retain the "
+                           "indoor/outdoor location and connected doorways at this timestamp. ") +
+                        "Use the previous-scene reference, when present, "
                         "to check architecture, landmarks, lighting and persistent prop continuity. Allow explicit location changes "
                         "and time jumps in the brief. Do not require identical screen positions or poses: use the current layout "
                         "and action phase to judge natural state progression. Check sceneStatePreserved for the exact action phase, "
@@ -628,9 +664,10 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                             ensure_ascii=False,
                         ),
                         [frame["path"]] + list(verify_sheets)
+                        + background_paths
                         + ([previous_path] if previous_path else [])
                         + [target], model=self.model, index=index,
-                        expected_geometry=[{'id':entity['id'],
+                        expected_geometry=None if background_paths else [{'id':entity['id'],
                             **({'authoredOffscreen': True} if entity['label'] in hidden_objects else {}),
                             **{k:next(s for s in entity['frames'] if s['index']==index)[k] for k in ('visible','bbox')}}
                             for entity in frame_mapping['entities']

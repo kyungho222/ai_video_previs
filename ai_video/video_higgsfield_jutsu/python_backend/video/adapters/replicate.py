@@ -158,6 +158,9 @@ class ReplicateVideoAdapter:
     def configured(self):
         return bool(self.token)
 
+    def _classify_failure(self, error):
+        return _privacy_failure(error)
+
     async def _request(self, method, path, action, **kwargs):
         if not self.configured:
             raise VideoError("Replicate 영상 생성을 위한 Replicate API 인증이 필요합니다.")
@@ -278,7 +281,7 @@ class ReplicateVideoAdapter:
                 raise VideoError("Replicate 결과 영상 주소를 확인할 수 없습니다.")
             result["video_url"] = url
         elif result['task_status'] in ('FAILED', 'CANCELED') and isinstance(data.get('error'), str):
-            if result['task_status'] == 'FAILED' and (failure := _privacy_failure(data['error'])):
+            if result['task_status'] == 'FAILED' and (failure := self._classify_failure(data['error'])):
                 result['provider_failure'] = {**failure, 'provider': self.capabilities.provider,
                                               'model': self.capabilities.model}
                 return result
@@ -304,6 +307,8 @@ class ReplicateVideoAdapter:
     @staticmethod
     def failure_message(result):
         failure = result.get('provider_failure') or {}
+        if failure.get('code') == 'FaceDetectionSuspect':
+            return 'HappyWan 공급사가 얼굴 감지 정책에 따라 영상 생성을 거절했습니다.'
         if failure.get('kind') == 'reference_image_privacy':
             stylesheet = (failure.get('imageAsset') or {}).get('stylesheetId')
             asset = f'디자인시트 {stylesheet}번 참조 이미지' if type(stylesheet) is int else '참조 이미지'
@@ -513,6 +518,12 @@ class HappyWanAdapter(ReplicateVideoAdapter):
         min_duration=2, max_duration=45, use_wan_direction=True,
         audio_reference_control="general_reference_not_speaker_bound",
     )
+
+    def _classify_failure(self, error):
+        if re.search(r'\bE005\b', error) and re.search(r'\bFaceDetectionSuspect\b', error):
+            return {'kind': 'content_policy_violation', 'code': 'FaceDetectionSuspect',
+                    'outerCode': 'E005', 'retryable': False}
+        return super()._classify_failure(error)
 
     async def upload(self, path, region, *, media_type="video/mp4"):
         if media_type.startswith("video/"):

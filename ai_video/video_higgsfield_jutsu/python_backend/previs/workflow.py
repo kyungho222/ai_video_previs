@@ -18,6 +18,7 @@ from ..integrations.remote_tools import operation_recovery_needed
 from .execution import run_scene, SceneDesignError, SceneQualityGateError, execution_validation_issues
 from .projects import invoke, ensure_project
 from .jobs import execute_job
+from .quality_control import REPAIR_LIMIT, REPAIR_STAGE
 from ..blender_previs.generation import (
     ANALYSIS_STAGE as BLENDER_ANALYSIS_STAGE, MODE as DIRECT_BLENDER,
     MODEL as DIRECT_BLENDER_MODEL, STAGE as BLENDER_SCRIPT_STAGE,
@@ -70,7 +71,7 @@ async def _build_with_regeneration(request, client, job, history, emit, *, warni
                                          correction_request=request, review_request=request, prepared='executionBytes' in job.get('sceneAdapter', {}))
             has_rendered_video = any(item.get('mediaType') == 'video/mp4' for item in (output.get('media') or ()))
             if output.get('completionStatus') == 'incomplete' and not (
-                job.get('validationWarningsOnly') and has_rendered_video
+                has_rendered_video and (job.get('validationWarningsOnly') or output.get('previsModelHandoff'))
             ):
                 raise SceneDesignError('프리비즈 결과가 불완전합니다.',
                                        (output.get('requestCompliance') or {}).get('issues'),
@@ -208,15 +209,32 @@ async def run(agent, job, history, emit):
         emit('log', '[previs-mode] Gemma 단독 검증 · 대체 모델 차단 · 최초 설계 요청 최대 180초')
     job['designBudget'] = {'used': 0, 'limit': DESIGN_ATTEMPT_LIMIT}
     # Keep the current scene pipeline and record quality findings without blocking the render.
+    repair_budget = None
     if not direct_script:
         job['regenerateIncomplete'] = True
         job['validationWarningsOnly'] = True
+        job['scopedExecutionQuality'] = True
+        repair_budget = job.setdefault('aiRepairBudget', {'used': 0, 'limit': REPAIR_LIMIT, 'attempts': []})
+        repair_budget['limit'] = REPAIR_LIMIT
     async with httpx.AsyncClient(timeout=httpx.Timeout(180, connect=15), transport=agent.transport,
                                  follow_redirects=False) as http:
         async def request(path, body, *, stage_label=None):
             response_format = body.get('text', {}).get('format', {}).get('name')
             admission = path == 'responses' and response_format in PROMPT_FILTER_FORMATS
-            execution_review = stage_label == '프리비즈 실행 전 AI 검증'
+            execution_review = stage_label in ('프리비즈 실행 전 AI 검증', '프리비즈 요청·영상 일치 검증')
+            repair_stage = stage_label in (
+                REPAIR_STAGE, PARTIAL_REPAIR_STAGE, DESIGN_REPAIR_STAGE, PREFLIGHT_REPAIR_STAGE, HYBRID_MOTION_STAGE,
+                '프리비즈 손 점유 설계 보정', '프리비즈 자세 지지 보정',
+            )
+            if repair_stage and repair_budget is not None:
+                job['aiRepairBudget'] = repair_budget
+                if repair_budget['used'] >= REPAIR_LIMIT:
+                    raise RuntimeError('작업당 AI 설계 보정 한도 2회 도달')
+                repair_budget['used'] += 1
+                body = {**body, 'model': job.get('initialDesignModel') or job['initialDesignRequestedModel']}
+                repair_budget['attempts'].append({'stage': stage_label, 'model': body['model']})
+                emit('log', f"[previs-feedback] AI 보정 {repair_budget['used']}/{REPAIR_LIMIT}회 · {stage_label}")
+                emit('checkpoint', None)
             direct_stage = stage_label in (BLENDER_ANALYSIS_STAGE, BLENDER_SCRIPT_STAGE, HYBRID_MOTION_STAGE, SHARED_FIX_STAGE)
             repair_record = {
                 PARTIAL_REPAIR_STAGE: 'sceneAdapterCompletion',
@@ -228,7 +246,7 @@ async def run(agent, job, history, emit):
             if gemma_only and path == 'responses' and not admission:
                 body = {**body, 'model': model}
             if path == 'responses' and not admission:
-                if not repair_record and not execution_review and not direct_stage and stage_label != INITIAL_DESIGN_STAGE:
+                if not repair_record and not repair_stage and not execution_review and not direct_stage and stage_label != INITIAL_DESIGN_STAGE:
                     body = {**body, 'model': model}
                 elif body.get('model') not in available_models():
                     raise ValueError('프리비즈 설계·보정 모델이 지원 모델 목록에 없습니다.')
@@ -258,9 +276,10 @@ async def run(agent, job, history, emit):
                 async with asyncio.timeout(timeout):
                     response = await request_openai(
                         http, agent.api_key, path, body, emit, stage_label=stage_label,
-                        allow_fallback=not (gemma_only or admission or repair_record or execution_review or direct_stage),
+                        allow_fallback=not (gemma_only or admission or repair_record or repair_stage or execution_review or direct_stage),
                         gemma_fallback_read_timeout=90 if stage_label == INITIAL_DESIGN_STAGE and not gemma_only else None,
-                        usage_sink=record_usage, job_id=job['id'], session_id=job.get('sessionId'))
+                        usage_sink=record_usage, job_id=job['id'], session_id=job.get('sessionId'),
+                        max_attempts=1 if repair_stage or response_format == 'previs_output_review' else 2)
             except TimeoutError:
                 if timeout is None:
                     raise
@@ -283,8 +302,24 @@ async def run(agent, job, history, emit):
             if direct_script:
                 return await execute_direct_previs(request, agent.client, job, history, emit)
             result = await build_scene(request, agent.client, job, history, emit)
+            archive = getattr(agent, 'archive', None)
+            if archive is not None and any(item.get('mediaType') == 'video/mp4' for item in job.get('media', ())):
+                from .previs_visual_review import review_previs
+
+                async def visual_request(path, body):
+                    return await request(path, {**body, 'max_output_tokens': 2400},
+                                         stage_label='프리비즈 요청·영상 일치 검증')
+
+                review = await review_previs(visual_request, DEFAULT_INITIAL_DESIGN_MODEL, archive, job, emit, reuse_render=True)
+                result['previsVisualReview'] = {
+                    key: review[key] for key in ('status', 'summary', 'checks', 'issues', 'errorType') if key in review
+                }
+                from .rendering import completion_result
+                result.update(completion_result(job))
             if gemma_json:
                 await propose_shared_fix(job, request, emit)
             return result
         finally:
+            if repair_budget is not None:
+                job['aiRepairBudget'] = repair_budget
             emit('log', f'[previs-timing] 설계·Python 실행 전체: {time.monotonic() - started:.2f}초')

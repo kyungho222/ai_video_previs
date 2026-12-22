@@ -87,8 +87,13 @@ def _surface_contains(point,footprint,tolerance=.02):
     return not signs or all(signs) or not any(signs)
 
 
-def validate_environment_execution(plan, frames, *, excluded_by_frame=None, rest_dimensions=None):
+def validate_environment_execution(plan, frames, *, excluded_by_frame=None, rest_dimensions=None, contact_checks=()):
     """Check final measured visibility and support contact; missing evidence never proves success."""
+    confirmed_releases = {(row['subject'], row['target'], time): row['releaseTime']
+                          for row in contact_checks
+                          if row.get('kind') == 'release_support' and row.get('status') == 'observed'
+                          for time in row.get('contactTimes', ()) if time >= row['releaseTime']}
+    placement_details = {}
     roles=scene_visibility_roles(plan);checks=[]
     relations=(plan.get('spatialContext') or {}).get('relations',[])
     declarations={s['id']:s for s in plan['subjects']}
@@ -197,9 +202,16 @@ def validate_environment_execution(plan, frames, *, excluded_by_frame=None, rest
                 status='observed' if (target.get('rendered') is True and distance<=.06+1e-8
                     and _surface_contains(point,surface.get('footprint',[]))) else 'missing'
             intersection=(relation['subject'],relation['target']) in collisions
+            release = confirmed_releases.get((relation['subject'], relation['target'], time))
+            if (intersection and status == 'observed' and release is not None
+                    and declarations[relation['subject']]['kind'] == 'prop'
+                    and actor.get('placedOn') == relation['target']):
+                placement_details[(relation['subject'], relation['target'], release)] = {
+                    'subject':relation['subject'], 'target':relation['target'], 'time':release}
+                intersection = False
             checks.append({'kind':'support_contact','subject':relation['subject'],'target':relation['target'],
                            'time':time,'status':'missing' if intersection else status,'verticalError':distance,
                            **({'reason':'support_mesh_intersection'} if intersection else {})})
     issues=[c for c in checks if c['status']!='observed']
     return {'passed':not issues,'status':'sampled' if checks else 'not_applicable',
-            'checks':checks,'issues':issues,'evidence':'evaluated_blender_geometry'}
+            'checks':checks,'issues':issues,'placementDetails':list(placement_details.values()),'evidence':'evaluated_blender_geometry'}

@@ -493,9 +493,9 @@ def compact_hailuo_prompt(prompt, *, verified_sections=None):
             'reactions across cuts until changed, even if the reference simplifies them.'
         ),
         BACKGROUND_REBUILD_RULES: (
-            'Extend the depicted area into the same space. Reframe each shot with natural parallax. '
-            'Keep architecture, landmarks and fixed furniture in place. Honor cuts and location changes. '
-            'Keep the room stable throughout each continuous shot.'
+            'Keep background architecture and furniture in place. Fit actors, props and camera within that layout '
+            'while honoring actions, contacts, viewpoint and timing. Extend only newly revealed areas of the same space. '
+            'Use natural parallax and honor cuts and location changes.'
         ),
         _dialogue_audio_text([]): (
             'No dialogue or speech-like mouth movement. Rest mouths except for requested wordless reactions '
@@ -552,8 +552,9 @@ def _compact_hailuo_native_references(body):
     lines = body.split('\n')
     if BACKGROUND_REBUILD_RULES in lines:
         lines = [line for line in lines if line != 'Use the image references for the depicted parts of each location.']
-    background = ('Extend the depicted location from each directed viewpoint. Keep architecture, landmarks and fixed '
-                  'furniture spatially stable with natural parallax. Honor cuts/location changes; no morphs, slides or dissolves within shots.')
+    background = ('Keep background architecture and furniture in place. Fit actors, props and camera within that layout '
+                  'while honoring actions, contacts, viewpoint and timing. Extend only newly revealed areas of the same space. '
+                  'Use natural parallax and honor cuts and location changes.')
     rules = {
         BACKGROUND_REBUILD_RULES: background,
         _EVENT_BACKGROUND: background,

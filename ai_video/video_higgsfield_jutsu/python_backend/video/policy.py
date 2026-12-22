@@ -12,7 +12,12 @@ INDEPENDENT_REACTION_RULES = 'Characters react independently and causally. Prese
 
 BACKGROUND_USE = 'partial location reference for the depicted area, architecture and fixed objects'
 BACKGROUND_WIDE_USE = 'expanded location reference'
-BACKGROUND_FULL_USE = 'complete location reference; preserve the supplied layout and reframe it with the directed camera'
+BACKGROUND_FULL_USE = 'location layout authority for the depicted architecture and furniture arrangement'
+BACKGROUND_ASSET_STAGING_RULE = (
+    'Preserve the background asset’s visible architecture and furniture arrangement in world space. '
+    'When previs positions conflict with that layout, reposition actors, separate story props and camera within the space. '
+    'Keep authored actions, contacts, viewpoint intent and timing. Extend only newly revealed areas as the same connected space.'
+)
 BACKGROUND_LAYOUT_RULES = (
     'Keep visible architecture, landmarks and fixed furniture placement across shots. '
     'During camera movement, move the viewpoint through the same fixed room geometry with natural parallax. '
@@ -28,7 +33,7 @@ BACKGROUND_EXPANSION_RULE = (
     'and compose each shot from its requested camera viewpoint.'
 )
 BACKGROUND_REBUILD_RULES = (
-    BACKGROUND_EXPANSION_RULE + ' Keep visible architecture, landmarks and fixed furniture placement across shots. '
+    BACKGROUND_EXPANSION_RULE + ' ' + BACKGROUND_ASSET_STAGING_RULE + ' '
     'During camera movement, move the viewpoint through the same fixed room geometry and use natural parallax. '
     'Keep walls, windows, doors and furniture fixed in world space. Preserve requested cuts and location changes. '
     'Within an uninterrupted shot, avoid dissolving, morphing or sliding between different room layouts.'

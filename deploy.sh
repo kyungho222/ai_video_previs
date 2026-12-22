@@ -11,6 +11,8 @@ usage() {
   bash deploy.sh reload 1.0.0   기존 이미지로 배포 또는 롤백
   bash deploy.sh promote 1.0.0  reload와 동일
   bash deploy.sh push 1.0.0     빌드된 이미지를 레지스트리에 업로드
+  bash deploy.sh dev            개발 이미지 빌드
+  bash deploy.sh push dev       개발 이미지를 레지스트리에 업로드
   bash deploy.sh pull 1.0.0     레지스트리에서 이미지 다운로드
   bash deploy.sh logs [--since 30m]
   bash deploy.sh status
@@ -20,11 +22,15 @@ EOF
 }
 
 compose() { docker compose -f compose.yaml -f deploy.compose.yaml "$@"; }
-version_valid() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9][a-zA-Z0-9.-]*)?$ ]] && [ ${#1} -le 100 ]; }
+version_valid() { [[ "$1" == dev ]] || { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9][a-zA-Z0-9.-]*)?$ ]] && [ ${#1} -le 100 ]; }; }
 require_version() {
-    if ! version_valid "$1"; then echo '버전은 1.0.0 또는 1.0.0-rc1 형식이어야 합니다.' >&2; exit 1; fi
+    if ! version_valid "$1"; then echo '태그는 dev, 1.0.0 또는 1.0.0-rc1 형식이어야 합니다.' >&2; exit 1; fi
     export VERSION=$1
-    export IMAGE_REPOSITORY=${IMAGE_REPOSITORY:-registry.chatbaram.com/ai-pro-videocreate}
+    if [[ "$VERSION" == dev ]]; then
+        export IMAGE_REPOSITORY=${DEV_IMAGE_REPOSITORY:-registry.chatbaram.com/ai-pro-videocreate-dev}
+    else
+        export IMAGE_REPOSITORY=${IMAGE_REPOSITORY:-registry.chatbaram.com/ai-pro-videocreate}
+    fi
     IMAGE="$IMAGE_REPOSITORY:$VERSION"
 }
 deploy() {

@@ -1,5 +1,6 @@
 """One authored performance sequence, compiled to action and camera together."""
 from copy import deepcopy
+from itertools import groupby
 import math
 import re
 from .contract_validation import contract_issues
@@ -220,20 +221,54 @@ def sequential_grasp_actions(beat, *, source=None, subjects=()):
                           and all(actions[i].get('action')=='hold' for i in indices[1:])
                           and all(actions[i].get('ownership')!='release' for i in indices[:-1]))
             for slot,i in enumerate(indices)}
-    if not source:return slots
     from .scene_intent import source_scene_sections
     from ..scenario.contract import scene_directive
     from .scene_execution_links import _mentions_entity
     from .scene_relations import _PLACEMENT_RELEASE
-    sections=source_scene_sections(source);card=beat.get('card')
-    text=sections[card]['text'] if type(card) is int and 0<=card<len(sections) else source if not sections else ''
-    lines=[];in_action=True
-    for line in str(text).splitlines():
-        directive=scene_directive(line.strip())
-        if directive:in_action=directive[0]=='action'
-        if in_action:lines.append(line)
-    text='\n'.join(lines)
-    if re.search(r'동시에|동시|면서|simultaneously|at the same time|\b(?:while|whilst)\b',text,re.I) or not _PLACEMENT_RELEASE.search(text):return slots
+    sections = source_scene_sections(source or '')
+    card = beat.get('card')
+    text = sections[card]['text'] if type(card) is int and 0 <= card < len(sections) else source if not sections else ''
+    lines = []
+    in_action = True
+    for line in (text or '').splitlines():
+        directive = scene_directive(line.strip())
+        if directive:
+            in_action = directive[0] == 'action'
+        if in_action:
+            lines.append(line)
+    text = '\n'.join(lines)
+    intent = beat.get('intent') or ''
+    if re.search(r'동시에|동시|면서|simultaneously|at the same time|\b(?:while|whilst)\b',
+                 text + '\n' + intent, re.I):
+        return slots
+
+    # Trust the authored action order when it contains an actual release and a
+    # reach-to-acquisition chain on another prop, including a switch of hands.
+    prop_ids = {row['id'] for row in subjects if row.get('kind') == 'prop'}
+    gestures = {}
+    for index, action in enumerate(actions):
+        if isinstance(action, dict) and action_channel(action.get('action'), action.get('bodyPart')) == 'gesture':
+            gestures.setdefault(action.get('subject'), []).append(index)
+    for indices in gestures.values():
+        if any(actions[index].get('action') not in ('reach', 'hold')
+               or actions[index].get('ownership') == 'transfer'
+               or actions[index].get('target') not in prop_ids for index in indices):
+            continue
+        phases = [list(group) for _, group in groupby(indices, key=lambda index: actions[index]['target'])]
+        if len(phases) < 2:
+            continue
+        if not all(actions[phase[-1]].get('action') == 'hold'
+                   and actions[phase[-1]].get('ownership') == 'release' for phase in phases[:-1]):
+            continue
+        pickup = phases[-1]
+        if (len(pickup) >= 2 and actions[pickup[0]].get('action') == 'reach'
+                and all(actions[index].get('action') == 'hold'
+                        and actions[index].get('ownership') in (None, 'keep') for index in pickup[1:])
+                and len({actions[index].get('hand') or 'right' for index in pickup}) == 1):
+            slots.update({index: (slot, len(indices)) for slot, index in enumerate(indices)})
+
+    if not _PLACEMENT_RELEASE.search(text):
+        return slots
     objects={s['id']:s for s in subjects}
     actors={a.get('subject') for a in actions}
     for actor in actors:
@@ -560,12 +595,12 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
         actions=deepcopy(actions)
         for donor in actions:
             if donor.get('action') not in ('reach','hold') or donor.get('ownership') not in ('release','transfer'):continue
-            props=[prop for prop,owner in owners.items() if owner==donor.get('subject') and (
+            donor_props=[prop for prop,owner in owners.items() if owner==donor.get('subject') and (
                 donor.get('target')==prop or donor.get('target') in humans and (
                     donor.get('releaseTarget')==prop or any(a.get('subject')==donor.get('target')
                     and a.get('action') in ('hold','reach') and a.get('target') in (prop,donor['subject']) for a in actions)))]
-            if len(props)!=1:continue
-            prop=props[0]
+            if len(donor_props)!=1:continue
+            prop=donor_props[0]
             receivers=[a for a in actions if a.get('action') in ('hold','reach')
                        and (a.get('target')==prop or a.get('action')=='reach' and a.get('target')==donor['subject'])
                        and a.get('subject') in humans and a.get('subject')!=donor['subject']
@@ -608,10 +643,36 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
         expanded=[]
         for action_index, action in enumerate(actions):
             pair=(action.get('subject'),action.get('target'))
+            if action.get('ownership') == 'release' and pair[1] in props and action.get('releaseTarget') == pair[1]:
+                # A prop cannot be its own placement surface. Preserve the release itself.
+                action['releaseTarget'] = None
+            if action.get('action') == 'hold' and action.get('ownership') == 'release' and pair[1] in props:
+                actor, prop = pair
+                previous_hold = next((row for row in reversed(expanded) if row.get('subject') == actor
+                                      and row.get('target') == prop and row.get('action') == 'hold'
+                                      and row.get('ownership') != 'release'), None)
+                hand = ((previous_hold.get('hand') or 'right') if previous_hold is not None
+                        else held_hands.get(prop) if owners.get(prop) == actor else None)
+                if hand is None and prop not in owners:
+                    last_use = next((track for track in reversed(tracks) if track.get('target') == prop
+                                     and track.get('hand') in ('left', 'right')), {})
+                    if last_use.get('subject') == actor and last_use.get('ownership') == 'keep':
+                        hand = last_use['hand']
+                card = beat.get('card')
+                excerpt = source_sections[card]['text'] if type(card) is int and 0 <= card < len(source_sections) else str(source_text or '')
+                specified = action.get('hand')
+                if (hand and hand != specified
+                        and not re.search(r'왼손|오른손|\b(?:left|right)\s+hand\b', excerpt, re.I)
+                        and not any(bimanual_hold_pair(action, later) for later in actions[action_index + 1:])):
+                    if adjustments is not None:
+                        adjustments.append({'beat': index, 'subject': actor, 'target': prop,
+                                            'before': specified, 'after': hand,
+                                            'reason': 'release_uses_current_holding_hand'})
+                    action['hand'] = hand
             paired_release_follows = action.get('ownership') == 'release' and any(
                 bimanual_hold_pair(action, later) for later in actions[action_index + 1:])
             if (action.get('action')=='hold' and action.get('ownership')=='release'
-                    and action.get('releaseTarget') in object_ids and pair not in possessed):
+                    and pair[1] in props and pair not in possessed):
                 # Proxy prerequisites do not teleport the prop or prove contact.
                 reached=any(a.get('subject')==pair[0] and a.get('target')==pair[1]
                             and a.get('action')=='reach' and (a.get('hand') or 'right')==(action.get('hand') or 'right') for a in expanded)
@@ -683,7 +744,8 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
                 finish = end if slot == len(weights) - 1 else cursor + span * sum(weights[:slot + 1]) / total
             elif action_index in gesture_slots:
                 slot,count=gesture_slots[action_index]
-                start,finish=cursor+span*slot/count,cursor+span*(slot+1)/count
+                start = cursor + span * slot / count
+                finish = end if slot == count - 1 else cursor + span * (slot + 1) / count
             if (action.get('ownership')=='release' and action.get('releaseTarget')
                     and abs(finish-duration)<1e-9 and finish-start>=3/24):
                 # Also covers a standalone release of an initially held prop.

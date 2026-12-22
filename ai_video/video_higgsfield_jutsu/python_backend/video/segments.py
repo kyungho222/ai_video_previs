@@ -28,7 +28,7 @@ from .segment_direction import segment_visual_sections
 from .prompt_sections import compress_hailuo_submission, finalize_submission_prompt
 from ..storage.video_paths import VideoJobPaths
 from .adapters.replicate import HAILUO_MODEL, hailuo_billing_usage
-from .submission_diagnostics import log_object_delivery
+from .submission_diagnostics import log_object_delivery, verify_wardrobe_delivery
 
 
 def file_sha256(path):
@@ -489,6 +489,10 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                 part["prompt"], part["wanBoundaryReview"] = await review_boundary(
                     self, job, metadata, part["prompt"], delivery["assets"], media_types,
                     client.capabilities.prompt_limit, window=(part["start"], part["end"]), checkpoint=checkpoint)
+            image_assets = delivery["assets"]
+            if len(segment_images) > len(image_assets):
+                image_assets = [*image_assets, {"role": "continuity"}]
+            verify_wardrobe_delivery(metadata.get('deliveryDirection') or {}, part['prompt'], image_assets)
             part["state"] = "submitting"
             checkpoint(provider_id=None, state="submitting", message=f"영상 구간 {index}/{len(parts)} 제출 중")
             if client.capabilities.provider == "wan":
@@ -499,9 +503,6 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
             mode = "video" if has_video else "images" if segment_images else "text"
             frames = round((part['end'] - part['start']) * REFERENCE_CLIP_FPS)
             provider_seconds = max(2, (frames + REFERENCE_CLIP_FPS - 1) // REFERENCE_CLIP_FPS)
-            image_assets = delivery["assets"]
-            if len(segment_images) > len(image_assets):
-                image_assets = [*image_assets, {"role": "continuity"}]
             log_object_delivery(job_id, client.capabilities.provider, client.capabilities.model, part["prompt"],
                                 metadata, image_assets, native_audio=audio_args.get("generate_audio", True),
                                 reference_audio_count=len(segment_audio or ()),

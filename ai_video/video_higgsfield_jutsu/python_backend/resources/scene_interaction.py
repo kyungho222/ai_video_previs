@@ -389,6 +389,12 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
                 row['ingredient']=other
         elif action=='read_book':
             row['failure']='book_support_or_hold_required'
+    _scene_validate_toast_partners(requests, rigs, samples, grips, scene)
+    return requests
+
+
+def _scene_validate_toast_partners(requests, rigs, samples, grips, scene):
+    from mathutils import Vector
     for ident,row in requests.items():
         partner=requests.get(row.get('toastPartner'))
         if row['action']!='toast' or row.get('failure') or not partner or partner.get('failure'):
@@ -407,7 +413,6 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
             if not pose or not scene_arm_can_reach(actor['root'].matrix_world,shoulder,pose['goal']):
                 row['failure']=partner['failure']='toast_pair_out_of_reach'
                 break
-    return requests
 
 
 def _scene_apply_interaction_request(row,sample,actor,scene):
@@ -458,6 +463,108 @@ def _scene_apply_interaction_request(row,sample,actor,scene):
         sample['interactionTips']=row['tips']
 
 
+def _scene_commit_prop_actuator(row, prop, record, frame):
+    if 'actuator' in row:
+        part,rotation,location=row['actuator']
+        prop['parts'][part].rotation_euler=rotation
+        prop['parts'][part].location=location
+        _pv_key(prop['parts'][part],frame)
+        if 'angle' in row:
+            record['wheelAngle']=round(row['angle'],4)
+
+
+def _scene_commit_seat_belt(row, actor, record, ident, frame):
+    if 'beltSpan' in row:
+        origin,hand,progress=row['beltSpan']
+        palm=_interaction_source_hand(actor,hand).matrix_world.translation
+        belt=actor.get('seatBelt')
+        if belt is None:
+            belt=_scene_primitive(ident+'_SeatBelt','box',(0,0,0),(.04,.015,.01),(.12,.12,.14),actor['root'])
+            belt.hide_render=True
+            belt.keyframe_insert(data_path='hide_render',frame=1)
+            actor['seatBelt']=belt
+        body=actor['root'].matrix_world.inverted()
+        origin,palm=body @ origin,body @ palm
+        span=palm-origin
+        belt.hide_render=progress<=.03 or span.length<.015
+        belt.keyframe_insert(data_path='hide_render',frame=frame)
+        belt.location=(origin+palm)/2
+        belt.scale.z=max(.01,span.length)
+        if span.length>1e-6:
+            belt.rotation_euler=span.to_track_quat('Z','Y').to_euler()
+        _pv_key(belt,frame)
+    if 'beltFastened' in row:
+        actor['root']['seatBeltFastened']=row['beltFastened']
+        actor['root'].keyframe_insert(data_path='["seatBeltFastened"]',frame=frame)
+        record['beltFastened']=row['beltFastened']
+
+
+def _scene_commit_detached_prop(row, actor, prop, root, grips, worn, record, ident, target, frame, scene):
+    from mathutils import Vector
+    if row.get('detach') and target in worn:
+        hand=row['detach']
+        palm=_interaction_source_hand(actor,hand).matrix_world.translation
+        handle=prop['anchors'].get('carry_handle')
+        points=_scene_bounds([root],scene,'full')
+        center=Vector([(min(p[i] for p in points)+max(p[i] for p in points))/2 for i in range(3)])
+        contact=handle.matrix_world.translation if handle else center
+        root.location+=palm-contact
+        worn.pop(target)
+        grips[target]={'contactOffset':list(center-contact),
+            'holders':{ident:{'hand':hand,'offset':_scene_rotate_xy(
+            list(root.location-actor['root'].location),-_scene_math.degrees(actor['root'].rotation_euler.z)),
+            'yawOffset':0.,'crouch':row['crouch']}}}
+        _pv_key(root,frame)
+        record['detachedToHand']=True
+
+
+def _scene_commit_prop_screen(row, actor, root, grips, ident, target, frame):
+    if 'screenYaw' in row:
+        root.rotation_euler.z=row['screenYaw']
+        if 'screenPitch' in row:
+            root.rotation_euler.x=row['screenPitch']
+        grip=grips.get(target,{}).get('holders',{}).get(ident)
+        if grip:
+            grip['yawOffset']=_scene_math.degrees(row['screenYaw']-actor['root'].rotation_euler.z)
+        _pv_key(root,frame)
+
+
+def _scene_commit_prop_component(row, prop, root, used, record, name, target, key, phase, frame):
+    if 'component' in row:
+        used.add(target)
+        prop['componentValue']=row['component']
+        _operation_geometry(prop,key,row['component'],apply=True)
+        for part in prop['componentStart']:
+            _pv_key(prop['parts'][part],frame)
+        record['componentValue']=round(row['component'],5)
+        if name in ('open_door','close_door','open_drawer','close_drawer','read_book','turn_page'):
+            record['changed']=record.get('changed',False) or abs(row['component'])>.015 or name.startswith('close')
+        if name in ('press_button','turn_page') and phase>=.66 and not record.get('activated'):
+            record['activated']=True
+            counter='buttonState' if name=='press_button' else 'page'
+            prop[counter]=1-prop.get(counter,0) if name=='press_button' else prop.get(counter,0)+1
+            record[counter]=prop[counter]
+            root[counter]=prop[counter]
+            root.keyframe_insert(data_path='["'+counter+'"]',frame=frame)
+
+
+def _scene_commit_prop_translation(row, root, released, record, target, time, frame):
+    if 'translation' in row:
+        root.location=row['translation']
+        released[target]={'position':list(root.location),'yaw':_scene_math.degrees(root.rotation_euler.z),'time':time}
+        _pv_key(root,frame)
+        record['position']=list(root.location)
+
+
+def _scene_commit_worn_prop(row, actor, root, grips, worn, record, ident, target, time, phase):
+    if row.get('wear') and phase>=.80 and target in grips and target not in worn:
+        hand,offset=row['wear']
+        initial=list(actor['root'].matrix_world.inverted() @ root.location)
+        worn[target]={'actor':ident,'offset':offset,'initialOffset':initial,'hand':hand,'time':time}
+        grips.pop(target,None)
+        record['attachedToBody']=True
+
+
 def _scene_commit_interactions(requests,rigs,grips,worn,released,report,scene,frame,time,stream):
     """Apply only reachable mechanisms and measure the final contact against the rig."""
     from mathutils import Vector
@@ -492,89 +599,21 @@ def _scene_commit_interactions(requests,rigs,grips,worn,released,report,scene,fr
                 record['reason']='hand_could_not_reach'
             continue
         root=prop['root']
-        if 'actuator' in row:
-            part,rotation,location=row['actuator']
-            prop['parts'][part].rotation_euler=rotation
-            prop['parts'][part].location=location
-            _pv_key(prop['parts'][part],frame)
-            if 'angle' in row:
-                record['wheelAngle']=round(row['angle'],4)
+        _scene_commit_prop_actuator(row, prop, record, frame)
         if row.get('upright'):
             root.rotation_euler.x=root.rotation_euler.y=0.
             _pv_key(root,frame)
-        if 'beltSpan' in row:
-            origin,hand,progress=row['beltSpan']
-            palm=_interaction_source_hand(actor,hand).matrix_world.translation
-            belt=actor.get('seatBelt')
-            if belt is None:
-                belt=_scene_primitive(ident+'_SeatBelt','box',(0,0,0),(.04,.015,.01),(.12,.12,.14),actor['root'])
-                belt.hide_render=True
-                belt.keyframe_insert(data_path='hide_render',frame=1)
-                actor['seatBelt']=belt
-            body=actor['root'].matrix_world.inverted()
-            origin,palm=body @ origin,body @ palm
-            span=palm-origin
-            belt.hide_render=progress<=.03 or span.length<.015
-            belt.keyframe_insert(data_path='hide_render',frame=frame)
-            belt.location=(origin+palm)/2
-            belt.scale.z=max(.01,span.length)
-            if span.length>1e-6:
-                belt.rotation_euler=span.to_track_quat('Z','Y').to_euler()
-            _pv_key(belt,frame)
-        if 'beltFastened' in row:
-            actor['root']['seatBeltFastened']=row['beltFastened']
-            actor['root'].keyframe_insert(data_path='["seatBeltFastened"]',frame=frame)
-            record['beltFastened']=row['beltFastened']
-        if row.get('detach') and target in worn:
-            hand=row['detach']
-            palm=_interaction_source_hand(actor,hand).matrix_world.translation
-            handle=prop['anchors'].get('carry_handle')
-            points=_scene_bounds([root],scene,'full')
-            center=Vector([(min(p[i] for p in points)+max(p[i] for p in points))/2 for i in range(3)])
-            contact=handle.matrix_world.translation if handle else center
-            root.location+=palm-contact
-            worn.pop(target)
-            grips[target]={'contactOffset':list(center-contact),
-                'holders':{ident:{'hand':hand,'offset':_scene_rotate_xy(
-                list(root.location-actor['root'].location),-_scene_math.degrees(actor['root'].rotation_euler.z)),
-                'yawOffset':0.,'crouch':row['crouch']}}}
-            _pv_key(root,frame)
-            record['detachedToHand']=True
+        _scene_commit_seat_belt(row, actor, record, ident, frame)
+        _scene_commit_detached_prop(row, actor, prop, root, grips, worn, record, ident, target, frame, scene)
         for hand,point in row.get('tips',{}).items():
             index=actor['parts'].get(('L' if hand=='left' else 'R')+'_Index')
             if index and not index.hide_render:
                 tip=index.matrix_world @ Vector((0,0,.5))
                 if (tip-point).length<=.035:
                     record['fingertipSamples']=record.get('fingertipSamples',0)+1
-        if 'screenYaw' in row:
-            root.rotation_euler.z=row['screenYaw']
-            if 'screenPitch' in row:
-                root.rotation_euler.x=row['screenPitch']
-            grip=grips.get(target,{}).get('holders',{}).get(ident)
-            if grip:
-                grip['yawOffset']=_scene_math.degrees(row['screenYaw']-actor['root'].rotation_euler.z)
-            _pv_key(root,frame)
-        if 'component' in row:
-            used.add(target)
-            prop['componentValue']=row['component']
-            _operation_geometry(prop,key,row['component'],apply=True)
-            for part in prop['componentStart']:
-                _pv_key(prop['parts'][part],frame)
-            record['componentValue']=round(row['component'],5)
-            if name in ('open_door','close_door','open_drawer','close_drawer','read_book','turn_page'):
-                record['changed']=record.get('changed',False) or abs(row['component'])>.015 or name.startswith('close')
-            if name in ('press_button','turn_page') and phase>=.66 and not record.get('activated'):
-                record['activated']=True
-                counter='buttonState' if name=='press_button' else 'page'
-                prop[counter]=1-prop.get(counter,0) if name=='press_button' else prop.get(counter,0)+1
-                record[counter]=prop[counter]
-                root[counter]=prop[counter]
-                root.keyframe_insert(data_path='["'+counter+'"]',frame=frame)
-        if 'translation' in row:
-            root.location=row['translation']
-            released[target]={'position':list(root.location),'yaw':_scene_math.degrees(root.rotation_euler.z),'time':time}
-            _pv_key(root,frame)
-            record['position']=list(root.location)
+        _scene_commit_prop_screen(row, actor, root, grips, ident, target, frame)
+        _scene_commit_prop_component(row, prop, root, used, record, name, target, key, phase, frame)
+        _scene_commit_prop_translation(row, root, released, record, target, time, frame)
         if row.get('heldPose'):
             pose=row['heldPose']
             palm=_interaction_source_hand(actor,pose['hand']).matrix_world.translation
@@ -609,12 +648,7 @@ def _scene_commit_interactions(requests,rigs,grips,worn,released,report,scene,fr
                 if grip:
                     grip['offset']=_scene_rotate_xy(list(root.location-actor['root'].location),
                                                   -_scene_math.degrees(actor['root'].rotation_euler.z))
-        if row.get('wear') and phase>=.80 and target in grips and target not in worn:
-            hand,offset=row['wear']
-            initial=list(actor['root'].matrix_world.inverted() @ root.location)
-            worn[target]={'actor':ident,'offset':offset,'initialOffset':initial,'hand':hand,'time':time}
-            grips.pop(target,None)
-            record['attachedToBody']=True
+        _scene_commit_worn_prop(row, actor, root, grips, worn, record, ident, target, time, phase)
     if stream:
         stream.keyframe_insert(data_path='hide_render',frame=frame)
         _pv_key(stream,frame)

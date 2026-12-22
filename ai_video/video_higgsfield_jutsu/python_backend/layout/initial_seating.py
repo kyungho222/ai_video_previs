@@ -80,7 +80,7 @@ def resolve_initial_seating(design, relations, opening, request):
         evidence = row.get('evidence')
         if (subject not in actors or anchor.get('kind') != 'prop'
                 or scene_prop_key(anchor.get('label')) not in SEATING_RELATIONS[kind]
-                or row.get('scope') != 'initial' or row.get('referenceFrame') != 'object'
+                or row.get('scope') not in ('initial', 'entire') or row.get('referenceFrame') not in (('object', 'world', 'screen') if kind == 'seated_along' else ('object', 'world'))
                 or not isinstance(evidence, str) or not evidence.strip() or evidence not in opening):
             report['issues'].append({'kind': 'initial_seating_relation_unresolved', 'subject': subject, 'target': target})
             continue
@@ -177,3 +177,56 @@ def resolve_initial_seating(design, relations, opening, request):
             camera['focus'] = list(dict.fromkeys([*camera.get('focus', ()), *member_ids]))
     report['changes'].extend(_reanchor_inherited_roots(result, origins))
     return result, retained, report
+
+
+def place_seated_pickups(design, request):
+    """Find a supported pickup location for loose props outside a seated actor's reach."""
+    objects = {row['id']: row for row in design['subjects']}
+    links = design.get('spatialContext', {}).get('relations', ())
+    protected = {row['prop'] for row in design.get('initialOwnership', ())}
+    protected.update(row[key] for row in links for key in ('subject', 'target') if key in row)
+    tracks = sorted(design['tracks'], key=lambda row: row['start'])
+    changes = []
+    for row in tracks:
+        prop = objects.get(row.get('target'))
+        if row['action'] not in ('reach', 'hold') or not prop or prop['kind'] != 'prop' or prop['id'] in protected:
+            continue
+        protected.add(prop['id'])
+        actor = objects[row['subject']]
+        if actor['kind'] != 'human' or (actor.get('initialState') or {}).get('posture') != 'sitting':
+            continue
+        seat = next((objects.get(link['target']) for link in links if link['subject'] == actor['id']
+                     and link['kind'] == 'seated_along'), None)
+        if (not seat or prop.get('geometryLocked') or prop.get('floorContact')
+                or max(prop['size']) > .4 or source_has_coordinates(request, prop['position'], request)
+                or any(t['subject'] == prop['id'] or t['subject'] == actor['id'] and
+                       t['start'] <= row['start'] and t['action'] in ('walk','run','move','stand_up') for t in tracks)):
+            continue
+        scale = actor['size'][2]
+        sign = -1 if row.get('hand') == 'left' else 1
+        shoulder = _scene_rotate_xy([sign*.19*scale, 0, 1.22*scale], actor['yaw'])
+        if math.dist(prop['position'], [a+b for a,b in zip(actor['position'], shoulder)]) <= .72*scale:
+            continue
+        low, high = scene_support_bounds(seat)
+        offset = _scene_rotate_xy([sign*.36*scale, .04*scale, 0], actor['yaw'])
+        xy = [actor['position'][i]+offset[i] for i in range(2)]
+        local = _scene_rotate_xy([xy[0]-seat['position'][0], xy[1]-seat['position'][1], 0], -seat['yaw'])
+        margin = max(prop['size'][:2]) / 2
+        bounds = [(low[i]*seat['size'][i]+margin, high[i]*seat['size'][i]-margin) for i in range(2)]
+        if any(lo > hi for lo, hi in bounds):
+            continue
+        fitted = [max(lo, min(hi, local[i])) for i, (lo, hi) in enumerate(bounds)]
+        xy = _world(seat, fitted)
+        if math.dist(actor['position'][:2], xy) < .25*scale:
+            continue
+        # Avoid coincident triangles on the support plane during mesh intersection tests.
+        dest = [*xy, seat['position'][2] + high[2] * seat['size'][2] + .0001]
+        if any(other['id'] not in (actor['id'], seat['id'], prop['id']) and
+               all(abs(other['position'][i]-dest[i]) < (other['size'][i]+prop['size'][i])/2 for i in range(3))
+               for other in objects.values()):
+            continue
+        changes.append({'subject':prop['id'], 'before':prop['position'], 'after':dest, 'support':seat['id']})
+        prop['position'] = dest
+        links.append({'subject': prop['id'], 'target': seat['id'], 'kind': 'supported_by',
+                      'scope': 'initial', 'referenceFrame': 'object'})
+    return changes

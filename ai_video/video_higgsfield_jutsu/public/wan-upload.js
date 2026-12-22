@@ -485,7 +485,7 @@ $('generation-form').onsubmit = async event => {
     } else if ([400, 404, 409, 410, 413, 422, 503].includes(error.status)) {
       pending = null;
       savePending();
-      feedback(error.message + ' 입력을 확인한 뒤 다시 요청하세요.', true);
+      feedback(error.status === 422 ? error.message : error.message + ' 입력을 확인한 뒤 다시 요청하세요.', true);
     } else feedback(error.message + ' 접수 여부가 불확실하면 같은 요청 ID로 다시 확인합니다. 새 유료 요청을 만들지 않습니다.', true);
   } finally {
     busy = false;

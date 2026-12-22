@@ -19,6 +19,10 @@ from ..scene.scene_intent import assess_intent, request_sources
 from .adaptation import prepare_execution, review_prepared_execution
 from .projects import invoke, ensure_project
 from .policy import RUNTIME_CORRECTION_LIMIT
+from .quality_control import (
+    REPAIR_LIMIT, confirmed_runtime_findings, preserves_unaffected_execution, propose_scoped_repair,
+    repair_preflight, video_grip_detail,
+)
 
 class SceneQualityGateError(RuntimeError):
     """The accepted remote scene cannot be rendered under the required quality policy."""
@@ -121,7 +125,7 @@ def critical_execution_issues(job, validation, quality, *, measurement_failed=Fa
         critical.append({'path': 'sceneDesign', 'reason': 'minimal_scene_missing_requested_execution'})
     if measurement_failed:
         critical.append({'path': 'requiredMeasurements', 'reason': 'measurement_audit_failed', 'status': 'unverified'})
-    return critical
+    return [row for row in critical if not video_grip_detail(row)]
 
 
 def verify_source_blocking_repair(before, after, original, revised, source, feedback):
@@ -257,7 +261,12 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         for row in issues[:6]:
             emit('log', f"[previs-design-coverage] 씬 {row['sourceCard'] + 1} · "
                  f"{row.get('message') or '원문에 명시된 필수 동작 누락'} · {row['sourceQuote']}")
-    if review_request is not None:
+    scoped_quality = bool(job.get('scopedExecutionQuality'))
+    if scoped_quality and job.get('sceneDirection') and blocking_source:
+        design, findings = await repair_preflight(correction_request, job, design, blocking_source, emit)
+        confirmed = [row for row in findings if row['status'] in ('mismatch', 'missing')]
+        emit('log', f'[previs-validation] 실행 전 원문 대조 · 핵심 {len(confirmed)}건 · 미확정 {len(findings) - len(confirmed)}건')
+    if review_request is not None and not scoped_quality:
         design = await review_prepared_execution(review_request, job, design, emit)
         preflight = job.get('executionPreflight') or {}
         if job.get('regenerateIncomplete') and preflight.get('status') == 'issues_found':
@@ -269,7 +278,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         design = bind_execution_assets(job, design)
     if job.get('designCoverage'):
         coverage = job['designCoverage']
-        if (job.get('executionPreflight') or {}).get('patchedPaths'):
+        if scoped_quality or (job.get('executionPreflight') or {}).get('patchedPaths'):
             issues = source_design_gaps(blocking_source, design)
             coverage.update(status='issues_found' if issues else 'no_gaps_detected', issues=issues)
         from ..scene.scene_execution_audit import required_event_coverage
@@ -297,6 +306,11 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     display_changes = previs_display_changes(job.get('sceneDirection'), design, blocking_source)
     control_holds = previs_control_holds(job.get('sceneDirection'), design, blocking_source)
     control_shot_actor_focus(job.get('sceneDirection'), design, blocking_source, control_holds)
+    if scoped_quality and job.get('sceneDirection') and blocking_source:
+        from .quality_control import execution_findings
+
+        final_findings = execution_findings(job, design, blocking_source)
+        job['scopedPreflight']['issues'] = final_findings
     compile_options = {'motion_code': motion_code, 'display_changes': display_changes, 'control_holds': control_holds}
     job['previsControlHolds'] = control_holds
     if display_changes:
@@ -401,7 +415,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         validation['requiredMeasurements'] = {'passed': False, 'checks': [], 'issues': [issue]}
         from .planning import _record_validation_warning
         _record_validation_warning(job, {'issues': [issue]}, 'server_measurement_validation')
-        emit('log', '[previs-runtime-validation] 측정 검사 미완료 · 렌더링 보류')
+        emit('log', '[previs-runtime-validation] 측정 검사 미완료 · 기록 후 렌더링 계속')
         emit('checkpoint', None)
     job['pipelineTiming']['server_measurement_validation']=time.monotonic()-measured_started
     if not integrity['passed'] or not validation['requiredMeasurements']['passed']:validation['passed']=False
@@ -496,7 +510,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                         for track in design.get('tracks', ()) if (track.get('motion') or {}).get('mode') == 'pass_by'}
     # A confirmed pass-by that geometry cannot realize is a Python route
     # failure. Sending it back for model-authored coordinates cannot fix it.
-    semantic_gaps = [row for row in source_gaps if row.get('status') != 'unverified'
+    semantic_gaps = [row for row in source_gaps if not video_grip_detail(row) and row.get('status') != 'unverified'
                      if row.get('kind') != 'source_pass_by_missing'
                      or (row['sourceCard'], row['subject'], row['target']) not in resolved_intents]
     support_feedback = []
@@ -527,7 +541,17 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     amend_support = bool(support_feedback and 'measured' not in (job.get('postureSupportRepairs') or {}))
     causal_feedback = (support_feedback if amend_support else
                        semantic_gaps or causal_execution_feedback(critical, design))
-    repair_limit = max(RUNTIME_CORRECTION_LIMIT, 1) if causal_feedback else RUNTIME_CORRECTION_LIMIT
+    if scoped_quality:
+        runtime_findings = confirmed_runtime_findings(
+            [*critical, *execution_validation_issues({key: validation.get(key)
+                                                      for key in ('continuity', 'environment')})], design)
+        # Specialized posture repair already has scoped inputs and a measured recheck.
+        causal_feedback = support_feedback if amend_support else runtime_findings
+        remaining_calls = REPAIR_LIMIT - job['aiRepairBudget']['used']
+        repair_limit = budget['used'] + remaining_calls if causal_feedback else budget['used']
+    else:
+        runtime_findings = []
+        repair_limit = max(RUNTIME_CORRECTION_LIMIT, 1) if causal_feedback else RUNTIME_CORRECTION_LIMIT
     budget['limit'] = max(budget['limit'], repair_limit, budget['used'])
     regeneration_owns_repair = job.get('regenerateIncomplete') and not causal_feedback
     if job.get('executionAgentEnabled'):
@@ -583,7 +607,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                 emit('checkpoint', None)
                 return await run_scene(client, job, revised, history, emit,
                                        correction_request=correction_request, prepared=True)
-    failed = bool(critical)
+    failed = bool(runtime_findings or support_feedback) if scoped_quality else bool(critical)
     attempts=job.setdefault('runtimeCorrectionAttempts',[])
     active=attempts[-1] if attempts and attempts[-1].get('status')=='reexecuting' else None
     if active:
@@ -625,6 +649,17 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                                                duration=job['duration'], titles=job.get('scenarioTitles') or ())
                 job['sceneDirection'] = adapted['direction']
                 repaired = adapted['execution']
+            elif scoped_quality:
+                from ..scene.common_scene_adapter import adapt_scene_response
+
+                revision = await propose_scoped_repair(correction_request, job, design, blocking_source, feedback, emit)
+                if revision is None or revision == job.get('sceneDirection'):
+                    raise ValueError('no effective measured repair')
+                adapted = adapt_scene_response({'structuredContent': revision}, request=blocking_source,
+                                               duration=job['duration'], titles=job.get('scenarioTitles') or ())
+                job['sceneDirection'] = adapted['direction']
+                repaired = adapted['execution']
+                attempt['sceneDirectionProposed'] = revision
             else:
                 repaired=await plan_scene(correction_request,job,history,emit,feedback=feedback)
             # A fallback to the unchanged design is not a successful repair.
@@ -635,7 +670,11 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             repaired = bind_execution_assets(job, prepare_execution(repaired, job, emit))
             revised_measurements = await extract_measurement_requirements(None, job, repaired, blocking_source, emit)
             repaired = realize_cradle_goals(repaired, revised_measurements, blocking_source)
-            if source_gaps and not amend_support:
+            if scoped_quality and not amend_support:
+                if not preserves_unaffected_execution(design, repaired, job['sceneDirection'],
+                                                      snapshot['sceneDirection']):
+                    raise ValueError('measured repair changed execution outside edited beats')
+            elif source_gaps and not amend_support:
                 if job.get('previsAssetBindings') != snapshot.get('previsAssetBindings'):
                     raise ValueError('source_blocking_repair_changed_asset_bindings')
                 verify_source_blocking_repair(design, repaired, snapshot.get('sceneDirection') or {},
@@ -657,7 +696,10 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         except (ValueError,TypeError,KeyError,AttributeError,RuntimeError,OSError,httpx.HTTPError) as error:
             rejected={k:deepcopy(job.get(k)) for k in ('rawSceneModelResponse','rawSceneDirection','designValidation','runtimeRepairDesignBudget')}
             support_attempts = job.get('postureSupportRepairs')
+            shared_budget = job.get('aiRepairBudget')
             job.clear();job.update(snapshot)
+            if shared_budget is not None:
+                job['aiRepairBudget'] = shared_budget
             if amend_support and support_attempts:
                 support_attempts['measured'].update(status='rejected', error=str(error))
                 job['postureSupportRepairs'] = support_attempts
@@ -677,9 +719,24 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             emit('checkpoint',None)
             return await run_scene(client,job,repaired,history,emit,correction_request=correction_request,
                                    prepared=True)
+    if scoped_quality:
+        preflight_issues = [row for row in (job.get('scopedPreflight') or {}).get('issues', ())
+                            if row.get('status') in ('mismatch', 'missing')]
+        for row in [*preflight_issues, *runtime_findings]:
+            identity = row.get('kind') or row.get('reason')
+            if not any(identity == (saved.get('kind') or saved.get('reason'))
+                       and all(row.get(key) == saved.get(key) for key in
+                               ('subject', 'target', 'sourceCard', 'start', 'end')) for saved in critical):
+                critical.append(row)
+    grip_details = []
+    for row in [*source_gaps, *(job.get('scopedPreflight') or {}).get('issues', ()), *quality['issues'], *(validation.get('requiredMeasurements') or {}).get('issues', ())]:
+        if video_grip_detail(row) and row not in grip_details:
+            grip_details.append(row)
     job['sceneRenderGate'] = {'status': 'ready_with_warnings' if critical else 'ready',
+                              'videoGripDetails': deepcopy(grip_details),
+                              'placementDetails': deepcopy((validation.get('environment') or {}).get('placementDetails', [])),
                               'issues': deepcopy(critical), 'correctionsUsed': budget['used']}
-    if job.get('regenerateIncomplete') and not job.get('validationWarningsOnly'):
+    if not critical and job.get('regenerateIncomplete') and not job.get('validationWarningsOnly'):
         outcome = completion_outcome(job)
         if outcome['completionStatus'] == 'incomplete':
             raise SceneDesignError('프리비즈 실행 결과가 불완전해 새 설계가 필요합니다.',

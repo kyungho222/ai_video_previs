@@ -633,7 +633,7 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
                 model_reference = reference
             else:
                 logging.getLogger("uvicorn.error").info(
-                    "[wan-reference] 작업 %s · 화면 기준점 없음\n  입력 방식 %s", job_id, mode)
+                    "[video-reference] 작업 %s · 화면 기준점 없음\n  입력 방식 %s", job_id, mode)
                 update(metadata=metadata, message="카메라·배치 정보를 텍스트로 전달합니다.")
         else:
             model_reference = camera_reference
@@ -1019,6 +1019,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
             spatial_input=spatial_input, assets=asset_files, guides=(bundle or {}).get('guides', ()),
             cast=direction['cast'], presentation=presentation, asset_bindings=metadata.get('executionAssetBindings', ()),
             job_id=job['id'],
+            wardrobe_bindings=(bundle or {}).get('wardrobeBindings'),
             automatic_wardrobe=(metadata.get('automaticWardrobe') or {}).get('defaults'),
             text_requirements=scene_text_requirements(source_scene),
             continuous_sequence=(client.capabilities.provider == 'wan' or bool(
@@ -1034,7 +1035,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
             metadata['omittedWardrobeReferences'] = [*previous, *(row for row in omissions if row not in previous)]
         if omissions or diagnostics['authoredEntranceCards']:
             logging.getLogger('uvicorn.error').info(
-                '[wan-event-projection] job=%s · 등장 씬 %s · 미확정 의상 제외 %s',
+                '[video-event-delivery] 작업 %s · 장면 연출 준비\n  등장 씬 %s · 미확정 의상 제외 %s',
                 job['id'], {ident: card+1 for ident, card in diagnostics['authoredEntranceCards'].items()},
                 [row['assetId'] for row in omissions])
         metadata.update(deliveryDirection=delivery, submittedPrompt=delivery['prompt'],
@@ -1157,7 +1158,7 @@ async def _prepare_selected_submission(self,job,owner,reference,folder,update,*,
                 guide_directory=guide_directory, scene_prompt=options.get('scenePrompt', ''),
                 generation_prompt=(generation_prompt if metadata.get('cameraReferenceFallback', {}).get('spatialInput')
                                    == 'first_frame' else options['prompt']), metadata=metadata, update=update,
-                appearance_repairs=findings)
+                appearance_repairs=findings, wardrobe_bindings=bundle.get('wardrobeBindings'))
             if repaired_mode != mode or repaired_input != spatial_input:
                 raise GuideError('외형 보정 중 참조 입력 방식이 변경되어 중단했습니다.')
             return repaired

@@ -21,7 +21,7 @@ from .errors import VideoError
 from .prompt_sections import generated_character_direction
 from ..assets.asset_roles import canonical_asset_role
 from ..scene.scene_intent import authored_entrance_cards
-from .policy import (BACKGROUND_LAYOUT_RULES, BACKGROUND_REBUILD_RULES, BACKGROUND_WIDE_USE,
+from .policy import (BACKGROUND_ASSET_STAGING_RULE, BACKGROUND_LAYOUT_RULES, BACKGROUND_REBUILD_RULES, BACKGROUND_WIDE_USE,
                      background_reference_use, wan_unlinked_object_directions)
 
 
@@ -49,7 +49,10 @@ _SPEECH_DELIVERY_VERB = re.compile(
 _WAN_ACTING = (
     'Act the authored gaze, posture, expression and visible reactions for each character. '
     'Keep ongoing reactions visible through the cut until the scene directs a change. '
-    'Use scene directions for facial, body and breath performance even when the reference video simplifies them.'
+    'Follow directed facial and body performance even if the reference video simplifies it. '
+    'Keep ordinary breathing and sighs subtle, with natural movement and quiet sound. '
+    'Keep steam, smoke, and similar effects at the source specified by the scene. '
+    'Show visible breath from a person only when the scene explicitly calls for it.'
 )
 _ADDRESSEE = 'Dialogue addressee: '
 _VISUAL_CONTINUITY = 'Visual continuity: '
@@ -64,8 +67,7 @@ _WAN_EVENT_PACING = ('Allocate timing naturally while honoring requested event o
                      'Unless requested, avoid unnecessary pauses, stretched syllables and drawn-out endings.')
 _WAN_SEQUENCE_PACING = 'Honor event order, timing, overlaps and silence; pace other actions naturally.'
 _EVENT_BACKGROUND = (
-    'For partial location references, extend the depicted area beyond the image edges into the same location and reframe from the directed viewpoint. '
-    'Keep architecture, landmarks and fixed furniture in place with natural parallax across shots. '
+    BACKGROUND_ASSET_STAGING_RULE + ' Keep natural parallax across shots. '
     'Honor directed cuts and location changes; avoid dissolving, morphing or sliding layouts within a continuous shot.'
 )
 _EVENT_MP4 = (
@@ -196,10 +198,11 @@ def _dialogue_audio_text(windows, *, clip=False):
 
 
 def _event_references(story, request, contract, assets, images_sent, cast, bindings, duration, *, wan=False,
-                      job_id=None, selection=None, automatic_wardrobe=None, movie_context=None):
+                      job_id=None, selection=None, automatic_wardrobe=None, movie_context=None,
+                      wardrobe_bindings=None):
     from ..assets.character_direction import (apply_bound_wardrobe_defaults, match_wardrobe_references, project_cast_appearance,
                                        recover_authored_appearance, resolve_scene_appearance,
-                                       unassigned_wardrobe_indices, wardrobe_reference_line)
+                                       unassigned_wardrobe_indices, wardrobe_binding_rows, wardrobe_reference_line)
 
     execution = (contract or {}).get('execution') or {}
     from ..assets.asset_object_bindings import resolve_scene_asset_bindings
@@ -256,7 +259,7 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
             wearers = match_wardrobe_references(authored, assets, subjects=design.get('subjects', []),
                 bindings=scene_bindings, cast_by_asset=cast_by_asset,
                 appearance_recovery=recovery, previs_samples=(contract or {}).get('samples', ()),
-                job_id=job_id, stage='event_delivery')
+                job_id=job_id, stage='event_delivery', resolved_bindings=wardrobe_bindings)
             design, wardrobe_defaults = apply_bound_wardrobe_defaults(
                 design, authored, wearers, latest=request, original=original, assets=assets)
     if automatic_wardrobe:
@@ -267,6 +270,7 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
     if selection is not None:
         selection.update(indices=retained, omitted=[{'index': index, 'assetId': assets[index-1].get('id'),
                           'reason': 'wardrobe_without_confirmed_wearer'} for index in sorted(excluded)])
+        selection['wardrobeBindings'] = wardrobe_binding_rows(assets, wearers)
     refs = []
     has_background_reference = False
     has_partial_background = False
@@ -314,6 +318,8 @@ def _event_references(story, request, contract, assets, images_sent, cast, bindi
         refs.append(generated_character_direction(generated))
     if has_background_reference:
         refs.append(BACKGROUND_REBUILD_RULES if has_partial_background else BACKGROUND_LAYOUT_RULES)
+        if not has_partial_background:
+            refs.append(BACKGROUND_ASSET_STAGING_RULE)
     if refs:
         refs.append(
             'Maintain identity and resolved styling across shots and re-entry. Never reproduce reference panels.'
@@ -774,7 +780,8 @@ def validate_event_cast(options, contract, cast, assets, *, job_id=None, text_re
 
 def build_event_delivery(options, contract=None, *, provider, mode, spatial_input='references',
                          assets=(), guides=(), cast=(), presentation='', asset_bindings=(), job_id=None,
-                         text_requirements=(), continuous_sequence=False, automatic_wardrobe=None):
+                         text_requirements=(), continuous_sequence=False, automatic_wardrobe=None,
+                         wardrobe_bindings=None):
     story, latest = _production_source(options['scenarioDirection'], options.get('prompt', ''))
     reference_cast = cast
     cast, speaker_aliases = _event_speaker_aliases(story, cast, contract, asset_bindings)
@@ -933,7 +940,7 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
     refs, appearance = _event_references(story, latest or scenario_prompt(story, include_direction=True),
         contract, assets, images_sent, reference_cast, asset_bindings or (contract or {}).get('bindings', ()), duration,
         wan=provider == 'wan', job_id=job_id, selection=selection, automatic_wardrobe=automatic_wardrobe,
-        movie_context=movie_context)
+        movie_context=movie_context, wardrobe_bindings=wardrobe_bindings)
     entrances = event_opening_entrances(story, latest, contract) if provider == 'wan' else {}
     if provider == 'wan':
         refs = [_EVENT_BACKGROUND if line == BACKGROUND_REBUILD_RULES else line for line in refs]
@@ -1135,6 +1142,7 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
     record = {'sceneBlocks': scene_blocks, 'eventVoiceCast': voice_cast, 'vocalVoiceBindings': bindings, 'timingMode': 'event', 'sourceContractSha256': (contract or {}).get('sha256'),
               'duration': duration,
               'referenceAssetIndices': selection['indices'],
+              'wardrobeBindings': selection['wardrobeBindings'],
               'appearanceTimeline': appearance, 'sections': sections,
               'prompt': _event_prompt(sections, continuous=wan and continuous_sequence), 'vocalCueContract': cues,
                'diagnostics': {'timingWarnings': warnings, 'timingMode': 'event', 'requiredSceneCount': len(story['scenes']),

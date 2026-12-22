@@ -599,24 +599,7 @@ def create_video_router(service):
         reference_scene = source_reference
         requested_mode = body.get("referenceMode", "auto")
         if requested_mode == "auto":
-            if previous_job:
-                previous_options = previous_job["options"]
-                previous_comparison = previous_options.get("identityComparison")
-                requested_mode = (
-                    CAMERA_MP4_MODE
-                    if previous_options.get("cameraMp4Reference")
-                    else "compare_first_frame"
-                    if previous_comparison == "B"
-                    else (
-                        "compare_references"
-                        if previous_comparison == "A"
-                        else "text_continuity" if previous_options.get("sceneFlowPolicy") == FIRST_SCENE_CONTINUITY
-                        else "text_endpoints" if previous_options.get("previsTranscript")
-                        else previous_options.get("requestedReferenceMode", previous_options.get("referenceMode", "video"))
-                    )
-                )
-            else:
-                requested_mode = _default_reference_mode(capabilities)
+            requested_mode = _default_reference_mode(capabilities)
         include_video = body.get(
             "referenceVideo",
             previous_job["options"].get("referenceVideo", False) if previous_job else True,
@@ -818,6 +801,19 @@ def create_video_router(service):
                     previous["options"]["spatialGuideSelection"] if previous else
                     "uniform" if requested_mode == "text_continuity" else "key_scenes_v1"
                 )
+        excluded = set((context or {}).get("excludedAssetIds", ()))
+        if excluded:
+            assets = [asset for asset in assets if asset['id'] not in excluded]
+            asset_groups = {role: [asset for asset in items if asset['id'] not in excluded]
+                            for role, items in asset_groups.items()}
+        if SHORTFORM_PHOTO_CHARACTER_LIMIT_ENABLED and not (previous_job or {}).get("provider_id"):
+            photo_reference_characters = {
+                character_id for asset in assets if (character_id := photo_reference_character_id(asset))
+            }
+            if len(photo_reference_characters) > 1:
+                logger.warning("[실사 캐릭터 제한] 영상 요청 차단 · 요청=%s · 에셋 %d개",
+                               request.state.pipeline_id, len(photo_reference_characters))
+                raise HTTPException(422, detail=PHOTO_REFERENCE_CHARACTER_WARNING)
         if (capabilities.max_sequence_duration and duration > capabilities.max_duration
                 and mode in ("spatial", "spatial_motion")):
             raise HTTPException(
@@ -854,17 +850,6 @@ def create_video_router(service):
             raise HTTPException(400, detail=str(error)) from None
         if mode == "text" and (assets or options.get("storyboardFrame") or audio_assets):
             raise HTTPException(400, detail="텍스트 전용 생성에서는 참조 에셋을 해제하세요.")
-        excluded = set((context or {}).get("excludedAssetIds", ()))
-        if excluded:
-            assets = [asset for asset in assets if asset['id'] not in excluded]
-            asset_groups = {role: [asset for asset in items if asset['id'] not in excluded]
-                            for role, items in asset_groups.items()}
-        if SHORTFORM_PHOTO_CHARACTER_LIMIT_ENABLED and not context and not (previous_job or {}).get("provider_id"):
-            photo_reference_characters = {
-                character_id for asset in assets if (character_id := photo_reference_character_id(asset))
-            }
-            if len(photo_reference_characters) > 1:
-                raise HTTPException(422, detail=PHOTO_REFERENCE_CHARACTER_WARNING)
         if assets:
             options["assets"] = assets
         if sheet_request:

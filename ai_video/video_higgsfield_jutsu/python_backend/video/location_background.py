@@ -70,9 +70,9 @@ async def prepare_location_backgrounds(service, reference, directory, contract, 
                 paths = [asset['path'] for asset in partials] + paths
                 opening_hint = (
                     f'The first {len(partials)} image(s) show partial views of this same place. '
-                    'Treat their visible architecture, fixed landmarks, materials and relative positions as authoritative. '
-                    'Extend that environment past the image edges into a wider view. Rebuild the visible regions '
-                    'as parts of one connected physical layout from the wider viewpoint. Preserve natural '
+                    'Treat their visible architecture, landmarks, materials and furniture arrangement as authoritative. '
+                    'Extend that environment past the image edges into a wider view. Keep the depicted fixtures and '
+                    'furniture in place, and use the wider viewpoint to reveal only additional connected areas. Preserve natural '
                     'perspective and scale. '
                 )
             prompt = (
@@ -80,7 +80,7 @@ async def prepare_location_backgrounds(service, reference, directory, contract, 
                 'Reveal the surrounding walkable area and retain the relative positions of fixed landmarks, '
                 'entrances, boundaries and large structures across camera viewpoints. '
                 'Use only the static environment. Keep the room empty of people, mannequins, silhouettes, '
-                'floor markers and movable action props. No labels, split screens or diagrams. ' + opening_hint +
+                'floor markers and separate foreground action props. No labels, split screens or diagrams. ' + opening_hint +
                 'Use these shot descriptions only to identify the environment and its static features: ' +
                 json.dumps([scene.get('description', '') for scene in span], ensure_ascii=False)
             )
@@ -100,7 +100,7 @@ async def prepare_location_backgrounds(service, reference, directory, contract, 
                 picture.verify()
         except (GuideError, httpx.HTTPError, OSError, ValueError) as error:
             logging.getLogger('uvicorn.error').warning(
-                '[wan-background] 장소 배경 참조 생성 실패 · 장소 %s · %s', index + 1, type(error).__name__)
+                '[video-background] 장소 배경 참조 생성 실패 · 장소 %s · %s', index + 1, type(error).__name__)
             continue
         source_ids = [asset['id'] for asset in partials]
         replaced_count += len(source_ids)

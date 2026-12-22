@@ -64,6 +64,14 @@ def posture_support_issues(direction, source, *, measurements=None, frames=(), s
             continue
         posture = state.get('posture')
         targets = {row['target'] for row in links if row['subject'] == ident}
+        if posture == 'sitting' and not targets:
+            targets = {row['target'] for row in direction.get('relations', ()) if isinstance(row, dict)
+                       and row.get('subject') == ident and row.get('kind') == 'seated_along'
+                       and row.get('scope') in ('initial', 'entire')
+                       and row.get('referenceFrame') in ('world', 'object', 'screen')
+                       and isinstance(row.get('evidence'), str) and row['evidence'].strip()
+                       and row['evidence'] in opening_source
+                       and _valid_target(subjects, ident, row.get('target'), 'sit', False)}
         if posture in POSTURES and (posture != 'standing' or targets or standing_authored):
             initial[ident] = posture
             entries[(0, ident, -1)] = (POSTURES[posture], targets, posture == 'floor_sitting')
