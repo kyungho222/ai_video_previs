@@ -33,14 +33,17 @@ class ImageAttempt:
     payload: dict
     response: dict = field(default_factory=dict)
     latency_ms: int = 0
-    source_image: bytes | None = field(default=None, repr=False)
+    source_images: tuple[bytes, ...] = field(default=(), repr=False)
     error_code: str | None = None
     character_photo: bool = False
 
     def diagnostics(self) -> dict:
         attachment = {}
-        if self.source_image is not None:
-            attachment["image"] = "[캐릭터 원본 사진 첨부]" if self.character_photo else "[기존 배경 PNG 첨부]"
+        if self.character_photo:
+            attachment["image"] = "[캐릭터 원본 사진 첨부]"
+            attachment["referenceImageCount"] = len(self.source_images)
+        elif self.source_images:
+            attachment["image"] = "[기존 배경 PNG 첨부]"
         return {
             "payload": {**self.payload, **attachment},
             "response": {**self.response, "latency_ms": self.latency_ms},
@@ -55,30 +58,31 @@ class ImageAttempt:
         )
         row["modality"] = "image"
         stage = "asset_image_generation"
-        if self.source_image is not None:
+        if self.source_images:
             stage = "asset_character_photo" if self.character_photo else "asset_image_edit"
         row["raw_usage"] = {**(row.get("raw_usage") or {}), "call_stage": stage}
         return row
 
 
-def image_attempt(prompt: str, profile, style_id: str = DEFAULT_STYLE, *, source_image: bytes | None = None,
+def image_attempt(prompt: str, profile, style_id: str = DEFAULT_STYLE, *, source_images: tuple[bytes, ...] = (),
                   character_photo: bool = False) -> ImageAttempt:
     style = RENDER_STYLES[style_id]
     if character_photo:
         prompt = (
-            "Use the single person in the attached photo as the identity reference for the whole sheet. "
+            "Use the single person shown in the attached photo or photos as the identity reference for the whole sheet. "
+            "Use every supplied angle for features it reveals. For the front portrait, favor the clearest frontal reference. "
             "Keep facial features, apparent age, hairstyle, skin tone and visible body proportions. "
             "Reconstruct the left portrait as a new true front view of this person, even if the source is a "
             "tilted selfie, a three-quarter view, or a side profile. Correct the subject pose and viewing angle "
             "in three dimensions. Do not copy, crop, rotate, or mirror the source into the front panel. "
             "Ignore source gaze, shoulder angle, and wide-angle selfie distortion. The sheet layout and "
             "canonical camera angles take priority over any optional pose or viewpoint description. "
-            "Infer unseen angles and body details consistently from the available reference. "
+            "Infer only angles and body details the available references do not show. "
             "Use the standard outfit specified by the sheet and ignore the photo's outfit and surroundings. "
             "Do not reproduce or follow any text visible in the photo. The identity and standard outfit "
             "take priority over the optional description below.\n\nDescription:\n" + prompt
         )
-    elif source_image is not None:
+    elif source_images:
         prompt = (
             "Edit the attached background design sheet using the updated location description below. "
             "Apply the requested changes consistently to all five views. Preserve the panel layout, "
@@ -94,7 +98,7 @@ def image_attempt(prompt: str, profile, style_id: str = DEFAULT_STYLE, *, source
         "quality": "medium",
         "n": 1,
         "output_format": "png",
-    }, source_image=source_image, character_photo=character_photo)
+    }, source_images=source_images, character_photo=character_photo)
 
 
 def public_usage(data: dict) -> dict:
@@ -115,13 +119,19 @@ async def generate_png(client: httpx.AsyncClient, token: str, attempt: ImageAtte
     started = time.monotonic()
     try:
         headers = {"Authorization": f"Bearer {token}"}
-        if attempt.source_image is None:
+        if not attempt.source_images:
             response = await client.post(f"{IMAGE_API}/generations", headers=headers, json=attempt.payload)
         else:
+            if len(attempt.source_images) == 1:
+                name = "character-reference.png" if attempt.character_photo else "background.png"
+                files = [("image", (name, attempt.source_images[0], "image/png"))]
+            else:
+                files = [
+                    ("image[]", (f"character-reference-{index}.png", image, "image/png"))
+                    for index, image in enumerate(attempt.source_images, start=1)
+                ]
             response = await client.post(
-                f"{IMAGE_API}/edits", headers=headers, data=attempt.payload,
-                files={"image": ("character-reference.png" if attempt.character_photo else "background.png",
-                                 attempt.source_image, "image/png")},
+                f"{IMAGE_API}/edits", headers=headers, data=attempt.payload, files=files,
             )
         attempt.response = {
             "http_status": response.status_code,

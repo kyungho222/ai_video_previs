@@ -36,7 +36,7 @@ from ai_video.video_higgsfield_jutsu.python_backend.usage.video_create_log_image
     UPLOAD_DOMAIN_BY_DATABASE, publish_design_asset_png,
 )
 from .character_photo import (
-    CharacterPhotoRoute, FORM_LIMIT_MESSAGE, PHOTO_MAX_BYTES, normalize_photo, review_photo,
+    CharacterPhotoRoute, PHOTO_MAX_COUNT, load_photo_references, review_photos,
 )
 from .database import DEFAULT_CHATBOT_ID, DEFAULT_DB_NAME, register_generation
 from .description import describe_asset
@@ -358,7 +358,7 @@ def create_asset_router(
             deleted, failed = await asyncio.to_thread(delete_history, directory, entries, config=config)
         return {"deleted": deleted, "failed": failed}
 
-    async def generate_asset(payload: AssetRequest, request: Request, photo: UploadFile | None = None):
+    async def generate_asset(payload: AssetRequest, request: Request, photos: list[UploadFile] | None = None):
         if not server_mode:
             require_same_origin(request)
         database = request_database(request)
@@ -383,13 +383,13 @@ def create_asset_router(
         asset_id = uuid4()
         filename = asset_filename(asset_id)
         path = directory / payload.kind / filename
-        photo_character_id = asset_id if photo is not None and payload.style == "photo" else None
+        photo_character_id = asset_id if photos and payload.style == "photo" else None
         style = {"id": payload.style, "label": RENDER_STYLES[payload.style]["label"]}
         details = None
         description_usage = None
         failure = None
         operation = "생성"
-        if photo is not None:
+        if photos:
             operation = "사진 변환"
         elif payload.sourceAssetId is not None:
             operation = "수정"
@@ -418,32 +418,27 @@ def create_asset_router(
             if not token:
                 logger.warning("[에셋] %s 실패 · 작업 %s\n  OpenAI API 키 미설정", operation, asset_id)
                 raise HTTPException(503, "서버에 OpenAI API 키를 설정하세요.")
-            source_image = None
-            if photo is not None:
+            source_images = ()
+            if photos:
                 try:
-                    contents = await photo.read(PHOTO_MAX_BYTES + 1)
-                    if len(contents) > PHOTO_MAX_BYTES:
-                        raise HTTPException(413, FORM_LIMIT_MESSAGE)
-                    source_image = await asyncio.to_thread(normalize_photo, contents)
-                    del contents
-                    await review_photo(source_image, transport)
+                    source_images = await load_photo_references(photos)
+                    await review_photos(source_images, transport)
                 except HTTPException as error:
                     logger.info("[에셋] 사진 변환 중단 · 작업 %s\n  사진 검사 · HTTP %s",
                                 asset_id, error.status_code)
                     raise
-                finally:
-                    await photo.close()
             elif payload.sourceAssetId is not None:
                 async with storage_lock:
                     try:
-                        source_image = await asyncio.to_thread(
+                        background = await asyncio.to_thread(
                             read_background_source, directory, payload.sourceAssetId, work,
                         )
+                        source_images = (background,)
                     except HTTPException:
                         logger.info("[에셋] 수정 실패 · 작업 %s\n  수정할 배경 이미지 없음", asset_id)
                         raise
-            attempt = image_attempt(payload.prompt, profile, payload.style, source_image=source_image,
-                                    character_photo=photo is not None)
+            attempt = image_attempt(payload.prompt, profile, payload.style, source_images=source_images,
+                                    character_photo=bool(photos))
             attempt.payload["prompt"] = attach_presentation_rules(attempt.payload["prompt"], review["generationRules"])
             try:
                 async with asyncio.timeout(220):
@@ -544,7 +539,10 @@ def create_asset_router(
         return await generate_asset(payload, request)
 
     @router.post("/api/assets/character-from-photo", status_code=201)
-    async def character_from_photo(request: Request, settings: str = Form(...), photo: UploadFile = File(...)):
+    async def character_from_photo(request: Request, settings: str = Form(...),
+                                   photo: list[UploadFile] = File(...)):
+        if not 1 <= len(photo) <= PHOTO_MAX_COUNT:
+            raise HTTPException(422, f"캐릭터 사진은 1~{PHOTO_MAX_COUNT}장까지 첨부하세요.")
         try:
             payload = CharacterPhotoRequest.model_validate_json(settings)
         except ValidationError:
