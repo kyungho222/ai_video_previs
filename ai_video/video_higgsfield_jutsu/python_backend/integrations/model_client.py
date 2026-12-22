@@ -24,7 +24,8 @@ class MappingRequestInterrupted(RuntimeError):
 
 async def request_openai(http, api_key, path, body, emit, *, stage_label=None, sleep=asyncio.sleep,
                          usage_sink=None, job_id=None, session_id=None, allow_fallback=True,
-                         gemma_fallback_read_timeout=None, fallback_model=FALLBACK_MODEL, max_attempts=2):
+                         gemma_fallback_read_timeout=None, fallback_model=FALLBACK_MODEL, max_attempts=2,
+                         gemma_attempt_timeout=None, fallback_attempt_timeout=None):
     stage = body.get('text',{}).get('format',{}).get('name','')
     mapping_request = path == 'responses' and stage == 'spatial_asset_mapping'
     if path == 'responses' and not mapping_request and 'max_output_tokens' not in body:
@@ -56,6 +57,8 @@ async def request_openai(http, api_key, path, body, emit, *, stage_label=None, s
                                              on_attempt=meter, fallback_model=fallback_model,
                                              gemma_fallback_read_timeout=gemma_fallback_read_timeout,
                                              retry_primary_read_timeout=max_attempts > 1,
+                                             gemma_attempt_timeout=gemma_attempt_timeout,
+                                             fallback_attempt_timeout=fallback_attempt_timeout,
                                              failure_log_level=logging.DEBUG if may_retry_design else logging.WARNING,
                                              **openai_routing_options())
                 route_metadata = response.extensions.get('model_route', route_metadata)

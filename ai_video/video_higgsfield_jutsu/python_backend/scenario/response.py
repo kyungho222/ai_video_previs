@@ -1,5 +1,6 @@
 """Decode and validate scenario cards before storing or returning them."""
 import re
+from collections import Counter
 
 from ..service.pipeline_log import logger
 from ..policy.prompt_filter import check_local_terms, model_object
@@ -15,6 +16,7 @@ from .contract import (
     strip_generated_character_voices,
     use_demographic_cast_labels,
 )
+from .dialogue import QUOTED, authored_dialogue_issues, prose_dialogue, speaker_key
 from .sections import GUIDE_HEADING, SCENE_HEADING, order_scenario_sections, scenario_sections
 
 
@@ -22,7 +24,11 @@ _SPOKEN_LINE = re.compile(
     r'(?m)(?:^|(?<=[.!?。！？])[ \t]+)[ \t]*(?:[-*+][ \t]+)?(?:대사[ \t]*[:：][ \t]*)?'
     r'(?:(?:발화자|화자|speaker)[ \t]*[:：][ \t]*)?(?:\*\*)?'
     r'([^*:：\r\n"“!.?。！？]{1,80}?)(?:\*\*)?[:：](?:\*\*)?[ \t]*(?:\r?\n[ \t]*)?'
-    r'(?:"((?:[^"\\]|\\.)+)"|“([^”]+)”)', re.I,
+    r'(' + QUOTED.pattern + r')', re.I | re.X,
+)
+_TIMED_SPOKEN_LINE = re.compile(
+    r'(?m)^[ \t]*(?:[-*+][ \t]+)?([^:：\r\n()]{1,80}?\(\s*\d+(?:\.\d+)?\s*초?\s*[~–—-]'
+    r'\s*\d+(?:\.\d+)?\s*초?\s*\))[ \t]+(' + QUOTED.pattern + r')', re.I | re.X,
 )
 _NON_SPEAKER_LABELS = {
     '대사', '발성', '자막', '화면 텍스트', '인용문', '나레이션', '내레이션',
@@ -32,29 +38,52 @@ _NON_SPEAKER_LABELS = {
 }
 
 
-def scenario_dialogue_issues(scenes, scope, *, allow_repeated_dialogue=False, require_exchange=False):
+def spoken_lines(text):
+    matches = sorted((*_SPOKEN_LINE.finditer(text), *_TIMED_SPOKEN_LINE.finditer(text)),
+                     key=lambda match: match.start())
+    for match in matches:
+        speaker, quoted = match.groups()
+        if quoted[1:-1].strip() and ' '.join(speaker.split()).casefold() not in _NON_SPEAKER_LABELS:
+            yield speaker.strip(), quoted[1:-1]
+
+
+def scenario_dialogue_issues(scenes, scope, *, allow_repeated_dialogue=False, require_exchange=False,
+                             expected=(), silent=(), allow_additional=True):
     spoken = set()
+    def repetition_key(label, text):
+        return label, ' '.join(text.split()).casefold().rstrip(' .!?,…。！？')
+
     occurrences = {}
+    actual = []
+    inline_scenes = []
     for index, scene in enumerate(scenes, 1):
-        for speaker, plain, curly in _SPOKEN_LINE.findall(scene['prompt']):
-            speaker = ' '.join(speaker.split()).casefold()
-            words = ' '.join((plain or curly).split())
-            if not words or speaker in _NON_SPEAKER_LABELS:
-                continue
+        labelled = list(spoken_lines(scene['prompt']))
+        inline = list(prose_dialogue(scene['prompt'], labelled))
+        if inline:
+            inline_scenes.append(index)
+        for speaker, words in (*labelled, *inline):
+            label = speaker_key(speaker)
+            actual.append((index, label, words))
             spoken.add(index)
-            key = (speaker.replace(' ', ''), words.casefold().rstrip(' .!?,…。！？'))
-            occurrences.setdefault(key, []).append(index)
+            occurrences.setdefault(repetition_key(label, words), []).append(index)
+    if issue := authored_dialogue_issues(actual, expected, silent, allow_additional=allow_additional):
+        return issue
     if scope == 'none' and spoken:
         return f'대사 요청이 없지만 씬 {sorted(spoken)}에 발화가 추가되었습니다. 해당 대사를 삭제하세요.'
+    if inline_scenes:
+        return f'씬 {inline_scenes}의 발화를 서술문에서 분리해 화자와 대사 원문을 한 줄에 쓰세요.'
     if not allow_repeated_dialogue:
-        duplicates = sorted({index for cards in occurrences.values() if len(cards) > 1 for index in cards})
+        permitted = Counter(repetition_key(speaker_key(line['speaker']), line['text']) for line in expected)
+        duplicates = sorted({index for key, cards in occurrences.items()
+                             if len(cards) > max(1, permitted[key]) for index in cards})
         if duplicates:
             return (f'씬 {duplicates}에 같은 화자의 동일한 대사가 반복됩니다. '
                     '사용자 요청에 맞는 위치에 한 번만 유지하고 나머지는 삭제하세요. '
                     '모든 씬에 대사가 필요하면 나머지 씬에는 맥락에 맞는 다른 대사를 작성하세요.')
-    if scope == 'all' and len(spoken) < len(scenes):
-        missing = [index for index in range(1, len(scenes) + 1) if index not in spoken]
-        return f'씬 {missing}에 요청된 대사가 빠졌습니다. 해당 씬에 화자와 대사를 넣으세요.'
+    if scope == 'all':
+        missing = sorted(set(range(1, len(scenes) + 1)) - spoken - set(silent))
+        if missing:
+            return f'씬 {missing}에 요청된 대사가 빠졌습니다. 해당 씬에 화자와 대사를 넣으세요.'
     if scope == 'some' and not spoken:
         return '요청된 대사가 씬에 없습니다. 해당 씬의 본문에 화자와 대사를 넣으세요.'
     if require_exchange and len({speaker for speaker, _ in occurrences}) < 2:
@@ -151,9 +180,9 @@ def normalize_scenario_response(response, *, title, summary, duration, request_i
                     or len(set(ids)) != len(ids)):
                 raise RuntimeError(f"씬 {index}의 배역 ID가 확정된 기획과 일치하지 않습니다.")
             names = {" ".join(cast[ident].split()).casefold() for ident in ids}
-            for label, _, _ in _SPOKEN_LINE.findall(scene["prompt"]):
+            for label, _ in spoken_lines(scene["prompt"]):
                 name = " ".join(label.split()).casefold()
-                if name not in names and name not in _NON_SPEAKER_LABELS:
+                if name not in names:
                     raise RuntimeError(f"씬 {index}의 발화자를 해당 씬의 확정 배역 이름으로 지정하세요.")
             location = raw.get("locationId")
             if "locationId" not in raw or (location is None and len(locations) == 1) or (location is not None and (

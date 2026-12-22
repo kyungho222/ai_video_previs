@@ -13,11 +13,13 @@ from ..service.pipeline_log import logger
 from ..policy.prompt_filter import (
     PROMPT_FILTER_MODEL, apply_presentation_rules, filter_user_prompts, model_object, check_local_terms,
 )
-from .contract import (MIN_SCENES, SCENARIO_DIALOGUE_FORMAT, SCENARIO_FORMAT, resolve_scenario_duration,
+from .contract import (MAX_SCENES, MIN_SCENES, SCENARIO_DIALOGUE_FORMAT, SCENARIO_FORMAT, resolve_scenario_duration,
                        strip_scenario_banner, validate_authored_timing)
 from .policy import (DIRECTION_INSTRUCTIONS, SCENARIO_ATMOSPHERES, SCENARIO_DIALOGUE_INSTRUCTIONS,
                      SCENARIO_INSTRUCTIONS)
-from .response import normalize_scenario_response, scenario_dialogue_issues
+from .dialogue import authored_dialogue
+from .response import normalize_scenario_response, scenario_dialogue_issues, spoken_lines
+from .sections import mask_dialogue
 
 
 _ADD_EXCHANGE = re.compile(
@@ -26,6 +28,28 @@ _ADD_EXCHANGE = re.compile(
     r'대화(?:를|도|를[ \t]+좀)?[ \t]*(?:추가|넣어(?:\s*주)?|포함)'
     r'(?:[ \t]*(?:해(?:[ \t]*줘|[ \t]*주세요)?|해주세요|해줘|합니다|줘|주세요|십시오|세요))?[.!?。]?[ \t]*$'
 )
+
+_EVERY_SCENE = re.compile(
+    r'(?:모든|전체|각)\s*(?:씬|장면)|(?:씬|장면)(?:이\s*바뀔\s*때마다|\s*마다)'
+    r'|\b(?:all|every|each)\s+(?:of\s+the\s+)?scenes?\b', re.I,
+)
+_SPEECH_REQUEST = re.compile(
+    r'대사|대화|발화|말을\s*건[네넨]|말한다|말하게|말하(?:고|며|도록|는)|한\s*마디'
+    r'|\b(?:dialogue|speak|speaks|spoken\s+lines?)\b', re.I,
+)
+_SILENCE_REQUEST = re.compile(
+    r'무발화|무대사|침묵을\s*유지|말\s*없이|말하지\s*않'
+    r'|(?:대사|발화)\s*(?:는|가|를|[:：])?\s*(?:없|없이|금지|빼|제외)'
+    r'|\b(?:silent|no\s+(?:spoken\s+)?dialogue|without\s+dialogue|do\s+not\s+speak)\b', re.I,
+)
+
+
+def _requires_dialogue_in_every_scene(evidence):
+    unquoted = re.sub(r"(?<!\w)'[^'\r\n]+'|‘[^’\r\n]+’", ' ', mask_dialogue(evidence))
+    return not _SILENCE_REQUEST.search(unquoted) and any(
+        _EVERY_SCENE.search(clause) and _SPEECH_REQUEST.search(clause)
+        for clause in re.split(r'[\r\n.!?。！？;,]+', unquoted)
+    )
 
 
 async def generate_scenario(*, title, summary, model, api_key, transport, request_id=None, usage_sink=None,
@@ -73,21 +97,42 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         if scope != 'none' and (not evidence or not any(evidence in part for part in authored)):
             logger.info('[요청 %s] 사용자 원문 발화 요청 근거 미확인 · 무발화 기본값 적용', request_id)
             scope = 'none'
+        elif scope == 'all' and not _requires_dialogue_in_every_scene(evidence):
+            logger.info('[요청 %s] 전체 씬 발화 요청 근거 미확인 · 지정된 구간만 적용', request_id)
+            scope = 'some'
         allow_repeated_dialogue = scope != 'none' and intent.get('allowRepeatedDialogue') is True
     except (KeyError, TypeError, ValueError):
         raise RuntimeError('시나리오의 발화 요청 여부를 확인하지 못했습니다.') from None
+    proposed_dialogue = intent.get('spokenLines') if scope != 'none' else None
+    expected_dialogue, silent_scenes = authored_dialogue(
+        "\n".join(authored), proposed_dialogue, spoken_lines, MAX_SCENES,
+    )
+    if expected_dialogue and scope == 'none':
+        scope = 'some'
     logger.info('[요청 %s] 시나리오 발화 범위 · %s · 동일 화자 반복=%s',
                 request_id, scope, '허용' if allow_repeated_dialogue else '기본 1회')
+    logger.info('[요청 %s] 시나리오 발화 계약 · 지정 대사 %d건 · 무발화 씬 %s',
+                request_id, len(expected_dialogue), silent_scenes)
     dialogue_rule = {
         'none': 'Use no spoken dialogue in any scene.',
-        'some': 'Include the authorized spoken dialogue in the scenes determined by the user request.',
-        'all': 'Every scene card must contain at least one authorized speaker-labelled spoken line.',
+        'some': ('Include the authorized spoken dialogue in the scenes determined by the user request. '
+                 'Keep visual reactions and sound-effect-only scenes free of spoken dialogue.'),
+        'all': 'Every scene card must contain an authorized speaker-labelled line unless explicitly marked silent.',
     }[scope]
     if dialogue_source is not None:
         dialogue_rule += (" In this movie request, only dialogueSource authorizes spoken words. "
                           "Use summary to develop the visual story. Ignore speech suggestions in summary "
                           "that the original dialogueSource does not authorize.")
     require_exchange = scope != 'none' and bool(_ADD_EXCHANGE.search("\n".join(authored)))
+    allow_additional = scope == 'all' or require_exchange or not expected_dialogue
+    if expected_dialogue or silent_scenes:
+        source['authoredDialogue'] = expected_dialogue
+        source['silentScenes'] = silent_scenes
+        dialogue_rule += (' Follow authoredDialogue and silentScenes. Keep each speaker label, exact words '
+                          'and punctuation in the specified card. A null scene leaves placement to context. '
+                          'Keep each entry once, including separately listed repeats. Silent cards contain no spoken lines.')
+        if not allow_additional:
+            dialogue_rule += ' The authoredDialogue list is exhaustive. Do not add other spoken lines.'
     if require_exchange:
         dialogue_rule += (' Write an audible exchange with at least two distinct speakers. '
                           'Put each speaker and their exact words on a separate line in the scene prompt.')
@@ -180,6 +225,7 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         ]
         issue = scenario_dialogue_issues(
             cards, scope, allow_repeated_dialogue=allow_repeated_dialogue, require_exchange=require_exchange,
+            expected=expected_dialogue, silent=silent_scenes, allow_additional=allow_additional,
         )
         if not issue:
             return {"scenes": scenes, "ai_usage": usage}

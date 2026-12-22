@@ -123,6 +123,10 @@ def _model_mapping(model):
     return next((item for item in mappings.values() if item.get('api_model') == model), {})
 
 
+def model_provider(requested):
+    return _model_mapping(canonical_model(requested)).get('provider', 'openai')
+
+
 def resolve_model(requested, *, config=None, openai_key=None, openai_key_override=None):
     original = requested
     requested = canonical_model(requested)
@@ -322,18 +326,30 @@ def _log_failure(body, route, status, code, *, fallback_model=None, response=Non
 async def routed_post(http, openai_key, path, body, *, config=None, allow_fallback=True,
                       openai_key_resolver=None, on_attempt=None, failure_log_level=logging.WARNING,
                       gemma_fallback_read_timeout=None, fallback_model=FALLBACK_MODEL,
-                      retry_primary_read_timeout=True):
+                      retry_primary_read_timeout=True, gemma_attempt_timeout=None, fallback_attempt_timeout=None):
     """Retry the selected model once, with optional early fallback on a Gemma read timeout."""
 
-    async def post_attempt(payload, *, route=None, read_timeout=None):
+    async def post_attempt(payload, *, route=None, read_timeout=None, attempt_timeout=None):
+        if attempt_timeout is not None:
+            read_timeout = min(attempt_timeout, read_timeout or attempt_timeout)
         read_options = {} if read_timeout is None else {'read_timeout': read_timeout}
+
+        async def send():
+            try:
+                async with asyncio.timeout(attempt_timeout):
+                    return await _post_once(http, openai_key, path, payload, config=config, route=route, **read_options)
+            except TimeoutError as error:
+                if attempt_timeout is None:
+                    raise
+                raise httpx.ReadTimeout(f'Model attempt exceeded {attempt_timeout:g}s') from error
+
         if on_attempt is None:
-            return await _post_once(http, openai_key, path, payload, config=config, route=route, **read_options)
+            return await send()
         started = time.monotonic()
         provider = route.provider if route else 'openai'
         model = route.model if route else payload.get('model')
         try:
-            response = await _post_once(http, openai_key, path, payload, config=config, route=route, **read_options)
+            response = await send()
         except (httpx.TransportError, asyncio.CancelledError) as error:
             on_attempt(provider, model, None, type(error).__name__, round((time.monotonic() - started) * 1000))
             raise
@@ -402,7 +418,10 @@ async def routed_post(http, openai_key, path, body, *, config=None, allow_fallba
                 read_timeout = gemma_fallback_read_timeout
                 if client_read_timeout is not None:
                     read_timeout = min(read_timeout, client_read_timeout)
-            response = await post_attempt(body, route=route, read_timeout=read_timeout)
+            primary_timeout = gemma_attempt_timeout if route.provider == 'gemma' else None
+            if primary_timeout is not None:
+                read_timeout = min(primary_timeout, read_timeout or primary_timeout)
+            response = await post_attempt(body, route=route, read_timeout=read_timeout, attempt_timeout=primary_timeout)
             code, safety = _response_failure(response, body)
             if code is None:
                 return response
@@ -415,11 +434,18 @@ async def routed_post(http, openai_key, path, body, *, config=None, allow_fallba
             error = caught
             code = type(caught).__name__
         selected_model = route.model if route else canonical_model(body.get('model'))
-        # A bounded primary read reserves the remaining time for the fallback.
-        if (attempt or not allow_fallback or selected_model == fallback_model or safety
-                or (not retry_primary_read_timeout and read_timeout is not None
-                    and isinstance(error, httpx.ReadTimeout))):
+        timed_gemma_retry = bool(gemma_attempt_timeout is not None and route and route.provider == 'gemma'
+                                 and isinstance(error, httpx.ReadTimeout))
+        if attempt or selected_model == fallback_model or safety:
             break
+        if not timed_gemma_retry and (not allow_fallback or (
+                not retry_primary_read_timeout and read_timeout is not None and isinstance(error, httpx.ReadTimeout))):
+            break
+        if timed_gemma_retry:
+            logging.getLogger('uvicorn.error').info(
+                '[model-routing] Gemma 읽기 시간 초과 · 같은 모델로 1회 재시도 · model=%s · 제한 %g초',
+                selected_model, gemma_attempt_timeout,
+            )
         _log_failure(body, route, response.status_code if response is not None else '-',
                      code, response=response, level=logging.DEBUG,
                      elapsed=time.monotonic() - attempt_started,
@@ -447,13 +473,16 @@ async def routed_post(http, openai_key, path, body, *, config=None, allow_fallba
     except ValueError as error:
         raise RuntimeError(f'대체 모델 {fallback_model}의 연결 설정을 확인하세요.') from error
     fallback_started = time.monotonic()
+    fallback_read_timeout = (min(fallback_attempt_timeout, client_read_timeout or fallback_attempt_timeout)
+                             if fallback_attempt_timeout is not None else None)
     try:
-        result = await post_attempt(fallback_body, route=fallback_route)
+        result = await post_attempt(fallback_body, route=fallback_route, read_timeout=fallback_read_timeout,
+                                    attempt_timeout=fallback_attempt_timeout)
     except httpx.TransportError as error:
         # Preserve the selected fallback even when no HTTP response is available.
         error.model_fallback = {'provider':fallback_route.provider, 'model':fallback_route.model}
         _log_failure(fallback_body, fallback_route, '-', type(error).__name__, level=failure_log_level,
-                     elapsed=time.monotonic() - fallback_started, read_timeout=client_read_timeout)
+                     elapsed=time.monotonic() - fallback_started, read_timeout=fallback_read_timeout or client_read_timeout)
         raise
     result.extensions['model_fallback'] = {'from':selected_model, 'to':fallback_model, 'reason':code}
     fallback_code, _ = _response_failure(result, fallback_body)

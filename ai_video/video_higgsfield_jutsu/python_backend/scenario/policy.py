@@ -37,6 +37,12 @@ spokenRequestEvidence. The passage must include the speech request or speaker co
 A greeting, reaction, interaction, or facial movement alone does not establish speech.
 Do not infer a request from the genre or write evidence yourself. If speech is ambiguous
 or the brief supplies no such passage, return scope=none and spokenRequestEvidence="".
+List each occurrence of exact user-supplied dialogue in spokenLines, including quoted dialogue
+embedded in prose. Copy the speaker label and words literally. Each evidence passage must
+contain both the speaker outside the quote and the quoted words. Exclude visual text and effects.
+Use the authored scene number if present. In unnumbered prose use a scene number if the
+exchange is a clear narrative beat (opening action, exchange, silent reaction places the
+exchange in scene 2). Otherwise use null. Do not add improvised lines to spokenLines.
 Set allowRepeatedDialogue=true only if the brief authorizes the same speaker to say the
 same words more than once. A quoted line mentioned once, several visual beats, multiple
 scenes with dialogue, and different speakers saying the same words do not authorize replay.

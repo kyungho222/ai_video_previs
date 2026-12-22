@@ -5,6 +5,7 @@ import time
 import httpx
 from copy import deepcopy
 from ai_video.model_gateway import available_models, canonical_model
+from ai_video.model_gateway.routing import model_provider
 from ..integrations.model_client import request_openai
 from ..service.pipeline_log import log_message
 from ..policy.prompt_filter import PROMPT_FILTER_FORMATS, apply_presentation_rules, filter_user_prompts, guard_model_request
@@ -193,7 +194,8 @@ async def _build_scene_attempt(request, client, job, history, emit):
             emit('log','[previs-fallback] 실행 오류 기록 · 최소 구성으로 대체 후 렌더링 계속 · 대체 최대 1회')
 
 INITIAL_DESIGN_TIMEOUT = 110
-INITIAL_GEMMA_READ_TIMEOUT = 65
+INITIAL_GEMMA_ATTEMPT_TIMEOUT = 65
+INITIAL_GPT_FALLBACK_TIMEOUT = 150
 
 
 async def run(agent, job, history, emit):
@@ -211,7 +213,8 @@ async def run(agent, job, history, emit):
     job['repairModel'] = model if direct_script or gemma_only else getattr(agent, 'repair_model', DEFAULT_REPAIR_MODEL)
     if gemma_only:
         job['gemmaOnlyEvaluation'] = True
-        emit('log', '[previs-mode] Gemma 단독 검증 · 대체 모델 차단 · 최초 설계 요청 최대 180초')
+        emit('log', f'[previs-mode] Gemma 단독 검증 · 대체 모델 차단 · 최초 설계 호출당 '
+                    f'{INITIAL_GEMMA_ATTEMPT_TIMEOUT}초 · 타임아웃 재시도 1회')
     job['designBudget'] = {'used': 0, 'limit': DESIGN_ATTEMPT_LIMIT}
     # Keep the current scene pipeline and record quality findings without blocking the render.
     repair_budget = None
@@ -277,24 +280,29 @@ async def run(agent, job, history, emit):
                 emit('log', f"[previs-feedback] 게이트웨이 호출 · {stage_label} · 요청 모델={body.get('model')}"
                      f" · 최초 설계 모델={job.get('initialDesignRequestedModel')}")
             initial_design = stage_label == INITIAL_DESIGN_STAGE
-            previous_design_wait = (job.get('pipelineTiming') or {}).get('initial_design_total', 0)
+            gemma_initial = initial_design and model_provider(body.get('model')) == 'gemma'
             timeout = None
-            gemma_read_timeout = None
-            if initial_design:
-                timeout = (180 if gemma_only else INITIAL_DESIGN_TIMEOUT) - previous_design_wait
+            design_deadlines = {}
+            if gemma_initial:
+                design_deadlines['gemma_attempt_timeout'] = INITIAL_GEMMA_ATTEMPT_TIMEOUT
+                if not gemma_only:
+                    design_deadlines['fallback_attempt_timeout'] = INITIAL_GPT_FALLBACK_TIMEOUT
+                    emit('log', f'[previs-design] 최초 설계 시간 한도 · Gemma 호출당 {INITIAL_GEMMA_ATTEMPT_TIMEOUT}초 '
+                                f'· 타임아웃 재시도 1회 · GPT 대체 호출 {INITIAL_GPT_FALLBACK_TIMEOUT}초')
+            elif initial_design:
+                previous_design_wait = (job.get('pipelineTiming') or {}).get('initial_design_total', 0)
+                timeout = INITIAL_DESIGN_TIMEOUT - previous_design_wait
                 if timeout <= 0:
                     raise RuntimeError('최초 설계 누적 대기 한도에 도달했습니다.')
-                if not gemma_only:
-                    gemma_read_timeout = min(INITIAL_GEMMA_READ_TIMEOUT, timeout * 0.6)
             call_started = time.monotonic()
             try:
                 async with asyncio.timeout(timeout):
                     response = await request_openai(
                         http, agent.api_key, path, body, emit, stage_label=stage_label,
                         allow_fallback=not (gemma_only or admission or repair_record or repair_stage or execution_review or direct_stage),
-                        gemma_fallback_read_timeout=gemma_read_timeout,
                         usage_sink=record_usage, job_id=job['id'], session_id=job.get('sessionId'),
-                        max_attempts=1 if initial_design or repair_stage or execution_review else 2)
+                        max_attempts=1 if initial_design or repair_stage or execution_review else 2,
+                        **design_deadlines)
             except TimeoutError:
                 if timeout is None:
                     raise

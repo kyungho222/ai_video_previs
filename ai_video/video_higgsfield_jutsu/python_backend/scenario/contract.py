@@ -429,8 +429,16 @@ SCENARIO_DIALOGUE_FORMAT = {
             "scope": {"type": "string", "enum": ["none", "some", "all"]},
             "allowRepeatedDialogue": {"type": "boolean"},
             "spokenRequestEvidence": {"type": "string"},
+            "spokenLines": {"type": "array", "items": {
+                "type": "object", "additionalProperties": False,
+                "properties": {
+                    "speaker": {"type": "string"}, "text": {"type": "string"},
+                    "scene": {"type": ["integer", "null"]}, "evidence": {"type": "string"},
+                },
+                "required": ["speaker", "text", "scene", "evidence"],
+            }},
         },
-        "required": ["scope", "allowRepeatedDialogue", "spokenRequestEvidence"],
+        "required": ["scope", "allowRepeatedDialogue", "spokenRequestEvidence", "spokenLines"],
     },
 }
 
