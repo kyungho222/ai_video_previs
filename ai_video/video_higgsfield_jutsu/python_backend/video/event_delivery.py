@@ -783,6 +783,7 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
                          text_requirements=(), continuous_sequence=False, automatic_wardrobe=None,
                          wardrobe_bindings=None):
     story, latest = _production_source(options['scenarioDirection'], options.get('prompt', ''))
+    spatial_shots = (contract or {}).get('shotAuthority') == 'resolved_spatial_shots'
     reference_cast = cast
     cast, speaker_aliases = _event_speaker_aliases(story, cast, contract, asset_bindings)
     cast_by_id = {actor['character_id']: actor for actor in cast}
@@ -796,6 +797,8 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
     def add(name, text):
         if text.strip():
             sections.append({'name': name, 'text': text.strip(), 'protected': True})
+    from ..previs.previs_reference import required_locomotion_direction
+    add('required_locomotion', required_locomotion_direction(contract, duration))
 
     scripted_only = (options.get('voiceEnabled', True)
                      and not (options.get('musicEnabled') or options.get('audioMode') == 'bgm'
@@ -911,6 +914,17 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
                                     cue['afterEventId'] = f'E{len(cues)}'
                     speech_spans.setdefault(index, []).append((offset, search_start, cue, objects[0], spoken, anchor))
         direction = scene.get('direction', '').strip()
+        if spatial_shots:
+            from ..scene.shot_policy import source_shot_constraints
+
+            # Camera clauses already encoded in the approved shot contract are
+            # projected once. Keep adjacent action and performance clauses.
+            card_source = f"## 씬 1. Shot\n{body}\n\n씬 연출:\n{direction}"
+            consumed = {quote for key, (_, quote) in source_shot_constraints({"story": card_source}).get(0, {}).items()
+                        if key in ("framing", "relativeView") and re.match(r"^(?:카메라|camera)", quote, re.I)
+                        and not re.search(r"함께|같이|배경|이동|전환|from|into|toward|with", quote, re.I)}
+            for quote in sorted(consumed, key=len, reverse=True):
+                direction = re.sub(re.escape(quote) + r'(?:[.!?。]\s*|$)', '', direction, count=1).strip()
         if provider == 'wan' and direction:
             direction = _distinct_scene_direction(body, direction)
         if text_direction := visual_text_instructions(text_directions):
@@ -961,6 +975,10 @@ def build_event_delivery(options, contract=None, *, provider, mode, spatial_inpu
     scene_rows = {row['name']: row for row in sections}
     if wan:
         from ..previs.previs_reference import shared_scene_direction
+        if spatial_shots:
+            add('shot_authority', 'Follow the approved Scene plan camera for focus, framing, viewing path and shot timing. '
+                'Continuous transitions preserve the established camera motion. Cut only where the plan specifies a cut. '
+                'Camera view and performer gaze are independent.')
         add('shared_scene_direction', shared_scene_direction(contract, duration, visual_speech=True))
     _add_execution_staging(contract, duration,
                            {key: row for key, row in scene_rows.items() if key.startswith('scene_')},
@@ -1246,6 +1264,9 @@ def verify_event_delivery(contract, record, prompt, *, submission=False):
     if submission:
         check_event_speech(record['prompt'], prompt)
         check_event_visual_direction(record['prompt'], prompt)
+        travel = next((row['text'] for row in record['sections'] if row['name'] == 'required_locomotion'), '')
+        if travel and prompt.count(travel) != 1:
+            raise ValueError('최종 프롬프트의 필수 이동 또는 시간 정보가 변경됐습니다.')
     validate_vocal_contract(record['eventVoiceCast'], {
         'bindings': record['vocalVoiceBindings'], 'cues': record['vocalCueContract']})
     if record['diagnostics'].get('scenePlanSpeech') == 'cues_only':
@@ -1361,6 +1382,10 @@ def event_segment_prompt(delivery, contract, windows, start, end, duration):
                                           "already showed the entrance, retain that state without replaying it.")
             if directions:
                 rows.append({'text': '\n'.join(directions)})
+        elif row['name'] == 'required_locomotion':
+            from ..previs.previs_reference import required_locomotion_direction
+            if text := required_locomotion_direction(contract, duration, (start, end)):
+                rows.append({'name': row['name'], 'text': text})
         elif row['name'].startswith('scene_'):
             if row['name'] in local:
                 rows.append({'name': row['name'], 'text': local[row['name']]})

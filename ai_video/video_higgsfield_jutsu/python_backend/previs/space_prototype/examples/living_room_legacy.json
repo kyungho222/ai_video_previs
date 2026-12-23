@@ -1,0 +1,138 @@
+{
+  "description": "In the same living room, Mina walks around the coffee table to the sofa, sits and greets the visitor warmly.",
+  "subjects": [
+    {
+      "id": "mina",
+      "kind": "human",
+      "label": "Mina",
+      "shape": "box",
+      "color": [
+        0.22,
+        0.44,
+        0.69
+      ],
+      "size": [
+        1,
+        1,
+        1
+      ],
+      "position": [
+        2,
+        -0.45,
+        0
+      ],
+      "yaw": 90
+    },
+    {
+      "id": "sofa",
+      "kind": "prop",
+      "label": "sofa",
+      "shape": "box",
+      "color": [
+        0.63,
+        0.54,
+        0.45
+      ],
+      "size": [
+        3.2,
+        0.95,
+        0.9
+      ],
+      "position": [
+        -2.25,
+        0,
+        0
+      ],
+      "yaw": 270,
+      "sizeMode": "dimensions",
+      "geometryLocked": true
+    }
+  ],
+  "tracks": [
+    {
+      "action": "walk",
+      "channel": "movement",
+      "target": null,
+      "position": [
+        -1.43,
+        -0.4,
+        0
+      ],
+      "yaw": 90,
+      "subject": "mina",
+      "start": 0,
+      "end": 2.45
+    },
+    {
+      "action": "sit",
+      "channel": "posture",
+      "target": "sofa",
+      "position": [
+        -2.25,
+        0,
+        0
+      ],
+      "yaw": 270,
+      "subject": "mina",
+      "start": 2.45,
+      "end": 3.45
+    },
+    {
+      "action": "look_forward",
+      "channel": "gaze",
+      "target": "camera",
+      "position": [
+        -2.25,
+        0,
+        0
+      ],
+      "yaw": 270,
+      "faceCamera": true,
+      "bodyPart": "head",
+      "subject": "mina",
+      "start": 3.5,
+      "end": 5
+    }
+  ],
+  "scenes": [
+    {
+      "title": "Arrival",
+      "description": "Track the walk to the sofa.",
+      "start": 0,
+      "end": 3.45,
+      "camera": {
+        "framing": "full",
+        "focus": [
+          "mina"
+        ],
+        "movement": "track",
+        "azimuth": 0,
+        "end_azimuth": 0,
+        "transition": "continuous",
+        "elevation": 10
+      }
+    },
+    {
+      "title": "Greeting",
+      "description": "Hold the greeting.",
+      "start": 3.45,
+      "end": 5,
+      "camera": {
+        "framing": "medium",
+        "focus": [
+          "mina"
+        ],
+        "movement": "locked",
+        "azimuth": 15,
+        "end_azimuth": 15,
+        "transition": "cut",
+        "elevation": 10
+      }
+    }
+  ],
+  "background": [
+    0.18,
+    0.19,
+    0.21
+  ]
+}

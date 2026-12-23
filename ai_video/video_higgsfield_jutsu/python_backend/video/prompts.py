@@ -687,7 +687,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
                           scoped_wan_mp4=False, excluded_camera_objects=(), audio_driven=False,
                           replicate_prompt_limit=None, job_id=None, execution_speakers=(), automatic_wardrobe=None):
     """Assemble selected direction once; all integrity/provenance stays internal."""
-    from ..previs.previs_reference import select_video_direction, _contract_json, continuous_shot_groups
+    from ..previs.previs_reference import select_video_direction, _contract_json, continuous_shot_groups, required_locomotion_direction
     from ..assets.character_direction import resolve_scene_appearance
     from .policy import WAN_MP4_STAGING_RULE, WAN_MP4_STAGING_USE, wan_unlinked_object_directions
     started=time.monotonic()
@@ -753,6 +753,7 @@ def build_delivery_prompt(contract, *, output_duration, user_prompt, scene_promp
         text=value if isinstance(value,str) else json.dumps(value,ensure_ascii=False,separators=(',',':'))
         if text:
             sections.append({'name':name,'text':name.upper().replace('_',' ')+'\n'+text,'protected':protected})
+    add('required_locomotion', required_locomotion_direction(contract, output_duration))
     references=[]
     if scoped_wan_mp4:
         from .policy import WAN_CAMERA_STAGING_CAST_RULE, WAN_SHOT_BOUNDARY_RULE

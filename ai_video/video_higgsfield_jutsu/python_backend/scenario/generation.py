@@ -17,6 +17,7 @@ from .contract import (MAX_SCENES, MIN_SCENES, SCENARIO_DIALOGUE_FORMAT, SCENARI
                        strip_scenario_banner, validate_authored_timing)
 from .policy import (DIRECTION_INSTRUCTIONS, SCENARIO_ATMOSPHERES, SCENARIO_DIALOGUE_INSTRUCTIONS,
                      SCENARIO_INSTRUCTIONS)
+from .action_words import ACTION_WORDING, normalize_generated_action_words
 from .dialogue import authored_dialogue
 from .response import normalize_scenario_response, scenario_dialogue_issues, spoken_lines
 from .sections import mask_dialogue
@@ -189,7 +190,7 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
     body = {
         "model": model,
         "instructions": (
-            f"{SCENARIO_INSTRUCTIONS}\n{dialogue_rule}{cast_rules}{timing_rule}\n"
+            f"{SCENARIO_INSTRUCTIONS}\n{ACTION_WORDING}\n{dialogue_rule}{cast_rules}{timing_rule}\n"
             f"Optional atmosphere: {atmosphere}. Use it only where the user input leaves atmosphere open. "
             "Honor the tone implied by the user's genre and situation. Carry one coherent atmosphere "
             "across the sequence and express it through the existing action, lighting, and pacing."
@@ -219,6 +220,7 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
             if studio_timing:
                 attempt_body = {**body, "instructions": body["instructions"] + f"\nCorrect the previous output: {error}"}
             continue
+        scenes = [{**scene, 'prompt': normalize_generated_action_words(scene['prompt'])} for scene in scenes]
         cards = [
             {**scene, 'prompt': strip_scenario_banner(scene['prompt'], title, summary)}
             for scene in scenes

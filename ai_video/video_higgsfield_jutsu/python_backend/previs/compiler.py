@@ -243,7 +243,9 @@ def _scene_runtime_source(path, plan):
     if 'pan' not in movements:
         unused['_scene_pan_focus'] = '(points, None)'
         unused['_scene_pan_look_at'] = 'target'
-    if 'orbit' not in movements:
+    if 'orbit' not in movements and not any(
+        (shot['camera'].get('directionPolicy') or {}).get('authoredViewPath') for shot in plan['scenes']
+    ):
         unused['_scene_camera_azimuth'] = "setup['azimuth']"
     if 'pull' not in movements:
         unused['_scene_camera_pull'] = 'distance'

@@ -487,9 +487,8 @@ def _seat_exit_destination(seat, actor, root, yaw, limits):
     return [root[i]+offset[i] for i in range(3)]
 
 
-def resolve_scene_state(design, supports, *, repaired_seats=None, source_sections=(), limits=None, floor_seat_fallback=()):
+def resolve_scene_state(design, supports, *, source_sections=(), limits=None, floor_seat_fallback=()):
     result = deepcopy(design)
-    repaired_seats = repaired_seats or {}
     limits = limits or {}
     objects = {s['id']:s for s in result['subjects']}
     changes, warnings, actors = [], [], {}
@@ -661,8 +660,7 @@ def resolve_scene_state(design, supports, *, repaired_seats=None, source_section
                 seated = False
                 if seat_only:
                     previous=support
-                    if seated_initial and repaired_seats.get(ident)==previous['id']:
-                        released_seat = previous
+                    released_seat = previous
                     parents=links.get(previous['id'],[])
                     support=objects[parents[0]] if len(parents)==1 else None
                     surface=support_top(support) if support else None
@@ -673,6 +671,7 @@ def resolve_scene_state(design, supports, *, repaired_seats=None, source_section
                     seat_only=False
                 target_support = objects.get(t.get('target')) if action in ('stand_up', 'kneel', 'crouch') else None
                 if (target_support and target_support['kind'] == 'prop'
+                        and target_support is not released_seat
                         and scene_support_is_planar(target_support)):
                     support = target_support
                     surface = support_top(support)
@@ -686,10 +685,9 @@ def resolve_scene_state(design, supports, *, repaired_seats=None, source_section
                 if not t.get('motionPath'):
                     card = t.get('sourceCard', t.get('sourceBeat'))
                     source = source_sections[card]['text'] if isinstance(card,int) and 0<=card<len(source_sections) else ''
-                    stand = re.search(r'일어나|일어선|\bstand(?:s|ing)?\s+up\b|\bsprings?\s+(?:up|to (?:his|her|their) feet)\b',source,re.I)
                     policy = limits.get(ident,{})
                     destination = (_seat_exit_destination(released_seat,actor,root_position,root_yaw,policy)
-                                   if released_seat and stand and not policy.get('locked') and not t.get('motion')
+                                   if released_seat and not policy.get('locked') and not t.get('motion')
                                    and t.get('target') in (None,released_seat['id']) else None)
                     if destination and (not support or _support_contains(support,destination)):
                         waypoint = [(a+b)*.5 for a,b in zip(root_position,destination)]

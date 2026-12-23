@@ -957,7 +957,7 @@ def _scene_pan_look_at(points):
 
 def _scene_camera_azimuth(setup, phase):
     angle = setup['azimuth']
-    if setup['movement'] == 'orbit':
+    if setup['movement'] == 'orbit' or (setup.get('directionPolicy') or {}).get('authoredViewPath'):
         angle += (setup['end_azimuth'] - angle) * phase
     return angle
 
@@ -1157,7 +1157,9 @@ def _scene_build_camera(scene, rigs, plan):
         # including changes of framing, not just the first .3 seconds of a card.
         settling_locked=(setup['movement']=='locked' and index in transition_origins
                          and setup.get('transition','continuous')!='cut')
+        view_adjustment = None
         if reframe and blend < 1 and index in transition_origins:
+            view_adjustment = 'continuous_reframe'
             origin, look = transition_origins[index]
             pose_blend = blend
             if not entering_focus and setup['framing'] == 'close':
@@ -1172,10 +1174,12 @@ def _scene_build_camera(scene, rigs, plan):
             distance = start_ray.length + (end_ray.length - start_ray.length) * pose_blend
             position = target + ray * distance
         elif settling_locked:
+            view_adjustment = 'continuous_locked_transition'
             origin,look=transition_origins[index]
             position=origin.lerp(position,blend);target=look.lerp(target,blend)
             position_velocity = target_velocity = [0.,0.,0.]
         elif previous_position is not None and setup['movement'] != 'locked':
+            view_adjustment = 'camera_velocity_and_acceleration_limit'
             speed_limit = max(2., (position - target).length * 2.)
             position, position_velocity = camera_step(previous_position, position, position_velocity,
                                                        1 / 24, speed_limit, speed_limit * 4)
@@ -1292,6 +1296,16 @@ def _scene_build_camera(scene, rigs, plan):
         camera_samples.append({'frame': frame, 'shot': index, 'movement': setup['movement'],
                                'transitioning': blend < 1, 'focus': setup['focus'], 'framing': setup['framing'],
                                'position': list(position), 'target': list(sampled_target), 'supportTop': support_floor})
+        if (setup.get('directionPolicy') or {}).get('authoredViewPath'):
+            ray = position - sampled_target
+            measured = _scene_math.degrees(_scene_math.atan2(ray.x, ray.y))
+            requested = _scene_camera_azimuth(setup, u)
+            error = (measured - requested + 180) % 360 - 180
+            camera_samples[-1]['viewExecution'] = {
+                'requestedAzimuth': round(requested, 3), 'measuredAzimuth': round(measured, 3),
+                'errorDegrees': round(error, 3),
+                'reason': (view_adjustment or 'framing_geometry') if abs(error) > .001 else None,
+            }
         if pan_destination is not None:
             end_ray = pan_destination - position
             actual_ray = target - position

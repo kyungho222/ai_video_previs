@@ -351,14 +351,14 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             for i, section in enumerate(cards)
         ]
     gemma_initial = not repairing and model in ('gemma4-26b-a4b-it', 'google/gemma-4-26B-A4B-it')
-    if not repairing and cards:
+    if not repairing:
         from ..scene.scene_execution_audit import initial_direction_evidence, source_required_events
 
         requirements = source_required_events(registry_source, registry['objects'])
         job['sourceRequiredEvents'] = requirements
         if requirements:
             payload['sourceBlockingRequirements'] = requirements
-        if gemma_initial and (evidence := initial_direction_evidence(registry_source, cards, registry['objects'])):
+        if cards and gemma_initial and (evidence := initial_direction_evidence(registry_source, cards, registry['objects'])):
             payload['initialDesignEvidence'] = evidence
     if repairing:
         payload.pop('pythonExtractedHints')

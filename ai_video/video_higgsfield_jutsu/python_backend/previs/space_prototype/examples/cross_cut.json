@@ -1,0 +1,313 @@
+{
+  "scenario": {
+    "duration": 4,
+    "aspect": "16:9",
+    "story": "Mina walks toward the other end of the room while Joon listens at the studio. Mina says she has arrived and Joon starts replying as the picture cuts away from him.",
+    "voiceCues": [
+      {
+        "id": "ring",
+        "subject": "mina",
+        "text": "도착했어.",
+        "start": 0.75,
+        "end": 1.5,
+        "language": "ko",
+        "voice": "맑은 중음",
+        "delivery": "차분하게",
+        "overlapGroup": "response"
+      },
+      {
+        "id": "answer",
+        "subject": "joon",
+        "text": "들려.",
+        "start": 1.25,
+        "end": 2.25,
+        "language": "ko",
+        "voice": "낮고 또렷함",
+        "overlapGroup": "response"
+      }
+    ]
+  },
+  "spaces": [
+    {
+      "id": "lounge",
+      "layout": {
+        "id": "lounge",
+        "kind": "interior",
+        "height": 2.9,
+        "bounds": [
+          -4,
+          -4,
+          4,
+          4
+        ],
+        "summary": "Quiet living room with one low table.",
+        "zones": {
+          "actor": [
+            -1.6,
+            -1.4
+          ],
+          "near": [
+            1.6,
+            -1.4
+          ]
+        },
+        "fixtures": [
+          {
+            "id": "table",
+            "label": "table",
+            "center": [
+              0,
+              0
+            ],
+            "size": [
+              1.65,
+              0.85,
+              0.78
+            ],
+            "evidence": "observed",
+            "support": "surface"
+          }
+        ],
+        "walls": []
+      },
+      "cast": [
+        {
+          "id": "mina",
+          "label": "Mina",
+          "mark": "actor",
+          "yaw": 270
+        }
+      ],
+      "requirements": [
+        {
+          "id": "walk_required",
+          "sourceQuote": "Mina walks toward the other end of the room",
+          "subject": "mina",
+          "action": "walk",
+          "mustPreview": true
+        }
+      ],
+      "selections": {
+        "actions": [
+          {
+            "id": "mina_walk",
+            "action": "walk",
+            "subject": "mina",
+            "target": "near",
+            "intent": "Mina keeps walking to the other end of the room.",
+            "start": 0.25,
+            "end": 2.75,
+            "requirementIds": [
+              "walk_required"
+            ],
+            "preview": "required"
+          }
+        ],
+        "performance": []
+      }
+    },
+    {
+      "id": "studio",
+      "layout": {
+        "id": "studio",
+        "kind": "interior",
+        "height": 2.9,
+        "bounds": [
+          -4,
+          -4,
+          4,
+          4
+        ],
+        "summary": "Quiet studio with a small table.",
+        "zones": {
+          "actor": [
+            -1.6,
+            -1.4
+          ],
+          "near": [
+            1.6,
+            -1.4
+          ]
+        },
+        "fixtures": [
+          {
+            "id": "table",
+            "label": "table",
+            "center": [
+              0,
+              0
+            ],
+            "size": [
+              1.65,
+              0.85,
+              0.78
+            ],
+            "evidence": "observed",
+            "support": "surface"
+          }
+        ],
+        "walls": []
+      },
+      "cast": [
+        {
+          "id": "joon",
+          "label": "Joon",
+          "mark": "actor",
+          "yaw": 0
+        }
+      ],
+      "selections": {
+        "actions": [],
+        "performance": [
+          "Joon listens before responding."
+        ]
+      }
+    }
+  ],
+  "cameras": [
+    {
+      "id": "a_wide",
+      "space": "lounge",
+      "framing": "wide",
+      "movement": "locked",
+      "view": 0
+    },
+    {
+      "id": "a_detail",
+      "space": "lounge",
+      "framing": "medium",
+      "movement": "locked",
+      "view": 0
+    },
+    {
+      "id": "b_react",
+      "space": "studio",
+      "framing": "medium",
+      "movement": "locked",
+      "view": 0
+    }
+  ],
+  "shots": [
+    {
+      "id": "arrival",
+      "space": "lounge",
+      "camera": "a_wide",
+      "focus": [
+        "mina"
+      ],
+      "visible": [
+        "mina",
+        "table"
+      ],
+      "purpose": "establish",
+      "start": 0,
+      "end": 1
+    },
+    {
+      "id": "listening",
+      "space": "studio",
+      "camera": "b_react",
+      "focus": [
+        "joon"
+      ],
+      "visible": [
+        "joon"
+      ],
+      "purpose": "reaction",
+      "start": 1,
+      "end": 1.75
+    },
+    {
+      "id": "cutaway",
+      "space": "lounge",
+      "camera": "a_detail",
+      "focus": [
+        "table"
+      ],
+      "visible": [
+        "table"
+      ],
+      "purpose": "detail",
+      "start": 1.75,
+      "end": 2.5
+    },
+    {
+      "id": "lounge_pair",
+      "space": "lounge",
+      "camera": "a_wide",
+      "focus": [
+        "mina"
+      ],
+      "visible": [
+        "mina"
+      ],
+      "purpose": "subject",
+      "start": 2.5,
+      "end": 3.25
+    },
+    {
+      "id": "studio_pair",
+      "space": "studio",
+      "camera": "b_react",
+      "focus": [
+        "joon"
+      ],
+      "visible": [
+        "joon"
+      ],
+      "purpose": "reaction",
+      "start": 2.5,
+      "end": 4
+    }
+  ],
+  "edit": [
+    {
+      "id": "e_arrival",
+      "shots": [
+        "arrival"
+      ],
+      "start": 0,
+      "end": 1
+    },
+    {
+      "id": "e_reaction",
+      "shots": [
+        "listening"
+      ],
+      "start": 1,
+      "end": 1.75
+    },
+    {
+      "id": "e_detail",
+      "shots": [
+        "cutaway"
+      ],
+      "start": 1.75,
+      "end": 2.5
+    },
+    {
+      "id": "e_split",
+      "shots": [
+        "lounge_pair",
+        "studio_pair"
+      ],
+      "start": 2.5,
+      "end": 3.25
+    },
+    {
+      "id": "e_reply",
+      "shots": [
+        "studio_pair"
+      ],
+      "start": 3.25,
+      "end": 4
+    }
+  ],
+  "generationPolicy": {
+    "mode": "integrated",
+    "minimum": 2,
+    "maximum": 8,
+    "multiple_spaces": true,
+    "complex_edits": true
+  }
+}

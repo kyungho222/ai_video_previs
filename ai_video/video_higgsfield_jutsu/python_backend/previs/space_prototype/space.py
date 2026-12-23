@@ -1,0 +1,171 @@
+"""Measured-in-proxy-space layout and deterministic pedestrian routing."""
+
+import math
+import re
+
+
+def identifier(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,47}", value)
+
+
+def vector(value, length):
+    return (isinstance(value, list) and len(value) == length
+            and all(type(item) in (int, float) and math.isfinite(item) for item in value))
+
+
+def bounds(value):
+    return vector(value, 4) and value[0] < value[2] and value[1] < value[3]
+
+
+def inside(point, rect, margin=0):
+    x, y = point[:2]
+    return rect[0] + margin <= x <= rect[2] - margin and rect[1] + margin <= y <= rect[3] - margin
+
+
+def footprint(fixture, margin=0):
+    x, y = fixture["center"]
+    width, depth, _ = fixture["size"]
+    if fixture.get("yaw", 0) % 180 == 90:
+        width, depth = depth, width
+    return [x - width / 2 - margin, y - depth / 2 - margin,
+            x + width / 2 + margin, y + depth / 2 + margin]
+
+
+def blockers(space, clearance, exempt=()):
+    return [footprint(fixture, clearance) for fixture in space["fixtures"]
+            if fixture["id"] not in exempt and fixture.get("blocksMovement", True)] + [
+        [x - clearance, y - clearance, right + clearance, top + clearance]
+        for wall in space.get("walls", []) for x, y, right, top in [wall["rect"]]
+    ]
+
+
+def crosses(start, end, rect):
+    """Continuous segment vs closed rectangle, including tangency."""
+    lower, upper = 0, 1
+    for axis in range(2):
+        delta = end[axis] - start[axis]
+        if delta == 0:
+            if not rect[axis] <= start[axis] <= rect[axis + 2]:
+                return False
+            continue
+        enter, exit_ = sorted(((rect[axis] - start[axis]) / delta,
+                               (rect[axis + 2] - start[axis]) / delta))
+        lower, upper = max(lower, enter), min(upper, exit_)
+        if lower > upper:
+            return False
+    return True
+
+
+def route(space, start, end, clearance, exempt=()):
+    obstacles = blockers(space, clearance, exempt)
+    if any(not inside(p, space["bounds"], clearance) or any(inside(p, r) for r in obstacles)
+           for p in (start, end)):
+        raise ValueError("Route endpoint is outside the walkable area.")
+    if not any(crosses(start, end, rect) for rect in obstacles):
+        return [start, end]
+    # Leave clearance for sampling and interpolation between frames at corners.
+    epsilon = .08
+    points = [start, end]
+    for left, bottom, right, top in obstacles:
+        for x in (left - epsilon, right + epsilon):
+            for y in (bottom - epsilon, top + epsilon):
+                point = [x, y, 0]
+                if inside(point, space["bounds"], clearance) and not any(inside(point, r) for r in obstacles):
+                    points.append(point)
+    distances, paths = {0: 0}, {0: [start]}
+    pending = set(range(len(points)))
+    while pending & distances.keys():
+        current = min(pending & distances.keys(), key=lambda n: (distances[n], n))
+        if current == 1:
+            return paths[current]
+        pending.remove(current)
+        for target in sorted(pending):
+            distance = distances[current] + math.dist(points[current], points[target])
+            if distance < distances.get(target, math.inf) and not any(
+                    crosses(points[current], points[target], rect) for rect in obstacles):
+                distances[target] = distance
+                paths[target] = [*paths[current], points[target]]
+    raise ValueError("No route with the required clearance.")
+
+
+def validate_space(space):
+    if not identifier(space.get("id")) or not bounds(space.get("bounds")):
+        raise ValueError("A space requires an ID and ordered floor bounds.")
+    if not isinstance(space.get("summary"), str) or not space["summary"].strip():
+        raise ValueError("A space requires a layout summary for delivery.")
+    if not vector([space.get("height")], 1) or space["height"] <= 0:
+        raise ValueError("Space height must be positive.")
+    if space.get("kind") not in ("interior", "exterior"):
+        raise ValueError("Space kind must be interior or exterior.")
+    fixtures = space["fixtures"]
+    zones = space["zones"]
+    ids = [row["id"] for row in fixtures]
+    if len(ids) != len(set(ids)) or set(ids) & zones.keys() or not all(map(identifier, [*ids, *zones])):
+        raise ValueError("Fixture and zone IDs must be unique identifiers.")
+    if not all(inside(point, space["bounds"]) for point in zones.values() if vector(point, 2)):
+        raise ValueError("A stage mark is outside the space.")
+    if not all(vector(point, 2) for point in zones.values()):
+        raise ValueError("A stage mark must have two coordinates.")
+    for ident, area in space.get("walkableAreas", {}).items():
+        if (not identifier(ident) or not bounds(area) or not inside(area[:2], space["bounds"])
+                or not inside(area[2:], space["bounds"])):
+            raise ValueError(f"Invalid walkable area: {ident}.")
+    for fixture in fixtures:
+        if (fixture.get("evidence") not in ("observed", "inferred") or not fixture.get("label")
+                or not vector(fixture.get("center"), 2) or not vector(fixture.get("size"), 3)
+                or min(fixture["size"]) <= 0 or fixture.get("yaw", 0) not in (0, 90, 180, 270)):
+            raise ValueError(f"Invalid fixture {fixture['id']}.")
+        rect = footprint(fixture)
+        if not inside(rect[:2], space["bounds"]) or not inside(rect[2:], space["bounds"]):
+            raise ValueError(f"Fixture outside the layout: {fixture['id']}.")
+        if (approach := fixture.get("approach")) is not None:
+            if not vector(approach, 2) or not inside(approach, space["bounds"]):
+                raise ValueError(f"Invalid approach mark for {fixture['id']}.")
+    for wall in space.get("walls", []):
+        if not bounds(wall.get("rect")) or wall.get("evidence") not in ("observed", "inferred"):
+            raise ValueError("A wall needs an ordered footprint and evidence.")
+        if not inside(wall["rect"][:2], space["bounds"]) or not inside(wall["rect"][2:], space["bounds"]):
+            raise ValueError("A wall is outside the space.")
+    for opening in space.get("openings", []):
+        if (not identifier(opening.get("id")) or opening.get("kind") not in ("door", "window")
+                or opening.get("evidence") not in ("observed", "inferred")
+                or not vector(opening.get("from"), 2) or not vector(opening.get("to"), 2)
+                or not inside(opening["from"], space["bounds"]) or not inside(opening["to"], space["bounds"])
+                or math.dist(opening["from"], opening["to"]) < .2
+                or not vector(opening.get("vertical"), 2)
+                or not 0 <= opening["vertical"][0] < opening["vertical"][1] <= space["height"]):
+            raise ValueError("Invalid door or window opening.")
+    return {"location": space["id"], "fixtures": ids, "metricScale": "estimated",
+            "inferred": [f["id"] for f in fixtures if f["evidence"] == "inferred"]
+            + [row["id"] for key in ("walls", "openings")
+               for row in space.get(key, []) if row["evidence"] == "inferred"]}
+
+
+def resolve_travel(space, origin, goal, clearance, seconds, speed_limit):
+    """Resolve a registered goal and keep every segment on the requested plane."""
+    relation, target = goal["relation"], goal["targetId"]
+    if relation == "near":
+        fixture = next((row for row in space["fixtures"] if row["id"] == target), {})
+        destination = fixture.get("approach")
+    else:
+        destination = space["zones"].get(target) if relation in ("at", "along") else None
+    if destination is None:
+        raise ValueError("goal_unresolved: no registered destination for the requested relation.")
+    area = goal.get("viaAreaId")
+    if relation == "along" and area is None:
+        raise ValueError("goal_unresolved: along requires a registered walkable area.")
+    if area is not None:
+        rectangle = space.get("walkableAreas", {}).get(area)
+        if rectangle is None:
+            raise ValueError("goal_unresolved: unknown walkable area.")
+        space = {**space, "bounds": rectangle}
+    try:
+        path = route(space, origin, [*destination, 0], clearance)
+    except ValueError as error:
+        raise ValueError(f"path_unreachable: {error}") from error
+    distance = sum(math.dist(a, b) for a, b in zip(path, path[1:]))
+    if distance <= .04:
+        raise ValueError("path_unreachable: the goal would leave the actor at the origin.")
+    if distance > seconds * speed_limit + 1e-6:
+        raise ValueError("insufficient_time: the valid path exceeds the movement window.")
+    return path

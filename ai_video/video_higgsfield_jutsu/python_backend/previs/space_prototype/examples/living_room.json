@@ -1,0 +1,254 @@
+{
+  "space": {
+    "id": "living_room",
+    "kind": "interior",
+    "height": 2.65,
+    "bounds": [
+      -3.05,
+      -3.3,
+      3.05,
+      3.2
+    ],
+    "image": "03_living_room.png",
+    "summary": "Apartment living room. Long sectional sofa faces the TV console across a low coffee table. A glazed balcony wall ends the room. Preserve the clear aisle around the coffee table and the entrance on the opposite side.",
+    "evidence": {
+      "relativeLayout": "overview, reverse angle and overhead panel",
+      "metricDimensions": "estimated",
+      "unseen": "Behind the entrance and beyond the balcony"
+    },
+    "fixtures": [
+      {
+        "id": "sofa",
+        "label": "sofa",
+        "center": [
+          -2.25,
+          0
+        ],
+        "size": [
+          3.2,
+          0.95,
+          0.9
+        ],
+        "yaw": 270,
+        "evidence": "observed",
+        "support": "seat",
+        "approach": [
+          -1.43,
+          -0.4
+        ],
+        "color": [
+          0.63,
+          0.54,
+          0.45
+        ]
+      },
+      {
+        "id": "coffee_table",
+        "label": "table",
+        "center": [
+          -0.12,
+          -0.45
+        ],
+        "size": [
+          1.2,
+          1.1,
+          0.45
+        ],
+        "evidence": "observed",
+        "support": "surface"
+      },
+      {
+        "id": "tv_unit",
+        "label": "TV console",
+        "center": [
+          2.69,
+          0.85
+        ],
+        "size": [
+          0.5,
+          2.95,
+          0.55
+        ],
+        "evidence": "observed",
+        "color": [
+          0.43,
+          0.33,
+          0.23
+        ]
+      },
+      {
+        "id": "lamp",
+        "label": "floor lamp",
+        "center": [
+          -2.45,
+          2.2
+        ],
+        "size": [
+          0.38,
+          0.38,
+          1.55
+        ],
+        "evidence": "observed"
+      },
+      {
+        "id": "planter",
+        "label": "plant",
+        "center": [
+          2.37,
+          2.46
+        ],
+        "size": [
+          0.4,
+          0.4,
+          0.95
+        ],
+        "evidence": "observed"
+      }
+    ],
+    "zones": {
+      "entry": [
+        2,
+        -0.45
+      ],
+      "sofa_approach": [
+        -1.43,
+        -0.4
+      ],
+      "sofa_exit": [
+        -1.43,
+        -2.1
+      ]
+    },
+    "openings": [
+      {"id": "balcony_glazing", "kind": "window", "from": [-2.35, 3.04], "to": [2.35, 3.04], "vertical": [0.08, 2.38], "evidence": "observed"}
+    ],
+    "walls": [
+      {
+        "id": "sofa_wall",
+        "rect": [
+          -3.05,
+          -2.8,
+          -2.96,
+          3.05
+        ],
+        "evidence": "observed"
+      },
+      {
+        "id": "screen_wall",
+        "rect": [
+          2.96,
+          -2.8,
+          3.05,
+          3.05
+        ],
+        "evidence": "observed"
+      }
+    ]
+  },
+  "scenario": {
+    "story": "In the same living room, Mina walks around the coffee table to the sofa, sits and greets the visitor warmly.",
+    "duration": 5,
+    "aspect": "16:9",
+    "cast": [
+      {
+        "id": "mina",
+        "label": "Mina",
+        "mark": "entry",
+        "yaw": 90,
+        "proxy": "rigged"
+      }
+    ],
+    "shots": [
+      {
+        "title": "Arrival",
+        "start": 0,
+        "end": 3.45,
+        "focus": [
+          "mina"
+        ],
+        "framing": "full",
+        "movement": "track",
+        "view": 0
+      },
+      {
+        "title": "Greeting",
+        "start": 3.45,
+        "end": 5,
+        "focus": [
+          "mina"
+        ],
+        "framing": "medium",
+        "movement": "locked",
+        "view": 15,
+        "cut": true
+      }
+    ],
+    "requirements": [
+      {"id": "req_walk", "sourceQuote": "walks around the coffee table to the sofa", "subject": "mina", "action": "walk", "target": "sofa_approach", "mustPreview": true},
+      {"id": "req_sit", "sourceQuote": "sits", "subject": "mina", "action": "sit", "target": "sofa", "mustPreview": true}
+    ],
+    "voiceCues": [
+      {
+        "id": "greeting",
+        "subject": "mina",
+        "start": 3.55,
+        "end": 4.7,
+        "text": "어서 오세요.",
+        "language": "ko",
+        "voice": "Mina · clear and gentle",
+        "delivery": "warm"
+      }
+    ],
+    "assetRoles": {
+      "background": [
+        "03_living_room.png"
+      ]
+    },
+    "clips": [
+      0,
+      3.45,
+      5
+    ]
+  },
+  "selections": {
+    "actions": [
+      {
+        "id": "walk_to_sofa",
+        "requirementIds": ["req_walk"],
+        "preview": "required",
+        "action": "walk",
+        "subject": "mina",
+        "target": "sofa_approach",
+        "start": 0,
+        "end": 2.45,
+        "intent": "Walk around the coffee table toward the sofa."
+      },
+      {
+        "id": "sit_on_sofa",
+        "requirementIds": ["req_sit"],
+        "preview": "required",
+        "action": "sit",
+        "subject": "mina",
+        "target": "sofa",
+        "start": 2.45,
+        "end": 3.45,
+        "intent": "Sit naturally on the sofa."
+      },
+      {
+        "id": "greet_with_eye_contact",
+        "requirementIds": [],
+        "preview": "preferred",
+        "action": "look_at",
+        "subject": "mina",
+        "target": "camera",
+        "start": 3.5,
+        "end": 5,
+        "intent": "Make eye contact with the visitor."
+      }
+    ],
+    "performance": [
+      "Mina greets the visitor with a warm, subtle smile."
+    ]
+  },
+  "baseline": "living_room_legacy.json"
+}

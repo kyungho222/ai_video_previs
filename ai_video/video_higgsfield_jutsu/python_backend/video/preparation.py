@@ -589,6 +589,12 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
             )
         metadata["excludedCameraReferenceObjects"] = excluded_object_ids
         project_id = scene_project_id(self.service, job["source"], options.get("sceneProjectId"))
+        actor_reference = options.get("cameraActorReference")
+        contact_objects = []
+        if actor_reference == "oriented_proxy" and confirmed:
+            prop_ids = {row["id"] for row in confirmed["execution"]["subjects"] if row["kind"] == "prop"}
+            contact_objects = sorted({row["target"] for row in (confirmed.get("contactValidation") or {}).get("checks", ())
+                                      if row.get("status") == "observed" and row.get("target") in prop_ids})
         def save_camera_reference(record):
             metadata["cameraReference"] = record
             update(metadata=metadata)
@@ -599,8 +605,11 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
             authentication=getattr(self.service, 'auth', None),
             excluded_object_ids=excluded_object_ids,
             hide_actor_markers=capabilities.direction_provider == "wan",
+            **({"actor_reference": actor_reference, "contact_objects": contact_objects} if actor_reference else {}),
         )
         if camera_reference is None:
+            if actor_reference:
+                raise VideoError("선택한 인물 표식의 카메라·배치 MP4를 준비하지 못했습니다.")
             requested_mode = mode
             mode = "images" if asset_files else "text"
             spatial = sends_video = separated = False

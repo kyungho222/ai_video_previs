@@ -168,6 +168,10 @@ def unreliable_mp4_reason(source):
 
 def ensure_video_reference(source):
     source = source or {}
+    if source.get('previsExecution') == 'spatial_v1' and (source.get('sceneRenderGate') or {}).get('status') != 'ready':
+        raise ValueError('공통 공간 프리비즈의 통합 검증이 확인되지 않았습니다.')
+    if (source.get('sceneRenderGate') or {}).get('status') == 'blocked_required_locomotion':
+        raise ValueError('필수 이동을 구현하지 못한 프리비즈입니다. 이동 경로를 수정한 후 영상을 요청하세요.')
     if ((source.get('previsFallback') or {}).get('mode') == 'minimal'
             and (source.get('sceneRenderGate') or {}).get('status') != 'ready_with_warnings'):
         raise ValueError('설계 복구에 실패한 최소 프리비즈입니다. 프리비즈를 다시 생성한 후 영상을 요청하세요.')
@@ -525,6 +529,10 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
                 'deferred': deferred, 'status': 'measured' if measured else 'unverified',
                 'limitations': ['Projection is not proof of visibility or contact.',
                                'Joint/physical state is measured only where present; absent evidence is unknown.']}
+    if source.get('spatialShotDesign'):
+        contract['shotAuthority'] = 'resolved_spatial_shots'
+    if travel := (source.get('requiredLocomotion') or {}).get('runtime'):
+        contract['requiredLocomotion'] = deepcopy(travel)
     corrections = _previs_corrections(source, runtime, design, duration)
     if corrections:
         contract['previsCorrections'] = corrections
@@ -538,6 +546,30 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
         contract['sceneDirection'] = deepcopy(source['sceneDirection'])
     contract['sha256'] = hashlib.sha256(_contract_json(contract).encode()).hexdigest()
     return contract
+
+
+def required_locomotion_direction(contract, duration, window=None, *, clip_local=False):
+    """Emit one timed obligation per verified travel event; clip without restarting it."""
+    if not contract or not contract.get('requiredLocomotion'):
+        return ''
+    scale = duration / contract['duration']
+    lines = []
+    for event in contract['requiredLocomotion']:
+        if event.get('trajectoryStatus') != 'verified':
+            continue
+        start, end = (value * scale for value in event['interval'])
+        if window and (start >= window[1] or end <= window[0]):
+            continue
+        phase = f"During the assigned {event['action']}, {event['subject']} visibly travels along the route"
+        if window:
+            if start < window[0]:
+                phase = f"Continue {event['subject']}'s already-started {event['action']} from the opening position"
+            start, end = max(start, window[0]), min(end, window[1])
+            if clip_local:
+                start, end = start - window[0], end - window[0]
+        clock = 'clip time' if window and clip_local else 'global time'
+        lines.append(f"{start:.3f}–{end:.3f}s ({clock}): {phase}. Direction: {event['sourceQuote']}")
+    return '\n'.join(lines)
 
 
 def continuous_shot_groups(contract, output_duration, *, source=None):

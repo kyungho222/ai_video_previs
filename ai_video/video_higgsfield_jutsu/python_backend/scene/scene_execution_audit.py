@@ -1,8 +1,10 @@
 """Server-side execution evidence checks; no model calls or Blender code expansion."""
 from copy import deepcopy
+from collections import Counter
 import math
 import re
 from ..resources.scene_props import CATALOG, scene_prop_parts
+from ..scenario.action_words import BLOCKING_WORDS
 from .object_union import _mentions, REFERENCE_NOUNS
 from .scene_contract import action_channel
 from ..resources.scene_motion import PROP_ACTIONS, sample_track, human_pose, face_camera_yaw, scene_is_gaze, rebase_motion_position
@@ -131,15 +133,92 @@ _SOURCE_BLOCKING_ACTIONS = (
     ('wave', r'(?:손인사(?:를)?\s*(?:하|건네)|(?:손|오른손|왼손|양손)(?:을|를)?\s*(?:[가-힣]+게\s+){0,2}흔(?:든다|들며|들어|들고|들었다))',
      ('wave', 'wave_both')),
     ('point', r'가리(?:킨다|키며|키고|켜)', ('point',)),
-    ('sit', r'앉(?:는다|으며|았다가|아\s+)', ('sit',)),
-    ('stand_up', r'일어(?:선다|서며|서고|난다|나며|나고)', ('stand_up',)),
     ('head_touch', r'(?:뒷머리|머리)(?:를|을)?\s*긁(?:적|는|는다)|\bscratch(?:es|ing)?\s+(?:his|her|their)\s+head\b',
      ('touch_head',)),
     ('reaction', r'움찔(?:하|했|한다|하며)|깜짝\s+놀(?:란다|라|랐다)', ('surprised',)),
-)
+) + tuple((kind, pattern, actions) for kind, _, pattern, actions in BLOCKING_WORDS)
 _SOURCE_ACTOR = re.compile(r'(?<![\w-])([가-힣A-Za-z0-9_-]+(?:[ \t]+[A-Za-z0-9]+)?)(?:은|는|이|가)[ \t]+')
 _SOURCE_NEGATION = re.compile(r'않|금지|말라고|하지\s*말|(?:^|\s)안\s+|동작을\s*생략')
 _SOURCE_STAGING = re.compile(r'(?im)^\s*(?:[-*]\s*)?(?:씬|장면)\s*연출\s*[:：]')
+_TRAVEL_ENDINGS = (r'(?:가(?:다|고|며|서|다가|기|는)|간(?:다|다고| 뒤| 후)|갔(?:다|다가|고)|'
+                   r'오(?:다|고|며|다가|는)|온(?:다|다고| 뒤| 후)|왔(?:다|다가|고)|'
+                   r'나가(?:다|고|며|는)|나간다|들어가(?:다|고|며|는)|들어간다|도착(?:한|하|해))')
+_RUN_KOREAN = (
+    r'(?<![가-힣])(?:'
+    rf'(?:달려|뛰어)\s*{_TRAVEL_ENDINGS}'
+    r'|(?:달리|뛰)(?:다가|다|며|면서|고|기\s*시작(?:한|하|해)|는)'
+    r'|(?:달린|뛴)(?:다고|다가|다|\s*뒤|\s*후)'
+    r'|(?:전력\s*)?질주(?:한|하|해))')
+_SOURCE_TRAVEL = re.compile(
+    rf'(?P<run>{_RUN_KOREAN}'
+    r'|\b(?:runs?|running|sprints?|sprinting|dashes)\s+(?:toward|to\b|away|across|along|out|into|down|up))'
+    rf'|(?P<walk>(?<![가-힣])(?:걸어\s*{_TRAVEL_ENDINGS}|걷는다|걸으며)'
+    r'|\b(?:walks?|walking)\s+(?:toward|to\b|away|across|along|out|into|down|up))', re.I)
+_RUN_DIRECTION = re.compile(rf'{_RUN_KOREAN}|\b(?:run|runs|running|sprint(?:s|ing)?|dash(?:es|ing)?)\b', re.I)
+_LOCAL_OR_JUMP = re.compile(r'제자리(?:에서)?|폴짝|깡충|점프|뛰어\s*오르|한쪽\s*발로|\bin place\b', re.I)
+
+
+def describes_running(text):
+    """Recognize explicit run wording without treating a jump as translation."""
+    return bool(_RUN_DIRECTION.search(text) and not _LOCAL_OR_JUMP.search(text)
+                and not _SOURCE_NEGATION.search(text) and not re.search(r'\b(?:not|never)\b', text, re.I))
+
+
+def source_locomotion_events(source, subjects):
+    """Trace explicit translation verbs independently of model-authored tracks."""
+    from ..scenario.contract import scene_directive
+    from ..scenario.sections import mask_dialogue
+    from .scene_intent import source_scene_sections
+    from .scene_relations import object_reference_candidates
+
+    people = [row for row in subjects if row.get('kind') == 'human' and row.get('required', True)]
+    sections = source_scene_sections(source) or [{'text': str(source or '')}]
+    seen = Counter()
+    for card, section in enumerate(sections):
+        text = _SOURCE_STAGING.split(section['text'], maxsplit=1)[0]
+        for clause in re.finditer(r'[^.!?。;,\r\n]+', mask_dialogue(text)):
+            body = clause[0]
+            directive = scene_directive(body.strip().removeprefix('- ').removeprefix('* '))
+            if (directive and directive[0] != 'action') or re.match(
+                r'\s*(?:#{1,6}\s*|(?:씬|장면)\s*\d|(?:카메라|음향|효과음|대사|발성)\s*[:：])', body
+            ):
+                continue
+            for verb in _SOURCE_TRAVEL.finditer(body):
+                left = body[:verb.start()]
+                right = body[verb.end():]
+                if (_SOURCE_NEGATION.search(right[:36])
+                        or re.search(r'(?:^|\s)안\s*$|\b(?:not|never)\s*$|제자리(?:에서)?\s*$', left, re.I)
+                        or (_LOCAL_OR_JUMP.search(body) and verb.lastgroup == 'run')
+                        or re.search(r'^\s*(?:않|지\s*말|(?:는\s*)?(?:시늉|척)|\s*in place\b)', right, re.I)):
+                    continue
+                matches = list(_SOURCE_ACTOR.finditer(left))
+                named = [ids for match in matches
+                         if (ids := object_reference_candidates(people, match[1], kind='human'))]
+                actor_ids = named[-1] if named else set()
+                if not actor_ids and len(people) == 1:
+                    # An explicit other name is ambiguous. Bare action lines and the
+                    # generic lead role can safely refer to the only registered actor.
+                    if (not matches and (not left.strip() or directive or re.search(r'[가-힣]', left))
+                            or matches and matches[-1][1] in ('주인공', '인물', '배역', '그녀', '그')):
+                        actor_ids = {people[0]['id']}
+                if not actor_ids and not matches:
+                    label = left.strip().split()[-1:]  # English "Mina runs to the door".
+                    if label:
+                        actor_ids = object_reference_candidates(people, label[0], kind='human')
+                if len(actor_ids) != 1:
+                    continue
+                actor, action = next(iter(actor_ids)), verb.lastgroup
+                quote = text[clause.start():clause.end()].strip()
+                key = card, actor, action
+                seen[key] += 1
+                from .common_scene_adapter import _source_movement_target
+                target = _source_movement_target(
+                    {'subject': actor, 'motion': {'evidence': quote}},
+                    {row['id']: row for row in subjects}, source)
+                yield {'eventId': f'travel_{card}_{actor}_{action}_{seen[key]}',
+                       'sourceCard': card, 'subject': actor, 'action': action,
+                       'acceptableActions': [action], 'sourceQuote': quote,
+                       **({'target': target} if target else {})}
 
 
 def source_blocking_requirements(source, subjects):
@@ -257,7 +336,8 @@ def source_required_events(source, subjects):
                     events.append({"sourceCard": card, "subject": next(iter(actors)), "target": next(iter(props)),
                                    "action": "prop_use", "acceptableActions": ["press_button", "hold", "reach", "push"],
                                    "sourceQuote": body[clause.start():quote_end].strip()})
-    return [{"eventId": f"event_{index}", **row} for index, row in enumerate(events, 1)]
+    return [{"eventId": f"event_{index}", **row} for index, row in enumerate(events, 1)] + list(
+        source_locomotion_events(source, subjects))
 
 
 def required_event_coverage(events, direction, execution, *, source=""):
@@ -295,6 +375,63 @@ def required_event_coverage(events, direction, execution, *, source=""):
                         **({"sourceBeat": design_hit[0]} if design_hit is not None else {}),
                         **({"interval": [tracks[track_hit]["start"], tracks[track_hit]["end"]]} if track_hit is not None else {})})
     return results
+
+
+def required_locomotion_checks(events, direction, execution, *, source='', runtime=None):
+    """Prove source travel from root translation, never from the animation label."""
+    travel = [row for row in events if row['eventId'].startswith('travel_')]
+    rows = required_event_coverage(travel, direction, execution, source=source) if travel else []
+    frames = ((runtime or {}).get('screenComposition') or {}).get('samples') or []
+    tracks = execution.get('tracks', ())
+    for row in rows:
+        interval = row.get('interval')
+        row['trajectoryStatus'] = 'missing'
+        if not interval:
+            row['reason'] = 'locomotion_track_missing'
+            continue
+        start, end = interval
+        track = next(track for track in tracks if track['subject'] == row['subject']
+                     and track['action'] == row['action'] and [track['start'], track['end']] == interval)
+        times = [start + (end - start) * index / 12 for index in range(13)]
+        path = [sample_track(execution, row['subject'], time)['position'] for time in times]
+        distance = sum(math.dist(a[:2], b[:2]) for a, b in zip(path, path[1:]))
+        limit, preferred = (6., 3.2) if row['action'] == 'run' else (2.5, 1.4)
+        row.update(startPosition=path[0], endPosition=path[-1], plannedDestination=track['position'],
+                   path=[path[0], *track.get('motionPath', ()), path[-1]], distanceMetres=distance,
+                   averageMetresPerSecond=distance / (end - start), minimumSeconds=max(2/24, distance / limit),
+                   recommendedSeconds=max(2/24, distance / preferred))
+        if distance < .12:
+            row['reason'] = 'stationary_root'
+        elif end - start + 1e-6 < row['minimumSeconds']:
+            row['reason'] = 'motion_window_too_short'
+        else:
+            row['trajectoryStatus'] = 'planned'
+        if runtime is None or row['trajectoryStatus'] != 'planned':
+            continue
+        measured = [(sample['time'], obj['worldPosition']) for sample in frames
+                    if start - 1e-6 <= sample['time'] <= end + 1e-6
+                    for obj in sample.get('subjects', ()) if obj['id'] == row['subject'] and 'worldPosition' in obj]
+        measured = sorted(dict(measured).items())
+        if len(measured) < 2 or measured[0][0] > start + 1/24 + 1e-5 or measured[-1][0] < end - 1/24 - 1e-5:
+            row.update(trajectoryStatus='unverified', reason='missing_boundary_samples')
+            continue
+        actual = [p for _, p in measured]
+        observed = sum(math.dist(a[:2], b[:2]) for a, b in zip(actual, actual[1:]))
+        row.update(measuredStart=actual[0], measuredEnd=actual[-1], measuredDistanceMetres=observed,
+                   measuredAverageMetresPerSecond=observed / (measured[-1][0] - measured[0][0]))
+        if observed < max(.08, distance * .55):
+            row.update(trajectoryStatus='mismatch', reason='measured_travel_shortfall')
+        elif math.dist(actual[-1][:2], path[-1][:2]) > max(.25, limit / 24 + .08):
+            row.update(trajectoryStatus='mismatch', reason='measured_destination_mismatch')
+        else:
+            row['trajectoryStatus'] = 'verified'
+    return rows
+
+
+def locomotion_findings(rows, expected):
+    return [{**row, 'kind': 'source_required_locomotion', 'category': 'action',
+             'status': 'unverified' if row['trajectoryStatus'] == 'unverified' else 'mismatch'}
+            for row in rows if row['trajectoryStatus'] != expected]
 
 
 def source_blocking_gaps(source, design):
@@ -723,7 +860,7 @@ def audit_execution_measurements(plan, runtime, *, direction=None, source=''):
     for anchor in runtime.get('rootContinuity', ()):
         key = (anchor['subject'], anchor['start'], anchor['end'])
         root_anchors.setdefault(key, []).append(anchor)
-    for track in plan.get('tracks',[]):
+    for track_index, track in enumerate(plan.get('tracks',[])):
         values=[(row,s) for row in frames if track['start']<=row['time']<track['end'] for s in row['subjects'] if s['id']==track['subject']]
         if (track.get('motion') or {}).get('mode') == 'drop':
             ordered = sorted(values, key=lambda item: item[0]['time'])
@@ -848,7 +985,7 @@ def audit_execution_measurements(plan, runtime, *, direction=None, source=''):
                    'unverified' if not observations or len(errors)!=len(observations)
                    else 'matched' if max(errors)<=12 else 'mismatch',
                    subject=track['subject'],target=track['target'],tracking=track.get('tracking'),
-                   maximumError=max(errors,default=None))
+                   track=track_index,bodyPart=track.get('bodyPart'),maximumError=max(errors,default=None))
         elif track.get('tracking') in ('once','continuous') and track.get('target') not in (None,'camera') and values:
             comparisons=[]
             observations=values if track['tracking']=='continuous' else values[-1:]
@@ -863,7 +1000,8 @@ def audit_execution_measurements(plan, runtime, *, direction=None, source=''):
                 comparisons.append(abs((yaw-desired+180)%360-180))
             record('tracking_direction' if comparisons else 'required_measurement_missing',
                    'unverified' if not comparisons else 'matched' if max(comparisons)<=12 else 'mismatch',
-                   subject=track['subject'],target=track['target'],tracking=track['tracking'],maximumError=max(comparisons,default=None))
+                   subject=track['subject'],target=track['target'],tracking=track['tracking'],
+                   track=track_index,bodyPart=track.get('bodyPart'),maximumError=max(comparisons,default=None))
         if track['action']=='point':
             rows=[r for r in (runtime.get('pointingDiagnostics') or {}).get(track['subject'],[]) if track['start']<=((r['frame']-1)/24)<track['end']]
             expected='L' if track.get('hand')=='left' else 'R'

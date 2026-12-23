@@ -298,9 +298,9 @@ def _source_movement_target(action, objects, source):
         return None
     if re.search(r'금지|않|\b(?:not|never)\b', quote, re.I):
         return None
-    approach = r'다가|이동|걸어|달려|향하|돌파|날아'
+    approach = r'다가|이동|걸어|걷|달려|달리|달린|뛰|뛴|질주|향하|돌파|날아'
     destination = re.search(
-        r'([^,.;\n]+?)\s*(?:쪽으?로|에게(?:로)?|앞으?로|방향으로|(?:을|를)\s*향해)\s*'
+        r'([^,.;\n]+?)\s*(?:쪽으?로|에게(?:로)?|앞으?로|방향으로|까지|(?:으)?로|(?:을|를)\s*향해)\s*'
         r'[^,.;\n]{0,35}(?:'+approach+r')', quote)
     if not destination:
         destination = re.search(r'\b(?:approach(?:es)?|(?:walks?|moves?|runs?|flies)\s+towards?)\s+([^,.;\n]+)', quote, re.I)
@@ -315,10 +315,11 @@ def _source_movement_target(action, objects, source):
 
 def _explicit_fast_travel(quote, source):
     from .scene_intent import source_quote_match
+    from .scene_execution_audit import describes_running
 
     return (source_quote_match(quote, source)
-            and re.search(r'빠르게\s*(?:돌파|달려|뛰어)|전력\s*질주|\b(?:sprint|dash)(?:s|es|ing)?\b', quote, re.I)
-            and not re.search(r'않|금지|\b(?:not|never)\b', quote, re.I))
+            and (describes_running(quote) or
+                 bool(re.search(r'빠르게\s*돌파', quote) and not re.search(r'않|금지', quote))))
 
 
 def inherit_action_positions(direction, *, source='', recover_invalid=False):
@@ -332,6 +333,8 @@ def inherit_action_positions(direction, *, source='', recover_invalid=False):
                  and not contract_issues(row.get('position'), VECTOR)}
     objects = {row['id']: row for row in subjects if isinstance(row, dict) and isinstance(row.get('id'), str) and row['id'] in positions}
     travel_actions = {'walk', 'run', 'move', 'fly'}
+    from .scene_execution_audit import source_locomotion_events
+    travel_events = list(source_locomotion_events(source, subjects))
     changes = []
     for index, beat in enumerate(beats):
         actions = beat.get('actions') if isinstance(beat, dict) else None
@@ -347,6 +350,29 @@ def inherit_action_positions(direction, *, source='', recover_invalid=False):
             motion = action.get('motion') if isinstance(action.get('motion'), dict) else {}
             position = action.get('position')
             path = f'beats[{index}].actions[{slot}]'
+            if name in ('walk', 'run', 'move'):
+                evidence = [row for row in travel_events if row['subject'] == actor
+                            and row['sourceCard'] == beat.get('card', 0)]
+                if len(evidence) == 1:
+                    row = evidence[0]
+                    anchored = row.get('target')
+                    can_bind = anchored in beat_start and action.get('target') in (None, anchored)
+                    stationary = (isinstance(position, list) and len(position) == 3
+                                  and position[:2] == beat_start[actor][:2])
+                    if can_bind and (position is None or stationary):
+                        action.update(target=anchored, position=None, action=row['action'],
+                                      motion={'reference': 'target', 'mode': 'approach', 'distance': None,
+                                              'evidence': row['sourceQuote']})
+                        name, motion, position = action['action'], action['motion'], None
+                        changes.append({'path': path, 'reason': 'source_locomotion_anchor', 'eventId': row['eventId']})
+                    elif can_bind and action.get('target') is None:
+                        action['target'] = anchored
+                        changes.append({'path': path + '.target', 'reason': 'source_locomotion_target',
+                                        'eventId': row['eventId'], 'after': anchored})
+                    elif name in ('walk', 'move') and row['action'] == 'run' and (
+                            anchored is None or action.get('target') == anchored):
+                        action['action'] = name = 'run'
+                        changes.append({'path': path, 'reason': 'source_fast_travel', 'eventId': row['eventId']})
             if (isinstance(name, str) and name in travel_actions and action.get('target') is None
                     and motion.get('reference') == 'target'):
                 target = _source_movement_target(action, objects, source)
@@ -666,13 +692,11 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
                            distanceCorrections=distance_changes,initialOwnership=ownership,gazeRecovery=gaze_changes)
     if provenance['distances']:
         execution['executionConstraints']={'distances':[{k:r[k] for k in ('subject','target','distance')} for r in provenance['distances']]}
-    repaired_seats={row['subject']:row['target'] for row in distance_changes
-                    if row['reason']=='overlapping_roots_to_seat_ends'}
     from .scene_correction import source_requests_elevation
     floor_seat_fallback = {row['relation']['subject'] for row in contacts['changes']
                            if row['reason']=='between_is_not_support_contact'
                            and row['relation']['subject'] not in attached}
-    state_options={'repaired_seats':repaired_seats,'source_sections':sections,'limits':placement_limits,
+    state_options={'source_sections':sections,'limits':placement_limits,
                    'floor_seat_fallback':floor_seat_fallback if not source_requests_elevation(initial) else ()}
     execution, state=resolve_scene_state(execution,usable_supports,**state_options)
     # Geometry corrected from an actual pose can alter a support's top. Resolve

@@ -75,7 +75,8 @@ def _camera_staging_empty_views(scene, candidates):
             yield camera
 
 
-def render_camera_staging_reference(excluded_object_ids=(), hide_actor_markers=False):
+def render_camera_staging_reference(excluded_object_ids=(), hide_actor_markers=False, *, oriented_proxy=False,
+                                    contact_objects=()):
     import bpy
     import hashlib
     import json
@@ -160,11 +161,39 @@ def render_camera_staging_reference(excluded_object_ids=(), hide_actor_markers=F
             else:
                 body = marker("CameraStaging_Body", (0.14 * height, 0.11 * height, 0.44 * height), material)
                 head = marker("CameraStaging_Head", (0.10 * height,) * 3, material)
+            oriented = []
+            if oriented_proxy:
+                parts = {obj.name.rsplit("_", 1)[-1].lower(): obj for obj in members if obj.type == "MESH"}
+                head_part = parts.get("head")
+                torso_part = parts.get("torso") or anchor
+                if torso_part is None or head_part is None:
+                    raise RuntimeError("Oriented camera proxy requires evaluated torso and head anchors")
+                direction_material = bpy.data.materials.new("CameraStaging_Direction")
+                direction_material.diffuse_color = (.82, .67, .27, 1)
+                materials.append(direction_material)
+                oriented = [(body, torso_part, (0, 0, 0)), (head, head_part, (0, 0, 0))]
+                for name, part, offset in (
+                    ("Chest", torso_part, (0, .12 * height, 0)),
+                    ("Face", head_part, (0, .10 * height, 0)),
+                ):
+                    oriented.append((marker("CameraStaging_" + name, (.035 * height,) * 3, direction_material),
+                                     part, offset))
+                for hand in ("L_Hand", "R_Hand"):
+                    part = next((obj for obj in members if obj.name.endswith("_" + hand)), None)
+                    if part is not None:
+                        oriented.append((marker("CameraStaging_" + hand, (.035 * height,) * 3, material),
+                                         part, (0, 0, 0)))
+                body.scale.z = .21 * height
             characters.append({"root": root, "members": members, "initial": initial,
                                "center": center, "floor": minimum.z, "height": height,
-                               "body": body, "head": head})
-        moving = {obj for obj in original_objects
-                  if obj not in character_members and obj is not scene.camera and _camera_reference_animated(obj)}
+                               "body": body, "head": head, "oriented": oriented})
+        if oriented_proxy and not characters:
+            raise RuntimeError("Oriented camera reference requires at least one rendered character")
+        contact_ids = set(contact_objects)
+        retained_props = {member for obj in original_objects if obj.get("previs_entity_id") in contact_ids
+                          for member in (obj, *obj.children_recursive)}
+        moving = {obj for obj in original_objects if obj not in character_members and obj not in retained_props
+                  and obj is not scene.camera and _camera_reference_animated(obj)}
         excluded = character_members | excluded_objects
         for obj in original_objects:
             if obj in character_members:
@@ -225,6 +254,18 @@ def render_camera_staging_reference(excluded_object_ids=(), hide_actor_markers=F
                 position = item["root"].evaluated_get(graph).matrix_world.translation
                 delta = position - item["initial"]
                 visible = any(obj.type == "MESH" and not obj.hide_render for obj in item["members"])
+                if oriented_proxy:
+                    for obj, part, offset in item["oriented"]:
+                        matrix = part.evaluated_get(graph).matrix_world
+                        rotation = matrix.to_quaternion()
+                        obj.location = matrix.translation + rotation @ Vector(offset)
+                        obj.rotation_mode = "QUATERNION"
+                        obj.rotation_quaternion = rotation
+                        obj.keyframe_insert(data_path="location", frame=frame)
+                        obj.keyframe_insert(data_path="rotation_quaternion", frame=frame)
+                        obj.hide_render = not visible
+                        obj.keyframe_insert(data_path="hide_render", frame=frame)
+                    continue
                 markers = ((item["body"], 0.0),) if hide_actor_markers else (
                     (item["body"], 0.44), (item["head"], 0.90))
                 for obj, fraction in markers:
@@ -267,7 +308,8 @@ def render_camera_staging_reference(excluded_object_ids=(), hide_actor_markers=F
         target.publish()
         return {"name": "camera-staging.mp4", "mediaType": "video/mp4",
                 "referenceKind": "camera_staging", "characters": len(roots),
-                "actorMarkers": "floor_contact" if hide_actor_markers else "low_poly_head_and_torso",
+                "actorMarkers": ("oriented_proxy" if oriented_proxy else
+                                 "floor_contact" if hide_actor_markers else "low_poly_head_and_torso"),
                 "generatedLandmarks": sum(obj.name.startswith("CameraStaging_Landmark") for obj in created),
                 "syntheticLandmarkShape": "floor_contact" if hide_actor_markers else None,
                 "cameraMatrixSha256": camera_hash.hexdigest(),

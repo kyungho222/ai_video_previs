@@ -46,6 +46,7 @@ CAMERA['properties']['directionPolicy']['properties']['frontAnchor'] = {'type': 
 CAMERA['properties']['directionPolicy']['properties']['lockPosition'] = {'type': 'boolean'}
 CAMERA['properties']['directionPolicy']['properties']['panTarget'] = TEXT
 CAMERA['properties']['directionPolicy']['properties']['panSettleEarly'] = {'type': 'boolean'}
+CAMERA['properties']['directionPolicy']['properties']['authoredViewPath'] = {'type': 'boolean'}
 SCENE_SCHEMA = obj({
     'description': TEXT,
     'subjects': array(obj({'id': TEXT, 'label': TEXT, 'kind': {'type': 'string', 'enum': list(KINDS)},

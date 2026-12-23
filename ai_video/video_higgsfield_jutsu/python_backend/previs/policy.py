@@ -258,6 +258,9 @@ otherwise null. For a person explicitly passing another person, use walk/run wit
 reference=target, the registered person as target, and a verbatim source quote. Leave distance, position
 and yaw null: Python computes the route around and beyond the other person. For an approach, stop before
 the target. For qualitative travel along a surface, retain its identity and direction without inventing a distance.
+For ordinary walking or running with no named destination, choose a reachable blocking endpoint
+along the indicated route, distinct from the actor's starting position. Treat it as staging,
+with no claimed source-specified distance. Never issue motion.reference=target with a null target.
 Use successive beats in the same card for explicitly ordered major actions, including a required stop before
 a subsequent gesture. Keep simultaneous reactions on their own actor and carry sustained posture/gaze
 across those beats. Use the same camera until a cut is requested. Express approach then stop before the next sustained action. Python preserves a stop within the beat if needed.

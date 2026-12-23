@@ -67,7 +67,8 @@ def scene_project_id(service, descriptor, explicit=None):
 
 
 async def prepare_camera_reference(client, project_id, target, record, save, progress, *,
-                                   authentication=None, excluded_object_ids=(), hide_actor_markers=False):
+                                   authentication=None, excluded_object_ids=(), hide_actor_markers=False,
+                                   actor_reference=None, contact_objects=()):
     """Persist a render operation before submission and resume it by operation ID."""
     await require_connection(client, authentication=authentication)
 
@@ -88,9 +89,14 @@ async def prepare_camera_reference(client, project_id, target, record, save, pro
     if record and record.get("projectId") != project_id:
         raise VideoError("재개할 카메라 참조 작업의 프로젝트가 일치하지 않습니다.")
     excluded_object_ids = sorted(set(excluded_object_ids))
+    contact_objects = sorted(set(contact_objects))
+    if actor_reference is not None:
+        hide_actor_markers = actor_reference == "floor_contact"
     if (record and record.get("version") == CAMERA_REFERENCE_VERSION and record.get("operationId")
             and record.get("excludedObjectIds") == excluded_object_ids
-            and record.get("hideActorMarkers") == hide_actor_markers):
+            and record.get("hideActorMarkers") == hide_actor_markers
+            and record.get("actorReference") == actor_reference
+            and record.get("contactObjects", []) == contact_objects):
         response, _ = await invoke("get_operation", {
             "projectId": project_id, "operationId": record["operationId"],
         })
@@ -103,12 +109,16 @@ async def prepare_camera_reference(client, project_id, target, record, save, pro
         record = {"version": CAMERA_REFERENCE_VERSION, "projectId": project_id,
                   "operationId": "camera-reference-" + uuid4().hex[:16], "state": "submitted",
                   "excludedObjectIds": excluded_object_ids, "hideActorMarkers": hide_actor_markers}
+        if actor_reference is not None:
+            record["actorReference"] = actor_reference
+            record["contactObjects"] = contact_objects
         save(dict(record))
         response, _ = await invoke("run_python", {
             "projectId": project_id, "operationId": record["operationId"],
             "revision": revision, "expectedSceneSequence": sequence, "waitSeconds": 8,
             "code": prepare_cloud_python(
-                f"result=render_camera_staging_reference({excluded_object_ids!r}, {hide_actor_markers!r})"),
+                f"result=render_camera_staging_reference({excluded_object_ids!r}, {hide_actor_markers!r}, "
+                f"oriented_proxy={actor_reference == 'oriented_proxy'!r}, contact_objects={contact_objects!r})"),
         })
     response = await settle_operation(client, response, emit)
     data = result_data(response) or {}
@@ -116,6 +126,8 @@ async def prepare_camera_reference(client, project_id, target, record, save, pro
     if operation.get("status") != "succeeded":
         raise VideoError("카메라·배치 전용 MP4 렌더링이 완료되지 않았습니다. 원격 작업 상태를 확인하세요.")
     details = operation.get("result") or {}
+    if actor_reference == "oriented_proxy" and details.get("actorMarkers") != actor_reference:
+        raise VideoError("몸통·머리 방향이 확인되지 않은 카메라 MP4는 사용할 수 없습니다.")
     if hide_actor_markers and details.get("actorMarkers") not in {"hidden", "floor_contact"}:
         raise VideoError("인물 마커 제거가 확인되지 않은 카메라 MP4는 사용할 수 없습니다.")
     if hide_actor_markers and details.get("skipReason") == "no_visible_scene_landmarks":

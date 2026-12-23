@@ -122,7 +122,12 @@ def build_previs_diagnostics(job):
             'previsFallback':deepcopy(job.get('previsFallback')),
             'executionPreflight':deepcopy(job.get('executionPreflight')),
             'scopedPreflight': {'issues': deepcopy((job.get('scopedPreflight') or {}).get('issues', [])),
-                                'attemptCount': len((job.get('scopedPreflight') or {}).get('attempts', ()))},
+                                'attemptCount': len((job.get('scopedPreflight') or {}).get('attempts', ())),
+                                'rejectedTravel': [
+                                    deepcopy(row['travelFeedback'])
+                                    for row in (job.get('scopedPreflight') or {}).get('attempts', ())
+                                    if row.get('travelFeedback')
+                                ]},
             'aiRepairBudget': deepcopy(job.get('aiRepairBudget')),
             'designCoverage':deepcopy(job.get('designCoverage')),
             'postureSupportDesign':deepcopy(job.get('postureSupportDesign')),

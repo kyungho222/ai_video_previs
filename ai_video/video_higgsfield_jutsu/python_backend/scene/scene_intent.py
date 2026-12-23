@@ -1176,6 +1176,9 @@ def prepare_authored_direction(value, request, *, duration=None):
             if isinstance(action.get('position'),list):positions[action['subject']]=action['position'][:]
     headings = {s['id']: s.get('yaw', 0) for s in _rows(result.get('subjects'))
                 if isinstance(s, dict) and isinstance(s.get('id'), str)}
+    from .shot_policy import inherit_view, resolve_relative_view, source_shot_constraints
+    camera_requirements = source_shot_constraints({"story": request, "cast": subjects})
+    previous_camera = {}
     for i, beat in enumerate(_rows(result.get('beats'))):
         if not isinstance(beat, dict):
             continue
@@ -1207,17 +1210,13 @@ def prepare_authored_direction(value, request, *, duration=None):
             matching=[n for n,s in enumerate(sections) if source_quote_match(camera.get('directionEvidence'),s['text'])]
             camera_card=matching[0] if len(matching)==1 else card
             if len(matching)==1:section=sections[camera_card]['text']
-            requested_transition=source_camera_transition(request,camera_card,subjects=subjects)
+            requirements = camera_requirements.get(camera_card, {})
+            requested_transition = (requirements.get('transition', (None, None))[0]
+                                    or source_camera_transition(request, camera_card))
             if requested_transition and camera.get('transition')!=requested_transition:
                 before=camera.get('transition');camera['transition']=requested_transition
                 changes.append({'beat':i,'reason':'source_camera_transition_policy','before':before,
                     'after':requested_transition,'source':'user' if requested_transition=='cut' else 'continuous_default'})
-            smooth=next((line.strip() for line in section.splitlines()
-                if re.search(r'카메라|camera|투샷|\bshot\b',line,re.I)
-                and _source_transition(line)=='continuous'),None)
-            if smooth and camera.get('transition')=='cut':
-                camera['transition']='continuous'
-                changes.append({'beat':i,'reason':'source_continuous_transition','sourceQuote':smooth})
             retreat=next((line.strip() for line in section.splitlines()
                 if re.search(r'카메라|camera',line,re.I)
                 and re.search(r'멀어|뒤로\s*(?:이동|물러)|pull[ -]?back|dolly[ -]?out',line,re.I)
@@ -1225,42 +1224,47 @@ def prepare_authored_direction(value, request, *, duration=None):
             if retreat and camera.get('movement')=='locked':
                 camera['movement']='pull'
                 changes.append({'beat':i,'reason':'source_camera_retreat','sourceQuote':retreat})
-            actions = [a for a in _rows(beat.get('actions')) if isinstance(a, dict)]
             evidence = camera.get('directionEvidence')
             orbit_quote = _camera_orbit_quote(request) if camera.get('movement') == 'orbit' else None
             if orbit_quote and not source_quote_match(evidence, request):
                 camera['directionEvidence'] = orbit_quote
                 changes.append({'beat': i, 'reason': 'source_camera_movement', 'source': 'user', 'sourceQuote': orbit_quote})
             if not source_quote_match(camera.get('directionEvidence'), request):
-                # Unverified evidence must not authorize a world-angle override downstream.
                 camera['directionEvidence'] = None
-            if not source_quote_match(camera.get('directionEvidence'), request):
-                focus = camera.get('focus')
-                primary = (focus[0] if isinstance(focus,list) and focus and isinstance(focus[0],str) else
-                           next((a.get('subject') for a in actions if a.get('role') in ('speaker', 'performer') and isinstance(a.get('subject'), str)), None))
-                yaw = headings.get(primary, 0)
-                front = -yaw if type(yaw) in (int, float) and math.isfinite(yaw) else 0
-                before = {k: camera.get(k) for k in ('azimuth', 'end_azimuth', 'movement')}
-                reframe = source_pan_reframe(section, subjects) if camera.get('movement') == 'pan' else None
-                start_angle, end_angle = before['azimuth'], before['end_azimuth']
-                explicit_pan = (camera.get('movement') == 'pan' and any(
-                    _source_camera_movement(line) == 'pan' for line in _camera_source_lines(section)))
-                sweep = (end_angle-start_angle if (reframe or explicit_pan)
-                         and all(type(angle) in (int, float) and math.isfinite(angle)
-                                 for angle in (start_angle, end_angle)) else 0)
-                camera.update(azimuth=front, end_azimuth=front + (sweep + 180) % 360 - 180)
-                if reframe:
+            for field in ('framing', 'movement', 'focus'):
+                if field in requirements:
+                    selected, quote = requirements[field]
+                    if field == 'focus':
+                        selected = list(selected)
+                    if camera.get(field) != selected:
+                        changes.append({'beat': i, 'field': field, 'reason': 'source_camera_direction',
+                                        'before': camera.get(field), 'after': selected, 'sourceQuote': quote})
+                        camera[field] = selected
+                elif camera.get(field) is None and field in previous_camera and field != 'movement':
+                    camera[field] = deepcopy(previous_camera[field])
+            if camera.get('movement') is None:
+                camera['movement'] = 'locked'
+            if camera.get('framing') is None:
+                camera['framing'] = 'medium'
+            camera['azimuth'], camera['end_azimuth'], camera['elevation'] = inherit_view(
+                camera.get('azimuth'), camera.get('end_azimuth'), camera.get('elevation'), previous_camera)
+            focus = camera.get('focus') or ()
+            if (view := requirements.get('relativeView')) and len(focus) == 1 and focus[0] in headings:
+                desired, quote = view
+                planned = (camera['azimuth'], camera['end_azimuth'])
+                resolved = resolve_relative_view(planned, desired, headings[focus[0]])
+                if resolved != planned:
+                    camera['azimuth'], camera['end_azimuth'] = resolved
+                    changes.append({'beat': i, 'field': 'azimuth', 'reason': 'source_camera_direction',
+                                    'before': list(planned), 'after': list(resolved), 'sourceQuote': quote})
+                if not camera.get('directionEvidence'):
+                    camera['directionEvidence'] = quote
+            if reframe := source_pan_reframe(section, subjects) if camera.get('movement') == 'pan' else None:
+                if camera.get('focus') in (None, [], [reframe[1]]):
                     camera['focus'] = [reframe[0]]
                     changes.append({'beat': i, 'reason': 'source_pan_reframe', 'sourceQuote': reframe[2],
                                     'from': reframe[0], 'to': reframe[1]})
-                if camera.get('movement') == 'orbit':
-                    camera['movement'] = 'locked'
-                end_yaw = next((a.get('yaw') for a in actions if a.get('subject') == primary
-                                and a.get('bodyPart')!='head'), yaw)
-                if type(end_yaw) in (int, float) and type(yaw) in (int, float) and abs(end_yaw - yaw) > 1e-6:
-                    changes.append({'beat': i, 'subject': primary, 'reason': 'front_start_only_for_turn', 'source': 'default'})
-                if any(camera.get(k) != v for k, v in before.items()):
-                    changes.append({'beat': i, 'reason': 'default_front_camera', 'source': 'default', 'before': before})
+            previous_camera = camera
         turns = [a for a in _rows(beat.get('actions')) if isinstance(a, dict)
                  and a.get('action') == 'turn' and a.get('bodyPart')!='head'
                  and a.get('role') in ('performer', 'speaker')]

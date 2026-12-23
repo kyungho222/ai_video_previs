@@ -1080,7 +1080,7 @@ def camera_execution_policy(camera, focus):
     numeric = bool(re.search(r'방위각|azimuth|월드|world|(?:-?\d+(?:\.\d+)?)\s*(?:도|degrees?|°)', evidence, re.I))
     views=[]
     for view,pattern in [('front',r'정면|front\s+view'),('back',r'후면|뒷모습|뒤통수|등\s*뒤|rear\s+view|back\s+view|from\s+behind'),
-                         ('side',r'측면|옆모습|side\s+view|profile')]:
+                         ('side',r'측면|옆\s*(?:모습|얼굴)|side\s+view|profile')]:
         for match in re.finditer(pattern,evidence,re.I):
             following=evidence[match.end():match.end()+14]
             preceding=evidence[max(0,match.start()-12):match.start()]
@@ -1092,6 +1092,12 @@ def camera_execution_policy(camera, focus):
         return {'reference':'subject','view':'any','allowOcclusion':False,'offset':camera['azimuth']}
     if numeric or occlusion or camera.get('movement')=='orbit':
         return {'reference':'world','view':'any','allowOcclusion':occlusion}
+    if type(camera.get('azimuth')) in (int, float) and (not views or view in ('side', 'back')) and not relative:
+        policy = {'reference': 'world', 'view': view if views else 'any', 'allowOcclusion': False}
+        if (camera.get('movement') not in ('locked', 'pan') and type(camera.get('end_azimuth')) in (int, float)
+                and camera['end_azimuth'] != camera['azimuth']):
+            policy['authoredViewPath'] = True
+        return policy
     policy = {'reference':'subject' if len(focus)==1 else 'group', 'view':view, 'allowOcclusion':False}
     if not views:
         policy['requireFacing'] = False

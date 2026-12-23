@@ -202,6 +202,7 @@ async def run(agent, job, history, emit):
     started = time.monotonic()
     direct_script = job.get('previsMode') == DIRECT_BLENDER
     gemma_json = job.get('previsMode') == GEMMA_JSON_MODE
+    spatial = job.get('previsExecution') == 'spatial_v1'
     await agent._connect(job, emit)
     default_model = canonical_model(DIRECT_BLENDER_MODEL) if direct_script or gemma_json else agent.model
     model = job.get('chatModel') or default_model
@@ -218,7 +219,7 @@ async def run(agent, job, history, emit):
     job['designBudget'] = {'used': 0, 'limit': DESIGN_ATTEMPT_LIMIT}
     # Keep the current scene pipeline and record quality findings without blocking the render.
     repair_budget = None
-    if not direct_script:
+    if not direct_script and not spatial:
         job['regenerateIncomplete'] = True
         job['validationWarningsOnly'] = True
         job['scopedExecutionQuality'] = True
@@ -273,6 +274,20 @@ async def run(agent, job, history, emit):
             def record_usage(row):
                 if record is not None:
                     record.setdefault('usageAttempts', []).append(row)
+                if not admission:
+                    call = {key: row.get(key) for key in ('provider', 'model', 'call_status', 'error_code', 'latency_ms')}
+                    requested = body.get('model')
+                    call.update(requestedModel=requested, stage=stage_label,
+                                timeout=call['error_code'] in ('ReadTimeout', 'ConnectTimeout', 'TimeoutError'),
+                                fallback=bool(requested and call['model']
+                                              and canonical_model(call['model']) != canonical_model(requested)))
+                    calls = job.setdefault('modelCallTrace', [])
+                    if call['fallback']:
+                        call['fallbackReason'] = next((old['error_code'] for old in reversed(calls)
+                                                       if old['stage'] == stage_label and old['error_code']), None)
+                    calls.append(call)
+                    reason = call.get('fallbackReason') or call['error_code']
+                    emit('log', f"[previs-model] {stage_label} · 요청={requested} · 응답={call['model']} · 상태={call['call_status']} · 사유={reason} · {call['latency_ms']}ms")
                 emit('ai_usage', row)
 
             traced = stage_label in (PREFLIGHT_REPAIR_STAGE, DESIGN_REPAIR_STAGE, HYBRID_MOTION_STAGE, SHARED_FIX_STAGE)
@@ -301,7 +316,7 @@ async def run(agent, job, history, emit):
                         http, agent.api_key, path, body, emit, stage_label=stage_label,
                         allow_fallback=not (gemma_only or admission or repair_record or repair_stage or execution_review or direct_stage),
                         usage_sink=record_usage, job_id=job['id'], session_id=job.get('sessionId'),
-                        max_attempts=1 if initial_design or repair_stage or execution_review else 2,
+                        max_attempts=1 if spatial or initial_design or repair_stage or execution_review else 2,
                         **design_deadlines)
             except TimeoutError:
                 if timeout is None:
@@ -328,6 +343,11 @@ async def run(agent, job, history, emit):
         try:
             if direct_script:
                 return await execute_direct_previs(request, agent.client, job, history, emit)
+            if spatial:
+                from .spatial_execution import run_spatial
+                return await run_spatial(job, agent.client, request, history, emit)
+            job['executionStructure'] = {'path': 'legacy', 'version': 1}
+            emit('log', '[previs-mode] 실행 구조 legacy · 버전 1')
             result = await build_scene(request, agent.client, job, history, emit)
             archive = getattr(agent, 'archive', None)
             if archive is not None and any(item.get('mediaType') == 'video/mp4' for item in job.get('media', ())):

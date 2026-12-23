@@ -337,6 +337,12 @@ def create_video_router(service):
         body, resolved_source, previous_job, request_defaults = inherit_video_request(
             body, manager, service, read_reference=source_scene_reference)
         source_reference = source_scene_reference(service, body["source"]) or {}
+        if source_reference.get("previsExecution") == "spatial_v1":
+            from ..previs.previs_reference import ensure_video_reference
+            try:
+                ensure_video_reference(source_reference)
+            except ValueError as error:
+                raise HTTPException(409, detail=str(error)) from None
         usage_source = video_source_usage(service, body["source"], source_reference)
         previous_options = previous_job["options"] if previous_job else {}
         source_snapshot = previous_options if previous_job else source_reference
@@ -635,7 +641,14 @@ def create_video_router(service):
             prompt = options["prompt"] = body["prompt"].strip()
         from ..previs.previs_reference import ensure_video_reference, unreliable_mp4_reason
         fallback_reason = None
-        if (not user_template and mode in ('video', 'spatial_motion') and assets
+        actor_reference = body.get("cameraActorReference", (previous_job or {}).get("options", {}).get("cameraActorReference"))
+        if actor_reference is not None and (
+            actor_reference not in ("floor_contact", "oriented_proxy")
+            or user_template or requested_mode != CAMERA_MP4_MODE
+            or not (reference_scene or {}).get("sceneDesign")
+        ):
+            raise HTTPException(400, detail="인물 표식 선택에는 저장된 프리비즈의 카메라·배치 MP4가 필요합니다.")
+        if (actor_reference is None and not user_template and mode in ('video', 'spatial_motion') and assets
                 and requested_mode not in ('compare_references', 'compare_first_frame')
                 and 'images' in capabilities.reference_modes and len(assets) <= capabilities.reference_image_limit):
             fallback_reason = unreliable_mp4_reason(reference_scene)
@@ -651,6 +664,8 @@ def create_video_router(service):
         camera_mp4 = requested_mode == CAMERA_MP4_MODE and not fallback_reason
         if camera_mp4:
             options["cameraMp4Reference"] = True
+            if actor_reference is not None:
+                options["cameraActorReference"] = actor_reference
         text_endpoints = requested_mode == "text_endpoints"
         if text_endpoints or requested_mode == "text_continuity":
             options["previsTranscript"] = "camera_timeline_v1"

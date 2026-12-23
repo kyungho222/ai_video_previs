@@ -78,7 +78,7 @@ async def execute_job(self, job, history):
                 if kind == "log" and isinstance(value, str):
                     if value.startswith("[previs-timing]"):
                         logger.debug("job=%s %s", job["id"], value)
-                    elif value.startswith(("[previs-camera]", "[previs-adapter]", "[previs-registry]", "[previs-validation]", "[previs-fallback]", "[previs-recovery]", "[previs-regeneration]", "[previs-render]", "[previs-project]", "[previs-mode]", "[previs-blender-script]", "[previs-feedback]", "[previs-runtime-repair]", "[previs-visual-review]", "[previs-hybrid]", "[previs-shared-code]")):
+                    elif value.startswith(("[previs-camera]", "[previs-adapter]", "[previs-registry]", "[previs-validation]", "[previs-fallback]", "[previs-recovery]", "[previs-regeneration]", "[previs-render]", "[previs-project]", "[previs-mode]", "[previs-blender-script]", "[previs-feedback]", "[previs-runtime-repair]", "[previs-visual-review]", "[previs-hybrid]", "[previs-shared-code]", "[previs-locomotion]", "[previs-model]")):
                         logger.info("job=%s %s", job["id"], value)
                 safe_event(kind, value)
 

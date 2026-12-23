@@ -40,6 +40,8 @@ def _submission_response(job, session, *, reused=False):
     response["job_id"] = _production_job_id(job, job["id"])
     if job.get("previsMode"):
         response["previsMode"] = job["previsMode"]
+    if job.get("previsExecution"):
+        response["previsExecution"] = job["previsExecution"]
     if reused:
         response["reused"]=True
     return response
@@ -126,6 +128,12 @@ def create_previs_router(service):
         if mode not in ("declarative", DIRECT_BLENDER, GEMMA_JSON_MODE):
             raise HTTPException(400, detail="지원하지 않는 프리비즈 방식입니다.")
         direct_script = mode == DIRECT_BLENDER
+        execution_path = body.get("previsExecution", "legacy")
+        spatial_layout = body.get("spatialLayout")
+        if (execution_path not in ("legacy", "spatial_v1")
+                or execution_path == "spatial_v1" and (mode != GEMMA_JSON_MODE or spatial_layout is None)
+                or execution_path == "legacy" and spatial_layout is not None):
+            raise HTTPException(400, detail="공통 공간 실행에는 gemma_json과 확정 공간 데이터가 필요합니다.")
         header_session_id = request.headers.get("sessionId")
         body_session_id = body.get("sessionId")
         lowercase_session_id = body.get("sessionid")
@@ -301,6 +309,8 @@ def create_previs_router(service):
             }
             if mode == GEMMA_JSON_MODE:
                 reuse_settings['previsMode'] = mode
+            if execution_path != "legacy":
+                reuse_settings.update(previsExecution=execution_path, spatialLayout=spatial_layout)
             if timing_mode:
                 reuse_settings['timingMode'] = timing_mode
             if scenario is not None and has_direction:
@@ -343,6 +353,12 @@ def create_previs_router(service):
                     baseline_duration=(revision_base or {}).get('duration'))
             except ValueError as error:
                 raise HTTPException(400, detail=str(error)) from None
+            if execution_path != "legacy":
+                from .spatial_execution import validate_layout
+                try:
+                    validate_layout(spatial_layout, duration)
+                except (AttributeError, KeyError, TypeError, ValueError) as error:
+                    raise HTTPException(400, detail=f"확정 공간 검증 실패: {error}") from None
             pipeline_logger.info('[요청 %s] 프리비즈 길이 · %d초 · 수정 기준 %s초',
                                  request.state.pipeline_id, duration,
                                  (revision_base or {}).get('duration', '-'))
@@ -410,6 +426,8 @@ def create_previs_router(service):
         job["executionAgentEnabled"] = True
         if mode != "declarative":
             job["previsMode"] = mode
+        if execution_path != "legacy":
+            job.update(previsExecution=execution_path, spatialLayout=spatial_layout)
         if account_db is not None:
             job[ACCOUNT_DB_FIELD] = account_db
         job["sessionId"] = session
@@ -489,6 +507,10 @@ def create_previs_router(service):
                 "version",
                 "baseVersion",
                 "request",
+                "previsMode", "previsExecution", "executionStructure", "requiredActionTrace", "modelCallTrace",
+                "spatialRawDesign", "spatialNormalizedDesign", "spatialDesignIssues", "spatialExecutionError",
+                "spatialQualityWarnings", "spatialShotDesign",
+                "spatialPartialExecution", "spatialImplementation",
                 "scenePrompt",
                 "plan",
                 "sceneDesign",
@@ -511,6 +533,7 @@ def create_previs_router(service):
                 "pipeline",
                 "designValidation",
                 "designCoverage",
+                "requiredLocomotion",
                 "previsRegeneration",
                 "executionPreflight",
                 "sceneRenderGate",

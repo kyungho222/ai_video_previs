@@ -127,6 +127,10 @@ def segment_prompt(delivery, full_prompt, start, end, duration, *, execution=Non
                if left < end and right > start]
     prompt = full_prompt
     sections = {section["name"]: section["text"] for section in delivery.get("sections", [])}
+    if travel := sections.get("required_locomotion"):
+        from ..previs.previs_reference import required_locomotion_direction
+        local = required_locomotion_direction(execution, duration, (start, end), clip_local=True)
+        prompt = prompt.replace(travel, f"REQUIRED LOCOMOTION\n{local}" if local else "", 1)
     for name, text in segment_visual_sections(delivery, execution, start, end, duration).items():
         prompt = prompt.replace(sections[name], text, 1)
     for name in ("voice_dialogue", "performance_notes"):

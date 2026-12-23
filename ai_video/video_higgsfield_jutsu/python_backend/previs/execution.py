@@ -14,7 +14,9 @@ from .execution_assets import bind_execution_assets
 from .compiler import compile_scene
 from ..integrations.remote_tools import operation_recovery_needed
 from ..scene.scene_contract import legacy_plan
-from ..scene.scene_execution_audit import source_design_gaps
+from ..scene.scene_execution_audit import (
+    locomotion_findings, required_locomotion_checks, source_design_gaps, source_locomotion_events,
+)
 from ..scene.scene_intent import assess_intent, request_sources
 from .adaptation import prepare_execution, review_prepared_execution
 from .projects import invoke, ensure_project
@@ -26,6 +28,10 @@ from .quality_control import (
 
 class SceneQualityGateError(RuntimeError):
     """The accepted remote scene cannot be rendered under the required quality policy."""
+
+
+class RequiredLocomotionError(SceneQualityGateError):
+    """Required travel cannot be treated as a reusable stationary preview."""
 
 
 class SceneDesignError(RuntimeError):
@@ -93,6 +99,45 @@ def execution_validation_issues(validation):
             issues.append({'path': check, 'message': 'Runtime validation failed', 'status': status, 'details': details})
     return issues or [{'path': 'execution', 'message': 'Runtime validation failed', 'details': validation}]
 
+
+def gate_required_locomotion(job, source, design, emit, *, runtime=None):
+    registry = (job.get('objectRegistry') or {}).get('objects') or design['subjects']
+    events = list(source_locomotion_events(source, registry))
+    if not events:
+        return
+    direction = job.get('sceneDirection') or {}
+    rows = required_locomotion_checks(events, direction, design, source=source, runtime=runtime)
+    if job.get('previsExecution') == 'spatial_v1':
+        trace = {row['requirementId']: row for row in job.get('requiredActionTrace', ())}
+        for row in rows:
+            authored = trace.get(row['eventId'])
+            if authored:
+                row['design'] = 'represented' if authored['design'] == 'present' else 'missing'
+                row['actionIds'] = authored['actionIds']
+    stage, expected = ('runtime', 'verified') if runtime is not None else ('preflight', 'planned')
+    issues = locomotion_findings(rows, expected)
+    job.setdefault('requiredLocomotion', {})[stage] = rows
+    if issues:
+        job['sceneRenderGate'] = {'status': 'blocked_required_locomotion', 'issues': issues}
+        emit('log', f'[previs-locomotion] 필수 이동 검증 실패 · 단계={stage} · ' + ' | '.join(
+            f"장면 {row['sourceCard'] + 1} · {row['subject']} · {row['reason']}"
+            + (f" · {row['interval'][0]:g}~{row['interval'][1]:g}초 · 이동 {row['distanceMetres']:.2f}m"
+               if 'distanceMetres' in row else '')
+            + (f" · 실측 {row['measuredDistanceMetres']:.2f}m" if 'measuredDistanceMetres' in row else '')
+            for row in issues))
+        emit('checkpoint', None)
+        first = issues[0]
+        descriptions = {
+            'stationary_root': '출발 위치와 도착 위치가 같거나 이동 거리가 너무 짧습니다.',
+            'locomotion_track_missing': '필수 걷기 또는 달리기 동작이 실행 계획에 없습니다.',
+            'motion_window_too_short': '이동 거리에 비해 배정된 시간이 짧습니다.',
+            'missing_boundary_samples': '출발 또는 도착 프레임의 위치 측정값이 없습니다.',
+            'measured_travel_shortfall': '실제 이동 거리가 계획보다 짧습니다.',
+            'measured_destination_mismatch': '실제 도착 위치가 계획과 다릅니다.',
+        }
+        reason = descriptions.get(first['reason'], '이동 경로와 시간 정보를 확인하세요.')
+        raise RequiredLocomotionError(f'장면 {first["sourceCard"] + 1}의 필수 이동을 확인하지 못했습니다. {reason}')
+
 def critical_execution_issues(job, validation, quality, *, measurement_failed=False):
     """Use measured failures and explicit requirements, not advisory AI findings."""
     required = validation.get('requiredMeasurements') or {}
@@ -101,6 +146,12 @@ def critical_execution_issues(job, validation, quality, *, measurement_failed=Fa
         for row in required.get('issues', [])
         if row.get('status') in ('missing', 'mismatch', 'unmet', 'failed')
     ]
+    if job.get('previsExecution') == 'spatial_v1':
+        from .spatial_execution import inferred_head_tracking
+
+        details = [row for row in critical if inferred_head_tracking(job, row)]
+        job['spatialQualityWarnings'] = [{**row, 'reason': 'inferred_head_tracking_accuracy'} for row in details]
+        critical = [row for row in critical if row not in details]
     for key in ('contacts', 'visibility', 'camera'):
         check = validation.get(key) or {}
         if check.get('passed') is False and check.get('status') != 'unverified':
@@ -311,6 +362,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
 
         final_findings = execution_findings(job, design, blocking_source)
         job['scopedPreflight']['issues'] = final_findings
+    gate_required_locomotion(job, blocking_source, design, emit)
     compile_options = {'motion_code': motion_code, 'display_changes': display_changes, 'control_holds': control_holds}
     job['previsControlHolds'] = control_holds
     if display_changes:
@@ -394,6 +446,19 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     job['serverSceneCorrection']['runtime'] = execution_result.get('serverCorrection', {})
     from .previs_reference import screen_order_changes
     runtime = job['serverSceneCorrection']['runtime']
+    if shot_design := job.get('spatialShotDesign'):
+        samples = runtime.get('cameraSamples') or []
+        shot_design['measured'] = []
+        for index, shot in enumerate(design['scenes']):
+            frames = [row for row in samples if row.get('shot') == index]
+            shot_design['measured'].append({
+                'shot': index, 'requested': deepcopy(shot['camera']),
+                'start': deepcopy(frames[0]) if frames else None,
+                'end': deepcopy(frames[-1]) if frames else None,
+            })
+        shot_design['runtimeAdjustments'] = deepcopy(runtime.get('cameraMotionWarnings') or [])
+        shot_design['directionChecks'] = deepcopy(runtime.get('cameraDirection') or [])
+    gate_required_locomotion(job, blocking_source, design, emit, runtime=runtime)
     job['pipelineTiming']['blender']=runtime.get('phaseTiming',{})
     integrity=job.get('sceneAdapter',{}).get('executionIntegrity') or {'passed':False,'issues':[{'kind':'execution_contract_unverified'}]}
     validation['executionContract']=integrity
@@ -504,6 +569,12 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     budget = job.setdefault('runtimeCorrectionBudget', {'used': 0, 'limit': RUNTIME_CORRECTION_LIMIT})
     budget['limit'] = RUNTIME_CORRECTION_LIMIT
     critical = critical_execution_issues(job, validation, quality, measurement_failed=measurement_failed)
+    if details := job.get('spatialQualityWarnings'):
+        emit('log', f'[previs-quality] 추론한 시선 대상의 추적 정밀도 경고 · {len(details)}건')
+    if job.get('previsExecution') == 'spatial_v1' and critical:
+        job['sceneRenderGate'] = {'status': 'blocked_spatial_validation', 'issues': critical}
+        emit('checkpoint', None)
+        raise SceneQualityGateError('공통 공간 프리비즈가 실행 실측 검증을 통과하지 못했습니다.')
     # Source-backed absences can be repaired even when there is no failed
     # Blender motion sample, because the corresponding track was never built.
     resolved_intents = {(track.get('sourceCard'), track['subject'], track.get('target'))
@@ -739,6 +810,10 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                               'videoGripDetails': deepcopy(grip_details),
                               'placementDetails': deepcopy((validation.get('environment') or {}).get('placementDetails', [])),
                               'issues': deepcopy(critical), 'correctionsUsed': budget['used']}
+    if job.get('previsExecution') == 'spatial_v1' and critical:
+        job['sceneRenderGate']['status'] = 'blocked_spatial_validation'
+        emit('checkpoint', None)
+        raise SceneQualityGateError('공통 공간 프리비즈의 통합 검증을 통과하지 못했습니다.')
     if not critical and job.get('regenerateIncomplete') and not job.get('validationWarningsOnly'):
         outcome = completion_outcome(job)
         if outcome['completionStatus'] == 'incomplete':
