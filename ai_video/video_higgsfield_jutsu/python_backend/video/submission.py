@@ -405,6 +405,9 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
             metadata["promptBudget"]["final"] = len(submitted_prompt)
     if options.get('audioMode') == 'voice_reference' and reference_audio:
         delivery['voiceReference'] = {'purpose': 'timbre', 'audioIndex': 1}
+        asset = options['audioAssets'][0]
+        if asset.get('voiceAssetId'):
+            delivery['voiceReference'].update(voiceAssetId=asset['voiceAssetId'], version=asset['voiceVersion'])
     if capabilities.provider == 'wan':
         from .wan_boundary import review_boundary
         submitted_prompt, metadata['wanBoundaryReview'] = await review_boundary(

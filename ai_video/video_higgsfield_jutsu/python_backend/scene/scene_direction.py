@@ -11,6 +11,8 @@ from ..resources.scene_props import SWING_TOOL_KEYS, is_display_prop, scene_prop
 
 
 _action = deepcopy(SCENE_SCHEMA['properties']['tracks']['items'])
+_action['properties']['action']['enum'].remove('close_book')
+_action['properties'].pop('passage', None)
 _action['properties'].pop('sourceBeat', None)
 _action['properties'].pop('channel', None)
 _action['properties'].pop('initialPosture', None)
@@ -70,6 +72,9 @@ DIRECTION_SCHEMA['properties']['requirements']['items']['properties'].update({
 DIRECTION_SCHEMA['properties']['beats']['items']['properties']['timingEvidence'] = {'type': ['string', 'null']}
 DIRECTION_SCHEMA['properties']['initialOwnership']=deepcopy(SCENE_SCHEMA['properties']['initialOwnership'])
 DIRECTION_SCHEMA['properties']['subjects']['items']['properties'].pop('geometryLocked',None)
+for _execution_field in ('propType', 'geometryRole'):
+    DIRECTION_SCHEMA['properties']['subjects']['items']['properties'].pop(_execution_field, None)
+DIRECTION_SCHEMA['properties']['subjects']['items']['properties']['initialState']['properties'].pop('supportTarget', None)
 DIRECTION_SCHEMA['properties']['subjects']['items']['properties'].pop('floorContact',None)
 DIRECTION_SCHEMA['properties']['subjects']['items']['properties'].pop('floorContactUntil',None)
 DIRECTION_SCHEMA['properties']['subjects']['items']['properties']['sizeMode']={'type':['string','null'],'enum':[None,'scale','dimensions']}
@@ -1091,7 +1096,7 @@ def camera_execution_policy(camera, focus):
     if numeric and relative and not occlusion:
         return {'reference':'subject','view':'any','allowOcclusion':False,'offset':camera['azimuth']}
     if numeric or occlusion or camera.get('movement')=='orbit':
-        return {'reference':'world','view':'any','allowOcclusion':occlusion}
+        return {'reference':'world','view':'any','allowOcclusion':occlusion, 'lockAzimuth': numeric}
     if type(camera.get('azimuth')) in (int, float) and (not views or view in ('side', 'back')) and not relative:
         policy = {'reference': 'world', 'view': view if views else 'any', 'allowOcclusion': False}
         if (camera.get('movement') not in ('locked', 'pan') and type(camera.get('end_azimuth')) in (int, float)

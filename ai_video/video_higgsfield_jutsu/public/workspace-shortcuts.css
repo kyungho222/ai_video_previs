@@ -2,10 +2,21 @@ nav.workspace-shortcuts {
   display: flex;
   align-items: center;
   flex: 0 0 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: .35rem;
   margin: 0 0 0 auto;
   padding: 0;
   border: 0;
+}
+@media (max-width: 520px) {
+  nav.workspace-shortcuts {
+    flex-shrink: 1;
+  }
+  .workspace-shortcuts a {
+    width: 2.15rem;
+    height: 2.15rem;
+  }
 }
 .workspace-shortcuts a {
   display: grid;

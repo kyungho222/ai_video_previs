@@ -16,6 +16,11 @@ SCENE_REVIEW_LIMIT = 5
 INITIAL_BUILD_LIMIT = 3
 RENDERABLE_SCENE_GATE_STATES = frozenset(('ready', 'ready_with_warnings'))
 
+
+def critical_visibility_issues(validation):
+    report = validation.get('visibility') or {}
+    return report.get('criticalIssues', []) if report.get('checked') is True else []
+
 _RENDER_MARKER = re.compile(
     r"^JUTSU_RENDER (prepare_start|validation_start|check_start|check_end|validation_complete|"
     r"allocation_start|frame_plan|render_start|frame_start|frame_complete|render_error|render_return|"
@@ -231,21 +236,24 @@ def completion_outcome(job):
     remaining=semantic_completion_handoff(job['sceneDirection'],job.get('request','')) if job.get('sceneDirection') else []
     for issue in remaining:
         if issue not in issues:issues.append(issue)
-    violated=bool(any(issue.get('status')!='unverified' for issue in issues)
-                  or (quality or {}).get('status')=='mismatch')
     from .quality_control import video_grip_detail
     completion_issues = [issue for issue in issues if issue.get('stage') != 'previs_runtime_validation'
-                         and not video_grip_detail(issue)]
+                         and not (video_grip_detail(issue) or issue.get('passageDetail'))]
     incomplete = any(issue.get('status') != 'unverified' for issue in completion_issues) or any(
         issue.get('completionTarget') == 'final_video_model'
         for issue in completion_issues
     )
     if not issues and (quality or {}).get('status') == 'mismatch':
         incomplete = True
-    verified=bool(quality and quality.get('semanticStatus') in ('matched','verified') and not incomplete and not issues)
+    outstanding = [issue for issue in issues if not issue.get('passageDetail')]
+    violated = (any(issue.get('status') != 'unverified' for issue in outstanding)
+                or (quality or {}).get('status') == 'mismatch' and (bool(outstanding) or not issues))
+    verified=bool(quality and quality.get('semanticStatus') in ('matched','verified') and not incomplete and not outstanding)
+    passage_passed = bool((job.get('runtimeValidation') or {}).get('boundaryPassage', {}).get('checks')
+                          and issues and not outstanding)
     compliance={'status':'violated' if violated else 'matched_samples' if verified else 'unverified',
                 'issues':issues,'scope':'previs_execution_and_available_measurements'}
-    status='incomplete' if incomplete else 'completed' if verified else 'unverified'
+    status='incomplete' if incomplete else 'completed' if verified or passage_passed else 'unverified'
     return {'generationOutcome':'succeeded','completionStatus':status,'requestCompliance':compliance}
 
 
@@ -259,13 +267,17 @@ def completion_result(job, message="프리비즈 MP4 생성이 완료되었습�
     elif outcome['completionStatus'] == 'unverified':
         message += ' 요청 연출의 완전한 구현은 아직 확인되지 않았습니다.'
     job.update(deepcopy(outcome))
+    gate = job.get('sceneRenderGate') or {}
     return {"message": message, "media": job["media"], "intentQuality": job.get('intentQuality'),
-            "previsModelHandoff": bool((job.get('sceneRenderGate') or {}).get('issues')),
+            "previsModelHandoff": bool(gate.get('issues') or any(
+                row.get('passageDetail') for row in gate.get('videoGripDetails', ()))),
             "previsFallbackMode": (job.get('previsFallback') or {}).get('mode'), **outcome}
 
 
 async def finalize_current_previs(client, job, history, emit, *, settled_operation=None, render_source=None):
     """Retrieve a published video, or render the last settled scene, without another AI turn."""
+    if critical_visibility_issues(job.get('runtimeValidation') or {}):
+        raise RuntimeError('필수 피사체 가시성이 확보되지 않아 정상 MP4 렌더링을 시작할 수 없습니다.')
     if (gate := job.get('sceneRenderGate')) and gate.get('status') not in RENDERABLE_SCENE_GATE_STATES:
         raise RuntimeError('핵심 실행 검증 결과가 확정되지 않아 MP4 렌더링을 시작할 수 없습니다.')
     if job.get("unresolvedValidation"):

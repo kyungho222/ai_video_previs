@@ -326,6 +326,8 @@ def render_previs(*, allow_quality_warnings=True):
             print(f"JUTSU_RENDER check_end check={name} seconds={_jutsu_time.monotonic()-check_started:.3f}", flush=True)
 
     visibility_report = quality_check("visibility", previs_validate_visibility)
+    if scene.get("declarative_scene_version") and visibility_report.get("criticalIssues"):
+        raise RuntimeError("Required subject visibility failed; normal media rendering is blocked.")
     build_report = quality_check("scene_build", previs_validate_build_quality)
     motion_report = quality_check("motion", previs_validate_scene_motion)
     camera_report = quality_check("stage_camera", previs_validate_stage_camera)

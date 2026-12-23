@@ -26,6 +26,15 @@ def diagnostics_filename(job_id=None):
 
 @lru_cache(maxsize=24)
 def _pack_runtime(source):
+    # Runtime helpers are emitted as source to a bounded remote payload.
+    # Their documentation stays in the original files.
+    tree = ast.parse(source)
+    docs = [(node.body[0], '') for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and len(node.body)>1 and ast.get_docstring(node) is not None
+            and node.body[0].end_lineno < node.body[1].lineno]
+    if docs:
+        source = _replace_source_nodes(source, docs)
     lines = source.splitlines(keepends=True)
     start_of_statement = True
     depth = 0
@@ -78,7 +87,7 @@ def _replace_source_nodes(source, replacements):
 
 def _scene_prop_source(path, plan):
     source = path.read_text('utf-8')
-    keys = {scene_prop_key(subject.get('label')) for subject in plan['subjects']}
+    keys = {scene_prop_key(subject) for subject in plan['subjects']}
     tree = ast.parse(source)
     # Preserve geometry read directly by catalog helpers or by another definition.
     keys.update(('display','monitor','blackboard'))
@@ -174,13 +183,13 @@ def _specialized_source(path, inputs, groups=None, *, unused=None):
     return _pack_runtime(_omit_runtime_calls(source, unused))
 
 
-def _interaction_source(path, actions):
+def _interaction_source(path, actions, *, initial_hinge=False):
     if actions.isdisjoint(PROP_INTERACTION_ACTIONS):
         # Shared interpolation still drives fixtures, attachments and placement.
         source = path.read_text('utf-8')
-        ease = next(node for node in ast.parse(source).body
-                    if isinstance(node, ast.FunctionDef) and node.name == '_prop_ease')
-        return _pack_runtime(ast.get_source_segment(source, ease) + '\n')
+        names = {'_prop_ease', '_operation_geometry'} if initial_hinge else {'_prop_ease'}
+        return _pack_runtime('\n'.join(ast.get_source_segment(source, node) for node in ast.parse(source).body
+                                      if isinstance(node, ast.FunctionDef) and node.name in names) + '\n')
     # These helpers consume operation rows emitted only by the listed actions.
     operations = {
         '_scene_commit_prop_actuator': {'steer', 'shift_gear'},
@@ -190,7 +199,7 @@ def _interaction_source(path, actions):
         '_scene_commit_prop_screen': {'use_phone', 'zoom_phone', 'show_phone'},
         '_scene_commit_prop_component': {
             'open_door', 'close_door', 'open_drawer', 'close_drawer',
-            'read_book', 'turn_page', 'press_button', 'open_slide', 'close_slide',
+            'read_book', 'turn_page', 'close_book', 'press_button', 'open_slide', 'close_slide',
         },
         '_scene_commit_prop_translation': {'push', 'pull', 'remove_blanket'},
         '_scene_validate_toast_partners': {'toast'},
@@ -223,7 +232,9 @@ def _scene_runtime_source(path, plan):
     unused = {}
     if not plan.get('displayChanges'):
         unused['_scene_animate_displays'] = 'None'
-    if not any('signalSwitchAt' in subject or 'doorOpenAt' in subject for subject in plan['subjects']):
+    if not any(t.get('passage') for t in tracks):
+        unused['_scene_gate_passages'] = 'None'
+    if not any('signalSwitchAt' in s or 'doorOpenAt' in s or s.get('doorInitialOpen') for s in plan['subjects']):
         unused['_scene_animate_fixtures'] = '[]'
     if not any(track.get('faceCamera') and track['action'] == 'turn' and track.get('bodyPart') != 'head'
                for track in tracks):
@@ -233,7 +244,7 @@ def _scene_runtime_source(path, plan):
 
     if not any((track.get('motion') or {}).get('mode') == 'roll' for track in tracks):
         unused['_scene_key_ball_roll'] = 'None'
-    props = {scene_prop_key(subject.get('label')) for subject in plan['subjects'] if subject['kind'] == 'prop'}
+    props = {scene_prop_key(subject) for subject in plan['subjects'] if subject['kind'] == 'prop'}
     if 'butterfly' not in props:
         unused['_scene_key_butterfly_wings'] = 'None'
     if 'car' not in props:
@@ -268,7 +279,9 @@ def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _e
         _motion_source(resources / 'scene_motion.py', plan, actions, modes),
         _scene_prop_source(resources / 'scene_props.py', plan),
         _runtime_source(resources / 'scene_visibility_policy.py'),
-        _interaction_source(resources / 'scene_interaction.py', actions),
+        _interaction_source(resources / 'scene_interaction.py', actions, initial_hinge=any(
+            subject.get('doorInitialOpen') and scene_prop_key(subject) in ('door','fridge')
+            for subject in plan['subjects'])),
     ]
     if not actions.isdisjoint(ENVIRONMENT_PROP_ACTIONS):
         sources.append(_specialized_source(resources / 'scene_environment_actions.py', {

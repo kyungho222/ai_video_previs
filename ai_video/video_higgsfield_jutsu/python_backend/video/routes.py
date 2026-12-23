@@ -551,12 +551,12 @@ def create_video_router(service):
             audio_mode = "bgm" if audio_options["musicEnabled"] else "generated"
         voice_reference = body.get('audioMode', saved_options.get('audioMode')) == 'voice_reference'
         if voice_reference:
-            from .adapters.replicate import HAILUO_MODEL
+            from .adapters.replicate import HAILUO_MODEL, HAPPYWAN_MODEL
 
-            if (capabilities.model != HAILUO_MODEL or len(audio_assets) != 1
+            if (capabilities.model not in (HAILUO_MODEL, HAPPYWAN_MODEL) or len(audio_assets) != 1
                     or not audio_options.get('voiceEnabled') or audio_options.get('musicEnabled')
                     or 'voiceClips' in body or 'voiceClips' in saved_options):
-                raise HTTPException(400, detail="H3 음색 참조에는 참고 음원 1개, 음성 켬, 음악 끔 설정이 필요합니다.")
+                raise HTTPException(400, detail="HappyWan 또는 H3의 음색 참조에는 음원 1개, 음성 켬, 음악 끔 설정이 필요합니다.")
             audio_mode = 'voice_reference'
         if len(audio_assets) > capabilities.reference_audio_limit:
             raise HTTPException(400, detail="선택한 영상모델의 참고 음원 지원 범위를 확인하세요.")

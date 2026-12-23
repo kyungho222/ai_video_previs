@@ -33,7 +33,7 @@ ENVIRONMENT_PROP_ACTIONS = ('wash_hands','brush_teeth','brush_hair','wipe_face',
     'remove_bag','grab_overhead','fasten_belt','unfasten_belt','steer','shift_gear','pole_plant','curl_weight',
     'bench_press','open_slide','close_slide')
 PROP_ACTIONS = ('open_door','close_door','open_drawer','close_drawer','press_button','selfie','toast','swing_equipment',
-                'use_phone','zoom_phone','show_phone','answer_phone','read_book','turn_page','write','type_keyboard',
+                'use_phone','zoom_phone','show_phone','answer_phone','read_book','turn_page','close_book','write','type_keyboard',
                 'use_mouse','drink','eat','pour','wear_bag','chop') + ENVIRONMENT_PROP_ACTIONS
 PROP_INTERACTION_ACTIONS = PROP_ACTIONS + ('push', 'pull')
 MUTUAL_PAIR_ACTIONS = ('handshake','hold_hands','hug','high_five','fist_bump','shared_heart','link_arms')
@@ -244,7 +244,7 @@ def _sample_single_track(plan, subject_id, time, release=None):
     position, yaw = subject['position'][:], subject['yaw']
     last_action, last_target = 'idle', None
     posture = initial_posture_action(subject)
-    posture_target = (subject.get('initialState') or {}).get('supportTarget') if posture == 'sit' else None
+    posture_target = (subject.get('initialState') or {}).get('supportTarget')
     terrain_target = None
     floor_seat = (subject.get('initialState') or {}).get('posture') == 'floor_sitting'
     for track in plan['tracks']:
@@ -403,7 +403,9 @@ def sample_track(plan, subject_id, time, *, gaze_observer=None):
             last = active[0] if active else next(t for t in reversed(channel_tracks) if t['start'] <= time)
             persistent = (channel == 'gesture' and sample['action'] in _ARM_HELD
                           and last.get('ownership') != 'release')
-            if not active and not persistent:
+            release_endpoint = (channel == 'gesture' and not active and last.get('ownership') == 'release'
+                                and last.get('releaseTarget') and last['end'] <= time < last['end'] + 1/24 - 1e-8)
+            if not active and not persistent and not release_endpoint:
                 continue
             primary[channel + '_action'] = sample['action']
             primary[channel + '_phase'] = sample['phase']
@@ -890,7 +892,9 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time, *, plac
     for actor, sample in samples.items():
         target = action_target(sample)
         if ((sample.get('gesture_action') or sample['action']) == 'hold' and sample.get('ownership')!='release' and subjects[actor]['kind']=='human'
-                and target in subjects and subjects[target]['kind']=='prop' and target not in moving):
+                and target in subjects and subjects[target]['kind']=='prop' and target not in moving
+                and (sample.get('gesture_start') is None
+                     or time < sample['gesture_start'] + sample['gesture_duration'] - 1e-8)):
             if actor in links.get(target,{}).get('releasedHolders',[]) and sample.get('ownership')!='transfer':continue
             if sample.get('ownership')=='transfer' and not links.get(target,{}).get('holders'):continue
             active.setdefault(target, set()).add(actor)
@@ -944,7 +948,7 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time, *, plac
     return result
 
 
-def measured_contact_validation(plan, frames, pair_reports=()):
+def measured_contact_validation(plan, frames, pair_reports=(), grip_history=()):
     checks = []
     pairs={(row['subject'],row['target'],row['action'],row['start'],row['end']):row for row in pair_reports}
     for index, track in enumerate(plan['tracks']):
@@ -963,9 +967,17 @@ def measured_contact_validation(plan, frames, pair_reports=()):
                     for obj in row['subjects'] if obj['id']==track['subject']
                     for contact in obj.get('contacts', []) if contact['target']==track['target']]
         reached = sum(c['distance'] <= .08 for c in observed)
+        status = 'observed' if reached else 'missing' if observed else 'unverified'
+        if track.get('ownership') == 'transfer':
+            receiver = track['subject']
+            changed = any(event['prop'] == track['target'] and track['start'] <= event['time'] < track['end']
+                          and event['before'] and receiver not in event['before'] and event['after'] == [receiver]
+                          and all(event.get('contactDistances', {}).get(actor, float('inf')) <= .08
+                                  for actor in (*event['before'], receiver))
+                          for event in grip_history)
+            status = 'observed' if changed else 'missing' if observed else 'unverified'
         checks.append({'track':index, 'subject':track['subject'], 'target':track['target'],
-                       'measuredSamples':len(observed), 'contactSamples':reached,
-                       'status':'observed' if reached else 'missing' if observed else 'unverified'})
+                       'measuredSamples':len(observed), 'contactSamples':reached,'status':status})
     for track in plan['tracks']:
         if not track.get('releaseTarget'):continue
         until=min((t['start'] for t in plan['tracks'] if t['subject']==track['target']
@@ -999,7 +1011,8 @@ def measured_contact_validation(plan, frames, pair_reports=()):
                 for a,b in zip(footprint,footprint[1:]+footprint[:1])]
             inside=all(v>=-.01 for v in crosses) or all(v<=.01 for v in crosses)
             measured+=1
-            if inside and abs(bounds['min'][2]-surface['height'])<=.06:
+            if (inside and prop.get('placedOn') == track['releaseTarget'] and not prop.get('ownership')
+                    and abs(bounds['min'][2]-surface['height'])<=.06):
                 matched+=1
                 contact_times.append(row['time'])
         checks.append({'kind':'release_support','subject':track['target'],'target':track['releaseTarget'],

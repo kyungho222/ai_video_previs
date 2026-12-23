@@ -6,7 +6,7 @@ import re
 
 def scene_seat_xy(support, desired, shared=False):
     """Shared seating preserves authored offsets inside the rotated seat surface."""
-    long_seat = scene_prop_key(support.get('label')) in ('sofa', 'bench', 'subway_seat')
+    long_seat = scene_prop_key(support) in ('sofa', 'bench', 'subway_seat')
     if not shared and not long_seat:
         return support['position'][:2]
     import math
@@ -126,7 +126,7 @@ CATALOG = {
            for x,shade in ((-.25,1.12),(.22,1.38)) for z in (.32,.65)]),
     'napkin': (('냅킨','napkin'), [_box((0,0,.35),(1,1,.7),1.1), _box((-.05,.05,.8),(.75,.75,.2),.9)]),
     'bottle': (('병','물병','bottle'), [_cyl((0,0,.38),(.65,.65,.76)),_cyl((0,0,.82),(.25,.25,.2),.85),_cyl((0,0,.96),(.29,.29,.08),.65)]),
-    'book': (('책','book'), [_box((0,0,.5),(1,.75,.82)),_box((0,0,.91),(1,.8,.08),.7),_box((-.47,0,.5),(.07,.8,.9),.7)]),
+    'book': (('책','book'), [_box((0,0,.5),(1,.75,.82)),_box((0,0,.91),(1,.8,.08),.7),_box((-.47,0,.5),(.07,.8,.9),.7),_box((0,0,.85),(.96,.74,.018),1.2)]),
     'box': (('상자','박스','box','package'), [_box((0,0,.45),(1,1,.9)),_box((0,0,.93),(1.02,1.02,.1),.8)]),
     'bag': (('가방','배낭','bag','handbag','backpack'), [_box((0,0,.4),(.9,.4,.8)),_box((-.25,0,.88),(.08,.12,.25),.7),_box((.25,0,.88),(.08,.12,.25),.7),_box((0,0,.99),(.55,.12,.08),.7)]),
     'phone': (('휴대전화','휴대폰','스마트폰','핸드폰','phone','smartphone'), [_box((0,0,.5),(.65,.12,1)),_box((0,-.07,.53),(.53,.02,.75),.35)]),
@@ -436,6 +436,13 @@ CATALOG.update({
 CATALOG['subway_seat'] = (('지하철 좌석','subway seat'), CATALOG['bench'][1])
 
 def scene_prop_key(label):
+    if isinstance(label, dict):
+        if label.get('geometryRole') == 'region':
+            return None
+        if 'propType' in label:
+            key = label['propType']
+            return key if isinstance(key, str) and key in CATALOG else None
+        label = label.get('label')
     text = str(label or '').casefold()
     matches = []
     for key,(aliases, parts) in CATALOG.items():
@@ -461,6 +468,12 @@ def scene_environment_type(label):
         if key=='intersection_road':return 'road'
         if key=='lawn':return 'terrain'
         return key if key in ('stage','wall','stairs','ramp','window','door','fence','sliding_door') else None
+    if isinstance(label, dict):
+        if label.get('geometryRole') == 'region':
+            return None
+        if 'propType' in label:
+            return label['propType'] if label['propType'] in ('floor','road','ceiling','terrain','room') else None
+        label = label.get('label')
     text=str(label or '').casefold()
     for kind,pattern in (
         ('floor',r'\bfloor\b|\bground\b|바닥|지면|대청마루|목재\s*마루'),
@@ -485,10 +498,10 @@ def scene_prop_parts(label):
 
 
 def scene_support_part_indices(subject):
-    parts=scene_prop_parts(subject.get('label'))
-    if scene_prop_key(subject.get('label')) in ('chair','bench','subway_seat','sofa','bed','table','swivel_chair','treadmill','exercise_bench','driver_seat','nightstand') or scene_environment_type(subject.get('label'))=='room':
+    parts=scene_prop_parts(subject)
+    if scene_prop_key(subject) in ('chair','bench','subway_seat','sofa','bed','table','swivel_chair','treadmill','exercise_bench','driver_seat','nightstand') or scene_environment_type(subject)=='room':
         return [0]
-    key=scene_prop_key(subject.get('label'))
+    key=scene_prop_key(subject)
     if key=='fridge':return [6]
     if key=='sink':return [2,3]
     if key=='retail_shelf':return [2]
@@ -499,8 +512,8 @@ def scene_support_part_indices(subject):
 
 
 def scene_support_is_planar(subject):
-    parts=scene_prop_parts(subject.get('label'))
-    if scene_prop_key(subject.get('label'))=='plate':return True
+    parts=scene_prop_parts(subject)
+    if scene_prop_key(subject)=='plate':return True
     return (all(parts[i][0]=='box' for i in scene_support_part_indices(subject)) if parts else subject.get('shape')=='box')
 
 
@@ -511,7 +524,7 @@ def scene_part_bounds(parts):
 
 def scene_prop_frame(subject):
     """Transform catalog units into the base-root frame shared by Python and Blender."""
-    parts = scene_prop_parts(subject.get('label')) or [(subject.get('shape', 'box'), (0,0,.5), (1,1,1), 1)]
+    parts = scene_prop_parts(subject) or [(subject.get('shape', 'box'), (0,0,.5), (1,1,1), 1)]
     low, high = scene_part_bounds(parts)
     factors = [1 / (b-a) for a,b in zip(low, high)] if subject.get('sizeMode') == 'dimensions' else [1,1,1]
     return parts, low[2], factors
@@ -540,7 +553,7 @@ def is_display_prop(label):
 
 def scene_anchor_definitions(subject):
     """Catalog-owned local unit anchors, separate from visual support surfaces."""
-    key=scene_prop_key(subject.get('label'))
+    key=scene_prop_key(subject)
     anchors = {}
     if key=='car':
         anchors={'seat':[-.22,-.10,.42],'left_contact':[-.255,0,.80],
@@ -571,7 +584,7 @@ def scene_anchor_definitions(subject):
 def scene_terrain_height(subject, x, y, floor=0.):
     """Height of a registered staircase tread or ramp along its local +Y axis."""
     import math
-    key=scene_prop_key(subject.get('label'))
+    key=scene_prop_key(subject)
     if key not in ('stairs','ramp'):
         return floor
     sx,sy,sz=subject['size']
@@ -589,7 +602,7 @@ def scene_terrain_height(subject, x, y, floor=0.):
 def scene_terrain_foot_xy(subject, point, padding):
     """Keep the planted shoe on a tread instead of straddling a riser."""
     import math
-    if scene_prop_key(subject.get('label'))!='stairs':
+    if scene_prop_key(subject)!='stairs':
         return point[:2]
     yaw=math.radians(subject['yaw'])
     ox,oy,_=subject['position']

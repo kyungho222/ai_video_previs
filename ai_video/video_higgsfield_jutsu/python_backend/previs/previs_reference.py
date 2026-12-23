@@ -407,10 +407,15 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
         if not issue.get('subject') or not issue.get('target'):
             continue
         entry = {'kind': 'action', 'stage': 'previs', 'purpose': 'structure',
-                 'reason': 'grip_detail_delegated', 'completionTarget': 'final_video_model',
+                 'reason': 'passage_detail_delegated' if issue.get('passageDetail') else 'grip_detail_delegated',
+                 'completionTarget': 'final_video_model',
                  'subjects': [issue['subject']], 'target': issue['target'],
                  'detail': issue.get('sourceQuote') or issue.get('action') or 'hold',
                  'validationStatus': 'unverified'}
+        if issue.get('passageDetail'):
+            entry.update(stage='final', time=issue['passageWindow'],
+                         implementation='Perform the requested opening and natural hand contact before or during '
+                                        'the measured crossing. Preserve the crossing direction and destination.')
         if type(issue.get('sourceCard')) is int:
             entry['sourceCards'] = [issue['sourceCard']]
         if entry not in deferred:
@@ -843,6 +848,8 @@ def shared_scene_direction(contract, duration, start=0, end=None, *, local=False
                           if type(issue.get('sourceCard')) is int and issue.get('reason') in (
                               'pan_motion_unobserved', 'pan_target_unreached')}
     lines = []
+    from ..scene.scene_passage import passage_instruction
+    has_passage = any(track.get('passage') for track in design.get('tracks', ()))
     def interval(left, right):
         offset = start if local else 0
         return f'{left-offset:g}–{right-offset:g}s'
@@ -862,6 +869,10 @@ def shared_scene_direction(contract, duration, start=0, end=None, *, local=False
         camera = fields(shot.get('camera') or {}, ('focus', 'framing', 'movement', 'transition',
                         'azimuth', 'end_azimuth', 'elevation', 'directionPolicy'))
         prefix = f'Scene plan {card+1}, {interval(left, right)}'
+        if index == 0 and start == 0 and has_passage:
+            context = ' '.join(visual_plan_text((design.get('flow') or {}).get('initialContext') or '').split())
+            if context:
+                lines.append(f'{prefix} opening {context}')
         if left == shot['start'] * scale:
             value = beat.get('intent') or shot.get('description') or ''
             intent = visual_plan_text(value) if visual_speech else mask_dialogue(value).strip()
@@ -890,6 +901,8 @@ def shared_scene_direction(contract, duration, start=0, end=None, *, local=False
             target = track.get('target') or ''
             detail = fields(track, ('hand', 'bodyPart', 'ownership', 'releaseTarget', 'gazeTarget',
                                     'facingTarget', 'headAngle', 'bowAngle'))
+            if passage := track.get('passage'):
+                detail = f'{detail} {passage_instruction(passage)}'.strip()
             ongoing = 'continue ' if track['start']*scale < left else ''
             lines.append(f"Scene plan {card+1}, {interval(a,z)} {track['subject']} {ongoing}{verb} {target} {detail}".rstrip())
         # Authored actions without an execution track still belong to the design.
@@ -1155,7 +1168,7 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
         value={k:deepcopy(row[k]) for k in ('kind','value','subjects','target') if row.get(k) is not None}
         if row.get('subject') and not value.get('subjects'):value['subjects']=[row['subject']]
         interval = row.get('time')
-        if (row.get('reason') == 'previs_runtime_validation_failed' and isinstance(interval, list)
+        if (row.get('reason') in ('previs_runtime_validation_failed', 'passage_detail_delegated') and isinstance(interval, list)
                 and len(interval) == 2 and all(type(t) in (int,float) for t in interval)
                 and 0 <= interval[0] < interval[1] <= contract['duration']):
             value['time'] = [seconds(t) for t in interval]

@@ -9,7 +9,7 @@ import httpx
 from copy import deepcopy
 from uuid import uuid4
 from ..integrations.cloud_python import HIGGSFIELD_PYTHON_BYTES, check_cloud_python_size, prepare_cloud_python
-from .rendering import completion_outcome, finalize_current_previs
+from .rendering import completion_outcome, critical_visibility_issues, finalize_current_previs
 from .execution_assets import bind_execution_assets
 from .compiler import compile_scene
 from ..integrations.remote_tools import operation_recovery_needed
@@ -85,6 +85,10 @@ def execution_validation_issues(validation):
     for check, result in validation.items():
         if not isinstance(result, dict) or result.get('passed') is not False:
             continue
+        if check == 'visibility' and 'criticalIssues' in result:
+            issues.extend({'path': check, 'status': 'mismatch', **row}
+                          for row in critical_visibility_issues(validation))
+            continue
         subjects = result.get('subjects') or []
         blocked = [s for s in subjects if isinstance(s, dict) and s.get('blockedBodyFrames', 0) > 0]
         if blocked:
@@ -137,6 +141,16 @@ def gate_required_locomotion(job, source, design, emit, *, runtime=None):
         }
         reason = descriptions.get(first['reason'], '이동 경로와 시간 정보를 확인하세요.')
         raise RequiredLocomotionError(f'장면 {first["sourceCard"] + 1}의 필수 이동을 확인하지 못했습니다. {reason}')
+
+def gate_required_visibility(job, validation, emit):
+    issues = critical_visibility_issues(validation)
+    if not issues:
+        return
+    job['sceneRenderGate'].update(status='blocked_required_visibility', issues=deepcopy(issues))
+    emit('log', f'[previs-quality] 필수 가시성 오류 {len(issues)}건 · 정상 MP4 렌더링 보류')
+    emit('checkpoint', None)
+    raise SceneQualityGateError('필수 피사체 가시성이 확보되지 않아 정상 MP4 렌더링을 보류했습니다.')
+
 
 def critical_execution_issues(job, validation, quality, *, measurement_failed=False):
     """Use measured failures and explicit requirements, not advisory AI findings."""
@@ -568,13 +582,19 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         emit('log', '[previs-intent-details] ' + json.dumps(quality['issues'], ensure_ascii=False))
     budget = job.setdefault('runtimeCorrectionBudget', {'used': 0, 'limit': RUNTIME_CORRECTION_LIMIT})
     budget['limit'] = RUNTIME_CORRECTION_LIMIT
+    from ..scene.scene_passage import measured_passages, passage_detail_handoffs
+
+    if crossings := measured_passages(design, runtime):
+        validation['boundaryPassage'] = {'status': 'verified_samples', 'checks': crossings}
+        quality['issues'] = passage_detail_handoffs(quality['issues'], crossings, design, blocking_source)
+        required = validation['requiredMeasurements']
+        required['issues'] = passage_detail_handoffs(required['issues'], crossings, design, blocking_source)
+        deferred = [row for row in required['issues'] if row.get('passageDetail')]
+        if deferred:
+            emit('log', f'[previs-passage] 경계 통과 실측 확인 · 세부 동작 {len(deferred)}건 영상 모델 위임')
     critical = critical_execution_issues(job, validation, quality, measurement_failed=measurement_failed)
     if details := job.get('spatialQualityWarnings'):
         emit('log', f'[previs-quality] 추론한 시선 대상의 추적 정밀도 경고 · {len(details)}건')
-    if job.get('previsExecution') == 'spatial_v1' and critical:
-        job['sceneRenderGate'] = {'status': 'blocked_spatial_validation', 'issues': critical}
-        emit('checkpoint', None)
-        raise SceneQualityGateError('공통 공간 프리비즈가 실행 실측 검증을 통과하지 못했습니다.')
     # Source-backed absences can be repaired even when there is no failed
     # Blender motion sample, because the corresponding track was never built.
     resolved_intents = {(track.get('sourceCard'), track['subject'], track.get('target'))
@@ -804,13 +824,19 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                 critical.append(row)
     grip_details = []
     for row in [*source_gaps, *(job.get('scopedPreflight') or {}).get('issues', ()), *quality['issues'], *(validation.get('requiredMeasurements') or {}).get('issues', ())]:
-        if video_grip_detail(row) and row not in grip_details:
+        if (video_grip_detail(row) or row.get('passageDetail')) and row not in grip_details:
             grip_details.append(row)
     job['sceneRenderGate'] = {'status': 'ready_with_warnings' if critical else 'ready',
                               'videoGripDetails': deepcopy(grip_details),
                               'placementDetails': deepcopy((validation.get('environment') or {}).get('placementDetails', [])),
                               'issues': deepcopy(critical), 'correctionsUsed': budget['used']}
-    if job.get('previsExecution') == 'spatial_v1' and critical:
+    gate_required_visibility(job, validation, emit)
+    if job.get('previsExecution') == 'spatial_v1':
+        # Both execution paths use the same hard camera visibility rule.
+        spatial_blockers = [row for row in critical if row.get('path') not in ('camera', 'visibility')]
+    else:
+        spatial_blockers = []
+    if spatial_blockers:
         job['sceneRenderGate']['status'] = 'blocked_spatial_validation'
         emit('checkpoint', None)
         raise SceneQualityGateError('공통 공간 프리비즈의 통합 검증을 통과하지 못했습니다.')

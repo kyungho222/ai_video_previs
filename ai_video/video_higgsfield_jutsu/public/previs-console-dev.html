@@ -239,7 +239,7 @@ h1{font-size:21px;margin:3px 0}
   #sf-status{overflow-wrap:anywhere}
 }
 </style>
-<link rel="stylesheet" href="./workspace-shortcuts.css">
+<link rel="stylesheet" href="./workspace-shortcuts.css?v=workspace-nav">
 </head><body>
 <main><header><div><small id="console-environment">HIGGSFIELD · 3D JUTSU CLOUD</small><h1>3D Jutsu Previs Console</h1></div><div class="console-header-actions"><label class="content-filter-toggle"><input id="content-filter-enabled" type="checkbox" checked aria-label="선정성·폭력성 필터"><span id="content-filter-label">필터 on</span></label><a id="connect" href="https://api-aipro.chatbaram.com/v1/previs/api/jutsu/connect" target="_blank" rel="noopener">Higgsfield 연결</a><nav class="workspace-shortcuts" aria-label="제작 도구 바로가기" data-current="shortform"></nav></div></header>
 <div class="console-status-bar">
@@ -329,7 +329,7 @@ if (devConsole) {
   document.getElementById('console-environment').textContent = '개발 콘솔 · 공용 API';
   document.title = '개발 · ' + document.title;
 }
-void import(devConsole ? apiBase + '/workspace-shortcuts.js' : './workspace-shortcuts.js');
+void import(devConsole ? apiBase + '/workspace-shortcuts.js?v=workspace-nav' : './workspace-shortcuts.js?v=workspace-nav');
 document.getElementById("connect").href = apiBase + "/api/jutsu/connect";
 const contentFilterToggle = document.getElementById("content-filter-enabled");
 const updateContentFilterLabel = () => {

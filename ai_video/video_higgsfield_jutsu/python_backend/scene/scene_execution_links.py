@@ -672,7 +672,9 @@ def enforce_motion_clearance(design,request=''):
     """
     import time
     from ..resources.scene_motion import linked_root_sample
-    start=time.perf_counter();result=deepcopy(design);changes=[];issues=[]
+    from .scene_passage import passage_path, prepare_passage_tracks
+    start=time.perf_counter();result=deepcopy(design)
+    changes, issues = prepare_passage_tracks(result, request, mentions=_mentions_entity)
     pairs=[v for v in result.get('executionLinks',{}).get('requirements',[]) if v['kind']=='collision_free']
     detours=[t for t in result['tracks'] if (t.get('motion') or {}).get('mode')=='detour'
              and t['action'] in ('walk','run')]
@@ -683,10 +685,11 @@ def enforce_motion_clearance(design,request=''):
     walking = [t for t in result['tracks']
                if t['action'] in ('walk','run','move')
                and kind_by_id.get(t['subject']) == 'human'
-               and not t.get('motionPath')
-               and (t.get('motion') or {}).get('mode') in (None,'approach','slow','backward','sideways')]
+               and (t.get('passage') or not t.get('motionPath'))
+               and (t.get('passage') or (t.get('motion') or {}).get('mode') in (None,'approach','slow','backward','sideways'))
+               and t not in detours and t not in passes]
     if not pairs and not detours and not walking and not passes:
-        return result,{'changes':[],'issues':[],'seconds':time.perf_counter()-start,'aiCalls':0}
+        return result,{'changes':changes,'issues':issues,'seconds':time.perf_counter()-start,'aiCalls':0}
     objects={s['id']:s for s in result['subjects']};end=max(s['end'] for s in result['scenes'])
     bounds={}
     for ident,actor in objects.items():
@@ -718,8 +721,14 @@ def enforce_motion_clearance(design,request=''):
         actor=track['subject']
         target=track.get('target')
         candidates=[ident for ident,obj in objects.items() if ident!=actor
+                    and obj.get('geometryRole') != 'region'
                     and (obj['kind']!='prop' or obj['size'][2]>.35)
                     and scene_prop_key(obj.get('label')) not in ('floor','road','stage','terrain','stairs','ramp')]
+        passage = track.get('passage')
+        if passage:
+            candidates = [key for key in candidates if key != passage['boundary']]
+            automatic = True
+            passing = False
         if automatic:
             candidates = [key for key in candidates if objects[key]['kind'] == 'prop'
                           and key not in moving_obstacles]
@@ -871,7 +880,9 @@ def enforce_motion_clearance(design,request=''):
             if previous_margin is not None:
                 margins[target] = previous_margin
 
-        track.pop('motionPath',None)
+        passage_path_before = track.get('motionPath') if passage else None
+        if not passage:
+            track.pop('motionPath',None)
         direct_hits = blockers()
         if not direct_hits:
             continue
@@ -881,7 +892,7 @@ def enforce_motion_clearance(design,request=''):
             penetration(end_position,foreign[key][-1],margins[key])>0 for key in direct_hits)
         explicit_coordinate = blocked_end and re.search(
             r'(?:좌표|coordinates?)\s*(?:[:=]\s*)?[\[(]\s*-?\d', request, re.I)
-        if blocked_end and not target and not explicit_coordinate and not any(
+        if blocked_end and not passage and not target and not explicit_coordinate and not any(
                 (original_motion or {}).get(k) is not None for k in ('distance','evidence','reference')):
             dx,dy=[b-a for a,b in zip(start_position,end_position)][:2]
             for x,y in ((-dy,dx),(dy,-dx),(-dx,-dy)):
@@ -907,7 +918,7 @@ def enforce_motion_clearance(design,request=''):
         low=[min(box[0][i] for box in boxes)-clearance-.1 for i in (0,1)]
         high=[max(box[1][i] for box in boxes)+clearance+.1 for i in (0,1)]
         routes = [(end_position, route) for route in _detour_routes(start_position,end_position,low,high)] if not blocked_end else []
-        if (blocked_end and not explicit_coordinate and target in objects and original_motion
+        if (blocked_end and not passage and not explicit_coordinate and target in objects and original_motion
                 and original_motion.get('reference')=='target'
                 and not (original_motion.get('distance') is not None and re.search(
                     r'\d\s*(?:m\b|미터|걸음)|한\s*걸음|one\s+step', original_motion.get('evidence') or '', re.I))
@@ -941,6 +952,8 @@ def enforce_motion_clearance(design,request=''):
                     continue
                 routes.extend((endpoint,route) for route in [[],*_detour_routes(start_position,endpoint,low,high)])
         for endpoint,route in routes:
+            if passage and passage_path(objects[passage['boundary']], [start_position, *route, endpoint]) != passage['orientation']:
+                continue
             if any(abs(value)>50 for point in [endpoint,*route] for value in point):
                 continue
             track['position']=endpoint
@@ -979,6 +992,12 @@ def enforce_motion_clearance(design,request=''):
                 else:
                     track['motion'] = original_motion
                 track['yaw']=start_pose['yaw']
+            if passage:
+                track['position'] = passage['endPosition'][:]
+                if passage_path_before:
+                    track['motionPath'] = passage_path_before
+                issues[-1].update(kind='boundary_crossing_clearance_unresolved', target=passage['boundary'])
+                continue
             track['position']=start_position[:]
             # The compiler emits a trailing idle at the same planned destination.
             # Keep it at the reachable position when clearance cancels the move.

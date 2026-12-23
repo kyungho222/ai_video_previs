@@ -91,9 +91,16 @@ async def prepare_voice_master(folder, duration, assets, options, cues):
     music = _audio_asset(assets, music_assets[0]['id']) if music_assets else None
     path = folder / f'voice-master-{uuid4()}.wav'
     await compose_audio_master(path, duration, voices, music)
+    voice_versions = []
+    for clip in options['voiceClips']:
+        asset, _ = assets.get(clip['assetId'])
+        if asset.get('voiceAssetId'):
+            voice_versions.append({'speaker': clip['speaker'], 'start': clip['start'], 'end': clip['end'],
+                                   'voiceAssetId': asset['voiceAssetId'], 'version': asset['voiceVersion']})
     return path, {
         'fileName': path.name, 'sha256': _audio_digest(path),
         'voiceClipCount': len(voices), 'hasMusic': music is not None,
+        **({'voiceVersions': voice_versions} if voice_versions else {}),
     }
 
 

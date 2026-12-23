@@ -59,7 +59,8 @@ class UsageHistory:
             if state in ('completed', 'failed'):
                 record['previsValidationSignatures'] = list(previs_validation_signatures(job))
             if (gate := job.get('sceneRenderGate')) is not None:
-                record['previsModelHandoff'] = gate.get('status') == 'ready_with_warnings'
+                record['previsModelHandoff'] = gate.get('status') == 'ready_with_warnings' or any(
+                    row.get('passageDetail') for row in gate.get('videoGripDetails', ()))
             record['state'] = state
             if state=='completed' and record.get('previsRequestFingerprint'):
                 record['previsMediaIndex']=next((i for i,item in enumerate(job.get('media',[]))

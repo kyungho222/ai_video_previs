@@ -11,7 +11,7 @@ def source_requests_elevation(request, subject=None, *, use_aliases=True):
     physical = '\n'.join(line for line in request.splitlines()
         if not re.match(r'^\s*(?:[-*]\s*)?(?:카메라|발성|camera|delivery)\s*[:：]', line, re.I))
     if subject:
-        key = scene_prop_key(subject.get('label'))
+        key = scene_prop_key(subject)
         names = (subject.get('label'), subject.get('id'), *(CATALOG[key][0] if key and use_aliases else ()))
         physical = '\n'.join(clause for clause in re.split(r'\n|[.!?。](?=\s|$)|[,，](?!\s*-?\d)|\band\b|반면', physical, flags=re.I)
                              if any(name and name.casefold() in clause.casefold() for name in names))
@@ -54,7 +54,7 @@ def correct_scene(design, *, request=None):
         if track['action']!='idle':
             ident=track['subject']
             first_motion[ident]=min(first_motion.get(ident,float('inf')),track['start'])
-    roles = [scene_prop_key(s.get('label')) for s in subjects.values() if s['kind']=='prop']
+    roles = [scene_prop_key(s) for s in subjects.values() if s['kind']=='prop']
     explicit_dimensions = {s['id'] for s in subjects.values() if s.get('sizeMode')=='dimensions' and any(
         s['label'].casefold() in line.casefold() and re.search(
             r'(?:높이|너비|깊이|가로|세로|크기|치수|\b(?:height|width|depth|size|dimensions)\b)'
@@ -68,7 +68,7 @@ def correct_scene(design, *, request=None):
         motion_time=first_motion.get(ident)
         if subject.get('geometryLocked') or motion_time==0:
             continue
-        role = scene_prop_key(subject.get('label'))
+        role = scene_prop_key(subject)
         use_aliases=roles.count(role)<=1
         if source_requests_elevation(opening, subject, use_aliases=use_aliases):
             continue
@@ -146,18 +146,18 @@ def correct_scene(design, *, request=None):
             color_changes.append({'subject': subject['id'], 'field': 'color', 'before': before,
                             'after': color[:], 'reason': 'distinct_previs_actor_color'})
     for subject in subjects.values():
-        environment=scene_environment_type(subject.get('label'))
+        environment=scene_environment_type(subject)
         if subject['kind']=='prop' and environment and subject['shape']!='box':
             before=subject['shape'];subject['shape']='box'
             changes.append({'subject':subject['id'],'field':'shape','before':before,'after':'box',
                             'reason':'environment_proxy_shape','environmentType':environment})
     for subject in subjects.values():
-        environment=scene_environment_type(subject.get('label'))
+        environment=scene_environment_type(subject)
         if subject['kind'] != 'prop':
             continue
         if subject['id'] in explicit_dimensions:
             continue
-        role = scene_prop_key(subject.get('label'))
+        role = scene_prop_key(subject)
         if not elevated and role == 'curtain' and not subject.get('geometryLocked') and subject['id'] not in animated:
             width, depth, height = subject['size']
             if height < .15 * min(width, depth):
@@ -185,7 +185,7 @@ def correct_scene(design, *, request=None):
                             'after':subject['size'][:], 'reason':'vertical_environment_axes' if environment=='wall' else 'horizontal_support_axes',
                             'environmentType':environment,'axes':['width','depth','height']})
     for subject in subjects.values():
-        if subject['kind'] != 'prop' or not is_display_prop(subject.get('label')):
+        if subject['kind'] != 'prop' or not is_display_prop(subject):
             continue
         if subject['id'] in explicit_dimensions:
             continue
@@ -196,7 +196,7 @@ def correct_scene(design, *, request=None):
             subject['size'] = [before[0], before[2], before[1]]
             changes.append({'subject': subject['id'], 'field': 'size', 'before': before,
                             'after': subject['size'][:], 'reason': 'upright_blackboard_axes'
-                            if scene_prop_parts(subject.get('label')) == CATALOG['blackboard'][1] else 'upright_display_axes'})
+                            if scene_prop_parts(subject) == CATALOG['blackboard'][1] else 'upright_display_axes'})
     for subject in subjects.values():
         if subject['kind'] != 'human':
             continue
@@ -229,7 +229,7 @@ def correct_scene(design, *, request=None):
                     shared=len(seat_members.get(support['id'],()))>1) if support else None
             if support is not None:
                 before = track['position'][:]
-                parts = scene_prop_parts(support.get('label'))
+                parts = scene_prop_parts(support)
                 seating = any(parts == CATALOG[key][1] for key in ('chair', 'bench', 'sofa', 'bed'))
                 if parts and not seating:
                     warnings.append({'subject': actor['id'], 'reason': 'target_is_not_known_seating'})
@@ -259,7 +259,7 @@ def correct_scene(design, *, request=None):
     # A source-linked work surface for seated people must not become a face-high
     # wall. Correct only obvious inferred anchor/height errors, preserving XY.
     for table in subjects.values():
-        if table['kind']!='prop' or scene_prop_parts(table.get('label'))!=CATALOG['table'][1]:continue
+        if table['kind']!='prop' or scene_prop_parts(table)!=CATALOG['table'][1]:continue
         context=(result.get('spatialContext') or {}).get('relations',[])
         actors=[subjects[r['subject']] for r in context if r.get('target')==table['id']
             and r.get('subject') in subjects and subjects[r['subject']]['kind']=='human'

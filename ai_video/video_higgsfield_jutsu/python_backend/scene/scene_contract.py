@@ -44,6 +44,7 @@ CAMERA['properties']['directionPolicy']['properties']['requireFacing'] = {'type'
 CAMERA['properties']['directionPolicy']['properties']['stageFront'] = {'type': 'boolean'}
 CAMERA['properties']['directionPolicy']['properties']['frontAnchor'] = {'type': 'string', 'enum': ['body']}
 CAMERA['properties']['directionPolicy']['properties']['lockPosition'] = {'type': 'boolean'}
+CAMERA['properties']['directionPolicy']['properties']['lockAzimuth'] = {'type': 'boolean'}
 CAMERA['properties']['directionPolicy']['properties']['panTarget'] = TEXT
 CAMERA['properties']['directionPolicy']['properties']['panSettleEarly'] = {'type': 'boolean'}
 CAMERA['properties']['directionPolicy']['properties']['authoredViewPath'] = {'type': 'boolean'}
@@ -64,19 +65,29 @@ for timing_field in ('signalSwitchAt','doorOpenAt','doorOpenDuration','doorClose
     SCENE_SCHEMA['properties']['subjects']['items']['properties'][timing_field]={
         'type':'number','minimum':0,'maximum':120}
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['doorInitialOpen']={'type':'boolean'}
+SCENE_SCHEMA['properties']['subjects']['items']['properties']['propType'] = TEXT
+SCENE_SCHEMA['properties']['subjects']['items']['properties']['geometryRole'] = {
+    'type': 'string', 'enum': ['physical', 'region'],
+}
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['geometryLocked']={'type':'boolean'}
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['floorContact']={'type':'boolean'}
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['floorContactUntil']={'type':'number','minimum':0}
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['sizeMode']={'type':'string','enum':['scale','dimensions']}
 # Server-owned spatial references, carried into runtime protection/validation, never AI direction fields.
-SCENE_SCHEMA['properties']['spatialContext'] = obj({'relations':array(obj({
-    'subject':TEXT,'target':TEXT,'kind':TEXT,'scope':TEXT,'referenceFrame':TEXT,
-}))})
+SCENE_SCHEMA['properties']['spatialContext'] = obj({
+    'relations': array(obj({'subject':TEXT,'target':TEXT,'kind':TEXT,'scope':TEXT,'referenceFrame':TEXT})),
+    'setGeometry': obj({
+        'floorBounds': {**array(NUMBER), 'minItems': 4, 'maxItems': 4},
+        'walls': array(obj({'center': VECTOR, 'size': VECTOR})),
+    }),
+})
+SCENE_SCHEMA['properties']['spatialContext']['required'] = []
 # Optional for archived executions; required by the new authored wire schema.
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['initialState'] = obj({
     'posture': {'type':['string','null'], 'enum':[None,'standing','sitting','floor_sitting','crouching','lying_down','prone','kneeling']},
     'facingTarget': {'type':['string','null']},
 })
+SCENE_SCHEMA['properties']['subjects']['items']['properties']['initialState']['properties']['supportTarget'] = TEXT
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['initialState']['properties']['facingPart']={
     'type':['string','null'],'enum':[None,'body','head']}
 SCENE_SCHEMA['properties']['tracks'].update(maxItems=160)
@@ -150,6 +161,10 @@ SCENE_SCHEMA['properties']['tracks']['items']['properties']['flowOwned'] = {'typ
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['pickupSupport'] = TEXT
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['sourceCard'] = {'type':'integer','minimum':0}
 SCENE_SCHEMA['properties']['scenes']['items']['properties']['sourceCard'] = {'type':'integer','minimum':0}
+SCENE_SCHEMA['properties']['tracks']['items']['properties']['passage'] = obj({
+    'boundary': TEXT, 'sourceQuote': TEXT, 'direction': {'type':'string','enum':['inward','outward','across']},
+    'orientation': {'type':'integer','enum':[-1,1]}, 'startPosition': VECTOR, 'endPosition': VECTOR,
+})
 
 
 CAMERA['properties']['interior']=obj({'parent':TEXT,'anchor':TEXT})
@@ -198,13 +213,12 @@ MAX_SAND_FOOTPRINT = 50
 def physical_size_maximum(subject, axis):
     if axis < 2 and subject.get('kind') == 'prop' and subject.get('sizeMode') == 'dimensions':
         from ..resources.scene_props import scene_environment_type, scene_prop_key
-        label = subject.get('label')
-        if scene_prop_key(label) == 'sand':
+        if scene_prop_key(subject) == 'sand':
             return MAX_SAND_FOOTPRINT
         size = subject.get('size')
         if (subject.get('shape') == 'box' and isinstance(size, list) and len(size) == 3
                 and type(size[2]) in (int, float) and 0 < size[2] <= .5
-                and scene_environment_type(label) in ('floor', 'road', 'terrain')):
+                and scene_environment_type(subject) in ('floor', 'road', 'terrain')):
             return MAX_SAND_FOOTPRINT
     return MAX_PHYSICAL_SIZE
 
@@ -280,7 +294,7 @@ def validate_scene(value, duration, scene_count=None):
         raise SceneValidationError(issues)
     text(value.get('description'), 8000, 'description')
     vector(value.get('background'), 0, 1, 'background')
-    ids, kinds = set(), {}
+    ids, kinds, regions = set(), {}, set()
     issues.extend(cast_capacity_issues(sum(isinstance(row, dict) and row.get('kind') == 'human'
                                           for _, row in rows('subjects'))))
     for i, s in rows('subjects'):
@@ -293,6 +307,18 @@ def validate_scene(value, duration, scene_count=None):
                 fail(path + '.id', 'subject id must be unique ASCII identifier')
             ids.add(ident)
             kinds[ident] = s.get('kind')
+        if 'propType' in s:
+            from ..resources.scene_props import CATALOG
+            prop_type = s['propType']
+            if (s.get('kind') != 'prop' or not isinstance(prop_type, str)
+                    or prop_type not in CATALOG and prop_type not in ('generic','floor','road','ceiling','terrain','room')):
+                fail(path + '.propType', 'registered execution prop type required')
+        if s.get('geometryRole') == 'region':
+            if isinstance(ident, str):
+                regions.add(ident)
+            if (s.get('kind') != 'prop' or 'propType' in s or s.get('floorContact')
+                    or s.get('sizeMode') != 'dimensions'):
+                fail(path + '.geometryRole', 'a region requires local dimensions and has no physical prop type or floor contact')
         text(s.get('label'), 120, path + '.label')
         for key, low, high in (('color', 0, 1), ('position', -50, 50)):
             vector(s.get(key), low, high, path + '.' + key)
@@ -309,7 +335,7 @@ def validate_scene(value, duration, scene_count=None):
         child,parent=row.get('subject'),row.get('parent')
         if not isinstance(child,str) or not isinstance(parent,str):
             continue
-        if child not in ids or parent not in ids or child==parent:
+        if child not in ids or parent not in ids or child == parent or {child, parent} & regions:
             fail(f'executionLinks.attachments[{n}]','invalid parent reference')
             continue
         start,end=row.get('start'),row.get('end')
@@ -335,7 +361,8 @@ def validate_scene(value, duration, scene_count=None):
     for row in links.get('contacts',[]) if isinstance(links.get('contacts',[]),list) else []:
         if not isinstance(row,dict):continue
         if not isinstance(row.get('subject'),str) or not isinstance(row.get('target'),str):continue
-        if row.get('subject') not in ids or row.get('target') not in ids:fail('executionLinks.contacts','invalid contact reference')
+        if ({row['subject'], row['target']} & regions or row['subject'] not in ids or row['target'] not in ids):
+            fail('executionLinks.contacts','invalid contact reference')
         if finite(row.get('start')) and finite(row.get('end')) and not 0<=row['start']<row['end']<=duration:fail('executionLinks.contacts','invalid interval')
     previous = {}
     gestures = {}
@@ -350,6 +377,15 @@ def validate_scene(value, duration, scene_count=None):
             fail(path + '.subject', 'unknown subject: ' + actor)
         if isinstance(target, str) and target not in ids and target != 'camera':
             fail(path + '.target', 'unknown target: ' + target)
+        action = t.get('action')
+        if isinstance(actor, str) and actor in regions:
+            fail(path + '.subject', 'a region cannot perform an action')
+        if isinstance(target, str) and target in regions and action not in ('walk','run','move','look_forward','turn'):
+            fail(path + '.target', 'a region can be a spatial destination or gaze target only')
+        for field in ('interactionTarget', 'releaseTarget'):
+            ref = t.get(field)
+            if isinstance(ref, str) and ref in regions:
+                fail(path + '.' + field, 'a region has no physical contact surface')
         interaction_target=t.get('interactionTarget')
         if interaction_target is not None and t.get('action')=='show_phone':
             if not isinstance(interaction_target,str) or kinds.get(interaction_target)!='human' or interaction_target==actor:
@@ -469,13 +505,13 @@ def validate_scene(value, duration, scene_count=None):
         if isinstance(interior,dict) and isinstance(interior.get('parent'),str) and interior['parent'] not in ids:fail(path+'.camera.interior.parent','unknown interior parent')
         focus = c.get('focus')
         if isinstance(focus, list):
-            valid_refs = all(isinstance(v, str) and v in ids for v in focus)
+            valid_refs = all(isinstance(v, str) and v in ids and v not in regions for v in focus)
             if not focus or not valid_refs or (valid_refs and len(set(focus)) != len(focus)):
                 fail(path + '.camera.focus', 'camera.focus must reference existing unique entities')
         policy = c.get('directionPolicy')
         target = policy.get('panTarget') if isinstance(policy, dict) else None
         if isinstance(target, str) and (target not in ids or c.get('movement') != 'pan'
-                                       or isinstance(focus, list) and target in focus):
+                                       or target in regions or isinstance(focus, list) and target in focus):
             fail(path + '.camera.directionPolicy.panTarget', 'pan target must be a different registered entity')
         for key in ('azimuth', 'end_azimuth'):
             number(c.get(key), -720, 720, path + '.camera.' + key)
@@ -485,22 +521,41 @@ def validate_scene(value, duration, scene_count=None):
         if not isinstance(subject,dict):continue
         initial=subject.get('initialState') or {}
         if not isinstance(initial,dict):continue
+        support = initial.get('supportTarget')
+        if isinstance(support, str) and (
+                subject.get('kind') != 'human' or kinds.get(support) != 'prop' or support in regions
+                or initial.get('posture') not in ('sitting','lying_down','prone')):
+            fail(f'subjects[{i}].initialState.supportTarget','initial posture requires a physical support prop')
         if isinstance(initial.get('facingTarget'),str) and (initial['facingTarget'] not in ids or initial['facingTarget']==subject.get('id')):
             fail(f'subjects[{i}].initialState.facingTarget','unknown or self reference')
     for i,link in rows('initialOwnership'):
         if not isinstance(link,dict) or not all(isinstance(link.get(k),str) for k in ('prop','owner')):continue
-        if kinds.get(link.get('prop'))!='prop' or kinds.get(link.get('owner'))!='human':
+        if kinds.get(link.get('prop'))!='prop' or link.get('prop') in regions or kinds.get(link.get('owner'))!='human':
             issues.append({'path':f'initialOwnership[{i}]','message':'ownership requires a registered prop and human owner',
                 'value':{'prop':link.get('prop'),'propKind':kinds.get(link.get('prop')),
                          'owner':link.get('owner'),'ownerKind':kinds.get(link.get('owner'))},
                 'expected':{'propKind':'prop','ownerKind':'human'}})
     context=value.get('spatialContext');relations=context.get('relations') if isinstance(context,dict) else []
+    geometry = context.get('setGeometry') if isinstance(context, dict) else None
+    if isinstance(geometry, dict):
+        bounds = geometry.get('floorBounds')
+        if (isinstance(bounds, list) and len(bounds) == 4 and all(finite(x) for x in bounds)
+                and (bounds[0] >= bounds[2] or bounds[1] >= bounds[3])):
+            fail('spatialContext.setGeometry.floorBounds', 'ordered floor bounds required')
+        walls = geometry.get('walls')
+        for i, wall in enumerate(walls if isinstance(walls, list) else ()):
+            if isinstance(wall, dict):
+                size = wall.get('size')
+                if isinstance(size, list) and any(finite(x) and x <= 0 for x in size):
+                    fail(f'spatialContext.setGeometry.walls[{i}].size', 'positive wall size required')
     for i,relation in enumerate(relations if isinstance(relations,list) else []):
         if not isinstance(relation,dict) or not all(isinstance(relation.get(k),str) for k in ('subject','target')):continue
         if relation.get('subject') not in ids or relation.get('target') not in ids or relation.get('subject')==relation.get('target'):
             fail(f'spatialContext.relations[{i}]','unknown or self reference: '
                 +f"subject={relation.get('subject')!r}, target={relation.get('target')!r}, "
                 +f"allowedObjectIds={sorted(i for i in ids if isinstance(i,str))!r}")
+        if relation.get('kind') in ('supported_by','seated_on','attached_to') and {relation['subject'],relation['target']} & regions:
+            fail(f'spatialContext.relations[{i}]', 'a region has no physical support or attachment')
     appearance_groups = [('appearanceDefaults', value.get('appearanceDefaults', []))]
     for index, scene in enumerate(value.get('scenes', [])):
         if isinstance(scene,dict):

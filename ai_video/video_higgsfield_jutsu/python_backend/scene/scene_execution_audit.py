@@ -102,7 +102,9 @@ def audit_action_plan(expected, actual, corrections=()):
             and (old.get('sourceBeat') is None or t.get('sourceBeat')==old['sourceBeat'])
             and t['start']<old['end'] and t['end']>old['start']]
         if not candidates:
-            issues.append({'kind':'action_missing','subject':old['subject'],'action':old['action'],'sourceBeat':old.get('sourceBeat')});continue
+            issues.append({'kind': 'action_missing', **{key: old[key] for key in
+                           ('subject', 'action', 'target', 'start', 'end', 'sourceBeat', 'sourceCard') if key in old}})
+            continue
         new=min(candidates,key=lambda t:abs(t['start']-old['start'])+abs(t['end']-old['end']))
         fields=['start','end','target','bodyPart','tracking','hand','ownership','motion','headAngle','handPosition']
         if action_channel(old['action'],old.get('bodyPart')) in ('movement','posture'):fields+=['position','yaw']
@@ -733,7 +735,8 @@ def _audit_interactions(plan, runtime, frames, record):
     kinds = {row['id']: row['kind'] for row in plan.get('subjects', [])}
     observations = {(r.get('subject'), r.get('target'), r.get('action'), r.get('start')): r
                     for r in runtime.get('propInteractions') or []}
-    mechanisms = {'open_door', 'close_door', 'open_drawer', 'close_drawer', 'open_slide', 'close_slide'}
+    mechanisms = {'open_door', 'close_door', 'open_drawer', 'close_drawer', 'open_slide', 'close_slide',
+                  'read_book', 'turn_page', 'close_book'}
     for track in plan.get('tracks', []):
         subject, target, action, start, end = (track.get(k) for k in ('subject','target','action','start','end'))
         facts = dict(subject=subject, target=target, action=action, start=start, end=end)
@@ -762,7 +765,8 @@ def _audit_interactions(plan, runtime, frames, record):
                 terminal = result.get('terminalMeasurement') or {}
                 expected, observed = terminal.get('expected'), terminal.get('observed')
                 status = ('unverified' if not (_measurement_number(expected) and _measurement_number(observed))
-                          else 'matched' if abs(expected-observed) <= .02 else 'mismatch')
+                          else 'matched' if abs(expected-observed) <= .02 and result.get('status') == 'matched'
+                          else 'mismatch')
                 record('prop_final_state', status, **facts, expected=expected, observed=observed,
                        measuredFrame=terminal.get('frame'))
         if action != 'hold' or not target or track.get('ownership') in ('transfer','release'):

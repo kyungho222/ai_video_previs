@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>보이스 에셋</title>
+  <link rel="stylesheet" href="./voice-creator.css?v=collapsible-cards">
+  <link rel="stylesheet" href="./workspace-shortcuts.css?v=workspace-nav">
+  <script type="module" src="./voice-creator.js?v=voice-provider-list"></script>
+  <script type="module" src="./workspace-shortcuts.js?v=workspace-nav"></script>
+</head>
+<body>
+<header><div><h1>보이스 에셋</h1><p>캐릭터의 목소리를 설계하고, 대표 음원과 대사 음원을 관리합니다.</p></div>
+  <nav class="workspace-shortcuts" data-current="voice" aria-label="작업실 바로가기"></nav></header>
+<main>
+  <p id="status" role="status" aria-live="polite"></p>
+  <details class="panel" id="database-panel">
+    <summary><h2>DB 기록 설정</h2></summary>
+    <div class="fields" id="database-settings">
+      <label>DB 이름<input id="voice-db-name" name="db_name" required maxlength="64" pattern="[A-Za-z0-9_]+" autocomplete="off"></label>
+      <label>챗봇 ID<input id="voice-chatbot-id" name="chatbotid" required maxlength="36" pattern="[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}" autocomplete="off"></label>
+      <label>회원 ID<input id="voice-member-id" name="mb_id" required maxlength="50" autocomplete="off"></label>
+      <label class="check"><input id="voice-usage-enabled" name="usageLogEnabled" type="checkbox" checked>사용량 DB 등록</label>
+    </div>
+    <small id="voice-db-status" role="status"></small>
+  </details>
+  <details class="panel" id="design-panel" open>
+    <summary><h2>보이스 설계</h2></summary>
+    <form id="design">
+      <div class="fields">
+        <label>캐릭터 프로필 가져오기<select id="preset"><option value="">직접 입력</option></select></label>
+        <label>보이스 이름<input name="name" required maxlength="160"></label>
+        <label>언어<input value="한국어" readonly></label>
+        <label>성별<select name="gender"><option value="">미지정</option><option value="male">남성</option><option value="female">여성</option><option value="other">기타</option></select></label>
+        <label>연령<input name="age" type="number" min="1" max="120"></label>
+        <label>억양 및 지역<input id="design-accent" readonly></label>
+      </div>
+      <label>음성 설명<textarea name="description" rows="2" maxlength="1000"></textarea></label>
+      <small>음성 설명을 입력하면 모델이 해당 설명을 사용합니다. 음성 특성은 설명을 비워둔 경우에 적용됩니다.</small>
+      <details><summary>음성 특성</summary><div id="attributes" class="fields"></div></details>
+      <div class="fields">
+        <label>모델<select name="provider" id="design-provider"></select></label>
+        <label>생성 방식<select name="mode"><option value="design">새 목소리 설계</option><option value="preset">Qwen 프리셋</option></select></label>
+        <label id="preset-speaker" hidden>프리셋<select name="speaker"><option>Sohee</option><option>Vivian</option><option>Ryan</option><option>Ono_Anna</option></select></label>
+        <label>목표 길이(초)<input id="design-duration" type="number" readonly></label>
+        <label>후보 수<input name="count" type="number" min="1" max="5" value="3"></label>
+        <label>시드<input name="seed" type="number" min="0" max="2147483647"></label>
+      </div>
+      <label>샘플 대사<textarea id="design-sample" rows="3" readonly></textarea></label>
+      <small id="design-sample-note" hidden>ElevenLabs 음성 설계는 최소 100자가 필요해 같은 인사말에 확인 문장을 덧붙입니다. 실제 재생 시간은 5초보다 길 수 있습니다.</small>
+      <label>저장 대상<select id="editor-target"><option value="">새 보이스</option></select></label>
+      <label class="check"><input type="checkbox" id="voice-active" checked>사용</label>
+      <div class="actions"><button>후보 생성</button><button type="button" class="secondary" id="save-settings" disabled>현재 음원으로 설정 저장</button></div>
+    </form>
+    <div id="candidates" class="cards"></div>
+  </details>
+  <details class="panel">
+    <summary><h2>음원 업로드</h2></summary>
+    <form id="upload">
+      <label>WAV 또는 MP3<input name="file" type="file" accept=".wav,.mp3,audio/wav,audio/mpeg" required></label>
+      <label>원본 음원 대사<textarea name="transcript" rows="2" maxlength="2000" placeholder="선택 사항"></textarea></label>
+      <button>업로드</button>
+    </form>
+  </details>
+  <details class="panel">
+    <summary><h2>보이스 보관함</h2></summary>
+    <form id="binding" class="fields">
+      <label>캐릭터<select id="character" required></select></label>
+      <label>기본 보이스<select id="default-voice"></select></label>
+      <button>연결 저장</button>
+    </form>
+    <div id="library" class="cards"></div>
+  </details>
+  <details class="panel">
+    <summary><h2>대사 음원 생성</h2></summary>
+    <form id="dialogue">
+      <div class="fields">
+        <label>보이스 버전<select name="voice" id="dialogue-voice" required></select></label>
+        <label>생성 모델<select name="provider" id="dialogue-provider"></select></label>
+        <label>화자 ID<input name="speaker" maxlength="160" placeholder="영상 발화 큐에 맞춰 입력"></label>
+        <label>시작(초)<input name="start" type="number" min="0" step="any"></label>
+        <label>종료(초)<input name="end" type="number" min="0" step="any"></label>
+      </div>
+      <label>대사<textarea name="text" rows="3" maxlength="2000" required></textarea></label>
+      <button>대사 생성</button>
+    </form>
+    <div id="dialogue-result" class="cards"></div>
+  </details>
+  <details class="panel">
+    <summary><h2>생성 이력</h2></summary>
+    <div id="history" class="history-groups"></div>
+    <button id="more" type="button" class="secondary" hidden>더 보기</button>
+  </details>
+  <section class="request-inspector" aria-label="최근 보이스 API 요청 및 응답">
+    <details class="panel" open>
+      <summary><h2 id="payload-title">Payload</h2></summary>
+      <pre id="voice-payload" tabindex="0" aria-labelledby="payload-title">작업을 실행하면 요청이 표시됩니다.</pre>
+    </details>
+    <details class="panel" open>
+      <summary><h2 id="response-title">Response</h2></summary>
+      <pre id="voice-response" tabindex="0" aria-labelledby="response-title">작업을 실행하면 응답이 표시됩니다.</pre>
+    </details>
+  </section>
+</main>
+</body>
+</html>

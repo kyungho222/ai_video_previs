@@ -17,20 +17,19 @@ from ai_video.video_higgsfield_jutsu.python_backend.previs.compiler import compi
 from ai_video.video_higgsfield_jutsu.python_backend.previs.space_prototype.actions import check_paths
 
 
-def decorate(space, proxies, runtime):
+def decorate(space, proxies, runtime, *, shared_set=False):
     if not space:
         return
     primitive = runtime["_scene_primitive"]
     left, bottom, right, top = space["bounds"]
-    floor = bpy.data.objects["ENV_floor"]
-    floor.location = ((left + right) / 2, (bottom + top) / 2, -.1)
-    floor.dimensions = (right - left, top - bottom, .2)
-    for wall in space.get("walls", []):
-        x, y, width, depth = wall["rect"]
-        height = wall.get("height", space["height"])
-        item = primitive("Set_" + wall["id"], "box", ((x + width) / 2, (y + depth) / 2, height / 2),
-                         (width - x, depth - y, height), (.63, .64, .59))
-        item["source_evidence"] = wall["evidence"]
+    if not shared_set:
+        from ai_video.video_higgsfield_jutsu.python_backend.previs.space_prototype.space import wall_sections
+        floor = bpy.data.objects["ENV_floor"]
+        floor.location = ((left + right) / 2, (bottom + top) / 2, -.1)
+        floor.dimensions = (right - left, top - bottom, .2)
+        for index, ((x0, y0, x1, y1), low, high) in enumerate(wall_sections(space)):
+            primitive(f"Set_wall_{index}", "box", ((x0 + x1) / 2, (y0 + y1) / 2, (low + high) / 2),
+                      (x1 - x0, y1 - y0, high - low), (.63, .64, .59))
     for opening in space.get("openings", []):
         start, end = opening["from"], opening["to"]
         low, high = opening["vertical"]
@@ -90,7 +89,8 @@ def render(job_file):
     exec(prepare_cloud_python(code), runtime, runtime)
     result = runtime["result"]
     scene = bpy.context.scene
-    decorate(job["space"], job["proxies"], runtime)
+    decorate(job["space"], job["proxies"], runtime,
+             shared_set="setGeometry" in job["plan"].get("spatialContext", {}))
     visits = job.get("visits", {})
     people = {root["previs_entity_id"]: root for root in scene.objects if root.get("previs_entity_id") in visits}
     for ident, root in people.items():

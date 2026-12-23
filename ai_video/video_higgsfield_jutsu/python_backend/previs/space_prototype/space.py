@@ -31,11 +31,54 @@ def footprint(fixture, margin=0):
             x + width / 2 + margin, y + depth / 2 + margin]
 
 
+def wall_sections(space):
+    """Return physical wall boxes, leaving declared openings clear."""
+    for wall in space.get("walls", ()):
+        rect = wall["rect"]
+        axis = int(rect[3] - rect[1] > rect[2] - rect[0])
+        across = 1 - axis
+        sections = [(rect[axis], rect[axis + 2], 0, wall.get("height", space["height"]))]
+        for opening in space.get("openings", ()):
+            start, end = opening["from"], opening["to"]
+            if (not math.isclose(start[across], end[across], abs_tol=1e-6)
+                    or not rect[across] <= start[across] <= rect[across + 2]):
+                continue
+            left, right = sorted((start[axis], end[axis]))
+            bottom, top = opening["vertical"]
+            remaining = []
+            for x0, x1, z0, z1 in sections:
+                lo, hi = max(left, x0), min(right, x1)
+                low, high = max(bottom, z0), min(top, z1)
+                if lo >= hi or low >= high:
+                    remaining.append((x0, x1, z0, z1))
+                    continue
+                remaining.extend(row for row in (
+                    (x0, lo, z0, z1), (hi, x1, z0, z1),
+                    (lo, hi, z0, low), (lo, hi, high, z1),
+                ) if row[0] < row[1] and row[2] < row[3])
+            sections = remaining
+        for start, end, low, high in sections:
+            footprint = rect[:]
+            footprint[axis], footprint[axis + 2] = start, end
+            yield footprint, low, high
+
+
+def physical_set_geometry(space):
+    walls = []
+    for rect, low, high in wall_sections(space):
+        x0, y0, x1, y1 = rect
+        walls.append({
+            "center": [(x0 + x1) / 2, (y0 + y1) / 2, (low + high) / 2],
+            "size": [x1 - x0, y1 - y0, high - low],
+        })
+    return {"floorBounds": space["bounds"], "walls": walls}
+
+
 def blockers(space, clearance, exempt=()):
     return [footprint(fixture, clearance) for fixture in space["fixtures"]
             if fixture["id"] not in exempt and fixture.get("blocksMovement", True)] + [
         [x - clearance, y - clearance, right + clearance, top + clearance]
-        for wall in space.get("walls", []) for x, y, right, top in [wall["rect"]]
+        for (x, y, right, top), low, _ in wall_sections(space) if low < 2
     ]
 
 
@@ -124,6 +167,9 @@ def validate_space(space):
     for wall in space.get("walls", []):
         if not bounds(wall.get("rect")) or wall.get("evidence") not in ("observed", "inferred"):
             raise ValueError("A wall needs an ordered footprint and evidence.")
+        height = wall.get("height", space["height"])
+        if not vector([height], 1) or not 0 < height <= space["height"]:
+            raise ValueError("A wall needs a valid height.")
         if not inside(wall["rect"][:2], space["bounds"]) or not inside(wall["rect"][2:], space["bounds"]):
             raise ValueError("A wall is outside the space.")
     for opening in space.get("openings", []):

@@ -16,7 +16,7 @@ _OPERATION_KINDS = {
     'curl_weight': ('dumbbell',), 'bench_press': ('barbell','dumbbell'),
     'open_door': ('door','fridge'), 'close_door': ('door','fridge'), 'open_drawer': ('drawer',),
     'close_drawer': ('drawer',), 'press_button': ('button','printer','keyboard','mouse'),
-    'toast': ('cup','drink','bottle'), 'selfie': ('phone',), 'use_phone': ('phone',), 'zoom_phone': ('phone',), 'show_phone': ('phone',), 'answer_phone': ('phone',), 'read_book': ('book',),
+    'toast': ('cup','drink','bottle'), 'selfie': ('phone',), 'use_phone': ('phone',), 'zoom_phone': ('phone',), 'show_phone': ('phone',), 'answer_phone': ('phone',), 'read_book': ('book',), 'close_book': ('book',),
     'turn_page': ('book','document'), 'write': ('pen',), 'type_keyboard': ('keyboard',),
     'use_mouse': ('mouse',), 'drink': ('cup','drink','bottle'), 'eat': ('food','fork','spoon'),
     'pour': ('cup','drink','bottle'), 'wear_bag': ('bag',), 'chop': ('knife',),
@@ -29,6 +29,19 @@ _BODY_CONTROLLED = ('swing_equipment','toast','selfie','answer_phone','write','d
 def _prop_ease(value):
     u=max(0.,min(1.,value))
     return u*u*(3-2*u)
+
+
+def _hinge_leaf_intersects(rig, kind, angle, position, radius):
+    from mathutils import Vector
+    root = rig['root']
+    width, depth, height = rig.get('componentDimensions', root.scale)
+    local = root.matrix_world.inverted() @ Vector(position)
+    if local.z >= height or local.z < -height:
+        return False
+    delta = Vector((local.x + .5 * width, local.y - (.47 * depth if kind == 'fridge' else 0.), 0.))
+    direction = Vector((_scene_math.cos(angle), _scene_math.sin(angle), 0.))
+    nearest = direction * max(0., min(width, delta.dot(direction)))
+    return (delta - nearest).length < radius + depth * .075
 
 
 def _operation_geometry(rig, key, value, *, apply=False):
@@ -57,11 +70,13 @@ def _operation_geometry(rig, key, value, *, apply=False):
         indices=('part_2','part_4','part_5')
         handle=Vector((0,.56*sy,.5*sz))
         center=lambda p:p+Vector((0,value,0))
-    elif key in ('book','document'):
+    elif key in ('book','book_page','document'):
         pivot=Vector((-.46*sx,0,.85*sz))
         rotation=Quaternion((0,1,0),-value)
-        indices=('part_1',)
-        handle=Vector((.40*sx,0,.99*sz))
+        indices=('part_3',) if key=='book_page' else ('part_1',)
+        leaf=parts[indices[0]]
+        rest=rig.setdefault('componentStart',{}).setdefault(indices[0],leaf.location.copy())
+        handle=rest+Vector((leaf.scale.x*.8,0,leaf.scale.z*.5))
         center=lambda p:pivot+rotation @ (p-pivot)
     else:
         rotation=Quaternion()
@@ -76,7 +91,7 @@ def _operation_geometry(rig, key, value, *, apply=False):
             part=parts[name]
             original=rig.setdefault('componentStart',{}).setdefault(name,part.location.copy())
             part.location=center(original)
-            part.rotation_euler=rotation.to_euler()
+            part.rotation_euler=(0,-value,0) if key in ('book','book_page','document') else rotation.to_euler()
     return root.matrix_world @ center(handle)
 
 
@@ -112,7 +127,7 @@ def _interaction_grip_goal(actor, prop, sample, owner, name, other, scene, weigh
     sx,sy,sz=root.scale
     rotation=Euler((0,0,body_yaw),'XYZ').to_quaternion()
     if name=='swing_equipment':
-        gear=scene_prop_key(root.get('previs_label'))
+        gear=root.get('previs_prop_type')
         if gear in ('oar','fishing_rod'):
             pulse=_scene_math.sin(sample.get('gesture_seconds',sample['seconds'])*5)
             destination=body @ Vector((sign*(.46+.12*pulse),.47+.24*pulse,.78 if gear=='oar' else 1.58))
@@ -218,7 +233,7 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
         side=sample.get('gesture_hand') or 'right'
         start=sample.get('gesture_start',time)
         phase=sample.get('gesture_phase',sample['phase'])
-        key=scene_prop_key(prop['root'].get('previs_label')) if prop else None
+        key=prop['root'].get('previs_prop_type') if prop else None
         owners=grips.get(target,{}).get('holders',{})
         owner=owners.get(ident,{}).get('hand')
         other=rigs.get(sample.get('interactionTarget'))
@@ -243,17 +258,24 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
         if action in ('write','pour','chop') and (not other or other['root'].get('previs_kind')!='prop'):
             row['failure']='destination_required'
             continue
-        if action in ('open_door','close_door','open_drawer','close_drawer','turn_page','read_book','press_button'):
+        if action in ('open_door','close_door','open_drawer','close_drawer','turn_page','read_book','close_book','press_button'):
+            if action == 'turn_page' and key == 'book':
+                if prop.get('componentValue',0.) < _scene_math.radians(110):
+                    row['failure']='cover_not_open'
+                    continue
+                key = row['key'] = 'book_page'
             initial=actor.setdefault('operationStarts',{}).setdefault((start,action,target),prop.get('componentValue',0.))
             travel=_prop_ease((phase-.22)/.60)
             if key in ('door','fridge'):
                 local=prop['root'].matrix_world.inverted() @ actor['root'].location
-                sign=1 if key=='fridge' or local.y<0 else -1
+                # Hold the initial opening side for the operation as the actor crosses the fixture.
+                sign = actor.setdefault('operationDirections', {}).setdefault(
+                    (start, action, target), 1 if key == 'fridge' or local.y < 0 else -1)
                 final=0. if action=='close_door' else sign*_scene_math.radians(58 if key=='fridge' else 72)
             elif key=='drawer':
                 final=0. if action=='close_drawer' else .55*prop.get('componentDimensions',prop['root'].scale)[1]
-            elif action in ('read_book','turn_page'):
-                final=_scene_math.radians(145 if action=='turn_page' else 125)
+            elif action in ('read_book','turn_page','close_book'):
+                final=_scene_math.radians({'read_book':125,'turn_page':145,'close_book':0}[action])
                 if action=='turn_page':
                     # The turning leaf starts at the flat side of the opened book.
                     initial=0.
@@ -266,21 +288,25 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
                 final=.13*prop.get('componentDimensions',prop['root'].scale)[2]
                 travel=_prop_ease((phase-.25)/.20)*_prop_ease((.90-phase)/.22)
             value=initial+(final-initial)*travel
-            if key in ('door','fridge'):
-                root=prop['root']
-                width,depth,_=prop.get('componentDimensions',root.scale)
-                hinge=Vector((-.5*width,.47*depth if key=='fridge' else 0.,0.))
-                bounds=root.matrix_world.inverted() @ actor['root'].matrix_world.translation
-                delta=Vector((bounds.x-hinge.x,bounds.y,0))
-                direction=Vector((_scene_math.cos(value),_scene_math.sin(value),0))
-                nearest=direction*max(0.,min(width,delta.dot(direction)))
-                if (delta-nearest).length < .25*actor['root'].scale.x+depth*.075:
-                    row['failure']='door_sweep_intersects_actor'
-                    continue
+            if key in ('door','fridge') and any(
+                    _hinge_leaf_intersects(prop, key, value, candidate['root'].matrix_world.translation,
+                                           .25 * candidate['root'].scale.x)
+                    for candidate in rigs.values() if 'Head' in candidate['parts']):
+                row['failure']='door_sweep_intersects_actor'
+                continue
             row['component']=value
-            if action in ('open_door','close_door','open_drawer','close_drawer'):
+            if action != 'press_button':
                 row['terminalValue']=final
+                row['initialValue']=initial
+                if action.startswith('close') and abs(initial)<1e-5:
+                    row['failure']='already_closed'
+                    continue
+                row['contactTolerance']=min(.06, max(.02, prop.get('componentDimensions',prop['root'].scale)[0]*.20))
             point=_operation_geometry(prop,key,value)
+            if action == 'close_book' and 'part_3' in prop['parts']:
+                row['closeLeaf']=True
+            if 'terminalValue' in row:
+                row['mechanismReach']=True
             if action=='press_button':
                 row['tips']={side:point}
                 point=point+Vector((0,0,.117))
@@ -358,7 +384,7 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
                 partner=next(iter(fellow_owners),None)
                 partner_sample=samples.get(partner,{})
                 if (not other or partner==ident or len(fellow_owners)!=1
-                        or scene_prop_key(other['root'].get('previs_label')) not in _OPERATION_KINDS['toast']
+                        or other['root'].get('previs_prop_type') not in _OPERATION_KINDS['toast']
                         or (partner_sample.get('gesture_action') or partner_sample.get('action'))!='toast'
                         or action_target(partner_sample)!=other_id or partner_sample.get('interactionTarget')!=target):
                     row['failure']='reciprocal_toast_requires_two_held_cups'
@@ -385,7 +411,7 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
                     continue
                 row['phase']=(time-shared_start)/(shared_end-shared_start)
             row['control']=(prop,owner,other)
-            if action=='chop' and scene_prop_key(other['root'].get('previs_label'))=='ingredient':
+            if action=='chop' and other['root'].get('previs_prop_type')=='ingredient':
                 row['ingredient']=other
         elif action=='read_book':
             row['failure']='book_support_or_hold_required'
@@ -457,6 +483,8 @@ def _scene_apply_interaction_request(row,sample,actor,scene):
             sample['heldHands'][hand]=list(position)
         else:
             sample.setdefault('interactionHands',{})[hand]=list(position)
+    if row.get('mechanismReach'):
+        sample['mechanismReach'] = next(iter(row['hands'].items()))
     if row.get('ownedHand') in row.get('tips',{}):
         sample['operatingGripHand']=row['ownedHand']
     if weight>.9 and row.get('tips'):
@@ -532,14 +560,17 @@ def _scene_commit_prop_screen(row, actor, root, grips, ident, target, frame):
 def _scene_commit_prop_component(row, prop, root, used, record, name, target, key, phase, frame):
     if 'component' in row:
         used.add(target)
-        prop['componentValue']=row['component']
+        state = 'pageValue' if key=='book_page' else 'componentValue'
+        prop[state]=row['component']
+        if row.get('closeLeaf'):
+            _operation_geometry(prop,'book_page',min(prop.get('pageValue',0.),row['component']),apply=True)
         _operation_geometry(prop,key,row['component'],apply=True)
         for part in prop['componentStart']:
             _pv_key(prop['parts'][part],frame)
         record['componentValue']=round(row['component'],5)
-        if name in ('open_door','close_door','open_drawer','close_drawer','read_book','turn_page'):
-            record['changed']=record.get('changed',False) or abs(row['component'])>.015 or name.startswith('close')
-        if name in ('press_button','turn_page') and phase>=.66 and not record.get('activated'):
+        if 'initialValue' in row:
+            record['changed']=record.get('changed',False) or abs(row['component']-row['initialValue'])>.001
+        if ((name=='press_button' and phase>=.66) or (name=='turn_page' and phase>=.82)) and not record.get('activated'):
             record['activated']=True
             counter='buttonState' if name=='press_button' else 'page'
             prop[counter]=1-prop.get(counter,0) if name=='press_button' else prop.get(counter,0)+1
@@ -579,6 +610,8 @@ def _scene_commit_interactions(requests,rigs,grips,worn,released,report,scene,fr
             'action':name,'start':row['start'],'samples':0,'matchedSamples':0,'maximumError':0.})
         if 'terminalValue' in row:
             record['expectedComponentValue']=row['terminalValue']
+            record['initialComponentValue']=row.get('initialValue',prop.get('componentValue',0.))
+            record['mechanismType']=key
         if row.get('failure'):
             if not record.get('attachedToBody'):
                 record['reason']=row['failure']
@@ -589,12 +622,14 @@ def _scene_commit_interactions(requests,rigs,grips,worn,released,report,scene,fr
         contacts=[(_interaction_source_hand(actor,hand).matrix_world.translation-point).length
                   for hand,point in row['hands'].items()]
         error=max(contacts,default=0.)
+        tolerance=row.get('contactTolerance',.06)
         if phase>=.22:
+            record['contactTolerance']=round(tolerance,4)
             record['samples']+=1
             record['handSamples']=record.get('handSamples',0)+bool(contacts)
             record['maximumError']=max(record['maximumError'],round(error,4))
-            record['matchedSamples']+=error<=.06
-        if error>.06:
+            record['matchedSamples']+=error<=tolerance
+        if error>tolerance:
             if phase>.40:
                 record['reason']='hand_could_not_reach'
             continue

@@ -491,6 +491,31 @@ def previs_validate_stage_camera(requirements):
 """Render-independent line-of-sight checks against scene geometry."""
 
 
+def _previs_visibility_blocker(scene, graph, camera, root, origin, target):
+    delta = target - origin
+    remaining = delta.length
+    if remaining < .002:
+        return None
+    direction = delta / remaining
+    position = origin.copy()
+    for _ in range(64):
+        if remaining < .002:
+            break
+        hit, location, _, _, obj, _ = scene.ray_cast(graph, position, direction, distance=remaining - .001)
+        if not hit:
+            break
+        obj = getattr(obj, 'original', obj)
+        parent = obj
+        while parent is not None and parent != root:
+            parent = parent.parent
+        if not obj.hide_render and parent is None and obj != camera:
+            return obj.name
+        advance = (location - position).length + .002
+        position += direction * advance
+        remaining -= advance
+    return None
+
+
 def _previs_validate_visibility(requirements=None):
     """Inspect every frame and record sustained body occlusion as camera quality feedback."""
     import bpy
@@ -505,32 +530,16 @@ def _previs_validate_visibility(requirements=None):
     names = json.loads(camera.get("previs_framing_subjects", "[]"))
     roots = [scene.objects.get(name) for name in names]
     roots = [root for root in roots if root is not None]
-    if not roots:
-        roots = [obj for obj in scene.objects if obj.get("previs_motion_version")]
-    if not roots:
-        return {"checked": False, "reason": "No registered subjects", "subjects": []}
-
     focus_intervals = json.loads(camera.get("previs_focus_intervals", "[]"))
-    active_names = None
-
-    def is_subject(obj):
-        while obj is not None:
-            if obj in roots and (active_names is None or obj.name in active_names):
-                return True
-            obj = obj.parent
-        return False
+    expected = set(names).union(name for interval in focus_intervals for name in interval['subjects'])
+    if not roots and not expected:
+        roots = [obj for obj in scene.objects if obj.get("previs_motion_version")]
+    if not roots and not expected:
+        return {"checked": False, "reason": "No registered subjects", "subjects": []}
+    from bpy_extras.object_utils import world_to_camera_view
 
     def descendants(root):
-        result = []
-        for obj in scene.objects:
-            current = obj
-            while current is not None:
-                if current == root:
-                    if obj.type == "MESH" and not obj.hide_render:
-                        result.append(obj)
-                    break
-                current = current.parent
-        return result
+        return [obj for obj in (root, *root.children_recursive) if obj.type == 'MESH']
 
     subjects = []
     for root in roots:
@@ -551,29 +560,6 @@ def _previs_validate_visibility(requirements=None):
                          "hands": {name: obj for name, obj in hands.items() if obj is not None}})
     dependency_graph = bpy.context.evaluated_depsgraph_get()
 
-    def occluder(origin, target):
-        delta = target - origin
-        remaining = delta.length
-        if remaining < 0.002:
-            return None
-        direction = delta / remaining
-        position = origin.copy()
-        for _ in range(64):
-            if remaining < 0.002:
-                return None
-            hit, location, normal, face, obj, matrix = scene.ray_cast(
-                dependency_graph, position, direction, distance=remaining - 0.001,
-            )
-            if not hit:
-                return None
-            original = getattr(obj, "original", obj)
-            if not original.hide_render and not is_subject(original) and original != camera:
-                return original.name
-            advance = (location - position).length + 0.002
-            position = position + direction * advance
-            remaining -= advance
-        return "Ray traversal limit"
-
     def center(obj):
         return obj.evaluated_get(dependency_graph).matrix_world.translation.copy()
 
@@ -585,19 +571,40 @@ def _previs_validate_visibility(requirements=None):
             obj = obj.parent
         return name
 
-    def body_points(subject):
-        if subject["head"] is not None and subject["torso"] is not None:
+    def mesh_corners(meshes):
+        return [evaluated.matrix_world @ Vector(point) for obj in meshes
+                for evaluated in (obj.evaluated_get(dependency_graph),) for point in evaluated.bound_box]
+
+    def body_points(subject, meshes, framing):
+        if framing == 'close' and subject["head"] in meshes:
+            return [center(subject["head"])]
+        if subject["head"] in meshes and subject["torso"] in meshes:
             return [center(subject["head"]), center(subject["torso"])]
-        corners = []
-        for obj in subject["meshes"]:
-            evaluated = obj.evaluated_get(dependency_graph)
-            corners.extend(evaluated.matrix_world @ Vector(point) for point in evaluated.bound_box)
+        if subject["root"].get('previs_kind') == 'prop' and len(meshes) > 1:
+            # Measure the visible pieces of a compound proxy, not empty points
+            # through the center of its aggregate box (e.g. between chair legs).
+            parts = [center(obj) for obj in meshes]
+            on_screen = [point for point in parts
+                         for view in (world_to_camera_view(scene, camera, point),)
+                         if view.z > camera.data.clip_start and 0 <= view.x <= 1 and 0 <= view.y <= 1]
+            if on_screen:
+                return on_screen
+        corners = mesh_corners(meshes)
         if not corners:
             return []
         low = [min(point[axis] for point in corners) for axis in range(3)]
         high = [max(point[axis] for point in corners) for axis in range(3)]
         x, y = (low[0] + high[0]) / 2, (low[1] + high[1]) / 2
         return [Vector((x, y, low[2] + (high[2] - low[2]) * fraction)) for fraction in (.85, .55)]
+
+    def intersects_frame(points):
+        projected = [world_to_camera_view(scene, camera, point) for point in points]
+        if not projected or all(p.z <= camera.data.clip_start for p in projected):
+            return False
+        if any(p.z <= camera.data.clip_start for p in projected):
+            return True  # Do not claim a total exit when the near plane cuts the geometry.
+        return (min(p.x for p in projected) <= 1 and max(p.x for p in projected) >= 0
+                and min(p.y for p in projected) <= 1 and max(p.y for p in projected) >= 0)
 
     fps = scene.render.fps / getattr(scene.render, "fps_base", 1)
     threshold = max(2, math.ceil(fps * .5))
@@ -607,35 +614,85 @@ def _previs_validate_visibility(requirements=None):
                 "handBlockedFrames": {name: 0 for name in subject["hands"]}}
                for subject in subjects]
     runs = [0] * len(subjects)
+    critical_runs = {}
+    critical_issues = []
+
+    def finish_run(key):
+        run = critical_runs.pop(key, None)
+        if run is None:
+            return
+        interval = run['interval']
+        duration = run['endFrame'] - run['startFrame'] + 1
+        if duration >= min(threshold, interval['end'] - interval['start'] + 1):
+            critical_issues.append({k: v for k, v in run.items() if k != 'interval'}
+                                   | {'frames': duration, 'shot': interval.get('shot')})
+
+    if not focus_intervals:
+        focus_intervals = [{"start": scene.frame_start, "end": scene.frame_end,
+                            "subjects": sorted(expected) if expected else [root.name for root in roots]}]
+    missing_names = expected - {root.name for root in roots}
+    for interval in focus_intervals:
+        for name in sorted(missing_names.intersection(interval['subjects'])):
+            critical_issues.append({'kind': 'required_subject_missing', 'subject': name,
+                'startFrame': interval['start'], 'endFrame': interval['end'],
+                'frames': interval['end'] - interval['start'] + 1, 'shot': interval.get('shot'), 'occluders': []})
+    interval_index = 0
     blocker_runs = [{} for _ in subjects]
     previous_frame = scene.frame_current
     try:
         for frame in range(scene.frame_start, scene.frame_end + 1):
             scene.frame_set(frame)
-            if focus_intervals:
-                active_names = {name for interval in focus_intervals
-                                if interval["start"] <= frame <= interval["end"]
-                                for name in interval["subjects"]}
+            while interval_index < len(focus_intervals) and frame > focus_intervals[interval_index]["end"]:
+                for key in list(critical_runs):
+                    finish_run(key)
+                interval_index += 1
+            interval = focus_intervals[interval_index] if interval_index < len(focus_intervals) else None
             origin = center(camera)
             for index, subject in enumerate(subjects):
                 record = results[index]
-                if active_names is not None and subject["root"].name not in active_names:
+                root = subject['root']
+                active = interval and interval['start'] <= frame and root.name in interval['subjects']
+                if not active:
                     runs[index] = 0
                     blocker_runs[index].clear()
                     continue
-                points = body_points(subject)
-                if not points:
-                    continue
+                meshes = [obj for obj in subject['meshes'] if not obj.hide_render]
+                points = body_points(subject, meshes, interval.get('framing'))
+                blockers = [_previs_visibility_blocker(scene, dependency_graph, camera, root, origin, p) for p in points]
                 record["testedFrames"] += 1
-                blockers = [occluder(origin, point) for point in points]
                 record["occluders"].update(name for name in blockers if name is not None)
-                body_blockers = {occluder_owner(name) for name in blockers} if all(name is not None for name in blockers) else set()
+                blocked = bool(blockers) and all(blockers)
+                on_screen = intersects_frame(points) or intersects_frame(mesh_corners(meshes))
+                intended = bool(interval.get('allowOcclusion')) and blocked and on_screen
+                if interval.get('allowOcclusion') and on_screen:
+                    record['intentionalOccluders'] = sorted(set(record.get('intentionalOccluders', ())).union(
+                        name for name in blockers if name))
+                if intended:
+                    record['intentionalOccludedFrames'] = record.get('intentionalOccludedFrames', 0) + 1
+                reason = ('missing_visible_geometry' if not points else 'outside_frame' if not on_screen
+                          else 'required_subject_occluded' if blocked and not intended else None)
+                if reason:
+                    run = critical_runs.get(index)
+                    if run and (run['kind'] != reason or run['endFrame'] != frame - 1):
+                        finish_run(index)
+                        run = None
+                    if run is None:
+                        run = {'kind': reason, 'subject': root.get('previs_entity_id', root.name),
+                               'startFrame': frame, 'interval': interval, 'occluders': []}
+                        critical_runs[index] = run
+                    run['endFrame'] = frame
+                    run['occluders'] = sorted(set(run['occluders']).union(name for name in blockers if name))
+                    record['longestCriticalRun'] = max(record.get('longestCriticalRun', 0),
+                                                        frame - run['startFrame'] + 1)
+                else:
+                    finish_run(index)
+                body_blockers = {occluder_owner(name) for name in blockers} if blocked else set()
                 for name in set(blocker_runs[index]) | body_blockers:
                     blocker_runs[index][name] = blocker_runs[index].get(name, 0) + 1 if name in body_blockers else 0
                     if name in body_blockers:
                         record['bodyOccluderFrames'][name] = record['bodyOccluderFrames'].get(name, 0) + 1
                         record['bodyOccluderLongestRun'][name] = max(record['bodyOccluderLongestRun'].get(name, 0), blocker_runs[index][name])
-                if all(name is not None for name in blockers):
+                if blocked:
                     record["blockedBodyFrames"] += 1
                     runs[index] += 1
                     record["longestBlockedFrames"] = max(record["longestBlockedFrames"], runs[index])
@@ -644,27 +701,24 @@ def _previs_validate_visibility(requirements=None):
                 else:
                     runs[index] = 0
                 for name, obj in subject["hands"].items():
-                    blocker = occluder(origin, center(obj))
+                    blocker = _previs_visibility_blocker(scene, dependency_graph, camera, root, origin, center(obj))
                     if blocker is not None:
                         record["handBlockedFrames"][name] += 1
                         record["occluders"].add(blocker)
     finally:
         scene.frame_set(previous_frame)
-    failures = []
+    for key in list(critical_runs):
+        finish_run(key)
     for record in results:
         record["occluders"] = sorted(record["occluders"])
         record["longestBlockedSeconds"] = round(record["longestBlockedFrames"] / fps, 3)
         first = record["firstBlockedFrame"]
         record["firstBlockedTime"] = round((first - scene.frame_start) / fps, 3) if first is not None else None
-        if record["longestBlockedFrames"] >= threshold:
-            failures.append({key: record[key] for key in
-                             ("subject", "firstBlockedFrame", "firstBlockedTime", "longestBlockedSeconds", "occluders")})
-    report = {"checked": True, "passed": not failures, "frames": scene.frame_end - scene.frame_start + 1,
-              "sustainedOcclusionSeconds": .5, "subjects": results}
+    report = {"checked": True, "passed": not critical_issues, "frames": scene.frame_end - scene.frame_start + 1,
+              "sustainedOcclusionSeconds": .5, "subjects": results, "criticalIssues": critical_issues}
     previs_quality_check(
-        not failures,
-        "Camera line of sight is blocked by scene geometry. Repair the camera path and retest visibility: "
-        + json.dumps(failures, ensure_ascii=False),
+        not critical_issues,
+        "Camera visibility failed for required subjects: " + json.dumps(critical_issues, ensure_ascii=False),
         check="camera", key="camera-line-of-sight",
     )
     return report

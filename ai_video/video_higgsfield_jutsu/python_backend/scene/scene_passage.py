@@ -1,0 +1,343 @@
+"""Keep source-backed travel through an identified boundary distinct from obstacle avoidance."""
+import re
+
+from ..resources.scene_motion import _scene_rotate_xy, face_camera_yaw, sample_track
+
+_IN = re.compile(r"들어(?:오|와|온|가|갔|간)|진입|\b(?:enter\w*|(?:walk|run|step)\w*\s+into)\b", re.I)
+_OUT = re.compile(r"나(?:오|와|온|가|갔|간)|퇴장|\b(?:exit\w*|(?:walk|run|step)\w*\s+out)\b", re.I)
+_THROUGH = re.compile(r"통과|가로지|건너|넘어서|\b(?:cross\w*|through)\b", re.I)
+_OPEN = re.compile(r"열(?:고|어|면서|고서)|개방|\bopen\w*\b", re.I)
+_NEGATED = re.compile(r"않|못\s*하|금지|\b(?:not|never|without)\b", re.I)
+
+
+def passage_path(boundary, points):
+    """Return the signed crossing of the aperture, or zero for an invalid path."""
+    center, yaw, size = boundary['position'], boundary['yaw'], boundary['size']
+    thin = 0 if size[0] < size[1] else 1
+    wide = 1 - thin
+    if size[thin] > size[wide] * .5 or size[2] <= .35:
+        return 0
+    local = [_scene_rotate_xy([point[i] - center[i] for i in range(3)], -yaw) for point in points]
+    start, end = local[0][thin], local[-1][thin]
+    if start * end >= 0 or min(abs(start), abs(end)) < size[thin] * .5:
+        return 0
+    sign = 1 if end > start else -1
+    hits = []
+    for a, b in zip(local, local[1:]):
+        if (a[thin] < 0 <= b[thin]) or (b[thin] < 0 <= a[thin]):
+            fraction = -a[thin] / (b[thin] - a[thin])
+            along = a[wide] + (b[wide] - a[wide]) * fraction
+            hits.append(abs(along) <= size[wide] * .5)
+    return sign if hits == [True] else 0
+
+
+def _finish_across(boundary, start, end, actor_width):
+    """Complete an otherwise source-linked route whose endpoint stops on the threshold."""
+    center, yaw, size = boundary['position'], boundary['yaw'], boundary['size']
+    thin = 0 if size[0] < size[1] else 1
+    wide = 1 - thin
+    if size[thin] > size[wide] * .5 or size[2] <= .35:
+        return None
+    origin = _scene_rotate_xy([start[i] - center[i] for i in range(3)], -yaw)
+    local = _scene_rotate_xy([end[i] - center[i] for i in range(3)], -yaw)
+    if abs(origin[thin]) <= size[thin] * .5 or abs(local[wide]) > size[wide] * .5:
+        return None
+    clearance = size[thin] * .5 + .55 * actor_width
+    if abs(local[thin]) > clearance:
+        return None
+    local[thin] = -clearance if origin[thin] > 0 else clearance
+    world = _scene_rotate_xy(local, yaw)
+    return [world[i] + center[i] for i in range(3)]
+
+
+def _anchored_entry(boundary, track, tracks, objects, source):
+    """Use a named destination beyond the opening to disambiguate the opening side."""
+    from .scene_relations import source_has_coordinates
+
+    motion = track.get('motion') or {}
+    if (track['start'] != 0 or motion.get('reference') == 'absolute'
+            and source_has_coordinates(motion.get('evidence'), track.get('position', ()), source)):
+        return None
+    priority = {'walk': 0, 'run': 0, 'move': 0, 'sit': 1, 'reach': 2, 'hold': 2}
+    subsequent = sorted((row for row in tracks if row['subject'] == track['subject']
+                         and row['action'] in priority
+                         and row['start'] >= track['end']
+                         and row.get('target') in objects and row['target'] != boundary['id']),
+                        key=lambda row: (row['start'], priority[row['action']]))
+    if not subsequent or (len(subsequent) > 1 and subsequent[0]['start'] == subsequent[1]['start']
+                          and priority[subsequent[0]['action']] == priority[subsequent[1]['action']]
+                          and subsequent[0]['target'] != subsequent[1]['target']):
+        return None
+    anchor = objects[subsequent[0]['target']]['position']
+    center, yaw, size = boundary['position'], boundary['yaw'], boundary['size']
+    thin = 0 if size[0] < size[1] else 1
+    wide = 1 - thin
+    if size[thin] > size[wide] * .5 or size[2] <= .35:
+        return None
+    local = _scene_rotate_xy([anchor[i] - center[i] for i in range(3)], -yaw)
+    if abs(local[thin]) <= size[thin] or abs(local[thin]) > size[wide] * 4:
+        return None
+    actor = objects[track['subject']]
+    clearance = size[thin] * .5 + .65 * actor['size'][0]
+    facing = 1 if local[thin] > 0 else -1
+    normal = [0., 0., 0.]
+    normal[thin] = float(facing)
+    normal = _scene_rotate_xy(normal, yaw)
+    height = actor['position'][2]
+    outside = [center[0] - normal[0] * clearance, center[1] - normal[1] * clearance, height]
+    inside = [center[0] + normal[0] * clearance, center[1] + normal[1] * clearance, height]
+    return outside, inside
+
+
+def _passage_clauses(text):
+    from ..scenario.sections import mask_dialogue
+    for clause in re.split(r"(?<=[.!?。])\s+|\n", mask_dialogue(text)):
+        clause = re.sub(r'^\s*(?:#+[^\n]*|(?:Camera|씬 연출|카메라).*?)$', '', clause, flags=re.I).strip()
+        inward, outward = _IN.search(clause), _OUT.search(clause)
+        if _NEGATED.search(clause) or inward and outward or not (inward or outward or _THROUGH.search(clause)):
+            continue
+        yield clause, 'inward' if inward else 'outward' if outward else 'across'
+
+
+def choose_passage(track, tracks, objects, text, start, end, *, mentions):
+
+    actor = track['subject']
+    linked = {step.get('target') for step in tracks if step['subject'] == actor
+              and step is not track and step['start'] < track['end'] and step['end'] >= track['start'] - 1 / 24
+              and step.get('channel') == 'gesture'}
+    linked.add(track.get('target'))
+    for clause, direction in _passage_clauses(text):
+        options = []
+        directly_named = {o['id'] for o in objects.values()
+                          if o['kind'] == 'prop' and o.get('geometryRole') != 'region'
+                          and mentions(clause, o) and o['size'][2] > .35
+                          and min(o['size'][:2]) <= max(o['size'][:2]) * .5}
+        for obj in objects.values():
+            if obj['kind'] != 'prop' or obj.get('geometryRole') == 'region':
+                continue
+            if obj['id'] not in (directly_named or linked):
+                continue
+            origin, destination = start, end
+            orientation = passage_path(obj, [origin, destination])
+            if not orientation:
+                corrected = _finish_across(obj, start, end, objects[actor]['size'][0])
+                if corrected:
+                    destination = corrected
+                    orientation = passage_path(obj, [start, destination])
+            if not orientation and direction == 'inward':
+                anchored = _anchored_entry(obj, track, tracks, objects, text)
+                if anchored:
+                    origin, destination = anchored
+                    orientation = passage_path(obj, [origin, destination])
+            if orientation:
+                options.append((obj, orientation, origin, destination))
+        if len(options) != 1:
+            continue
+        boundary, orientation, origin, destination = options[0]
+        return {
+            'boundary': boundary['id'], 'sourceQuote': clause.strip(),
+            'direction': direction,
+            'orientation': orientation, 'startPosition': origin[:], 'endPosition': destination[:],
+        }
+    return None
+
+
+def prepare_passage_tracks(plan, request, *, mentions):
+    """Resolve explicit crossings before classifying short/blocked locomotion."""
+    from .scene_intent import source_scene_sections
+
+    sections = source_scene_sections(request) or [{'text': request}]
+    objects = {row['id']: row for row in plan['subjects']}
+    tracks = plan['tracks']
+    changes, issues = [], []
+    for track in tracks:
+        track.pop('passage', None)
+    for card, section in enumerate(sections):
+        shots = [s for i,s in enumerate(plan['scenes']) if s.get('sourceCard', i) == card]
+        if not shots:
+            continue
+        left, right = shots[0]['start'], shots[-1]['end']
+        scoped = [t for t in tracks if t['start'] < right and t['end'] > left]
+        for quote, direction in _passage_clauses(section['text']):
+            humans = [obj['id'] for obj in objects.values() if obj['kind'] == 'human']
+            actors = [a for a in humans if mentions(quote, objects[a])]
+            if not actors:
+                actors = sorted({row['subject'] for row in scoped if row['subject'] in humans}) or humans
+            if len(actors) != 1:
+                continue
+            actor = actors[0]
+            routes = [t for t in scoped if t['subject'] == actor and not t.get('passage')
+                      and t['action'] in ('walk','run','move','idle') and left <= t['start'] < t['end'] <= right]
+            known = [t for t in routes if (t.get('motion') or {}).get('evidence') == quote]
+            # Prefer source-linked motion, then preserve the existing timeline order.
+            routes = known or sorted(routes, key=lambda t: t['start'])
+            inserted = False
+            if not routes and not any(t['subject'] == actor and t.get('channel') in ('movement','posture')
+                                     for t in scoped):
+                pose = sample_track(plan, actor, left)
+                routes = [{'subject': actor, 'target': None, 'action': 'walk', 'channel': 'movement',
+                           'position': pose['position'][:], 'yaw': pose['yaw'], 'start': left, 'end': right,
+                           'sourceCard': card, 'sourceBeat': shots[0].get('sourceBeat', card)}]
+                inserted = True
+            for track in routes:
+                pose = sample_track(plan, actor, track['start'])
+                passage = choose_passage(track, tracks, objects, quote, pose['position'], track['position'],
+                                         mentions=mentions)
+                if not passage:
+                    continue
+                if inserted:
+                    tracks.append(track)
+                    scoped.append(track)
+                if track['start'] == 0:
+                    objects[actor]['position'] = passage['startPosition'][:]
+                before = track['position'][:]
+                track.update(position=passage['endPosition'][:], action='walk' if track['action'] == 'idle' else track['action'],
+                             yaw=face_camera_yaw(passage['startPosition'], passage['endPosition'], pose['yaw']),
+                             passage=passage)
+                if track.get('motionPath') and passage_path(objects[passage['boundary']],
+                        [passage['startPosition'], *track['motionPath'], passage['endPosition']]) != passage['orientation']:
+                    track.pop('motionPath')
+                opened = restore_opening(passage, track, tracks, objects[passage['boundary']])
+                changes.append({'subject': actor, 'reason': 'source_boundary_crossing_preserved',
+                                'previousDestination': before, 'inserted': inserted, 'openingRestored': opened, **passage})
+                break
+            else:
+                if any(obj['kind'] == 'prop' and mentions(quote, obj) for obj in objects.values()):
+                    issues.append({'kind': 'source_boundary_unresolved', 'subject': actor,
+                                   'start': left, 'end': right, 'sourceQuote': quote, 'direction': direction})
+    if any(row['inserted'] for row in changes):
+        tracks.sort(key=lambda t: (t['start'], t['end']))
+    return changes, issues
+
+
+def restore_opening(passage, track, tracks, boundary):
+    """Use the existing component operation for fixtures that support opening."""
+    from ..resources.scene_interaction import _OPERATION_KINDS
+    from ..resources.scene_props import scene_prop_key
+
+    key = scene_prop_key(boundary)
+    operation = next((action for action in ('open_door', 'open_slide')
+                      if key in _OPERATION_KINDS[action]), None)
+    if not operation or not _OPEN.search(passage['sourceQuote']):
+        return False
+    related = [row for row in tracks if row['subject'] == track['subject']
+               and row.get('target') == passage['boundary'] and row['start'] < track['end']
+               and row['end'] > track['start']]
+    if any(row['action'] == operation for row in related):
+        return False
+    holds = [row for row in related if row['action'] == 'hold' and row.get('ownership') in (None, 'keep')]
+    reaches = [row for row in related if row['action'] == 'reach']
+    actions = holds or reaches
+    if len(actions) != 1:
+        return False
+    actions[0]['action'] = operation
+    return True
+
+
+def passage_instruction(passage):
+    direction = {
+        'inward': 'start outside, pass inward through the boundary, and end inside',
+        'outward': 'start inside, pass outward through the boundary, and end outside',
+        'across': 'start on the original side, pass through the boundary, and end on the opposite side',
+    }[passage['direction']]
+    return f'Passage via {passage["boundary"]}: {direction}. Source: {passage["sourceQuote"]}'
+
+
+def measured_passages(design, runtime):
+    """Prove the signed crossing using evaluated Blender samples, not the planned route."""
+    from .scene_execution_audit import _interval_coverage
+
+    objects = {obj['id']: obj for obj in design.get('subjects', ())}
+    samples = (runtime.get('screenComposition') or {}).get('samples', ())
+    results = []
+    for track in design.get('tracks', ()):
+        passage = track.get('passage')
+        if not passage or passage['boundary'] not in objects or passage['orientation'] not in (-1, 1):
+            continue
+        start, end = track['start'], track['end']
+        boundary = objects[passage['boundary']]
+        poses = {}
+        for frame in samples:
+            time = frame['time']
+            if not start - 1e-6 <= time < end:
+                continue
+            observed = {obj['id']: obj for obj in frame.get('subjects', ())}
+            actor = observed.get(track['subject'], {}).get('worldPosition')
+            fixture = observed.get(boundary['id'], {})
+            origin, yaw = fixture.get('worldPosition'), fixture.get('worldYaw')
+            if actor is not None and origin is not None and yaw is not None:
+                poses[time] = (actor, origin, yaw)
+        if not poses or not _interval_coverage(poses, start, end):
+            continue
+        times = sorted(poses)
+        points = [_scene_rotate_xy([actor[i] - origin[i] for i in range(3)], -yaw)
+                  for actor, origin, yaw in (poses[t] for t in times)]
+        origin, yaw = poses[times[0]][1:]
+        world_path = [poses[t][0] for t in times]
+        orientation = passage['orientation']
+        if (passage_path({**boundary, 'position': [0, 0, 0], 'yaw': 0}, points) != orientation
+                or passage_path({**boundary, 'position': origin, 'yaw': yaw}, world_path) != orientation):
+            continue
+        results.append({**passage, 'subject': track['subject'], 'action': track['action'],
+                        'start': start, 'end': end, 'sourceBeat': track.get('sourceBeat'),
+                        'sourceCard': track.get('sourceCard'), 'measuredSamples': len(times),
+                        'measuredStart': world_path[0], 'measuredEnd': world_path[-1]})
+    return results
+
+
+def passage_detail_handoffs(rows, passages, design, source):
+    """Defer only the mechanism/hand detail belonging to a measured crossing."""
+    from ..resources.scene_interaction import _OPERATION_KINDS
+    from .scene_execution_links import _mentions_entity
+    from .scene_intent import _camera_source_lines, _source_camera_framing, source_scene_sections
+
+    sections = source_scene_sections(source) or [{'text': source}]
+    objects = {obj['id']: obj for obj in design.get('subjects', ())}
+    operations = {action for action in _OPERATION_KINDS if action.startswith('open_')}
+    contexts = []
+    for crossing in passages:
+        if not _OPEN.search(crossing['sourceQuote']):
+            continue
+        boundary = objects[crossing['boundary']]
+        card = crossing['sourceCard']
+        if type(card) is not int or not 0 <= card < len(sections):
+            continue
+        if any(_source_camera_framing(line) == 'close' and
+               (_mentions_entity(line, boundary) or re.search(r'손(?:잡이|가락|목|등|바닥|(?=[을이의 ]|$))|\b(?:hand|handle|finger)\b', line, re.I))
+               for line in _camera_source_lines(sections[card]['text'])):
+            continue
+        contexts.append(crossing)
+
+    def matching_passage(row):
+        for crossing in contexts:
+            left, right = row.get('start'), row.get('end')
+            if left is None or right is None or max(left, crossing['start']) >= min(right, crossing['end']):
+                continue
+            if row.get('sourceBeat') is not None and row['sourceBeat'] != crossing['sourceBeat']:
+                continue
+            if row.get('sourceCard') is not None and row['sourceCard'] != crossing['sourceCard']:
+                continue
+            actor, boundary = crossing['subject'], crossing['boundary']
+            kind, action = row.get('kind'), row.get('action')
+            actor_detail = row.get('subject') == actor and row.get('target') == boundary and (
+                kind in ('prop_interaction', 'prop_final_state') and action in operations
+                or kind == 'source_measurement' and row.get('predicate') == 'open'
+                or kind == 'action_missing' and action in operations | {'reach'}
+            )
+            fixture_detail = kind == 'action_missing' and row.get('subject') == boundary and action in operations
+            if actor_detail or fixture_detail:
+                return crossing
+        return None
+
+    result = []
+    for row in rows:
+        match = matching_passage(row)
+        if match and row.get('status') not in ('matched', 'corrected'):
+            result.append({**row, 'status': 'deferred', 'completionTarget': 'final_video_model',
+                           'previousStatus': row.get('status', 'missing'),
+                           'passageDetail': True, 'passageWindow': [match['start'], match['end']],
+                           'subject': match['subject'], 'target': match['boundary'],
+                           'sourceCard': match['sourceCard'], 'sourceQuote': match['sourceQuote']})
+        else:
+            result.append(row)
+    return result

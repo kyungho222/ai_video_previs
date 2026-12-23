@@ -16,7 +16,7 @@ from ..policy import PLAN_INSTRUCTIONS
 from ...resources.scene_motion import sample_track
 from .actions import ACTOR_RADIUS, MODULES, check_paths, compile_actions, motion_timing
 from .direction import apply_repair, authored_direction, direction_schema, implementation, repair_request
-from .space import blockers, identifier, inside, validate_space
+from .space import blockers, identifier, inside, physical_set_geometry, validate_space
 
 DIRECTORY = Path(__file__).resolve().parent
 ROOT = DIRECTORY.parents[4]
@@ -81,7 +81,8 @@ def layout_subjects(space, scene):
         subjects.append({"id": fixture["id"], "kind": "prop", "label": fixture["label"],
                          "shape": "box", "size": fixture["size"], "position": [*fixture["center"], 0],
                          "yaw": fixture.get("yaw", 0), "geometryLocked": True, "sizeMode": "dimensions",
-                         "color": fixture.get("color", [.56, .42, .31])})
+                         "color": fixture.get("color", [.56, .42, .31]),
+                         **({"propType": fixture["propType"]} if "propType" in fixture else {})})
     for row in scene["cast"]:
         ident, kind, proxy = row["id"], row.get("kind", "human"), row.get("proxy", "rigged")
         if not identifier(ident) or kind not in ("human", "prop") or proxy not in PROXIES:
@@ -185,7 +186,11 @@ def camera_plan(scene, adjustments=None):
         sweep = azimuth != end_azimuth
         if sweep and movement in ("locked", "pan"):
             raise ValueError("A locked or stationary pan shot cannot change its camera position around the subject.")
-        policy = {"reference": "world", "view": "any", "allowOcclusion": False}
+        allow_occlusion = shot.get("allowOcclusion", False)
+        if type(allow_occlusion) is not bool:
+            raise ValueError("allowOcclusion must be a boolean shot constraint.")
+        policy = {"reference": "world", "view": "any", "allowOcclusion": allow_occlusion,
+                  "lockAzimuth": "view" in shot}
         if sweep:
             policy["authoredViewPath"] = True
         camera = {"focus": list(focus), "framing": framing, "movement": movement,
@@ -285,7 +290,7 @@ def build(case, checkpoints):
             "background": space.get("background", [.18, .19, .21])}
     paths = checkpoints.stage("07_motion_validation", [space, base, duration], lambda: check_paths(space, base, duration))
     shots = checkpoints.stage("08_camera", resolved_shots, lambda: resolved_shots)
-    plan = {**base, "scenes": shots}
+    plan = {**base, "scenes": shots, "spatialContext": {"setGeometry": physical_set_geometry(space)}}
     def review():
         validate_scene(plan, duration)
         cast = layout["proxies"]

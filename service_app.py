@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.routing import APIRoute
@@ -72,6 +72,7 @@ def create_app(*, video_router=None, python_client=None, agent=None, previs_root
         DEFAULT_CORS_ORIGINS,
         CONSOLE_ASSETS,
         MOVIE_ASSETS,
+        VOICE_ASSETS,
     )
 
     app = FastAPI(title="AI Video Previs")
@@ -145,7 +146,7 @@ def create_app(*, video_router=None, python_client=None, agent=None, previs_root
     async def console():
         return FileResponse(public / "previs-console01.html", headers={"Cache-Control": "no-store"})
 
-    for name in (*CONSOLE_ASSETS, *MOVIE_ASSETS):
+    for name in (*CONSOLE_ASSETS, *MOVIE_ASSETS, *VOICE_ASSETS):
 
         def asset_endpoint(filename):
             async def serve():
@@ -153,8 +154,10 @@ def create_app(*, video_router=None, python_client=None, agent=None, previs_root
 
             return serve
 
+        dependencies = [Depends(previs.voice_authorize)] if name == "voice-creator.html" else None
         app.add_api_route(
-            "/" + name, asset_endpoint(name), methods=["GET"], include_in_schema=False
+            "/" + name, asset_endpoint(name), methods=["GET"], include_in_schema=False,
+            dependencies=dependencies,
         )
 
     return app

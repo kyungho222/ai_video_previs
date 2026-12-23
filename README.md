@@ -1,27 +1,12 @@
 # AI Pro VideoCreate
 
-AI Pro VideoCreate는 숏폼 시나리오, Higgsfield 3D 프리비즈, 여러 모델을 이용한 최종 영상 생성, 영화 프로젝트 편집을 제공하는 FastAPI 서비스입니다. 콘솔, 생성 작업, 에셋, 사용기록을 같은 서비스에서 관리합니다.
-
-## 콘솔과 제작 흐름
-
-| 화면 | 용도 |
-| --- | --- |
-| `/` 또는 `/previs-console01.html` | 숏폼 시나리오 작성, 프리비즈 생성·수정, 최종 영상 생성, History 조회 |
-| `/movie-creator.html` | 영화 프로젝트의 제작 계획, 스토리보드, 클립 작업, 편집 이력과 MP4 내보내기 |
-| `/docs` | 현재 서버의 API 명세 |
-
-1. **시나리오**에서 씬별 행동·카메라·대사를 작성하고, 공통 설정과 함께 프리비즈로 넘깁니다. 제목, 대사, 시간 정보는 생성 단계에서 참조합니다.
-2. **프리비즈**에서 방식, 길이, 화면비를 선택해 장면을 생성합니다. 콘솔의 초기 선택은 Gemma JSON, 15초, 16:9입니다. 시나리오를 넘기거나 기존 작업을 열면 해당 작업의 설정을 사용합니다.
-3. **최종 영상**에서 완료된 프리비즈 또는 업로드한 MP4, 참조 에셋, 영상 모델을 선택합니다. 기본 생성 방식은 MP4를 지원하는 모델에서 **MP4+에셋**입니다.
-4. **History**에서 작업 상태, 결과와 사용량을 조회합니다. 영화 프로젝트의 클립 작업과 편집 이력은 영화 제작 화면에서도 확인할 수 있습니다.
-
-같은 세션의 수정은 버전 이력으로 관리합니다. 기존 장면을 명시적으로 수정할 때는 기준 작업을 선택할 수 있습니다. 프리비즈의 진행 상태와 세션 버전 목록은 기본 서버의 메모리 저장소를 사용하며, 완료된 MP4와 보관 정보는 재시작 후에도 조회할 수 있습니다.
+AI Pro VideoCreate는 숏폼 시나리오, Higgsfield 3D 프리비즈, 여러 모델을 이용한 최종 영상 생성, 영화 프로젝트 편집을 제공하는 FastAPI 서비스입니다.
 
 ## 프리비즈 처리
 
 | `previsMode` | 처리 방식 |
 | --- | --- |
-| `gemma_json` | 콘솔 기본 방식. 모델의 JSON 설계를 Python에서 검증·보완하고 Blender 실행 코드로 컴파일합니다. |
+| `gemma_json` | 모델의 JSON 설계를 Python에서 검증·보완하고 Blender 실행 코드로 컴파일합니다. |
 | `declarative` | 기존 JSON 방식. 요청에서 모드를 생략하면 API는 이 방식을 사용합니다. 초기 설계와 조건부 보정 단계에 별도 모델 설정을 사용할 수 있습니다. |
 | `direct_blender` | 모델이 Blender Python 코드를 작성합니다. 서버가 문법·허용 모듈·실행 형식을 검사한 후 Higgsfield에서 실행합니다. |
 
@@ -48,13 +33,9 @@ Higgsfield 연결이 끊기면 저장된 프로젝트 ID와 원격 작업 ID로 
 - **MP4+에셋 (`video`)**은 MP4를 카메라·배치·동선 참고에, 연결 에셋을 인물 외형·의상·배경 참고에 사용합니다.
 - **공간 가이드 (`spatial`)**는 검증된 공간 이미지를 사용합니다. **공간+동작 (`spatial_motion`)**은 모델이 지원하는 경우 공간 이미지와 동작 MP4를 함께 사용합니다.
 - **이미지 (`images`)**와 **텍스트 (`text`)**는 선택한 모델에서 제공되는 경우 사용할 수 있습니다. 공간 가이드의 `spatialInput` 및 `spatialGuideCount`는 모델과 시작·종료 프레임 설정에 따라 적용됩니다. `auto`는 가이드 선택을 서버에 맡깁니다.
-- 공간 가이드 검증은 필수 불일치와 측정 불확실성을 구분합니다. 필수 불일치는 생성 준비를 막을 수 있고, 일부 측정 경고는 기록 후 진행됩니다. 콘솔의 검증 예외 옵션을 사용하면 해당 선택이 작업 기록에 남습니다.
+- 공간 가이드 검증은 필수 불일치와 측정 불확실성을 구분합니다. 필수 불일치는 생성 준비를 막을 수 있고, 일부 측정 경고는 기록 후 진행됩니다.
 - HappyWan의 **실사화 지시**는 기본 OFF입니다. ON일 때 실사풍 지시를 추가합니다. 연결된 캐릭터 시트에서 얼굴 패널을 확보할 수 있으면 해당 패널을 참조로 전달합니다.
 - 지원 경로에서 **Voice**는 기본 ON, **Music**은 기본 OFF입니다. 기본 사운드 정책은 장면의 환경음을 허용하고, 지정된 발화는 원문·화자·시간을 기준으로 전달합니다. Music 사용에는 첨부 음원이 필요합니다. 음악으로 립싱크를 구동하는 작업은 Voice를 끄고 Music을 켭니다.
-
-## 영화 제작
-
-영화 제작 화면에서 프로젝트와 에셋을 등록하고 제작 계획과 스토리보드를 저장합니다. 클립별 시나리오, 프리비즈, 최종 영상은 공용 생성 경로를 사용하며 프로젝트에 작업 내역을 연결합니다. 편집 단계에서는 완료된 클립을 골라 구간을 지정하고 FFmpeg로 MP4를 내보냅니다. 계획의 목표 길이는 선택할 수 있으며, 현재 내보내기 API의 완성본은 **60초**입니다.
 
 ## 주요 API
 
@@ -82,9 +63,9 @@ Higgsfield 연결이 끊기면 저장된 프로젝트 ID와 원격 작업 ID로 
 
 ## 실행과 배포
 
-프로젝트 루트의 `.env`에 사용하는 채팅·이미지·영상 공급사 설정을 넣습니다. 콘솔 서버의 기본 채팅 모델은 `gemma4-26b-a4b-it`이며 `PREVIS_DEFAULT_CHAT_MODEL`과 `PREVIS_CHAT_MODELS`로 기본값과 추가 선택 목록을 설정할 수 있습니다. 영상 입력 분석 모델은 `VIDEO_PROMPT_MODEL`, 기존 JSON 프리비즈의 보정 모델은 `PREVIS_REPAIR_MODEL`에서 설정할 수 있습니다.
+프로젝트 루트의 `.env`에 사용하는 채팅·이미지·영상 공급사 설정을 넣습니다. 서버의 기본 채팅 모델은 `gemma4-26b-a4b-it`이며 `PREVIS_DEFAULT_CHAT_MODEL`과 `PREVIS_CHAT_MODELS`로 기본값과 추가 선택 목록을 설정할 수 있습니다. 영상 입력 분석 모델은 `VIDEO_PROMPT_MODEL`, 기존 JSON 프리비즈의 보정 모델은 `PREVIS_REPAIR_MODEL`에서 설정할 수 있습니다.
 
-OpenAI 호출은 허용된 테넌트 또는 콘솔의 `db_name`에 대해 DB의 `api_account_server`로 계정을 선택합니다. 값 1은 `OPENAI_API_KEY`, 2는 `OPENAI_SECOND_API_KEY`, 3 또는 비어 있거나 매칭되지 않는 값은 `OPENAI_ASADAL_API_KEY`를 사용합니다. 계정 선택 로그에서 키는 환경변수명으로만 표시합니다. 서버 콘솔에서 본문의 `db_name`을 이 라우팅에 사용하려면 `PREVIS_OPENAI_CONSOLE_DB_NAMES`의 대상이어야 합니다.
+OpenAI 호출은 허용된 `db_name`에 대해 DB의 `api_account_server`로 계정을 선택합니다. 값 1은 `OPENAI_API_KEY`, 2는 `OPENAI_SECOND_API_KEY`, 3 또는 비어 있거나 매칭되지 않는 값은 `OPENAI_ASADAL_API_KEY`를 사용합니다. 계정 선택 로그에서 키는 환경변수명으로만 표시합니다.
 
 ### 로컬 실행
 
@@ -95,7 +76,7 @@ python -m pip install -r requirements.txt
 python -m uvicorn service_app:create_app --factory --host 127.0.0.1 --port 9000
 ```
 
-브라우저에서 `http://127.0.0.1:9000/`을 엽니다. 로컬 환경에 `restart-local.ps1`이 있는 경우 이 스크립트로 기존 서버를 재시작할 수 있습니다. 로컬 전용 스크립트와 `local_support/`는 Git에서 제외합니다.
+로컬 환경에 `restart-local.ps1`이 있는 경우 이 스크립트로 기존 서버를 재시작할 수 있습니다. 로컬 전용 스크립트와 `local_support/`는 Git에서 제외합니다.
 
 ### Docker 배포
 
@@ -129,29 +110,22 @@ bash deploy.sh dev
 bash deploy.sh push dev
 ```
 
-이미지는 API, 콘솔, FFmpeg, Playwright/Chromium을 포함합니다. 운영 설정과 생성 파일은 서버의 `.env`와 영구 마운트에서 읽습니다. 배포 명령과 로그 조회는 [배포 및 로그 명령어](배포_및_로그_명령어.md)를 참고합니다.
-
-### 개발 프리비즈 콘솔
-
-웹 서버에 `public/previs-console-dev.html`을 `/study/previs-console-dev.html`로 배치합니다.
-개발용과 운영용 콘솔은 같은 공개 API인 `https://api-aipro.chatbaram.com/v1/previs`를 사용합니다.
-Higgsfield 연결, 시나리오·프리비즈 생성, History 조회가 같은 백엔드에 연결됩니다.
-로컬에서 열면 브라우저가 현재 열어 둔 로컬 서버의 포트를 그대로 사용합니다.
+이미지는 API, FFmpeg, Playwright/Chromium을 포함합니다. 운영 설정과 생성 파일은 서버의 `.env`와 영구 마운트에서 읽습니다. 배포 명령과 로그 조회는 [배포 및 로그 명령어](배포_및_로그_명령어.md)를 참고합니다.
 
 ### Higgsfield 인증
 
-저장된 OAuth 토큰을 재사용하거나 갱신합니다. 재승인이 필요하면 콘솔의 연결 버튼을 사용합니다. OAuth 콜백은 `JUTSU_OAUTH_REDIRECT_URL`과 배포 주소가 일치해야 합니다. 프리비즈의 인증 준비 대기는 `JUTSU_AUTH_READY_TIMEOUT_SECONDS`로 설정하며 기본 300초, 최대 600초입니다.
+저장된 OAuth 토큰을 재사용하거나 갱신합니다. OAuth 콜백은 `JUTSU_OAUTH_REDIRECT_URL`과 배포 주소가 일치해야 합니다. 프리비즈의 인증 준비 대기는 `JUTSU_AUTH_READY_TIMEOUT_SECONDS`로 설정하며 기본 300초, 최대 600초입니다.
 
 기존 로그인 세션으로 승인 화면을 처리하려면 `JUTSU_AUTH_BROWSER_AUTO_APPROVE=1`과 전용 `JUTSU_AUTH_BROWSER_PROFILE`을 설정합니다. 자동 승인은 기본 OFF이며 Google 아이디·비밀번호 입력은 지원하지 않습니다. Docker에서 headless 승인을 사용하려면 미리 로그인된 전용 프로필이 필요합니다.
 
 ## 저장과 보관
 
-기본 서버 모드는 프리비즈 작업에 메모리 저장소, 영상 작업과 사용기록에 SQLite를 사용합니다. 신규 완료 프리비즈, 영상, 업로드 원본은 영구 보관합니다. 저장된 항목은 History의 삭제 기능으로 정리할 수 있습니다. 예전 만료값을 일괄 제거하는 `POST /api/usage-history/retention/permanent`는 호환용으로 유지하며 파일이 이미 삭제된 자료는 복원하지 않습니다.
+기본 서버 모드는 프리비즈 작업에 메모리 저장소, 영상 작업과 사용기록에 SQLite를 사용합니다. 신규 완료 프리비즈, 영상, 업로드 원본은 영구 보관합니다. 저장된 항목은 이력 삭제 API로 정리할 수 있습니다. 예전 만료값을 일괄 제거하는 `POST /api/usage-history/retention/permanent`는 호환용으로 유지하며 파일이 이미 삭제된 자료는 복원하지 않습니다.
 
 | `ai_video/runtime/` 아래 경로 | 내용 |
 | --- | --- |
 | `data/` | 영상 작업 DB `wan-jobs.sqlite3`, 파일 인덱스 `media-archive.sqlite3`, 에셋 등록 파일과 연결 DB, 시나리오 세션, 사용량 전송 대기 및 이력 삭제 DB |
-| `archive/` | 완료된 프리비즈와 메타데이터, 콘솔 History DB `usage-history.sqlite3` |
+| `archive/` | 완료된 프리비즈와 메타데이터, 생성 이력 DB `usage-history.sqlite3` |
 | `recovered/` | 복구된 프리비즈 결과와 메타데이터 |
 | `video/<job_id>/` | 최종 `result.mp4`, 공간 가이드, 작업 파일과 GIF 내보내기 |
 | `wan/<job_id>/` | 이전 작업의 `wan.mp4` 및 관련 파일을 읽는 호환 경로 |
@@ -166,7 +140,7 @@ Compose는 호스트의 `./ai_video/runtime`을 `/app/ai_video/runtime`에 연�
 
 | 경로 | 역할 |
 | --- | --- |
-| [service_app.py](service_app.py) | FastAPI 진입점, 콘솔 정적 파일, 호환 API |
+| [service_app.py](service_app.py) | FastAPI 진입점과 호환 API |
 | [scenario/](ai_video/video_higgsfield_jutsu/python_backend/scenario/) | 숏폼 시나리오 생성과 씬·대사 인계 |
 | [previs/](ai_video/video_higgsfield_jutsu/python_backend/previs/), [scene/](ai_video/video_higgsfield_jutsu/python_backend/scene/) | 프리비즈 설계 검증, 실행 계약, 컴파일, 복구 |
 | [blender_previs/](ai_video/video_higgsfield_jutsu/python_backend/blender_previs/) | Blender 직접 설계 코드 생성·검사 |

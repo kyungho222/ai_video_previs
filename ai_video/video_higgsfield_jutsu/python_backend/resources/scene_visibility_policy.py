@@ -3,7 +3,7 @@ import math as _visibility_math
 
 
 def scene_visibility_roles(plan):
-    ids={s['id'] for s in plan['subjects']}
+    ids={s['id'] for s in plan['subjects'] if s.get('geometryRole') != 'region'}
     primary={s['id'] for s in plan['subjects'] if s.get('kind')!='prop'}
     primary.update(key for shot in plan.get('scenes',[]) for key in shot.get('camera',{}).get('focus',[]) if key in ids)
     primary.update(t['subject'] for t in plan.get('tracks',[]) if t.get('action') not in (None,'idle'))
@@ -19,7 +19,7 @@ def scene_visibility_roles(plan):
         if ident in ids:reasons.setdefault(ident,set()).add(reason)
     for ident in primary:protect(ident,'primary_or_interaction')
     for subject in plan['subjects']:
-        if subject.get('kind')=='prop' and classify(subject.get('label')):
+        if subject.get('kind')=='prop' and classify(subject):
             protect(subject['id'],'structural_environment')
     constrained=set()
     for link in plan.get('initialOwnership',[]):
@@ -101,7 +101,7 @@ def validate_environment_execution(plan, frames, *, excluded_by_frame=None, rest
         return {'passed':False,'status':'unverified','checks':[],'issues':[{'reason':'environment_measurements_missing'}]}
     if rest_dimensions is not None:
         for subject in declarations.values():
-            if subject['kind']!='prop' or subject.get('sizeMode')!='dimensions':
+            if subject['kind']!='prop' or subject.get('sizeMode')!='dimensions' or subject.get('geometryRole')=='region':
                 continue
             actual=rest_dimensions.get(subject['id'])
             expected=subject['size']

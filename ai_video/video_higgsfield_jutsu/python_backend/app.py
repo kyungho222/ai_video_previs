@@ -34,6 +34,7 @@ from .storage.media_archive import ArchiveError, CLEANUP_INTERVAL
 DEFAULT_ROOT = FEATURE_ROOT
 UUID = r"[a-f0-9-]{36}"
 MOVIE_ASSETS = ("movie-creator.html", "movie-creator.css", "movie-creator.js")
+VOICE_ASSETS = ("voice-creator.html", "voice-creator.css", "voice-creator.js")
 
 CONSOLE_ASSETS = (
     "workspace-shortcuts.css",
@@ -192,6 +193,8 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
         service.auth.start()
         usage_delivery = asyncio.create_task(service.usage_database.run())
         service.tasks.add(usage_delivery)
+        voice_usage_delivery = asyncio.create_task(voice_usage_outbox.run())
+        service.tasks.add(voice_usage_delivery)
         for job in video_router.manager.store.unfinished():
             video_router.manager.ensure(job)
         try:
@@ -207,8 +210,10 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
 
     async def validate_origin(request: Request):
         origin = request.headers.get("origin")
+        request_origin = f"{request.url.scheme}://{request.url.netloc}"
         if (
             origin
+            and origin != request_origin
             and origin not in service.origins
             and not service.origin_pattern.fullmatch(origin)
         ):
@@ -230,6 +235,17 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
     router.include_router(video_router)
     router.video = video_router.manager
     router.wan = router.video
+    from ai_video.voice_creator.app import create_voice_router
+    from .assets.character_profiles import load_character_profiles
+
+    voice_usage_outbox = UsageDatabase(service.config, runtime_base(service.root) / "runtime/data/voice-usage-outbox.sqlite3")
+    voice_router = create_voice_router(
+        runtime_base(service.root) / "runtime/data/voice-assets", video_assets=router.video.assets,
+        character_profiles=load_character_profiles, server_mode=service.config.get("PREVIS_STORAGE_MODE") == "server",
+        usage_outbox=voice_usage_outbox,
+    )
+    router.voice_authorize = voice_router.authorize
+    router.include_router(voice_router)
     from .movie import create_movie_router
 
     router.include_router(create_movie_router(service, router.video))
@@ -408,10 +424,16 @@ def create_app(**options):
         return await call_next(request)
 
     public = router.service.root / "public"
+
+    @app.get("/voice-creator.html", include_in_schema=False, dependencies=[Depends(router.voice_authorize)])
+    async def voice_studio():
+        return FileResponse(public / "voice-creator.html", headers={"Cache-Control": "no-store"})
+
     files = {
         "/": "previs-console01.html",
         "/previs-console01.html": "previs-console01.html",
         **{"/" + name: name for name in MOVIE_ASSETS},
+        **{"/" + name: name for name in VOICE_ASSETS if name != "voice-creator.html"},
         **{"/" + name: name for name in CONSOLE_ASSETS},
         "/higgsfield-previs-console.html": "higgsfield-previs-console.html",
         "/higgsfield-previs-console.js": "higgsfield-previs-console.js",

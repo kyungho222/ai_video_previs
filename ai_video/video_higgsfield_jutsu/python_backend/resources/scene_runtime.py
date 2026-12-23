@@ -106,7 +106,7 @@ def _scene_locomotion(plan,subjects,ident,time,sample):
     if not ground:
         apply_locomotion_pose(plan,ident,time,sample)
         return
-    gradient=ground['size'][2]/ground['size'][1] if scene_prop_key(ground.get('label'))=='ramp' else 0.
+    gradient=ground['size'][2]/ground['size'][1] if scene_prop_key(ground)=='ramp' else 0.
     apply_locomotion_pose(plan,ident,time,sample,lambda x,y:scene_terrain_height(ground,x,y),
                           lambda point,pad:scene_terrain_foot_xy(ground,point,pad),gradient)
     if gradient:
@@ -141,7 +141,7 @@ def _scene_posture_support(plan, subjects, ident, time, sample):
         if support is None or support['kind'] != 'prop':
             continue
         vehicle_seat = (scene_anchor_definitions(support).get('seat')
-                        if posture == 'sit' and scene_prop_key(support.get('label'))=='car' else None)
+                        if posture == 'sit' and scene_prop_key(support)=='car' else None)
         if not vehicle_seat and not scene_support_is_planar(support):
             continue
         origin = _scene_target_position(plan, target_id, time)
@@ -360,15 +360,22 @@ def _scene_apply_human(rig, sample, frame, target=None, *, preserve_root=False):
     parts['Pelvis'].location.y = pose['pelvisBack']
     parts['Pelvis'].location.z = .93 - pose['crouch']
     lean=Vector((0,0,0))
-    if sample.get('targetResolution') in ('shared_prop_handover_goal','supported_pickup_goal','supported_placement_goal'):
+    if reach := sample.get('mechanismReach'):
+        hand, goal = reach
+        local = root.matrix_world.inverted() @ Vector(goal)
+        shoulder = pose['joints'][('L' if hand=='left' else 'R')+'_Shoulder']
+        lean = Vector(upper_body_reach_offset(shoulder,list(local)))
+        for side in ('L','R'):
+            pose['joints'][side+'_Shoulder']=[a+b for a,b in zip(pose['joints'][side+'_Shoulder'],lean)]
+    if sample.get('targetResolution') in ('shared_prop_handover_goal','supported_pickup_goal','free_pickup_goal','supported_placement_goal'):
         hand_name=sample.get('gesture_hand') or 'right'
         goal=(sample.get('heldHands',{}).get(hand_name)
               if sample.get('targetResolution') in ('shared_prop_handover_goal','supported_placement_goal') else target)
         if goal is not None:
             local=root.matrix_world.inverted() @ Vector(goal)
             lean=Vector(upper_body_reach_offset(pose['joints'][('L' if hand_name=='left' else 'R')+'_Shoulder'],list(local)))
-            if sample.get('targetResolution')=='supported_pickup_goal':
-                lean*=min(1., sample['phase']*4)
+            if sample.get('targetResolution') in ('supported_pickup_goal','free_pickup_goal'):
+                lean *= min(1., sample.get('gesture_phase', sample['phase']) * 4)
             for side in ('L','R'):
                 pose['joints'][side+'_Shoulder']=[a+b for a,b in zip(pose['joints'][side+'_Shoulder'],lean)]
     parts['Torso'].location.x,parts['Torso'].location.y=lean.x,lean.y
@@ -588,6 +595,8 @@ def _scene_bounds(roots, scene, framing='full', precise=False):
     depsgraph = bpy.context.evaluated_depsgraph_get()
     points = []
     for root in roots:
+        if root.get('previs_geometry_role') == 'region':
+            continue
         meshes = [o for o in [root, *root.children_recursive] if o.type == 'MESH' and not o.hide_render]
         # Context props need their whole display surface, not a human upper-body crop.
         object_framing = 'full' if root.get('previs_kind') == 'prop' else framing
@@ -829,6 +838,12 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames,interval=
         else:offsets=(15,-15,30,-30,45,-45,60,-60) if setup['framing']=='medium' else (15,-15,30,-30,45,-45)
         angles=list(dict.fromkeys(angles+[(angles[0]+a)%360 for a in offsets]))
     best=None;attempts=[]
+    policy = setup.get('directionPolicy') or {}
+    allow_adjustment = (setup['movement'] in ('locked','track') and not setup.get('interior')
+                        and setup.get('_continuousAzimuth') is None
+                        and policy.get('reference', 'world') == 'world' and policy.get('view', 'any') == 'any'
+                        and not any(policy.get(flag) for flag in ('allowOcclusion','lockPosition','lockAzimuth',
+                                                                  'stageFront','authoredViewPath')))
     for angle in angles:
         candidate={**setup,'azimuth':angle,'end_azimuth':angle+(setup['end_azimuth']-setup['azimuth'])}
         position,target=_scene_camera_pose(camera,scene,envelope,candidate,0)
@@ -854,22 +869,22 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames,interval=
                         score+=width*height*50
             for ident in setup['focus']:
                 rig=rigs[ident];head=rig['parts'].get('Head') or rig['parts'].get('head')
+                graph = bpy.context.evaluated_depsgraph_get()
+                origin = camera.matrix_world.translation
+                torso = rig['parts'].get('Torso') or rig['parts'].get('body')
+                targets = [('head', head), ('torso', torso)] if torso and setup['framing'] != 'close' else [('head', head)]
                 if head is None:
-                    points=_scene_bounds([rig['root']],scene,'full')
-                    if points:
-                        center=sum(points,Vector((0,0,0)))/len(points);origin=camera.matrix_world.translation;delta=center-origin
-                        hit,_,_,_,obj,_=scene.ray_cast(bpy.context.evaluated_depsgraph_get(),origin,delta.normalized(),distance=max(0,delta.length-.01))
-                        if hit and obj not in [rig['root'],*rig['root'].children_recursive]:
-                            score+=100;missing.append({'frame':frame,'subject':ident,'part':'center'})
-                    continue
-                if not _scene_head_visible(scene,rig):
-                    score+=100;missing.append({'frame':frame,'subject':ident,'part':'head'})
-                torso=rig['parts'].get('Torso') or rig['parts'].get('body')
-                if torso and setup['framing']!='close':
-                    origin=camera.matrix_world.translation;delta=torso.matrix_world.translation-origin
-                    hit,_,_,_,obj,_=scene.ray_cast(bpy.context.evaluated_depsgraph_get(),origin,delta.normalized(),distance=delta.length-.01)
-                    if hit and obj not in [rig['root'],*rig['root'].children_recursive]:
-                        score+=30;missing.append({'frame':frame,'subject':ident,'part':'torso'})
+                    points = _scene_bounds([rig['root']],scene,'full')
+                    targets = [('center', sum(points, Vector((0,0,0))) / len(points))] if points else []
+                for name, part in targets:
+                    point = part if name == 'center' else part.matrix_world.translation
+                    projection = world_to_camera_view(scene, camera, point)
+                    outside = (projection.z <= camera.data.clip_start
+                               or not (0 <= projection.x <= 1 and 0 <= projection.y <= 1))
+                    blocker = _previs_visibility_blocker(scene, graph, camera, rig['root'], origin, point)
+                    if outside or (blocker and not policy.get('allowOcclusion')):
+                        score += 30 if name == 'torso' else 100
+                        missing.append({'frame':frame,'subject':ident,'part':name,'occluder':blocker})
                 if body_front:
                     body_angle=_scene_camera_facing_angle(scene,rig,body=True)
                     if body_angle is not None:
@@ -885,6 +900,8 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames,interval=
         attempts.append({'azimuth':round(angle,3),'score':round(score,4),'blocked':missing,'faceAngles':face_errors,
                          **({'bodyAngles':body_errors} if body_front else {})})
         if best is None or score<best[0]-1e-6:best=(score,candidate)
+        if len(attempts) == 1 and missing and allow_adjustment:
+            angles.extend(angle + offset for offset in (15, -15, 30, -30, 45, -45))
     scene.frame_set(old_frame);bpy.context.view_layer.update()
     selected=best[1]
     return selected,{'reference':(setup.get('directionPolicy') or {}).get('reference','world'),
@@ -1139,17 +1156,13 @@ def _scene_build_camera(scene, rigs, plan):
         else:
             if setup_key not in resolved_setups:
                 review_frames=[frame]
-                envelope=points
-                if setup.get('_interactionFraming'):
-                    review_frames=sorted(set([max(1,int(beat['start']*24)+1),
-                        max(1,int((beat['start']+beat['end'])*12)+1),min(scene.frame_end,int(beat['end']*24))]))
-                    envelope=list(points)
-                    for f in review_frames:
-                        scene.frame_set(f);bpy.context.view_layer.update()
-                        envelope.extend(_scene_bounds(roots,scene,setup['framing']))
-                    scene.frame_set(frame);bpy.context.view_layer.update()
-                setup,diagnostic=_scene_choose_camera_setup(camera,scene,rigs,setup,envelope,review_frames,
-                    interval=(beat['start'],beat['end']) if setup.get('_interactionFraming') else None)
+                interval=None
+                if setup['movement'] == 'track' or setup.get('_interactionFraming'):
+                    last = min(scene.frame_end, round(beat['end'] * 24))
+                    review_frames = sorted({round(frame + i * (last - frame) / 6) for i in range(7)})
+                    interval = (beat['start'], beat['end'])
+                setup,diagnostic=_scene_choose_camera_setup(camera,scene,rigs,setup,points,review_frames,
+                    interval=interval)
                 resolved_setups[setup_key]=setup
                 direction_diagnostics.append({'shot':index,**diagnostic})
             position, target = _scene_camera_pose(camera, scene, points, setup, u)
@@ -1318,17 +1331,20 @@ def _scene_build_camera(scene, rigs, plan):
             camera_samples[-1].update(reference=setup['interior']['parent'],relativePosition=list(inverse @ position),relativeTarget=list(inverse @ target))
     primary_ids = set(scene_visibility_roles(plan)['primary'])
     intervals = []
-    for s in plan['scenes']:
+    for shot_index, s in enumerate(plan['scenes']):
         focus_ids = set(s['camera']['focus'])
         subjects = [rigs[key]['root'].name for key in sorted((primary_ids & focus_ids) or focus_ids)]
         start, end = round(s['start'] * 24) + 1, round(s['end'] * 24)
-        pan_target = s['camera'].get('directionPolicy', {}).get('panTarget')
+        shot_policy = s['camera'].get('directionPolicy', {})
+        pan_target = shot_policy.get('panTarget')
+        scope = {'shot': shot_index, 'framing': s['camera']['framing'],
+                 'allowOcclusion': shot_policy.get('allowOcclusion', False)}
         if pan_target in rigs and end - start >= 4:
             midpoint = (start+end)//2
-            intervals.extend(({'start': start, 'end': midpoint-1, 'subjects': subjects},
-                              {'start': midpoint+1, 'end': end, 'subjects': [rigs[pan_target]['root'].name]}))
+            intervals.extend(({'start': start, 'end': midpoint, 'subjects': subjects, **scope},
+                              {'start': midpoint+1, 'end': end, 'subjects': [rigs[pan_target]['root'].name], **scope}))
         else:
-            intervals.append({'start': start, 'end': end, 'subjects': subjects})
+            intervals.append({'start': start, 'end': end, 'subjects': subjects, **scope})
     # Furniture/wall props must remain occluders, not be exempted as actor geometry.
     camera['previs_framing_subjects'] = json.dumps(sorted({key for s in intervals for key in s['subjects']}))
     camera['previs_focus_intervals'] = json.dumps(intervals)
@@ -1347,7 +1363,10 @@ def _scene_secondary_visibility(scene, rigs, plan, before):
         for obj in [rig['root'], *rig['root'].children_recursive]:
             names[obj.name]=ident
     fps=scene.render.fps / getattr(scene.render,'fps_base',1)
-    candidates=secondary_occlusion_candidates(plan,before,fps,names)
+    intentional = {names.get(name) for row in before.get('subjects', ())
+                   for name in row.get('intentionalOccluders', ())}
+    candidates = [row for row in secondary_occlusion_candidates(plan,before,fps,names)
+                  if row['id'] not in intentional]
     report={'roles':scene_visibility_roles(plan),'candidates':candidates,'hidden':[],
             'phase':'after_geometry_and_placement_correction','rechecked':False,
             'policy':{'minimumBodyOcclusionSeconds':.5,'frequentFrameRatio':.3,
@@ -1355,7 +1374,7 @@ def _scene_secondary_visibility(scene, rigs, plan, before):
     protected=set(report['roles']['protected'])
     report['protectedOccluders']=sorted({names[name] for row in before.get('subjects',[])
         for name in row.get('bodyOccluderFrames',{}) if names.get(name) in protected})
-    if not candidates:
+    if not candidates or not before.get('criticalIssues'):
         return before,report
     previous=[]
     try:
@@ -1372,7 +1391,11 @@ def _scene_secondary_visibility(scene, rigs, plan, before):
             return sum(row.get('blockedBodyFrames',0) for row in value.get('subjects',[])
                        if names.get(row.get('subject'),row.get('subject')) in primary)
         report.update(blockedFramesBefore=blocked(before),blockedFramesAfter=blocked(after))
-        if blocked(after)<blocked(before):
+        before_critical = {(row['subject'], row['shot'], row['kind'], frame)
+                           for row in before['criticalIssues'] for frame in range(row['startFrame'], row['endFrame'] + 1)}
+        after_critical = {(row['subject'], row['shot'], row['kind'], frame)
+                          for row in after['criticalIssues'] for frame in range(row['startFrame'], row['endFrame'] + 1)}
+        if after.get('checked') and after_critical < before_critical and blocked(after)<blocked(before):
             report['hidden']=[row['id'] for row in candidates]
             return after,report
         report['reason']='no_primary_visibility_improvement'
@@ -1386,7 +1409,7 @@ def _scene_secondary_visibility(scene, rigs, plan, before):
     return previs_validate_visibility({}),report
 
 
-def _scene_capture_composition(scene, rigs, plan, pair_reports):
+def _scene_capture_composition(scene, rigs, plan, pair_reports, grip_history):
     """Measure final keyed geometry; projected presence is not occlusion visibility."""
     import bpy
     from bpy_extras.object_utils import world_to_camera_view
@@ -1451,14 +1474,14 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports):
                     declared=next(s for s in plan['subjects'] if s['id']==ident)
                     if declared['kind']=='prop':
                         objects[-1]['supportSurface']=_scene_measured_support(scene,rig,declared)
-                        if scene_prop_key(declared.get('label')) in ('book','document') and 'part_1' in rig['parts']:
+                        if scene_prop_key(declared) in ('book','document') and 'part_1' in rig['parts']:
                             cover = rig['parts']['part_1'].rotation_euler
                             objects[-1]['openingAngle'] = round(_scene_math.degrees(cover.to_quaternion().angle), 3)
                         wearer=rig.get('wornSamples',{}).get(frame)
                         if wearer:
                             objects[-1]['bodyAttachment']=wearer
                         places=[target for start,target in rig.get('placementEvents',[]) if start<=frame]
-                        if places:
+                        if places and places[-1] and not objects[-1].get('ownership'):
                             objects[-1]['placedOn']=places[-1]
                     elif declared['kind']=='human':
                         from mathutils import Vector
@@ -1467,7 +1490,7 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports):
                                    'lie_down':'Torso','lie_prone':'Nose'}.get(posture)
                         floor_transition = ({state['action'], state.get('posture')} == {'sit', 'kneel'}
                                             and state['phase'] < 1
-                                            and next((scene_environment_type(obj.get('label')) == 'floor'
+                                            and next((scene_environment_type(obj) == 'floor'
                                                       for obj in plan['subjects'] if obj['id'] == state.get('target')), False))
                         if floor_transition and objects[-1]['meshBounds']:
                             # Contact transfers between knees, feet and pelvis on the same plane.
@@ -1583,7 +1606,7 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports):
     return {'version':1, 'source':'evaluated_blender_geometry',
             'coordinates':'viewer_screen_xy_top_left; offscreen values are not clamped',
             'visibility':'projection_only; occlusion_unknown', 'samples':samples,
-            'contactValidation':measured_contact_validation(plan,samples,pair_reports)}
+            'contactValidation':measured_contact_validation(plan,samples,pair_reports,grip_history)}
 
 
 def _scene_key_scope_visibility(scene,rigs,plan,scopes):
@@ -1717,7 +1740,7 @@ def _scene_build_rigs(scene, plan, expression_preview):
     import bpy
     rigs = {}
     component_targets={t.get('target') for t in plan['tracks'] if t['action'] in (
-        'open_door','close_door','open_drawer','close_drawer','turn_page','read_book','press_button',
+        'open_door','close_door','open_drawer','close_drawer','turn_page','read_book','close_book','press_button',
         'open_slide','close_slide','steer','shift_gear')}
     for s in plan['subjects']:
         if s['kind'] == 'human':
@@ -1737,22 +1760,29 @@ def _scene_build_rigs(scene, plan, expression_preview):
                 rig['parts'][key]=index
         elif s['kind'] in ('quadruped', 'bird'):
             rig = _scene_animal(s)
+        elif s.get('geometryRole') == 'region':
+            root = bpy.data.objects.new(s['id'], None)
+            scene.collection.objects.link(root)
+            root['previs_geometry_role'] = 'region'
+            root['previs_region_size'] = s['size']
+            rig = {'root': root, 'parts': {}, 'anchors': {}}
         else:
             root = bpy.data.objects.new(s['id'], None)
             scene.collection.objects.link(root)
+            root['previs_prop_type'] = scene_prop_key(s) or scene_environment_type(s) or 'generic'
             geometry = scene_prop_frame(s)
             definitions = scene_local_prop_parts(s, geometry)
             parts = {}
             for index, (shape, position, size, shade) in enumerate(definitions):
                 color = tuple(max(0, min(1, channel * shade)) for channel in s['color'])
-                if scene_prop_key(s['label']) in ('traffic_signal','pedestrian_signal') and index in (2,3):
+                if scene_prop_key(s) in ('traffic_signal','pedestrian_signal') and index in (2,3):
                     color=(.97,.055,.035) if index==2 else (.08,.92,.24)
                 parts['part_' + str(index)] = _scene_primitive(
                     s['id'] + '_part_' + str(index), shape, position, size, color, root)
             rig = {'root': root, 'parts': parts}
             if s.get('sizeMode')=='dimensions':
                 rig['catalogFrame']=geometry[1:]
-        if s['kind']=='prop':
+        if s['kind']=='prop' and s.get('geometryRole') != 'region':
             rig['anchors']={}
             for name,offset in scene_anchor_definitions(s).items():
                 anchor=bpy.data.objects.new(s['id']+'_anchor_'+name,None)
@@ -1762,7 +1792,8 @@ def _scene_build_rigs(scene, plan, expression_preview):
         rig['root']['previs_kind'] = s['kind']
         rig['root']['previs_label'] = s['label']
         rig['root'].scale = s['size']
-        if s['kind']=='prop' and s['id'] in component_targets:
+        if s['kind']=='prop' and (s['id'] in component_targets
+                or s.get('doorInitialOpen') and scene_prop_key(s) in ('door','fridge')):
             # Rotating nonuniformly scaled children would shear a hinged component.
             rig['componentDimensions']=s['size'][:]
             for part in [*rig['parts'].values(),*rig['anchors'].values()]:
@@ -1782,7 +1813,7 @@ def _scene_animate_displays(scene, rigs, plan):
         states = {}
         for change in plan['displayChanges']:
             rig = rigs[change['subject']]
-            surface = rig['parts'].get(screen_parts.get(scene_prop_key(rig['root']['previs_label'])))
+            surface = rig['parts'].get(screen_parts.get(rig['root'].get('previs_prop_type')))
             if surface is None:
                 continue
             material = surface.data.materials[0]
@@ -1803,7 +1834,14 @@ def _scene_animate_fixtures(scene, rigs, plan, component_targets):
     fixture_timing = []
     for fixture in plan['subjects']:
         rig=rigs[fixture['id']]
-        role=scene_prop_key(fixture.get('label'))
+        role=scene_prop_key(fixture)
+        if role in ('door','fridge') and fixture.get('doorInitialOpen'):
+            initial = _scene_math.radians(58 if role=='fridge' else 72)
+            _operation_geometry(rig,role,initial,apply=True)
+            rig['componentValue']=initial
+            for part in rig['componentStart']:
+                _pv_key(rig['parts'][part],1)
+            fixture_timing.append({'id':fixture['id'],'kind':role,'initialAngle':initial})
         if role in ('traffic_signal','pedestrian_signal') and 'signalSwitchAt' in fixture:
             first='green' if role=='traffic_signal' else 'red'
             change_frame=1+int(_scene_math.ceil(fixture['signalSwitchAt']*24-1e-8))
@@ -2058,6 +2096,54 @@ def _scene_key_car_wheels(rig, parts, subject, sample, frame):
         if wheel:wheel.rotation_euler.x=distance/radius;_pv_key(wheel,frame)
 
 
+def _scene_gate_passages(tracks, rigs, subjects, samples, previous, blocked, history, time):
+    for track in tracks:
+        ident = track['subject']
+        pending = blocked.get(ident)
+        sample = samples[ident]
+        start, end = track['start'], track['end']
+        if not start <= time < end and (not pending or pending['start'] != start):
+            continue
+        motion = sample.get('rootMotion')
+        if pending and motion and motion[0] >= end:
+            blocked.pop(ident)
+            continue
+        boundary = track['passage']['boundary']
+        rig = rigs[boundary]
+        kind = rig['root'].get('previs_prop_type')
+        if kind not in ('door','sliding_door','subway_door'):
+            continue
+        if not pending:
+            from mathutils import Vector
+            declarations = subjects[boundary]
+            # Door dimensions are the authored opening; projection of the leaf
+            # into its width conservatively reduces available passage.
+            width, depth = declarations['size'][:2]
+            value = rig.get('componentValue',0.)
+            if kind != 'door' and 'componentDimensions' not in rig and 'doorOpenAt' in declarations:
+                start_at = declarations['doorOpenAt']
+                phase = _prop_ease((time-start_at)/max(1/24,declarations.get('doorOpenDuration',.7)))
+                if declarations.get('doorInitialOpen') and time < start_at:
+                    phase = 1-_prop_ease((time-declarations.get('doorCloseAt',0.))/max(1/24,declarations.get('doorCloseDuration',.7)))
+                value = width * .5 * phase
+            clearance = .5 * subjects[ident]['size'][0]
+            gap = (width - width*abs(_scene_math.cos(value)) - depth*abs(_scene_math.sin(value))
+                   if kind=='door' else min(width,2*abs(value)))
+            local = rig['root'].matrix_world.inverted() @ Vector(sample['position'])
+            local_y = local.y * (1 if 'componentDimensions' in rig else depth)
+            entering = local_y * track['passage']['orientation'] >= -(clearance + depth)/2
+            touches_leaf = kind == 'door' and _hinge_leaf_intersects(
+                rig, kind, value, sample['position'], .5 * clearance)
+            if (entering and gap < clearance) or touches_leaf:
+                pose, yaw = previous.get(ident, (subjects[ident]['position'], subjects[ident]['yaw']))
+                pending = blocked[ident] = {'subject':ident,'target':boundary,'start':start,'end':end,
+                    'time':time,'position':list(pose),'yaw':yaw,'gap':max(0,gap),
+                    'reason':'passage_leaf_collision' if touches_leaf and gap >= clearance else 'passage_aperture_blocked'}
+                history.append(pending)
+        if pending:
+            sample.update(position=pending['position'],yaw=pending['yaw'],action='idle',rootMotion=None)
+
+
 def build_declarative_scene(plan, duration, aspect, *, expression_preview=False):
     import bpy
     import time as _phase_clock
@@ -2074,7 +2160,12 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
     scene.render.resolution_percentage = 100
     scene.world = bpy.data.worlds.new('SceneWorld')
     scene.world.color = plan['background']
-    _scene_primitive('ENV_floor', 'box', (0, 0, -.1), (120, 120, .2), (.28, .3, .33))
+    set_geometry = plan.get('spatialContext', {}).get('setGeometry', {})
+    left, bottom, right, top = set_geometry.get('floorBounds', (-60, -60, 60, 60))
+    _scene_primitive('ENV_floor', 'box', ((left + right) / 2, (bottom + top) / 2, -.1),
+                     (right - left, top - bottom, .2), (.28, .3, .33))
+    for index, wall in enumerate(set_geometry.get('walls', ())):
+        _scene_primitive(f'ENV_wall_{index}', 'box', wall['center'], wall['size'], (.63, .64, .59))
     prop_interactions = any(t['action'] in PROP_INTERACTION_ACTIONS for t in plan['tracks'])
     rigs, component_targets = _scene_build_rigs(scene, plan, expression_preview)
     _scene_animate_displays(scene, rigs, plan)
@@ -2085,7 +2176,8 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
     created_positions = world_positions()
     rest_dimensions={}
     for subject in plan['subjects']:
-        if subject['kind']=='prop' and subject.get('sizeMode')=='dimensions':
+        if (subject['kind']=='prop' and subject.get('sizeMode')=='dimensions'
+                and subject.get('geometryRole') != 'region'):
             bounds=_scene_mesh_bounds(scene, rigs[subject['id']])
             if bounds:
                 rest_dimensions[subject['id']]=[b-a for a,b in zip(bounds['min'],bounds['max'])]
@@ -2096,7 +2188,7 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                     if (shot.get('continuity') or {}).get('mode') in ('time_jump', 'location_change')}
     rebound_tracks = [track for track in plan['tracks'] if (track.get('motion') or {}).get('mode') == 'dribble']
     interaction_report, worn, placement_goals = {}, {}, {}
-    placement_ready=set()
+    placement_contact_times={}
     stream=None
     if any(t['action']=='pour' for t in plan['tracks']):
         stream=_scene_primitive('ENV_pour_stream','cylinder',(0,0,0),(.013,.013,1),(.35,.64,.86))
@@ -2124,7 +2216,7 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
     supported_pickups = {
         row.get('subject') for row in (plan.get('spatialContext') or {}).get('relations', [])
         if row.get('kind') == 'supported_by' and row.get('subject') in grip_targets
-        and scene_prop_key(subject_by_id.get(row.get('target'), {}).get('label')) in ('table','counter','fridge','cutting_board','plate','nightstand','sink','weight_rack','sofa','bench','subway_seat')
+        and scene_prop_key(subject_by_id.get(row.get('target'), {})) in ('table','counter','fridge','cutting_board','plate','nightstand','sink','weight_rack','sofa','bench','subway_seat')
     }
     posture_subjects = {s['id']: s for s in plan['subjects'] if s['id'] in rigs}
     posture_issues = set()
@@ -2141,6 +2233,8 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
         if track.get('fixturePose') and subject_by_id[track['subject']]['kind']=='prop':
             fixture_tracks.setdefault(track['subject'],[]).append(track)
     pedal_tracks=[track for track in plan['tracks'] if track['action']=='press_pedal']
+    passage_tracks=[track for track in plan['tracks'] if track.get('passage')]
+    blocked_passages, passage_history = {}, []
     for frame in range(1, scene.frame_end + 1):
         t = (frame - 1) / 24
         if frame in scene_resets:
@@ -2158,11 +2252,13 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                 if active_gesture and not interaction_track_enabled(scopes,active_gesture,t):
                     sample.update(gesture_action='idle',gesture_target=None,ownership=None,handPosition=None)
                     sample.pop('parallelHold',None)
+        if passage_tracks:
+            _scene_gate_passages(passage_tracks,rigs,posture_subjects,samples,previous_roots,blocked_passages,passage_history,t)
         for ident, sample in samples.items():
             _scene_locomotion(plan,posture_subjects,ident,t,sample)
             target=posture_subjects.get(sample.get('target'))
             if (sample['action'] in ('walk','run') and target and
-                    scene_prop_key(target.get('label'))=='treadmill'):
+                    scene_prop_key(target)=='treadmill'):
                 sample['treadmill']=True
             if posture_subjects[ident]['kind'] == 'human':
                 _scene_posture_support(plan, posture_subjects, ident, t, sample)
@@ -2395,6 +2491,10 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                                  (sample.get('posture') == 'sit' or sample['action'] == 'sit')
                                  and (sample.get('gesture_action') or sample['action']) in ('reach', 'hold'))):
                         sample['targetResolution'] = 'supported_pickup_goal'
+                    elif (sample.get('gesture_action') == 'hold' and target_id in grip_targets
+                          and target_id not in grips and sample.get('ownership') not in ('transfer','release')
+                          and t < sample['gesture_start'] + sample['gesture_duration'] - 1e-8):
+                        sample['targetResolution'] = 'free_pickup_goal'
                     elif ((sample.get('gesture_action') or sample['action'])=='reach'
                             and target_id not in grip_targets and max((max(p[i] for p in bounds)-min(p[i] for p in bounds)) for i in range(3))>.30):
                         sample['reachBounds']=bounds
@@ -2521,7 +2621,7 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                     base_width=rig.setdefault('fixtureWidth',root.scale.x)
                     root.scale.x=base_width*deformation[2]
                     root.keyframe_insert(data_path='scale',frame=frame)
-                prop_key=scene_prop_key(s.get('label')) if s['kind']=='prop' else None
+                prop_key=scene_prop_key(s) if s['kind']=='prop' else None
                 if s['id'] in roll_tracks:
                     _scene_key_ball_roll(rig, s, sample, roll_tracks[s['id']], frame, t)
                 if prop_key=='butterfly':
@@ -2564,10 +2664,14 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                     if points:
                         contacts[s['id']] = [float((min(p[i] for p in points)+max(p[i] for p in points))/2) for i in range(3)]
             live = {key:{**samples[key], 'position':list(rig['root'].matrix_world.translation)} for key,rig in rigs.items()}
+            placement_ready = set()
             for key,(goal,hand,phase) in placement_goals.items():
                 prop,owner=key
                 if (phase>=.85 and prop in contacts
                         and _scene_math.dist(goal,contacts[prop])<=.045):
+                    placement_contact_times[key] = t
+                if (key in placement_contact_times and t - placement_contact_times[key] <= 1 / 24 + 1e-8
+                        and prop in contacts and _scene_math.dist(goal, contacts[prop]) <= .045):
                     placement_ready.add(key)
             transfer_ready=set()
             for key,participants in transfers.items():
@@ -2584,13 +2688,18 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
             for ident in set(grips) | set(next_grips):
                 before, after = sorted(grips.get(ident,{}).get('holders',{})), sorted(next_grips.get(ident,{}).get('holders',{}))
                 if not before and after:
+                    placed = rigs[ident].get('placementEvents')
+                    if placed and placed[-1][1]:
+                        placed.append((frame, None))
                     for actor in after:
                         next_grips[ident]['holders'][actor]['pickupAt']=t
                 if before != after:
                     event={'frame':frame,'time':t,'prop':ident,'before':before,'after':after,'evidence':'measured_hand_contact'}
-                    if before and after and ident in contacts:
+                    if after and ident in contacts:
                         holders={**grips.get(ident,{}).get('holders',{}),**next_grips[ident]['holders']}
-                        event['contactDistances']={actor:_scene_math.dist(palm,contacts[ident])
+                        offset = grips.get(ident, {}).get('contactOffset', [0,0,0]) if before else [0,0,0]
+                        measured_point = [a-b for a,b in zip(contacts[ident], offset)]
+                        event['contactDistances']={actor:_scene_math.dist(palm,measured_point)
                             for actor,grip in holders.items()
                             if (palm:=hands.get((actor,grip['hand']))) is not None}
                     grip_history.append(event)
@@ -2603,7 +2712,8 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                         goal=placement_goals[(ident,owner)][0]
                         root.location+=Vector(goal)-Vector(contacts[ident])
                         _pv_key(root,frame)
-                        placement_ready.discard((ident,owner))
+                        placement_contact_times.pop((ident,owner), None)
+                        placement_goals.pop((ident,owner), None)
                         report=interaction_report.setdefault((owner,release['start'],'place',ident),
                             {'subject':owner,'target':ident,'action':'place','start':release['start']})
                         report.update(status='matched',surface=release['releaseTarget'],position=list(root.location))
@@ -2692,7 +2802,7 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
     visibility, visibility_fallback = _scene_secondary_visibility(scene, rigs, plan, visibility)
     pair_reports=_scene_measure_pairs(scene,rigs,pair_frames) if pair_frames else []
     object_contacts=_scene_measure_object_contacts(scene,rigs,plan,scopes)
-    screen_composition = _scene_capture_composition(scene, rigs, plan, pair_reports)
+    screen_composition = _scene_capture_composition(scene, rigs, plan, pair_reports, grip_history)
     environment_validation=validate_environment_execution(plan,screen_composition['samples'], rest_dimensions=rest_dimensions,
                                                           excluded_by_frame=excluded_by_frame,
                                                           contact_checks=screen_composition['contactValidation']['checks'])
@@ -2705,7 +2815,7 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                               'final': final_positions[key], 'sampleFrame': 1, 'motionEndFrame': scene.frame_end}
                         for key, rig in rigs.items()}
     # Exposed to the existing spatial manifest writer and downstream asset matching.
-    globals()['subjects'] = [r['root'] for r in rigs.values()]
+    globals()['subjects'] = [r['root'] for r in rigs.values() if r['root'].get('previs_geometry_role') != 'region']
     scene['declarative_scene_version'] = 1
     projection = json.loads(scene.camera.get('previs_projection_warnings', '[]'))
     quality = camera_quality(samples, projection)
@@ -2713,14 +2823,16 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
         operation=interaction_report.get((track['subject'],track['start'],track['action'],track.get('target')), {})
         if 'expectedComponentValue' in operation:
             fixture=rigs[track['target']]
-            mechanism=track['action'].split('_',1)[1]
-            part_name={'door':'part_0','drawer':'part_2','slide':'part_1'}[mechanism]
+            mechanism=operation.get('mechanismType')
+            part_name={'door':'part_0','fridge':'part_0','drawer':'part_2','book':'part_1',
+                       'document':'part_1','book_page':'part_3'}.get(mechanism,'part_1')
             original=fixture.get('componentStart',{}).get(part_name)
             if original is not None:
                 part=fixture['parts'][part_name]
                 frame=min(scene.frame_end,_scene_math.ceil(track['end']*24-1e-8))
                 scene.frame_set(frame)
-                observed=(part.rotation_euler.z if mechanism=='door' else
+                observed=(part.rotation_euler.z if mechanism in ('door','fridge') else
+                          -part.rotation_euler.y if mechanism in ('book','book_page','document') else
                           part.location.y-original.y if mechanism=='drawer' else part.location.x-original.x)
                 operation['terminalMeasurement']={'frame':frame,'observed':round(observed,5),
                     'expected':round(operation['expectedComponentValue'],5)}
@@ -2754,7 +2866,7 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
                              'cameraDirection':json.loads(scene.camera.get('previs_direction_diagnostics','[]')),
                              'propGripDiagnostics': grip_history,
                              'rootContinuity': root_continuity,
-                             'propInteractions':list(interaction_report.values()),'fixtureTiming':fixture_timing,
+                             'propInteractions':list(interaction_report.values()),'blockedPassages':passage_history,'fixtureTiming':fixture_timing,
                              'characterInteractions':pair_reports,'objectContacts':object_contacts,
                              'projectionWarnings': json.loads(scene.camera.get('previs_projection_warnings', '[]'))},
         'sceneIntervals': [{'start': s['start'], 'end': s['end']} for s in plan['scenes']]}

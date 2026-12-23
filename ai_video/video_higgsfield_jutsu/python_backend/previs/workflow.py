@@ -195,6 +195,7 @@ async def _build_scene_attempt(request, client, job, history, emit):
 
 INITIAL_DESIGN_TIMEOUT = 110
 INITIAL_GEMMA_ATTEMPT_TIMEOUT = 65
+INITIAL_DESIGN_FALLBACK_MODEL = 'gpt-6.1-terra'
 INITIAL_GPT_FALLBACK_TIMEOUT = 150
 
 
@@ -297,13 +298,13 @@ async def run(agent, job, history, emit):
             initial_design = stage_label == INITIAL_DESIGN_STAGE
             gemma_initial = initial_design and model_provider(body.get('model')) == 'gemma'
             timeout = None
-            design_deadlines = {}
+            design_options = {'fallback_model': INITIAL_DESIGN_FALLBACK_MODEL} if initial_design else {}
             if gemma_initial:
-                design_deadlines['gemma_attempt_timeout'] = INITIAL_GEMMA_ATTEMPT_TIMEOUT
+                design_options['gemma_attempt_timeout'] = INITIAL_GEMMA_ATTEMPT_TIMEOUT
                 if not gemma_only:
-                    design_deadlines['fallback_attempt_timeout'] = INITIAL_GPT_FALLBACK_TIMEOUT
+                    design_options['fallback_attempt_timeout'] = INITIAL_GPT_FALLBACK_TIMEOUT
                     emit('log', f'[previs-design] 최초 설계 시간 한도 · Gemma 호출당 {INITIAL_GEMMA_ATTEMPT_TIMEOUT}초 '
-                                f'· 타임아웃 재시도 1회 · GPT 대체 호출 {INITIAL_GPT_FALLBACK_TIMEOUT}초')
+                                f'· 타임아웃 재시도 1회 · {INITIAL_DESIGN_FALLBACK_MODEL} 대체 호출 {INITIAL_GPT_FALLBACK_TIMEOUT}초')
             elif initial_design:
                 previous_design_wait = (job.get('pipelineTiming') or {}).get('initial_design_total', 0)
                 timeout = INITIAL_DESIGN_TIMEOUT - previous_design_wait
@@ -317,7 +318,7 @@ async def run(agent, job, history, emit):
                         allow_fallback=not (gemma_only or admission or repair_record or repair_stage or execution_review or direct_stage),
                         usage_sink=record_usage, job_id=job['id'], session_id=job.get('sessionId'),
                         max_attempts=1 if spatial or initial_design or repair_stage or execution_review else 2,
-                        **design_deadlines)
+                        **design_options)
             except TimeoutError:
                 if timeout is None:
                     raise

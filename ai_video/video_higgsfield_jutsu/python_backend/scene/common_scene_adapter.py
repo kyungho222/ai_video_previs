@@ -538,11 +538,12 @@ def retain_spatial_context(design, relations, *, diagnostics=None):
     if report['issues']:
         import logging,json
         logging.getLogger('uvicorn.error').warning('[previs-reference] %s',json.dumps(report,ensure_ascii=False))
-    result['spatialContext']={'relations':[
+    context = result.setdefault('spatialContext', {})
+    context['relations'] = [
         {'subject':r['subject'],'target':r['target'],'kind':r.get('kind','unsupported'),
          'scope':r.get('scope','entire'),'referenceFrame':r.get('referenceFrame','world')} for r in relations if isinstance(r,dict)
         and isinstance(r.get('subject'),str) and isinstance(r.get('target'),str)
-        and isinstance(r.get('kind','unsupported'),str) and isinstance(r.get('scope','entire'),str)]}
+        and isinstance(r.get('kind','unsupported'),str) and isinstance(r.get('scope','entire'),str)]
     return result
 
 
@@ -560,6 +561,16 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     from .scene_state import _support_contains
     import re
     from ..resources.scene_props import CATALOG,scene_prop_parts,scene_prop_key,scene_environment_type
+    registered_types = {
+        row['id']: row['role'] for row in (object_registry or {}).get('objects', ())
+        if row.get('kind') == 'prop' and row.get('required')
+        and isinstance(row.get('role'), str) and row['role'] in CATALOG
+    }
+    for subject in execution['subjects']:
+        role = registered_types.get(subject['id'])
+        if (role and subject['kind'] == 'prop' and subject.get('geometryRole') != 'region'
+                and 'propType' not in subject and scene_prop_key(subject) is None):
+            subject['propType'] = role
     sections=source_scene_sections(effective_request)
     initial=sections[0]['text'] if sections else effective_request
     people=[s for s in execution['subjects'] if s['kind']=='human']

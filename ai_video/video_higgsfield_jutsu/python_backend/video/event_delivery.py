@@ -411,8 +411,10 @@ def _add_execution_staging(contract, duration, scene_rows, video_reference, entr
     if not contract or 'samples' not in contract:
         return
     from ..previs.previs_reference import select_video_direction
+    from ..scene.scene_passage import passage_instruction
     data = select_video_direction(contract, duration, video_reference=video_reference)['data']
-    shots = contract['execution']['scenes']
+    execution = contract['execution']
+    shots = execution['scenes']
     scale = duration / contract['duration']
     for index, shot in enumerate(shots):
         card = shot.get('sourceCard', index if len(shots) == len(scene_rows) else None)
@@ -430,6 +432,9 @@ def _add_execution_staging(contract, duration, scene_rows, video_reference, entr
             if facts:
                 row['text'] += '\nOpening placement: ' + '; '.join(facts)
             break
+        for track in execution.get('tracks', ()):
+            if left <= track['start'] * scale < right and (passage := track.get('passage')):
+                facts.append(f"{track['subject']} {passage_instruction(passage)}")
         for action in data['actions']:
             # Authored cues already specify speech; proxy speaking motion cannot add a turn.
             if action.get('action') == 'speak':
