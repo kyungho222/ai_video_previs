@@ -23,6 +23,9 @@ from .movie_planning import (
 from .movie_storyboard import render_storyboard, storyboard_file
 from .movie_production import look_digest, production_cast, project_look
 from .policy.prompt_filter import PromptFilterError, check_prompt_injection
+from .policy.work_settings import request_work_metadata
+from .usage.stage_usage import STAGE_USAGE_SINK
+from .usage.usage_registration import bind_usage_tenant, record_request_usage, registration_options
 from .spatial.spatial_guides import GuideError
 from .storage.media_archive import MediaExpired
 from .video.media import inspect_video
@@ -46,14 +49,14 @@ def validate_uuid(value):
     raise HTTPException(422, "ID 형식을 확인하세요.")
 
 
-async def read_document(request):
+async def read_document(request, *, allow_empty=False):
     body = bytearray()
     async for chunk in request.stream():
         body.extend(chunk)
         if len(body) > 512_000:
             raise HTTPException(413, "프로젝트 저장 한도를 초과했습니다.")
     try:
-        data = json.loads(body, parse_constant=lambda value: None)
+        data = {} if allow_empty and not body else json.loads(body, parse_constant=lambda value: None)
     except (ValueError, RecursionError):
         raise HTTPException(422, "프로젝트 데이터 형식을 확인하세요.") from None
     if not isinstance(data, dict):
@@ -416,6 +419,26 @@ def render_movie(sources, aspect, output):
         temporary.unlink(missing_ok=True)
 
 
+@contextmanager
+def movie_usage(service, request, body, job_type):
+    body = bind_usage_tenant(request, body)
+    try:
+        context = {**request_work_metadata(body), **registration_options(body)}
+    except ValueError as error:
+        raise HTTPException(400, detail=str(error)) from None
+    request_id = request.state.movie_operation_id
+    receipts = []
+    token = STAGE_USAGE_SINK.set(receipts.append)
+    state = "failed"
+    try:
+        yield receipts.append
+        state = "completed"
+    finally:
+        STAGE_USAGE_SINK.reset(token)
+        record_request_usage(service, receipts, context, request_id=request_id,
+                             job_type=job_type, state=state)
+
+
 def create_movie_router(service, manager):
     from asyncio import Lock
 
@@ -454,14 +477,16 @@ def create_movie_router(service, manager):
         assets = await run_in_threadpool(asset_snapshots, manager, [asset.get("id") for asset in document["assets"]])
         references = [{key: asset[key] for key in ("id", "role", "label")} for asset in assets]
         title = document["title"] if document["title"] != "새 영화" else None
-        return await generate_movie_plan(service, title=title, brief=brief.strip(), options=options,
-                                         assets=references, current=current, group=group)
+        with movie_usage(service, request, body, "movie_plan") as usage_sink:
+            return await generate_movie_plan(service, title=title, brief=brief.strip(), options=options,
+                                             assets=references, current=current, group=group, usage_sink=usage_sink)
 
     @router.post("/{project_id}/storyboard")
     @track_movie_job("storyboard", root=projects.root)
     async def create_storyboard(project_id: str, request: Request):
         project_id = validate_uuid(project_id)
         document = (await run_in_threadpool(projects.get, project_id))["document"]
+        body = await read_document(request, allow_empty=True)
         scenes = document["scenes"]
         if document.get("scenarioPlanVersion") is not None and (
                 document.get("planStatus") != "confirmed" or document["scenarioPlanVersion"] != document.get("planVersion")):
@@ -478,7 +503,8 @@ def create_movie_router(service, manager):
                 await run_in_threadpool(manager.assets.get, asset["id"])
                 for asset in selected if asset["role"] != "audio"
             ]
-            return await render_storyboard(service, project_id, document, assets, manager.root)
+            with movie_usage(service, request, body, "movie_storyboard"):
+                return await render_storyboard(service, project_id, document, assets, manager.root)
         except PromptFilterError as error:
             raise HTTPException(error.status_code, str(error)) from None
         except GuideError as error:

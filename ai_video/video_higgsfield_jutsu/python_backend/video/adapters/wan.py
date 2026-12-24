@@ -27,6 +27,26 @@ REGIONS = {
 WAN_SUBMISSION_PATH = "/api/v1/services/aigc/video-generation/video-synthesis"
 
 
+WAN_REFERENCE_RENDER_RULE = (
+    "Render a new photorealistic live-action shot, unless the brief explicitly asks for another final style. "
+    "Use Video 1 only for the connected spaces, relative positions, actor paths and timing, and camera framing, "
+    "moves and cuts. Rebuild the actors as real people with natural skin, hair and clothing, and rebuild the "
+    "set and every prop as their real-world counterparts. Infer each prop's shape, surface detail and material "
+    "from its name in the brief or its linked asset. The reference mesh supplies position and scale only. "
+    "Replace every mannequin, joint sphere and low-poly prop, even in the background. Use natural lighting "
+    "and physically realistic textures throughout the clip."
+)
+
+
+def wan_reference_render_prompt(prompt, media_types, limit=20000):
+    if "reference_video" not in media_types or WAN_REFERENCE_RENDER_RULE in prompt:
+        return prompt
+    result = WAN_REFERENCE_RENDER_RULE + "\n\n" + prompt
+    if len(result) > limit:
+        raise PromptLengthError("참조 MP4 실사화 지시를 포함한 WAN 프롬프트가 제출 한도를 초과했습니다.")
+    return result
+
+
 def provider_result_url(url):
     """Use TLS for provider OSS links, preserving the signed path/query bytes."""
     try:
@@ -280,7 +300,8 @@ class WanClient:
                 for image in reference_images:
                     media.append({"type": "reference_image", "url": image["url"]})
         media.extend({"type": "reference_audio", "url": url} for url in reference_audio or ())
-        self.validate_media_types([item['type'] for item in media])
+        media_types = [item['type'] for item in media]
+        self.validate_media_types(media_types)
         if final_prompt is None:
             prompt = build_wan_prompt(
                 prompt,
@@ -297,6 +318,7 @@ class WanClient:
             ):
                 raise PromptLengthError("최종 영상 프롬프트의 내용과 20000자 제한을 확인하세요.")
             prompt = final_prompt
+        prompt = wan_reference_render_prompt(prompt, media_types)
         body = {
             "model": MODEL,
             "input": {"prompt": prompt, **({"media": media} if media else {})},
@@ -309,7 +331,6 @@ class WanClient:
             },
         }
         logger = logging.getLogger('uvicorn.error')
-        media_types = [item['type'] for item in media]
         if logger.isEnabledFor(logging.DEBUG):
             # Use the actual HTTP body, with neither prompt text nor media URLs in the log.
             prompt_bytes = body['input']['prompt'].encode('utf-8')

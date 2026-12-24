@@ -8,6 +8,7 @@ import httpx
 
 from ..resources.scene_props import scene_environment_type, scene_prop_key
 from ..scene.scene_contract import TEXT, VECTOR, array, obj
+from ..scene.contract_validation import contract_issues
 from ..scene.scene_intent import implicit_chair_evidence, source_scene_sections
 from ..scene.scene_response_adapter import extract_scene_object
 from ..scene.scene_state import support_graph_issues
@@ -29,6 +30,8 @@ def _valid_target(subjects, ident, target, action, floor_sitting):
         return environment in ('floor', 'road', 'terrain', 'stage')
     if action in ('sit', 'sit_up'):
         return key in SEATS or environment in ('floor', 'terrain', 'stage')
+    if action == 'stand_up' and key in SEATS:
+        return True
     if action == 'lean':
         return key in SEATS | WORK_SURFACES or environment == 'wall' or item.get('shape') == 'box'
     return (item.get('shape') == 'box' and key not in SINGLE_SEATS
@@ -72,7 +75,9 @@ def posture_support_issues(direction, source, *, measurements=None, frames=(), s
                        and isinstance(row.get('evidence'), str) and row['evidence'].strip()
                        and row['evidence'] in opening_source
                        and _valid_target(subjects, ident, row.get('target'), 'sit', False)}
-        if posture in POSTURES and (posture != 'standing' or targets or standing_authored):
+        position = item.get('position')
+        raised = isinstance(position, list) and len(position) == 3 and isinstance(position[2], (int, float)) and position[2] > .06
+        if posture in POSTURES and (posture != 'standing' or targets or standing_authored and raised):
             initial[ident] = posture
             entries[(0, ident, -1)] = (POSTURES[posture], targets, posture == 'floor_sitting')
             if len(targets) == 1:
@@ -98,11 +103,12 @@ def posture_support_issues(direction, source, *, measurements=None, frames=(), s
                         entry[1].add(target)
                     continue
                 inherited = current_support.get(ident)
-                if (name == 'stand_up' and scene_prop_key((subjects.get(inherited) or {}).get('label')) in SEATS):
-                    inherited = None
+                leaving_seat = name == 'stand_up' and scene_prop_key(subjects.get(inherited, {})) in SEATS
                 target = target if isinstance(target, str) else None if name == 'lean' else inherited
                 entries[(index, ident, slot)] = (name, {target} if target else set(), False)
-                if target:
+                if leaving_seat or name == 'stand_up' and scene_prop_key(subjects.get(target, {})) in SEATS:
+                    current_support.pop(ident, None)
+                elif target:
                     current_support[ident] = target
             elif name in ('walk', 'run', 'move', 'fly', 'fall', 'jump'):
                 # Entire-scene platforms persist. A seat or opening-only relation can be left.
@@ -177,11 +183,54 @@ def posture_support_issues(direction, source, *, measurements=None, frames=(), s
     return issues
 
 
+def bind_source_seated_support(direction, issues, *, candidates=()):
+    from ..scene.scene_execution_links import _mentions_entity
+
+    rows, decisions = [], []
+    subjects = direction.get('subjects',())
+    used = {row['id'] for row in subjects}
+    reserved = [ident for ident in candidates if ident not in used]
+    for index,issue in enumerate(issues):
+        if (issue['kind']!='posture_support_missing' or issue['action'] not in ('sit','sit_up')
+                or issue['floorSitting']):
+            continue
+        clauses = [match.strip() for match in re.split(r'[.!?\n]+',issue['source'])
+                   if re.search(r'앉|착석|\b(?:sit\w*|sat|seated)\b',match,re.I)]
+        seats = [(obj['id'],quote) for obj in subjects if obj.get('kind')=='prop'
+                 and scene_prop_key(obj) in SEATS
+                 for quote in clauses if _mentions_entity(quote,obj)]
+        ids = {ident for ident, _ in seats}
+        if len(ids) == 1:
+            target, quote = seats[0]
+            patch = {'issue': index, 'target': target, 'sourceQuote': quote}
+        elif not ids and issue['slot'] == -1 and reserved and (
+                quote := next((clause for clause in clauses if implicit_chair_evidence(clause)), None)):
+            actor = next((row for row in subjects if row['id'] == issue['subject']), None)
+            if not actor or not isinstance(actor.get('position'), list):
+                continue
+            target = reserved.pop(0)
+            patch = {'issue': index, 'target': target, 'sourceQuote': quote,
+                     'newSupport': {'label': '의자', 'position': actor['position'][:]}}
+        else:
+            continue
+        rows.append(patch)
+        decisions.append({'beat':issue['beat'],'subject':issue['subject'],'target':target,'sourceQuote':quote})
+    return (apply_posture_support_patch(direction,issues,rows,candidates) if rows else direction),decisions
+
+
 async def repair_posture_support(request, job, direction, source, issues, emit, *, stage='design'):
     """One bounded request. Only listed posture IDs and their permitted opening focus can change."""
     attempts = job.setdefault('postureSupportRepairs', {})
     if stage in attempts or not issues:
         return None
+    if stage == 'measured' and (previous := attempts.get('design')) and previous.get('status') == 'rejected':
+        keys = ('beat', 'subject', 'slot', 'kind', 'target')
+        rejected = {tuple(row.get(key) for key in keys) for row in previous.get('issues', ())}
+        issues = [row for row in issues if tuple(row.get(key) for key in keys) not in rejected]
+        if not issues:
+            attempts[stage] = {'status': 'skipped', 'reason': 'same_rejected_design_findings'}
+            emit('log', '[previs-support] 동일한 설계 보정 거부 대상 · AI 재호출 생략')
+            return None
     report = attempts[stage] = {'status': 'requested', 'issues': deepcopy(issues)}
     model = job.get('initialDesignModel') or job.get('initialDesignRequestedModel') or job['chatModel']
     report['model'] = model
@@ -193,11 +242,15 @@ async def repair_posture_support(request, job, direction, source, issues, emit, 
         'sourceQuote': TEXT, 'includeAnchor': {'type': 'boolean'},
         'cameraElevation': {'type': ['number', 'null'], 'minimum': -45, 'maximum': 89},
     }))})
+    relevant = {ident for item in issues for ident in (*item.get('targets', ()), item['subject'], item.get('anchor')) if ident}
     payload = {
-        'issues': [{'issue': index, **item,
-                    'beatContext': direction['beats'][item['beat']]} for index, item in enumerate(issues)],
-        'objects': [{key: item[key] for key in ('id', 'kind', 'label', 'shape', 'position', 'size')
-                     if key in item} for item in inventory.values()],
+        'issues': [{'issue': index, **item, 'camera': {
+                        key: direction['beats'][item['beat']]['camera'][key]
+                        for key in ('focus','framing','movement','elevation','directionEvidence')
+                        if key in direction['beats'][item['beat']]['camera']}}
+                   for index, item in enumerate(issues)],
+        'objects': [{key: item[key] for key in ('id', 'kind', 'label', 'position', 'size')
+                     if key in item} for ident, item in inventory.items() if ident in relevant],
         'unusedCandidateIds': candidates,
     }
     body = {
@@ -205,6 +258,9 @@ async def repair_posture_support(request, job, direction, source, issues, emit, 
         'instructions': (
             'Repair only the listed posture support links. Use a registered physical support, or one unused '
             'candidate for a source-required chair or ground plane. Never use a work table as a seat. '
+            'For an existing support, write its ID in target and set newSupport=null. '
+            'Only when creating a support put a candidate ID in target and an object with label and position '
+            'in newSupport. Never write an ID string in newSupport. '
             'A new support needs a verbatim sourceQuote in that card. A chair implied by sitting at a table '
             'supports only the listed person. Keep authored timing, gesture, dialogue and all unrelated shots. '
             'For an opening composition issue, include the supplied anchor in that camera focus. '
@@ -218,7 +274,12 @@ async def repair_posture_support(request, job, direction, source, issues, emit, 
     emit('log', f'[previs-support] 구간 보정 요청 · {stage} · {len(issues)}건 · 모델 {model}')
     try:
         response = await request('responses', body, stage_label=SUPPORT_REPAIR_STAGE)
+        report['response'] = {key:response[key] for key in ('id','model','status','output_text','output') if key in response}
         proposal = extract_scene_object(response)
+        if problems := contract_issues(proposal, schema):
+            first = problems[0]
+            raise ValueError(f"posture repair schema mismatch: {first['path']} · {first['message']}")
+        report['edits'] = proposal.get('repairs')
         amended = apply_posture_support_patch(direction, issues, proposal.get('repairs') or (), candidates)
         if amended == direction:
             raise ValueError('no valid posture support changes')
@@ -261,7 +322,9 @@ def apply_posture_support_patch(direction, issues, rows, candidates):
             continue
         if not isinstance(quote, str) or not quote.strip() or quote not in issue['source']:
             raise ValueError('posture support lacks source evidence in the selected card')
-        if item := row.get('newSupport'):
+        if (item := row.get('newSupport')) is not None:
+            if not isinstance(item, dict):
+                raise ValueError('newSupport must be an object or null; put a registered ID in target')
             label, position = item.get('label'), item.get('position')
             key, environment = scene_prop_key(label), scene_environment_type(label)
             if (target not in candidates or target in objects

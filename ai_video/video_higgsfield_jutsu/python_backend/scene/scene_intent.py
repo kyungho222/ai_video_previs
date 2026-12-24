@@ -1473,4 +1473,7 @@ NEGATED = re.compile(r'앉지|앉을\s*수\s*없|의자\s*없이|\b(?:without|no
 
 
 def implicit_chair_evidence(quote):
-    return bool(AT_TABLE.search(quote) and not NEGATED.search(quote))
+    seat_area = re.search(r'(?:창가|테이블|탁자|식탁|책상)(?:\s*쪽)?\s*자리에[^.!?\n]{0,22}앉'
+                          r'|\b(?:sit\w*|sat|seated)\s+(?:in|at)\s+(?:a |the )?window\s+seat\b', quote, re.I)
+    floor = re.search(r'바닥|맨바닥|돗자리|floor|ground', quote, re.I)
+    return bool((AT_TABLE.search(quote) or seat_area) and not (NEGATED.search(quote) or floor))

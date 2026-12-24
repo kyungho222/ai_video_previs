@@ -16,7 +16,8 @@ from .errors import MAX_REFERENCE_BYTES, VideoError, PromptLengthError
 from .policy import (PREVIS_VIDEO_EDIT_RULES, MOTION_RULES, INDEPENDENT_REACTION_RULES,
                      CONTINUITY_RULES, SPEECH_LANGUAGE_RULES)
 from .camera_mp4 import (
-    CAMERA_MP4_RULE, REFERENCE_CLIP_SECONDS, inspect_camera_mp4, supports_video_edit, uses_camera_staging,
+    CAMERA_MP4_RULE, REFERENCE_CLIP_SECONDS, inspect_camera_mp4, supports_video_edit,
+    uses_camera_staging, uses_original_reference_mp4,
 )
 from .media import inspect_video
 from ..audio.bgm import VOICE_ONLY
@@ -280,8 +281,8 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
             capabilities=capabilities, generation_prompt=prompt, scene_prompt="", metadata=metadata,
         ))
     model_reference = reference
-    original_upload = bool(mode == 'video' and job['source'].get('uploadedId') and not options.get('sceneProjectId'))
-    separated = not user_template and not original_upload and uses_camera_staging(
+    original_reference = uses_original_reference_mp4(job['source'], scene_reference, options, mode)
+    separated = not user_template and not original_reference and uses_camera_staging(
         options, sends_video=sends_video, confirmed=bool(confirmed), provider=capabilities.direction_provider,
     )
     metadata["inputPolicy"] = "camera-staging-separated-v1" if separated else "original-files-v1"

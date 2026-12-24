@@ -10,7 +10,7 @@ from .canonical_scene import normalize_scene
 
 
 def recover_scene(raw, *, source, duration, titles=(), skip_overlapping_actions=False,
-                  defer_occupied_hands=False):
+                  defer_occupied_hands=False, partial_execution=False):
     if not isinstance(raw, dict) or not isinstance(raw.get('subjects'), list) or not any(
             isinstance(s, dict)
             and any(isinstance(s.get(k), str) and s[k].strip() for k in ('id','label'))
@@ -91,7 +91,25 @@ def recover_scene(raw, *, source, duration, titles=(), skip_overlapping_actions=
         changes.extend(semantic_changes)
     except (ValueError,TypeError,KeyError,AttributeError) as error:
         errors.append({'path':'source_backed_recovery','message':str(error)})
+    if partial_execution:
+        for index, beat in enumerate(candidate.get('beats', ())):
+            continuity = beat.get('continuity') if isinstance(beat, dict) else None
+            if not isinstance(continuity, dict) or not isinstance(continuity.get('heldAfter'), list):
+                continue
+            retained = []
+            for slot, state in enumerate(continuity['heldAfter']):
+                quote = state.get('sourceQuote') if isinstance(state, dict) else None
+                if isinstance(quote, str) and quote.strip() and quote in source:
+                    retained.append(state)
+                else:
+                    changes.append({'path': f'beats[{index}].continuity.heldAfter[{slot}]',
+                                    'reason': 'unverified_continuity_deferred', 'status': 'deferred',
+                                    'before': deepcopy(state), 'after': None})
+            continuity['heldAfter'] = retained
     candidate = repair(candidate, DIRECTION_SCHEMA)
+    if partial_execution:
+        from .scene_ownership import normalize_previs_prop_actions
+        changes.extend(normalize_previs_prop_actions(candidate, source))
     if not candidate.get('beats'):
         raise ValueError('유효한 동작·장면 구간이 없어 장면 복구 불가')
     candidate, adjustments = prepare_authored_direction(candidate, source, duration=duration)
@@ -109,6 +127,23 @@ def recover_scene(raw, *, source, duration, titles=(), skip_overlapping_actions=
                 for row in error.issues if row.get('kind') == 'action_channel_overlap'
                 and (match := re.fullmatch(r'beats\[(\d+)\]\.actions\[(\d+)\]\.subject', row['path']))
             }, reverse=True)
+            if partial_execution:
+                # A redundant preparatory grip should not displace the actual use.
+                from .scene_contract import action_channel
+
+                reordered = set()
+                for beat_index, action_index in paths:
+                    beat = candidate['beats'][beat_index]
+                    action = beat['actions'][action_index]
+                    if action['action'] in ('open_door', 'close_door', 'drink'):
+                        preparatory = [i for i, earlier in enumerate(beat['actions'][:action_index])
+                                       if earlier['subject'] == action['subject']
+                                       and action_channel(earlier['action'], earlier.get('bodyPart')) == 'gesture'
+                                       and earlier['action'] in ('hold', 'grab_overhead', 'close_book', 'wear_bag')]
+                        if preparatory:
+                            action_index = preparatory[-1]
+                    reordered.add((beat_index, action_index))
+                paths = sorted(reordered, reverse=True)
             for beat_index, action_index in paths:
                 beat = candidate['beats'][beat_index]
                 action = beat['actions'].pop(action_index)
@@ -126,6 +161,12 @@ def recover_scene(raw, *, source, duration, titles=(), skip_overlapping_actions=
             execution = getattr(track_error, 'execution_candidate', None)
             if execution is None:
                 raise
+            if partial_execution:
+                design = salvage_execution_rows(execution, duration, track_error, changes)
+                return {'version':1, 'raw':deepcopy(raw), 'normalized':candidate, 'direction':candidate,
+                        'execution':design, 'changes':changes, 'adjustments':adjustments,
+                        'conventions':deepcopy(CONVENTIONS), 'errors':[*errors, *track_error.issues],
+                        'directionExecutable':False,'executionRecoveryIssues':execution_issues}
             reference_fields = {'target', 'interactionTarget', 'releaseTarget'}
             affected = {}
             for issue in track_error.issues:
@@ -170,6 +211,39 @@ def recover_scene(raw, *, source, duration, titles=(), skip_overlapping_actions=
             'directionExecutable':direction_executable,'executionRecoveryIssues':execution_issues}
 
 
+def salvage_execution_rows(execution, duration, failure, changes):
+    """Remove only invalid executable rows, then let validation find broken dependencies."""
+    design = deepcopy(execution)
+    collections = {
+        'tracks': ('tracks',), 'initialOwnership': ('initialOwnership',),
+        'appearanceDefaults': ('appearanceDefaults',), 'attachments': ('executionLinks', 'attachments'),
+        'contacts': ('executionLinks', 'contacts'),
+    }
+    while True:
+        affected = {}
+        for issue in failure.issues:
+            match = re.match(r'(tracks|initialOwnership|appearanceDefaults|executionLinks\.(attachments|contacts))\[(\d+)\]', issue['path'])
+            if not match:
+                continue
+            collection = match[2] or match[1]
+            affected.setdefault((collection, int(match[3])), []).append(issue)
+        if not affected:
+            raise failure
+        for (collection, index), issues in sorted(affected.items(), reverse=True):
+            rows = design
+            for key in collections[collection]:
+                rows = rows[key]
+            original = rows.pop(index)
+            changes.append({'path': issues[0]['path'], 'reason': 'invalid_execution_item_skipped',
+                            'status': 'deferred', 'sourceCards': [original['sourceCard']]
+                            if original.get('sourceCard') is not None else [],
+                            'originalAction': original, 'issues': deepcopy(issues)})
+        try:
+            return validate_scene(design, duration)
+        except SceneValidationError as next_failure:
+            failure = next_failure
+
+
 def fallback_previs_scene(job, *, prefer_existing=True):
     """Use an existing valid execution or a bounded proxy without another AI call.
 
@@ -180,8 +254,11 @@ def fallback_previs_scene(job, *, prefer_existing=True):
     import re
     from .scene_contract import validate_scene, legacy_plan
     from .object_union import build_object_registry
-    if job.get('previsFallback',{}).get('used'):
-        raise RuntimeError('최소 프리비즈 대체는 이미 실행했습니다.')
+    prior = job.get('previsFallback') or {}
+    if prior.get('used'):
+        if prefer_existing or prior.get('mode') == 'minimal':
+            raise RuntimeError('최소 프리비즈 대체는 이미 실행했습니다.')
+        job.setdefault('previsFallbackHistory', []).append(deepcopy(prior))
     source=job.get('scenePrompt') or job.get('request','')
     original={key:deepcopy(job.get(key)) for key in ('sceneDirection','sceneDesign','plan','sceneAdapter','sceneState')}
     candidates=[job.get('sceneDesign'),(job.get('baseSnapshot') or {}).get('sceneDesign')] if prefer_existing else []
@@ -202,6 +279,7 @@ def fallback_previs_scene(job, *, prefer_existing=True):
                 recovered=recover_scene(
                     candidate, source=source, duration=job['duration'], titles=job.get('scenarioTitles') or (),
                     skip_overlapping_actions=True, defer_occupied_hands=True,
+                    partial_execution=bool(job.get('previsPartialExecution')),
                 )
             except (ValueError,TypeError,KeyError,AttributeError) as error:
                 candidate_attempts.append({'status':'failed','errorType':type(error).__name__,

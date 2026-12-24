@@ -200,6 +200,19 @@ def video_source_usage(service, descriptor, reference=None):
         source['usageMemberId'] = member
     if scenario.get('job_id'):
         source['scenarioSessionId'] = scenario['job_id']
+    elif scenarios is not None:
+        # A studio clip uses its own draft and references the original scenario only for billing.
+        movie_scenario_id = (source.get('movieProductionContext') or {}).get('scenarioJobId')
+        if isinstance(movie_scenario_id, str) and movie_scenario_id:
+            try:
+                movie_scenario = scenarios.get(movie_scenario_id)
+            except (OSError, ValueError):
+                movie_scenario = {}
+            movie_settings = movie_scenario.get('settings') or {}
+            if (movie_scenario.get('job_id') == movie_scenario_id and
+                    all(settings.get(key) and settings[key] == movie_settings.get(key)
+                        for key in ('db_name', 'chatbotid'))):
+                source['scenarioSessionId'] = movie_scenario_id
     if not source.get('usageJobId'):
         source['usageJobId'] = history.get('usageJobId') or scenario.get('usageJobId') or scenario.get('job_id')
     return source

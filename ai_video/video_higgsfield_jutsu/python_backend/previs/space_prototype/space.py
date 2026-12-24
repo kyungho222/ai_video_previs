@@ -82,29 +82,48 @@ def blockers(space, clearance, exempt=()):
     ]
 
 
-def crosses(start, end, rect):
-    """Continuous segment vs closed rectangle, including tangency."""
+def _rectangle_interval(start, end, rect):
+    """Return the span of a segment inside a closed rectangle."""
     lower, upper = 0, 1
     for axis in range(2):
         delta = end[axis] - start[axis]
         if delta == 0:
             if not rect[axis] <= start[axis] <= rect[axis + 2]:
-                return False
+                return None
             continue
         enter, exit_ = sorted(((rect[axis] - start[axis]) / delta,
                                (rect[axis + 2] - start[axis]) / delta))
         lower, upper = max(lower, enter), min(upper, exit_)
         if lower > upper:
+            return None
+    return lower, upper
+
+
+def crosses(start, end, rect):
+    return _rectangle_interval(start, end, rect) is not None
+
+
+def stays_in_rooms(start, end, rooms):
+    intervals = sorted(span for rect in rooms if (span := _rectangle_interval(start, end, rect)) is not None)
+    last = 0
+    for left, right in intervals:
+        if left > last + 1e-6:
             return False
-    return True
+        last = max(last, right)
+    return last >= 1 - 1e-6
 
 
 def route(space, start, end, clearance, exempt=()):
     obstacles = blockers(space, clearance, exempt)
-    if any(not inside(p, space["bounds"], clearance) or any(inside(p, r) for r in obstacles)
+    rooms = tuple(space.get("roomBounds", {}).values())
+
+    def allowed(a, b):
+        return (not rooms or stays_in_rooms(a, b, rooms)) and not any(crosses(a, b, rect) for rect in obstacles)
+
+    if any(not inside(p, space["bounds"], clearance) or not allowed(p, p)
            for p in (start, end)):
         raise ValueError("Route endpoint is outside the walkable area.")
-    if not any(crosses(start, end, rect) for rect in obstacles):
+    if allowed(start, end):
         return [start, end]
     # Leave clearance for sampling and interpolation between frames at corners.
     epsilon = .08
@@ -113,7 +132,7 @@ def route(space, start, end, clearance, exempt=()):
         for x in (left - epsilon, right + epsilon):
             for y in (bottom - epsilon, top + epsilon):
                 point = [x, y, 0]
-                if inside(point, space["bounds"], clearance) and not any(inside(point, r) for r in obstacles):
+                if inside(point, space["bounds"], clearance) and allowed(point, point):
                     points.append(point)
     distances, paths = {0: 0}, {0: [start]}
     pending = set(range(len(points)))
@@ -124,8 +143,7 @@ def route(space, start, end, clearance, exempt=()):
         pending.remove(current)
         for target in sorted(pending):
             distance = distances[current] + math.dist(points[current], points[target])
-            if distance < distances.get(target, math.inf) and not any(
-                    crosses(points[current], points[target], rect) for rect in obstacles):
+            if distance < distances.get(target, math.inf) and allowed(points[current], points[target]):
                 distances[target] = distance
                 paths[target] = [*paths[current], points[target]]
     raise ValueError("No route with the required clearance.")
@@ -158,6 +176,10 @@ def validate_space(space):
                 or not vector(fixture.get("center"), 2) or not vector(fixture.get("size"), 3)
                 or min(fixture["size"]) <= 0 or fixture.get("yaw", 0) not in (0, 90, 180, 270)):
             raise ValueError(f"Invalid fixture {fixture['id']}.")
+        base = fixture.get("baseHeight", 0)
+        if ("baseHeight" in fixture and (not vector([base], 1) or base < 0
+                                         or base + fixture["size"][2] > space["height"] + 1e-6)):
+            raise ValueError(f"Invalid fixture height: {fixture['id']}.")
         rect = footprint(fixture)
         if not inside(rect[:2], space["bounds"]) or not inside(rect[2:], space["bounds"]):
             raise ValueError(f"Fixture outside the layout: {fixture['id']}.")
@@ -200,13 +222,22 @@ def resolve_travel(space, origin, goal, clearance, seconds, speed_limit):
     area = goal.get("viaAreaId")
     if relation == "along" and area is None:
         raise ValueError("goal_unresolved: along requires a registered walkable area.")
+    waypoint = None
     if area is not None:
         rectangle = space.get("walkableAreas", {}).get(area)
         if rectangle is None:
             raise ValueError("goal_unresolved: unknown walkable area.")
-        space = {**space, "bounds": rectangle}
+        if space.get("roomBounds") and relation == "at":
+            waypoint = rectangle
+        else:
+            space = {**space, "bounds": rectangle}
     try:
-        path = route(space, origin, [*destination, 0], clearance)
+        endpoint = [*destination, 0]
+        path = route(space, origin, endpoint, clearance)
+        if waypoint and not any((span := _rectangle_interval(a, b, waypoint)) is not None and span[1] - span[0] > 1e-6
+                                for a, b in zip(path, path[1:])):
+            mark = [(waypoint[0]+waypoint[2])/2, (waypoint[1]+waypoint[3])/2, 0]
+            path = route(space, origin, mark, clearance) + route(space, mark, endpoint, clearance)[1:]
     except ValueError as error:
         raise ValueError(f"path_unreachable: {error}") from error
     distance = sum(math.dist(a, b) for a, b in zip(path, path[1:]))

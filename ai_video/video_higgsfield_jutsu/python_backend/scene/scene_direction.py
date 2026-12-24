@@ -31,7 +31,7 @@ _camera['properties'].pop('directionPolicy', None)
 _camera['properties'].pop('interior', None)
 del _camera['properties']['focus']
 _camera['properties']['scope'] = {'type': 'string', 'enum': ['performers', 'all']}
-_camera['required'] = [k for k in _camera['properties'] if k != 'transition']
+_camera['required'] = [k for k in _camera['properties'] if k not in ('transition','end_elevation')]
 _camera['properties']['directionEvidence'] = {'type': ['string', 'null']}
 # Explicit filming subjects are independent of action.target. Null/missing keeps legacy derivation.
 _camera['properties']['focus'] = {**deepcopy(CAMERA['properties']['focus']), 'type':['array','null']}

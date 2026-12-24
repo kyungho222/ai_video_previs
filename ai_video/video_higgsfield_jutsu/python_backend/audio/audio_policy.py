@@ -556,7 +556,7 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             field_speaker, pending_speaker = pending_speaker, None
             if verify_source_vocals:
                 source_silence |= bool(re.fullmatch(
-                    r'(?:발성|대사|말투|dialogue|delivery)\s*[:：]\s*(?:없음|없다|대사\s*없음|무발화|none|no\s+speech)[.。]?',
+                    r'(?:발성|발화|대사|말투|dialogue|speech|delivery)\s*[:：]\s*(?:없음|없다|대사\s*없음|무발화|none|no\s+speech)[.。]?',
                     directive_line, re.I))
                 prose = mask_dialogue(directive_line)
                 if (simultaneous.search(prose) and not VOCAL_NEGATIVE.search(prose)
@@ -672,11 +672,15 @@ def vocal_overlap_contract(cast, request, context, duration, *, source_duration=
             authored_mode = None
             timing_qualifier = None
             if inline and (previs_script or wan_language or preserve_source_overlap):
-                timed = re.fullmatch(r'\s*\(([^()]+)\)\s*(.+)|\s*(.+?)\s*\(([^()]+)\)\s*', speaker_label)
-                if timed and re.match(r'\s*\d', timed[1] or timed[4]):
-                    bare_speaker = (timed[2] or timed[3]).strip()
+                timed = re.fullmatch(
+                    r'\s*\(([^()]+)\)\s*(.+)|\s*(.+?)\s*\(([^()]+)\)\s*'
+                    r'|\s*(\d+(?:\.\d+)?\s*초?\s*[~～–—-]\s*\d+(?:\.\d+)?\s*초?)\s*[,，]\s*(.+)',
+                    speaker_label,
+                )
+                if timed and re.match(r'\s*\d', timed[1] or timed[4] or timed[5]):
+                    bare_speaker = (timed[2] or timed[3] or timed[6]).strip()
                     if previs_script or dialogue_field_only or resolve_speaker_labels(bare_speaker, aliases):
-                        timing_label = timed[1] or timed[4]
+                        timing_label = timed[1] or timed[4] or timed[5]
                         cue_interval = _source_time_range(timing_label)
                         qualifier = re.split(r'[,，·]', timing_label, maxsplit=1)
                         if len(qualifier) == 2:

@@ -171,7 +171,8 @@ def _scene_target_position(plan, subject_id, time, trail=()):
 
 
 def _scene_action_destination(position, track):
-    if track['action'] in ('sit_up','press_pedal'):
+    if (track['action'] in ('sit_up', 'press_pedal')
+            or track['action'] in ('lean', 'bend') and not (track.get('motion') or track.get('motionPath'))):
         return position[:]
     if track['action'] == 'stand_up' and not track.get('motionPath'):
         return [*position[:2], track['position'][2]]
@@ -264,7 +265,10 @@ def _sample_single_track(plan, subject_id, time, release=None):
         current = _scene_segment_position(plan,subject,track,position,destination,u)
         # Wrapped endpoints describe headings; explicitly multi-turn values retain authored rotation.
         mode = (track.get('motion') or {}).get('mode')
-        endpoint_yaw = yaw if track['action'] in ('stand_up','sit_up','press_pedal') or mode in ('backward','sideways') else track['yaw']
+        preserve_heading = (track['action'] in ('stand_up', 'sit_up', 'press_pedal')
+                            or track['action'] in ('lean', 'bend') and not (track.get('motion') or track.get('motionPath'))
+                            or mode in ('backward', 'sideways'))
+        endpoint_yaw = yaw if preserve_heading else track['yaw']
         if (track['action'] == 'turn' and track.get('target') not in (None, 'camera')
                 and abs(endpoint_yaw) <= 180):
             observed=track['start'] if track.get('tracking')=='once' else min(time,track['end'])
@@ -654,11 +658,16 @@ def camera_lock_intervals(plan,index):
         value={k:v for k,v in scenes[i]['camera'].items() if k!='transition'}
         if value.get('directionPolicy',{}).get('reference')!='subject':
             value['focus']=sorted(value.get('focus',[]))
+        if 'directionPolicy' in value:
+            value['directionPolicy'] = {k:v for k,v in value['directionPolicy'].items() if k != 'reframeAtStart'}
         return value
+    def continuous(i):
+        camera = scenes[i]['camera']
+        return camera.get('transition') != 'cut' and not camera.get('directionPolicy',{}).get('reframeAtStart')
     key=signature(index);first=last=index
-    while first>0 and scenes[first]['camera'].get('transition')!='cut' and signature(first-1)==key:
+    while first>0 and continuous(first) and signature(first-1)==key:
         first-=1
-    while last+1<len(scenes) and scenes[last+1]['camera'].get('transition')!='cut' and signature(last+1)==key:
+    while last+1<len(scenes) and continuous(last+1) and signature(last+1)==key:
         last+=1
     return list(range(first,last+1))
 
@@ -924,8 +933,10 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time, *, plac
             if hand is None and side=='right':
                 hand=hands.get(actor)
             contact=contact_points.get(prop)
+            if ownership != 'transfer' and confirmed:
+                continue
             if ownership=='transfer':
-                if not previous or not set(previous)-{actor} or transfer_ready is not None and (prop,actor) not in transfer_ready:
+                if not set(confirmed)-{actor} or transfer_ready is not None and (prop,actor) not in transfer_ready:
                     continue
                 if contact is not None and transfer_ready is not None:
                     offset=links[prop].get('contactOffset',[0,0,0])
@@ -965,7 +976,8 @@ def measured_contact_validation(plan, frames, pair_reports=(), grip_history=()):
             continue
         observed = [contact for row in frames if track['start'] <= row['time'] < track['end']
                     for obj in row['subjects'] if obj['id']==track['subject']
-                    for contact in obj.get('contacts', []) if contact['target']==track['target']]
+                    for contact in obj.get('contacts', []) if contact['target']==track['target']
+                    and (track.get('hand') is None or contact.get('hand') == track['hand'])]
         reached = sum(c['distance'] <= .08 for c in observed)
         status = 'observed' if reached else 'missing' if observed else 'unverified'
         if track.get('ownership') == 'transfer':
@@ -1031,6 +1043,36 @@ def measured_contact_validation(plan, frames, pair_reports=(), grip_history=()):
             'status':'sampled' if checks else 'not_applicable', 'evidence':'evaluated_hand_to_target_distance'}
 
 
+def _measure_spatial_path_position(check,t,actor,target,subjects,time,mode):
+    if mode in ('path_follow','within_area','around_object') and target:
+        obj=subjects[t['target']]
+        local=_scene_rotate_xy([a-b for a,b in zip(actor['worldPosition'],target['worldPosition'])],-obj['yaw'])
+        limits=obj['size']
+        in_bounds=all(abs(local[i])<=limits[i]*.5+.08 for i in (0,1))
+        outside=_scene_math.hypot(*local[:2])>=_scene_math.hypot(*limits[:2])*.5+.15
+        check('spatial_path_position',time,'observed' if (outside if mode=='around_object' else in_bounds) else 'missing',
+              subject=t['subject'],target=t['target'],mode=mode,localPosition=local[:2])
+
+
+def _measure_spatial_path_progress(plan,frames,check):
+    for t in plan['tracks']:
+        mode=(t.get('motion') or {}).get('mode')
+        if mode not in ('path_follow','within_area','around_object'):continue
+        rows=[actor['worldPosition'] for frame in frames if t['start']<=frame['time']<t['end']
+              for actor in frame['subjects'] if actor['id']==t['subject']]
+        if len(rows)<2:
+            check('spatial_path_progress',t['end'],'unverified',subject=t['subject'],mode=mode)
+            continue
+        distance=sum(_scene_math.dist(a[:2],b[:2]) for a,b in zip(rows,rows[1:]))
+        end_error=_scene_math.dist(t['position'][:2],rows[-1][:2])
+        direction=[t['position'][i]-rows[0][i] for i in (0,1)]
+        length=_scene_math.hypot(*direction)
+        advancement=sum((rows[-1][i]-rows[0][i])*direction[i] for i in (0,1))/max(.001,length)
+        check('spatial_path_progress',t['end'],'observed' if distance>=.05 and advancement>.02 and end_error<=.15 else 'missing',
+              subject=t['subject'],target=t['target'],mode=mode,distance=distance,forwardDistance=advancement,
+              endpointError=end_error)
+
+
 def validate_execution_continuity(plan,frames):
     """Independent execution checks: no AI requirements needed to measure state."""
     checks=[];subjects={s['id']:s for s in plan['subjects']}
@@ -1038,13 +1080,16 @@ def validate_execution_continuity(plan,frames):
             t.get('tracking') or t.get('motion') for t in plan['tracks'])):
         return {'passed':False,'status':'unverified','checks':[],'issues':[{'reason':'execution_measurements_missing'}]}
     def check(kind,time,status,**facts):checks.append({'kind':kind,'time':time,'status':status,**facts})
+    scenic = {row['sourceCard']:row for row in plan.get('spatialContext', {}).get('setGeometry', {}).get('camera', ())}
     for row in frames:
         time=row['time'];objects={s['id']:s for s in row['subjects']}
         shot_index=execution_shot_index(plan,time)
         scene=plan['scenes'][shot_index];shot=scene['camera']
         _,blend=camera_transition(shot_index,time-scene['start'],scene['end']-scene['start'],shot.get('transition','continuous'))
         policy=shot.get('directionPolicy') or {}
-        for ident in shot['focus']:
+        environment = scenic.get(scene.get('sourceCard', shot_index))
+        held = not environment or time-scene['start'] < (scene['end']-scene['start'])*environment['actorHold']
+        for ident in shot['focus'] if held else ():
             if shot_index and blend<1 and ident not in plan['scenes'][shot_index-1]['camera']['focus']:
                 continue  # Newly revealed subjects become mandatory at transition completion.
             actor=objects.get(ident)
@@ -1102,7 +1147,11 @@ def validate_execution_continuity(plan,frames):
                 if error is not None or head_only and t.get('target')=='camera':
                     check('continuous_facing',time,'unverified' if error is None else 'observed' if error<12 else 'missing',
                           subject=t['subject'],target=t['target'],angleError=error)
-            if isinstance(t.get('motion'),dict) and t['motion'].get('reference')=='target' and target:
+            crossing = (t.get('passage') or {}).get('boundary') == t.get('target')
+            mode=(t.get('motion') or {}).get('mode')
+            _measure_spatial_path_position(check,t,actor,target,subjects,time,mode)
+            if (isinstance(t.get('motion'),dict) and t['motion'].get('reference')=='target' and target and not crossing
+                    and mode not in ('path_follow','within_area','around_object')):
                 distance=_scene_math.dist(actor['worldPosition'][:2],target['worldPosition'][:2])
                 clearance=max(.2,(subjects[t['subject']]['size'][0]+subjects[t['target']]['size'][0])*.25+.15)
                 check('approach_clearance',time,'observed' if distance>=clearance-.03 else 'missing',
@@ -1128,6 +1177,7 @@ def validate_execution_continuity(plan,frames):
         error=max((_scene_math.dist(o['worldPosition'],t['position']) for o in observed),default=None)
         check('approach_stop',t['end'],'observed' if len(observed)>=2 and error<.03 else 'missing' if error is not None and error>=.03 else 'unverified',
               subject=t['subject'],positionError=error,measuredSamples=len(observed),holdEnd=hold_end)
+    _measure_spatial_path_progress(plan,frames,check)
     focus_checks = {}
     for sample in checks:
         if sample['kind'] == 'focus_head_visibility':
@@ -1458,13 +1508,16 @@ def camera_quality(samples, projection_warnings):
         if sample.get('transitioning') and 'lockGroup' not in sample:
             continue
         shot = sample.get('shot', 0)
-        if sample.get('movement') == 'pan':
+        if sample.get('movement') in ('pan','tilt'):
+            movement = sample['movement']
             if 'panTargetError' in sample:
                 pan_errors[shot] = sample['panTargetError']
             position, target = sample['position'], sample['target']
             dx, dy = target[0] - position[0], target[1] - position[1]
             if _scene_math.hypot(dx, dy) > 1e-6:
-                pans.setdefault(shot, []).append(_scene_math.degrees(_scene_math.atan2(dx, dy)))
+                angle = (_scene_math.atan2(dx,dy) if movement=='pan'
+                         else _scene_math.atan2(target[2]-position[2],_scene_math.hypot(dx,dy)))
+                pans.setdefault((shot,movement), []).append(_scene_math.degrees(angle))
             continue
         if sample.get('movement') != 'locked':
             continue
@@ -1474,13 +1527,13 @@ def camera_quality(samples, projection_warnings):
         if displacement > .02:
             drift[shot] = max(drift.get(shot, 0), displacement)
     issues.extend({'kind': 'locked_drift', 'shot': shot, 'distance': distance} for shot, distance in drift.items())
-    for shot, headings in pans.items():
+    for (shot,movement), headings in pans.items():
         if len(headings) < 2:
             continue
         travel = sum(abs((current - previous + 180) % 360 - 180)
                      for previous, current in zip(headings, headings[1:]))
         if travel < .25:
-            issues.append({'kind': 'pan_motion_unobserved', 'shot': shot, 'degrees': round(travel, 3)})
+            issues.append({'kind': movement+'_motion_unobserved', 'shot': shot, 'degrees': round(travel, 3)})
     issues.extend({'kind': 'pan_target_unreached', 'shot': shot, 'degrees': round(error, 3)}
                   for shot, error in pan_errors.items() if error > 8)
     return {'status': 'mismatch' if issues else ('matched' if samples else 'unknown'), 'issues': issues,

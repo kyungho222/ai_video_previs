@@ -40,9 +40,10 @@ or the brief supplies no such passage, return scope=none and spokenRequestEviden
 List each occurrence of exact user-supplied dialogue in spokenLines, including quoted dialogue
 embedded in prose. Copy the speaker label and words literally. Each evidence passage must
 contain both the speaker outside the quote and the quoted words. Exclude visual text and effects.
-Use the authored scene number if present. In unnumbered prose use a scene number if the
-exchange is a clear narrative beat (opening action, exchange, silent reaction places the
-exchange in scene 2). Otherwise use null. Do not add improvised lines to spokenLines.
+Use a scene number only when the user explicitly assigns the line to that numbered
+scene. For an assignment outside a numbered scene section, include the explicit scene
+reference in the same evidence passage. For an unnumbered narrative beat use null.
+Do not add improvised lines to spokenLines.
 Set allowRepeatedDialogue=true only if the brief authorizes the same speaker to say the
 same words more than once. A quoted line mentioned once, several visual beats, multiple
 scenes with dialogue, and different speakers saying the same words do not authorize replay.

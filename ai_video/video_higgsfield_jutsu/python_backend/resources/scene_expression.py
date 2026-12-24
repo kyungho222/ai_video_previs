@@ -85,3 +85,23 @@ def _scene_expression_body(sample,pose,values):
                     z+=unease*(.10+.055*_scene_math.sin(8*elapsed))
                     x-=unease*.055
             pose['joints'][side+'_'+part]=[x,y,z]
+
+
+def _scene_expression_mouth(ident, head):
+    from mathutils import Matrix
+    result = []
+    compensation = Matrix.Diagonal((*[1/v for v in head.scale],1.))
+    for label in ('L','Center','R'):
+        part = _scene_primitive(ident+'_Expression_'+label,'sphere',(0,0,0),(1,1,1),(.18,.08,.07),head)
+        part.matrix_parent_inverse = compensation
+        result.append(part)
+    return result
+
+
+def _scene_expression_mouth_key(parts, values, frame):
+    corner, width, opening = values[3:6]
+    for side,part in zip((-1,0,1),parts):
+        part.location = (side*.025*width,.118-.005*abs(side),-.058+abs(side)*corner)
+        part.scale = (.033*width,.012,max(.007,opening*.43) if not side else .008)
+        part.rotation_euler = (0,-side*max(-.55,min(.55,corner*20)),0)
+        _pv_key(part,frame)

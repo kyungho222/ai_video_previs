@@ -12,7 +12,40 @@ from ..integrations.remote_tools import call_tool, result_data, settle_operation
 PROJECT_LOOKUP_DELAYS = (0, 1, 3)
 PROJECT_LOOKUP_PAGE_LIMIT = 5
 PROJECT_LOOKUP_TIMEOUT_SECONDS = 45
-PROJECT_RPC_ERRORS = (RuntimeError, TimeoutError, ConnectionError, httpx.RequestError)
+PROJECT_RATE_LIMIT_WAIT_SECONDS = 8
+PROJECT_RATE_LIMIT_MAX_PAUSE = 30
+
+
+class ExternalPrevisError(RuntimeError):
+    '''Exterior transport failed without invalidating the prepared scene.'''
+
+
+class DeferredPrevisConnection:
+    def __init__(self, agent):
+        self.agent = agent
+        self.checked = False
+
+    async def ready(self, job, emit):
+        if not self.checked:
+            try:
+                await self.agent._connect(job, emit)
+            except (RuntimeError, TimeoutError, OSError, httpx.HTTPError) as error:
+                raise ExternalPrevisError('Higgsfield 연결 실패 · 준비된 실행 데이터 보존') from error
+            self.checked = True
+
+    def __getattr__(self, name):
+        return getattr(self.agent.client, name)
+
+
+def _confirmed_rate_rejection(diagnostic):
+    return (diagnostic.get('status') == 429 and diagnostic.get('retryable') is True
+            and diagnostic.get('remoteCode') in ('RATE_LIMITED', 'TOO_MANY_REQUESTS'))
+
+
+def _rate_pause(diagnostic):
+    delay = diagnostic.get('retryAfterSeconds', PROJECT_RATE_LIMIT_WAIT_SECONDS)
+    return max(1, delay)
+PROJECT_RPC_ERRORS = (RuntimeError, TimeoutError, ConnectionError, httpx.HTTPError)
 PROJECT_UNCONFIRMED = '프로젝트 생성 여부를 확인하지 못했습니다. 중복 생성을 중단했습니다.'
 
 
@@ -43,7 +76,7 @@ def _rpc_diagnostic(error):
             code = detail.get('code')
             if type(code) is int or isinstance(code, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{2,63}', code):
                 diagnostic['remoteCode'] = code
-            for key, expected in (('status', int), ('retryable', bool)):
+            for key, expected in (('status', int), ('retryable', bool), ('retryAfterSeconds', int)):
                 if type(detail.get(key)) is expected:
                     diagnostic[key] = detail[key]
     return diagnostic
@@ -125,8 +158,17 @@ async def ensure_project(client, job, emit):
     previous = job.get('projectCreation')
     ident = None
     confirmation_source = 'create_project'
-    if not previous or previous.get('state') not in ('submitted', 'unconfirmed', 'confirmed'):
-        job['projectCreation'] = {'name': name, 'state': 'submitted'}
+    creation = previous or {'name': name, 'state': 'new'}
+    job['projectCreation'] = creation
+    while creation['state'] in ('new', 'rate_limited'):
+        if creation['state'] == 'rate_limited':
+            delay = max(0, creation['resumeAfter'] - time.time())
+            if creation['attempts'] >= 2 or delay > PROJECT_RATE_LIMIT_MAX_PAUSE:
+                raise ExternalPrevisError('Higgsfield 호출 제한 · 준비된 실행 데이터 보존')
+            emit('log', f'[previs-project] 호출 제한 · {delay:.1f}초 대기 후 같은 설계로 한 번 재개')
+            if delay:
+                await asyncio.sleep(delay)
+        creation.update(state='submitted', attempts=creation.get('attempts', 0) + 1)
         started = time.monotonic()
         emit('checkpoint', None)
         try:
@@ -140,9 +182,17 @@ async def ensure_project(client, job, emit):
         except PROJECT_RPC_ERRORS as error:
             diagnostic = {'result': 'call_failed', **_rpc_diagnostic(error)}
         diagnostic['seconds'] = round(time.monotonic() - started, 2)
-        job['projectCreation']['createDiagnostic'] = diagnostic
+        creation['createDiagnostic'] = diagnostic
         if diagnostic['result'] != 'id_received':
             _project_log(emit, '생성 응답', diagnostic)
+        if diagnostic.get('status', diagnostic.get('httpStatus')) == 429:
+            creation['resumeAfter'] = time.time() + _rate_pause(diagnostic)
+            if _confirmed_rate_rejection(diagnostic):
+                creation['state'] = 'rate_limited'
+            else:
+                # The provider did not confirm rejection. Wait before read-only reconciliation.
+                creation['state'] = 'unconfirmed'
+            emit('checkpoint', None)
 
     if not isinstance(ident, str) or not ident:
         confirmation_source = 'list_projects'
@@ -150,6 +200,11 @@ async def ensure_project(client, job, emit):
         emit('checkpoint', None)
         emit('log', f'[previs-project] 목록 확인 시작 · 이름={name} · 회당 최대 {PROJECT_LOOKUP_PAGE_LIMIT}페이지')
         lookup_started = time.monotonic()
+        pause = max(0, creation.get('resumeAfter', 0) - time.time())
+        if pause > PROJECT_RATE_LIMIT_MAX_PAUSE:
+            raise ExternalPrevisError(PROJECT_UNCONFIRMED)
+        if pause:
+            await asyncio.sleep(pause)
         lookup_error = None
         try:
             ident = await _find_project(client, name, emit)
@@ -160,14 +215,14 @@ async def ensure_project(client, job, emit):
                 job['projectCreation']['lookupDiagnostic'] = {'result': 'call_failed', **lookup_error}
                 _project_log(emit, '목록 확인 실패', lookup_error)
                 emit('checkpoint', None)
-                raise RuntimeError(PROJECT_UNCONFIRMED + ' Higgsfield 인증을 다시 연결하세요.') from None
+                raise ExternalPrevisError(PROJECT_UNCONFIRMED + ' Higgsfield 인증을 다시 연결하세요.') from None
         lookup = {'result': 'confirmed' if ident else 'call_failed' if lookup_error else 'no_confirmed_match',
                   'seconds': round(time.monotonic() - lookup_started, 2), **(lookup_error or {})}
         job['projectCreation']['lookupDiagnostic'] = lookup
         if not ident:
             _project_log(emit, '목록 확인 결과', lookup)
             emit('checkpoint', None)
-            raise RuntimeError(PROJECT_UNCONFIRMED)
+            raise ExternalPrevisError(PROJECT_UNCONFIRMED)
     job['sceneProjectId'] = ident
     job['remoteProjects'] = [ident]
     job['projectCreation'].update(state='confirmed', confirmationSource=confirmation_source)

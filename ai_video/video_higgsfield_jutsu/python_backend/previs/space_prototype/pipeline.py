@@ -79,7 +79,8 @@ def layout_subjects(space, scene):
     subjects, proxies = [], {}
     for fixture in space["fixtures"]:
         subjects.append({"id": fixture["id"], "kind": "prop", "label": fixture["label"],
-                         "shape": "box", "size": fixture["size"], "position": [*fixture["center"], 0],
+                         "shape": "box", "size": fixture["size"],
+                         "position": [*fixture["center"], fixture.get("baseHeight", 0)],
                          "yaw": fixture.get("yaw", 0), "geometryLocked": True, "sizeMode": "dimensions",
                          "color": fixture.get("color", [.56, .42, .31]),
                          **({"propType": fixture["propType"]} if "propType" in fixture else {})})
@@ -102,6 +103,9 @@ def layout_subjects(space, scene):
 
 
 def selection_request(space, scene):
+    from .connected_space import connected_space
+
+    space = connected_space(space)
     actors = [row["id"] for row in scene["cast"] if row.get("kind", "human") == "human"]
     targets = [row["id"] for row in space["fixtures"]] + list(space["zones"]) + [
         row["id"] for row in scene["cast"]] + ["camera"]
@@ -115,6 +119,9 @@ def selection_request(space, scene):
         "input": {"story": scene["story"], "duration": scene["duration"],
                   "location": space["summary"], "marks": list(space["zones"]),
                   **({"walkableAreas": list(space["walkableAreas"])} if space.get("walkableAreas") else {}),
+                  **({"rooms": list(space["roomBounds"]), "connections": [
+                      {key: row[key] for key in ("id", "from", "to")} for row in space["roomConnections"]]}
+                     if space.get("roomBounds") else {}),
                   "fixtures": [{key: fixture[key] for key in ("id", "label", "support") if key in fixture}
                                for fixture in space["fixtures"]],
                   "cast": [{key: actor[key] for key in ("id", "label", "mark")} for actor in scene["cast"]],
@@ -190,7 +197,7 @@ def camera_plan(scene, adjustments=None):
         if type(allow_occlusion) is not bool:
             raise ValueError("allowOcclusion must be a boolean shot constraint.")
         policy = {"reference": "world", "view": "any", "allowOcclusion": allow_occlusion,
-                  "lockAzimuth": "view" in shot}
+                  "lockAzimuth": "view" in shot or "relativeView" in declared}
         if sweep:
             policy["authoredViewPath"] = True
         camera = {"focus": list(focus), "framing": framing, "movement": movement,
@@ -256,11 +263,13 @@ def delivery(space, scene, plan, decisions, performance, *, direction=None, stat
 
 
 def build(case, checkpoints):
+    from .connected_space import connected_space
+
     scene = case["scenario"]
     duration = scene["duration"]
     if type(duration) not in (int, float) or not math.isfinite(duration) or not 0 < duration <= 120:
         raise ValueError("Invalid clip duration.")
-    space = checkpoints.stage("02_space", case["space"], lambda: case["space"])
+    space = checkpoints.stage("02_space", case["space"], lambda: connected_space(case["space"]))
     checkpoints.stage("03_space_validation", space, lambda: validate_space(space))
     layout = checkpoints.stage("04_placement", [space, scene["cast"]], lambda: layout_subjects(space, scene))
     selections = case["selections"]
@@ -290,7 +299,12 @@ def build(case, checkpoints):
             "background": space.get("background", [.18, .19, .21])}
     paths = checkpoints.stage("07_motion_validation", [space, base, duration], lambda: check_paths(space, base, duration))
     shots = checkpoints.stage("08_camera", resolved_shots, lambda: resolved_shots)
-    plan = {**base, "scenes": shots, "spatialContext": {"setGeometry": physical_set_geometry(space)}}
+    context = {"setGeometry": physical_set_geometry(space)}
+    if space.get("roomBounds"):
+        context["connectedStage"] = {"rooms": space["roomBounds"], "connections": [
+            {key: row[key] for key in ("id", "from", "to", "aperture", "vertical")}
+            for row in space["roomConnections"]]}
+    plan = {**base, "scenes": shots, "spatialContext": context}
     def review():
         validate_scene(plan, duration)
         cast = layout["proxies"]
@@ -348,6 +362,8 @@ def main():
     if args.space:
         case["space"] = read(args.space)
     output = args.output.resolve()
+    from .connected_space import connected_space
+    case["space"] = connected_space(case["space"])
     checkpoints = Checkpoints(output, args.from_stage)
     scene = case["scenario"]
     if args.repair_patch:
@@ -412,7 +428,8 @@ def main():
         report["requiredActionsPendingVerification"] = [row["actionId"] for row in status
                                                         if row["criticalBlocking"] and not row["blockingVerified"]]
         report["renderReview"] = ("review_required" if not evaluated["validation"]["passed"] or evaluated["wallOcclusions"]
-                                  or evaluated["evaluatedPaths"]["issues"] or report["requiredActionsPendingVerification"]
+                                  or evaluated["evaluatedPaths"]["issues"] or evaluated.get("connectedCameraBlockedFrames")
+                                  or report["requiredActionsPendingVerification"]
                                   else "passed")
     if args.compare:
         baseline = read(args.case.with_name(case["baseline"]))

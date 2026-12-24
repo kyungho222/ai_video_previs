@@ -1,11 +1,12 @@
 """Keep source-backed travel through an identified boundary distinct from obstacle avoidance."""
 import re
+import math
 
 from ..resources.scene_motion import _scene_rotate_xy, face_camera_yaw, sample_track
 
 _IN = re.compile(r"들어(?:오|와|온|가|갔|간)|진입|\b(?:enter\w*|(?:walk|run|step)\w*\s+into)\b", re.I)
 _OUT = re.compile(r"나(?:오|와|온|가|갔|간)|퇴장|\b(?:exit\w*|(?:walk|run|step)\w*\s+out)\b", re.I)
-_THROUGH = re.compile(r"통과|가로지|건너|넘어서|\b(?:cross\w*|through)\b", re.I)
+_THROUGH = re.compile(r"통과|가로지|건너|넘어서|지나(?:서|가|간|갔|\s|$)|\b(?:cross\w*|through)\b", re.I)
 _OPEN = re.compile(r"열(?:고|어|면서|고서)|개방|\bopen\w*\b", re.I)
 _NEGATED = re.compile(r"않|못\s*하|금지|\b(?:not|never|without)\b", re.I)
 
@@ -197,7 +198,10 @@ def prepare_passage_tracks(plan, request, *, mentions):
                 if track.get('motionPath') and passage_path(objects[passage['boundary']],
                         [passage['startPosition'], *track['motionPath'], passage['endPosition']]) != passage['orientation']:
                     track.pop('motionPath')
-                opened = restore_opening(passage, track, tracks, objects[passage['boundary']])
+                boundary = objects[passage['boundary']]
+                opened = restore_opening(passage, track, tracks, boundary)
+                if left == 0 and not opened and _source_initial_open(passage['sourceQuote'], boundary):
+                    boundary['doorInitialOpen'] = True
                 changes.append({'subject': actor, 'reason': 'source_boundary_crossing_preserved',
                                 'previousDestination': before, 'inserted': inserted, 'openingRestored': opened, **passage})
                 break
@@ -210,15 +214,78 @@ def prepare_passage_tracks(plan, request, *, mentions):
     return changes, issues
 
 
-def restore_opening(passage, track, tracks, boundary):
-    """Use the existing component operation for fixtures that support opening."""
+_INITIAL_OPEN_DOOR = re.compile(
+    r'열려\s*있는\s*(?:문|출입구)|열린\s*(?:문|출입구)|'
+    r'\b(?:already\s+)?open\s+(?:doorway|door)\b', re.I)
+
+
+def _source_initial_open(quote, boundary):
+    from ..resources.scene_props import scene_prop_key
+
+    return scene_prop_key(boundary) == 'door' and bool(_INITIAL_OPEN_DOOR.search(quote))
+
+
+def _opening_operation(boundary, quote):
     from ..resources.scene_interaction import _OPERATION_KINDS
     from ..resources.scene_props import scene_prop_key
 
     key = scene_prop_key(boundary)
-    operation = next((action for action in ('open_door', 'open_slide')
-                      if key in _OPERATION_KINDS[action]), None)
-    if not operation or not _OPEN.search(passage['sourceQuote']):
+    return next((action for action in ('open_door', 'open_slide')
+                 if _OPEN.search(quote) and key in _OPERATION_KINDS[action]), None)
+
+
+def repair_opening_reservations(plan, request, conflicts):
+    """Use the authored fixture operation before a generic hold reserves that hand."""
+    from .scene_execution_links import _mentions_entity
+    from .scene_intent import source_scene_sections
+
+    sections = source_scene_sections(request) or [{'text': request}]
+    objects = {row['id']: row for row in plan['subjects']}
+    tracks = plan['tracks']
+    changes = []
+    for conflict in conflicts:
+        if conflict.get('kind') != 'occupied_hand':
+            continue
+        actor, hand, start = (conflict[key] for key in ('subject', 'hand', 'start'))
+        candidates = []
+        for target in (conflict['heldProp'], conflict['target']):
+            if any(link.get('prop') == target for link in plan.get('initialOwnership', ())):
+                continue
+            fixture = objects[target]
+            for row in tracks:
+                if (row['subject'] != actor or row.get('target') != target or row['action'] != 'hold'
+                        or row.get('ownership') not in (None, 'keep') or (row.get('hand') or 'right') != hand
+                        or row['start'] > start):
+                    continue
+                shot_index = next((i for i, shot in enumerate(plan['scenes'])
+                                   if shot['start'] <= row['start'] < shot['end']), None)
+                if shot_index is None:
+                    continue
+                card = row.get('sourceCard', plan['scenes'][shot_index].get('sourceCard', shot_index))
+                if not 0 <= card < len(sections):
+                    continue
+                for quote, _ in _passage_clauses(sections[card]['text']):
+                    humans = [obj for obj in objects.values() if obj['kind'] == 'human']
+                    actors = [obj['id'] for obj in humans if _mentions_entity(quote, obj)]
+                    if not actors and len(humans) == 1:
+                        actors = [humans[0]['id']]
+                    if actors != [actor] or not _mentions_entity(quote, fixture):
+                        continue
+                    if operation := _opening_operation(fixture, quote):
+                        candidates.append((row, operation, quote))
+        if len(candidates) == 1:
+            row, operation, quote = candidates[0]
+            row['action'] = operation
+            row.pop('ownership', None)
+            changes.append({'reason': 'boundary_opening_is_not_possession', 'subject': actor, 'target': row['target'],
+                            'sourceQuote': quote, 'start': row['start'], 'end': row['end'], 'action': operation})
+    return changes
+
+
+def restore_opening(passage, track, tracks, boundary):
+    """Use the existing component operation for fixtures that support opening."""
+    operation = _opening_operation(boundary, passage['sourceQuote'])
+    if not operation:
         return False
     related = [row for row in tracks if row['subject'] == track['subject']
                and row.get('target') == passage['boundary'] and row['start'] < track['end']
@@ -231,6 +298,7 @@ def restore_opening(passage, track, tracks, boundary):
     if len(actions) != 1:
         return False
     actions[0]['action'] = operation
+    actions[0].pop('ownership', None)
     return True
 
 
@@ -282,6 +350,64 @@ def measured_passages(design, runtime):
                         'start': start, 'end': end, 'sourceBeat': track.get('sourceBeat'),
                         'sourceCard': track.get('sourceCard'), 'measuredSamples': len(times),
                         'measuredStart': world_path[0], 'measuredEnd': world_path[-1]})
+    return results
+
+
+_SCREEN_EXIT = re.compile(
+    r'(?:화면|프레임|앵글)\s*(?:(?:밖|외부).{0,18}(?:나가|나간|벗어|사라)|을? 벗어)|'
+    r'\b(?:exits? (?:the )?(?:frame|shot)|(?:walks?|runs?|moves?) out of frame|leaves? the frame|'
+    r'disappears? from view)\b', re.I)
+_DISAPPEARANCE = re.compile(r'사라|\bdisappear\w*\b', re.I)
+_NO_EXIT = re.compile(r'않|금지|\b(?:not|never)\b', re.I)
+
+
+def classify_frame_departures(plan, runtime, source):
+    """Record source-backed exits separately, without waiving existing framing checks."""
+    from .scene_execution_links import _mentions_entity
+    from .scene_intent import source_scene_sections
+
+    shots = plan.get("scenes", ())
+    sections = source_scene_sections(source) or [{"text": source}]
+    camera = {row["frame"]: row for row in runtime.get("cameraSamples", ())}
+    people = {row['id']: row for row in plan.get('subjects', ()) if row.get('kind') == 'human'}
+    groups = {}
+    for warning in runtime.get("projectionWarnings", ()):
+        frame = warning["frame"]
+        if "outside_frame" in warning.get("issues", ()) and frame in camera:
+            groups.setdefault((camera[frame]["shot"], tuple(warning.get("focus", ()))), set()).add(frame)
+    if not groups:
+        return []
+    passages = measured_passages(plan, runtime)
+    results = []
+    for (index, focus), frames in groups.items():
+        if not 0 <= index < len(shots):
+            continue
+        shot = shots[index]
+        card = shot.get("sourceCard", index)
+        text = sections[card]["text"] if type(card) is int and 0 <= card < len(sections) else ""
+        clauses = [clause for clause in re.split(r'[.!?。;\n]', text) if not _NO_EXIT.search(clause)]
+        explicit = [clause for clause in clauses if _SCREEN_EXIT.search(clause)]
+        bound_exit = len(focus) == 1 and focus[0] in people and any(
+            len(people) == 1 or [key for key, row in people.items() if _mentions_entity(clause, row)] == list(focus)
+            for clause in explicit)
+        disappearance = any(_DISAPPEARANCE.search(clause) for clause in clauses)
+        ordered = sorted(frames)
+        first, last = ordered[0], ordered[-1]
+        shot_end = max(frame for frame, row in camera.items() if row["shot"] == index)
+        prior = camera.get(first - 1, {})
+        origin = prior.get("position")
+        fixed = bool(origin) and all(camera[frame].get("position") is not None
+                                     and math.dist(camera[frame]["position"], origin) <= .05 for frame in ordered)
+        verified = (bound_exit and fixed and shot["camera"]["movement"] == "locked"
+                    and last == shot_end and len(ordered) == last - first + 1
+                    and prior.get("shot") == index
+                    and any(passage["subject"] == focus[0] and passage.get("sourceCard") == card
+                            and passage["direction"] == "outward" and passage["end"] <= (first - 1)/24 + 1/24
+                            for passage in passages))
+        status = ("intentional_exit_verified" if verified else
+                  "possible_exit_unverified" if explicit or disappearance else "unexpected_screen_departure")
+        results.append({"shot": index, "focus": list(focus), "firstFrame": first, "lastFrame": last,
+                        "samples": len(ordered), "status": status})
     return results
 
 

@@ -142,7 +142,8 @@ class MediaArchive:
             raise ArchiveError("장면 작업 식별자가 올바르지 않습니다.")
         projects = [value for value in job.get("remoteProjects", [])
                     if isinstance(value, str) and re.fullmatch(UUID, value)]
-        if not projects:
+        local = (job.get('executionStructure') or {}).get('renderer') == 'local_blender'
+        if not projects and not local:
             return
         media_projects = {}
         for index, item in enumerate(job.get("media", [])):
@@ -186,8 +187,10 @@ class MediaArchive:
                 data[field] = job[field]
         if job.get('pipelineTiming'):data['pipelineTiming']=job['pipelineTiming']
         for field in ('initialDesignModel','repairModel','runtimeCorrectionBudget','runtimeCorrectionAttempts','runtimeRepairDesignBudget','pythonValidationWarnings','previsFallback','hybridMotion','executionPreflight','designCoverage','sceneRenderGate','previsRegeneration','previsControlHolds','previsDisplayChanges','scopedPreflight','aiRepairBudget','previsVisualReviews',
-                      'previsExecution','executionStructure','requiredActionTrace','modelCallTrace',
-                      'spatialQualityWarnings','spatialShotDesign'):
+                      'previsExecution','executionStructure','requiredActionTrace','requiredLocomotion','modelCallTrace',
+                      'spatialQualityWarnings','spatialShotDesign','spatialArrivalMarkers','spatialCapabilityReview',
+                      'spatialRawDesign','spatialNormalizedDesign','spatialImplementation','spatialBackgroundImages','observedCameraCards',
+                      'scopedRepairResponses'):
             if field in job:data[field]=job[field]
         target = self.safe_path(Path("runtime/archive") / ("scene-" + job_id + ".json"))
         target.parent.mkdir(parents=True, exist_ok=True)

@@ -360,7 +360,7 @@ async def _adapt_structural_fields(request, response, job, *, source, duration, 
         return adapted
 
 
-def semantic_field_items(direction, source, *, sections=None):
+def semantic_field_items(direction, source, *, sections=None, observed_camera_cards=()):
     """Small existing-field repairs only; no full scene redesign or guessed identity."""
     from .scene_intent import source_scene_sections
     from ..assets.asset_object_bindings import character_role_terms
@@ -421,7 +421,7 @@ def semantic_field_items(direction, source, *, sections=None):
                     'context':{'source':str(excerpt)[:1800],'subjectId':action['subject'],
                         'subjects':[{'id':s['id'],'label':s['label']} for s in subjects],
                         'intent':beat.get('intent',''),'issue':'target_relative_movement_without_target'}})
-    represented={b.get('card') for b in direction.get('beats',[]) if b.get('actions')}
+    represented={b.get('card') for b in direction.get('beats',[]) if b.get('actions')} | set(observed_camera_cards)
     missing=[i for i in range(len(sections)) if i not in represented]
     if missing:
         from .scene_direction import DIRECTION_SCHEMA
@@ -543,13 +543,14 @@ def internal_beat_items(direction, source):
     return items
 
 
-def semantic_completion_handoff(direction, source, *, sections=None):
+def semantic_completion_handoff(direction, source, *, sections=None, observed_camera_cards=()):
     """Keep unresolved source intent distinct from measured previs implementation."""
     from .scene_intent import source_scene_sections
     rows=[]
     if sections is None:
         sections = source_scene_sections(source)
-    for item in semantic_field_items(direction, source, sections=sections):
+    for item in semantic_field_items(direction, source, sections=sections,
+                                     observed_camera_cards=observed_camera_cards):
         context=item['context']
         row={'path':item['path'],'reason':context['issue'],
              'completionTarget':'final_video_model','implementation':'not_implemented_in_previs',

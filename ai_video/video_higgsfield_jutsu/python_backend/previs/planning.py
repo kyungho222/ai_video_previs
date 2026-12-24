@@ -4,7 +4,8 @@ import time
 import hashlib
 from ..policy.creative_policy import FRONT_CAMERA_RULE, KOREAN_ATMOSPHERE_RULE
 from ..scene.object_union import (extract_prompt_hints, build_object_registry,
-                           bind_object_registry, verify_execution_registry, recover_registered_objects)
+                           bind_object_registry, verify_execution_registry, recover_registered_objects,
+                           OBJECT_REFERENCE_FIELDS, OBJECT_REFERENCE_LISTS)
 from ..scene.scene_contract import legacy_plan
 from ..scene.scene_response_adapter import extract_scene_object
 from ..scene.scene_direction import direction_wire_schema, flatten_card_beats
@@ -93,7 +94,7 @@ def _verify_execution(execution, job, emit):
 
 def _delegate_unregistered_subjects(direction, report, job, emit):
     rejected = {row['id']: row['label'] for row in report['candidates']
-                if row['status'] == 'unresolved' and isinstance(row.get('id'), str)}
+                if row['status'] == 'unresolved' and not row.get('requiredCast') and isinstance(row.get('id'), str)}
     if not rejected:
         return
     # A duplicate ID cannot be removed by identity without removing another actor.
@@ -106,42 +107,99 @@ def _delegate_unregistered_subjects(direction, report, job, emit):
         entry = {'id': key, 'label': label}
         records.append({'reason': 'subject_delegated', 'objectId': key, 'label': label,
                         'status': 'unverified', 'completionTarget': 'final_video_model'})
-    direction['subjects'] = [row for row in direction['subjects'] if row['id'] not in rejected]
-    for row in direction['subjects']:
-        state = row.get('initialState') or {}
-        if state.get('facingTarget') in rejected:
-            state.update(facingTarget=None, facingPart=None)
-    for field, keys in [('relations', ('subject', 'target')), ('initialOwnership', ('owner', 'prop'))]:
-        if field in direction:
-            direction[field] = [row for row in direction[field] if all(row.get(k) not in rejected for k in keys)]
-    for requirement in direction.get('requirements', []):
-        if 'subjects' in requirement:
-            requirement['subjects'] = [key for key in requirement['subjects'] if key not in rejected]
+    records_by_id = {row['objectId']: row for row in records}
+
+    def record_reference(path, value, affected):
+        for ident in affected:
+            record = records_by_id[ident]
+            record.setdefault('relatedReferences', []).append({'path': path, 'value': deepcopy(value)})
+
     for beat in direction.get('beats', []):
-        kept = []
         for action in beat.get('actions', []):
-            fields = ('subject', 'target', 'interactionTarget', 'releaseTarget')
-            affected = {action.get(field) for field in fields}.intersection(rejected)
-            if not affected:
-                kept.append(action)
-                continue
-            for record in records:
-                if record['objectId'] in affected:
-                    record.setdefault('relatedActions', []).append({
-                        'card': beat.get('card'), 'action': action.get('action'),
-                        **{key: action[key] for key in fields if action.get(key)}})
-        beat['actions'] = kept
-        continuity = beat.get('continuity') or {}
-        for field, keys in (('endStates', ('subject', 'target')), ('heldAfter', ('owner', 'prop'))):
-            if field in continuity:
-                continuity[field] = [row for row in continuity[field] if all(row.get(key) not in rejected for key in keys)]
-        for shot in [beat, *beat.get('cameraShots', [])]:
-            camera = shot.get('camera') or {}
-            if camera.get('focus'):
-                camera['focus'] = [key for key in camera['focus'] if key not in rejected] or None
+            for field in OBJECT_REFERENCE_FIELDS:
+                ident = action.get(field)
+                if isinstance(ident, str) and ident in records_by_id:
+                    actions = records_by_id[ident].setdefault('relatedActions', [])
+                    entry = {'card': beat.get('card'), **deepcopy(action)}
+                    if entry not in actions:
+                        actions.append(entry)
+
+    def prune(node, path=''):
+        if not isinstance(node, dict):
+            return
+        for key, value in node.items():
+            child_path = f'{path}.{key}' if path else key
+            if isinstance(value, dict):
+                if key == 'initialState' and value.get('facingTarget') in rejected:
+                    record_reference(f'{child_path}.facingTarget', value['facingTarget'], [value['facingTarget']])
+                    value.update(facingTarget=None, facingPart=None)
+                prune(value, child_path)
+            elif isinstance(value, list):
+                kept = []
+                for index, item in enumerate(value):
+                    item_path = f'{child_path}[{index}]'
+                    affected = set()
+                    if isinstance(item, dict):
+                        affected = {ref for field, ref in item.items()
+                                    if field in OBJECT_REFERENCE_FIELDS | {'speaker'}
+                                    and isinstance(ref, str) and ref in rejected}
+                        if key == 'subjects' and item.get('id') in rejected:
+                            affected.add(item['id'])
+                        if key == 'cameraShots':
+                            focus = (item.get('camera') or {}).get('focus')
+                            if focus and all(ident in rejected for ident in focus):
+                                affected.update(focus)
+                    elif key in OBJECT_REFERENCE_LISTS and isinstance(item, str) and item in rejected:
+                        affected.add(item)
+                    if affected:
+                        record_reference(item_path, item, affected)
+                    else:
+                        prune(item, item_path)
+                        kept.append(item)
+                node[key] = None if key == 'focus' and value and not kept else kept
+
+    prune(direction)
     _record_validation_warning(job, {'issues': records}, 'subject_handoff')
     if emit:
         emit('log', '[previs-validation] 미등록 객체와 관련 동작 영상 위임 · ' + ', '.join(rejected.values()))
+
+
+def _record_skipped_spatial_references(job, report, stage, emit):
+    if job.get('previsExecution') != 'spatial_v1':
+        return
+    semantic = job.get('spatialDesignForExecution') or job.get('spatialRawDesign') or {}
+    spatial_ids = {row['id'] for key in ('areas', 'environment') for row in semantic.get(key, ())
+                   if isinstance(row, dict) and 'id' in row}
+    spatial_ids.update(row.get('objectId') for row in semantic.get('openings', ()) if isinstance(row, dict))
+    spatial_ids.discard(None)
+    unresolved = [issue for issue in report['issues'] if issue.get('objectId') in spatial_ids
+                  and issue.get('message') == 'reference requires a registered scene object']
+    if not unresolved:
+        return
+
+    skipped, remaining = [], []
+    for entry in report.get('deferredActions', ()):
+        if entry['issues'] and all(issue in unresolved for issue in entry['issues']):
+            skipped.append({**entry, 'status': 'skipped'})
+        else:
+            remaining.append(entry)
+    if skipped:
+        report['deferredActions'] = remaining
+
+    # The registry has already neutralized actions with broken references.
+    # Record these skips independently of warnings sent to the video model.
+    report['skippedSpatialReferences'] = deepcopy(unresolved)
+    report['skippedSpatialActions'] = deepcopy(skipped)
+    report['issues'] = [issue for issue in report['issues'] if issue not in unresolved]
+    records = job.setdefault('spatialReferenceSkips', [])
+    for issue in unresolved:
+        entry = {**issue, 'stage': stage, 'status': 'skipped'}
+        if entry in records:
+            continue
+        records.append(entry)
+        if emit:
+            emit('log', f"[previs-space] 미확정 공간 참조 스킵 · {stage} · "
+                 f"{issue['path']} · {log_message(issue['objectId'])[:80]}")
 
 
 def _registered_direction(value, job, source, *, stage='registry',emit=None, warning_only=False):
@@ -169,13 +227,18 @@ def _registered_direction(value, job, source, *, stage='registry',emit=None, war
         if getattr(error, 'object_registry_report', None):
             record(error.object_registry_report)
         raise
+    _record_skipped_spatial_references(job, report, stage, emit)
     record(report)
+    cast_errors = [issue for issue in report['issues'] if issue.get('kind') == 'required_cast_unresolved']
+    if cast_errors:
+        raise SceneObjectLinkError('필수 등장인물 연결 검증 실패', cast_errors, stage=stage)
     if warning_only and any(row['status'] == 'unresolved' for row in report['candidates']):
         _delegate_unregistered_subjects(result, report, job, emit)
         if not result.get('subjects'):
             raise SceneObjectLinkError('프리비즈 실행 객체 없음', [{'path': 'subjects',
                                        'message': 'no validated proxy subjects'}], stage=stage)
         result, report = bind_object_registry(result, registry, source, warning_only=True)
+        _record_skipped_spatial_references(job, report, stage, emit)
     _record_validation_warning(job,report,stage)
     reject_invalid_object_links(job, report['issues'], stage)
     if report.get('normalizationChanges'):
@@ -269,7 +332,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         {key: value for key, value in row.items() if key != 'assetIds'}
         for row in registry['objects']
     ]}
-    if not repairing:
+    if not repairing and job.get('previsExecution') != 'spatial_v1':
         from ..layout.prop_layout import PROFILES, default_prop_spec
         from ..resources.scene_props import scene_prop_key
         prop_defaults = {}
@@ -333,7 +396,8 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
     if revising and not stored_cards and len(cards) != len(job.get('scenarioTitles') or ()):
         # A numbered patch may name only the edited cards. It does not define the output inventory.
         cards = []
-    group_cards = bool(job.get('regenerateIncomplete') and cards and not repairing)
+    compact_spatial = not repairing and not revising and job.get('previsExecution') == 'spatial_v1' and job.get('spatialLayout') is None
+    group_cards = bool(job.get('regenerateIncomplete') and cards and not repairing and not compact_spatial)
     if job.get('scenarioDirection'):
         payload['directionUse'] = ('Preserve the approved story and explicit timing. A speak action is only a preview '
                                    'marker for an existing utterance. Link dialogue requirements to the exact source '
@@ -342,12 +406,22 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                                    'dialogue or paraphrase speech in those fields. Carry state between scenes and shots. '
                                    'Internal animation timing estimates apply to previs only.')
     if cards:
+        # Refer to exact request text once instead of repeating each card.
+        prompt_text = payload['request']
+        card_references = {}
+        cursor = 0
+        for index, section in enumerate(cards):
+            text = section['text']
+            offset = prompt_text.find(text, cursor) if text and not repairing else -1
+            if offset >= 0:
+                card_references[index] = [offset, offset + len(text)]
+                cursor = offset + len(text)
         payload['sourceCards'] = [
             {'card': i, 'heading': section['heading'], 'range': section.get('range'),
              **({'outputGroup': f'card_{i}'} if group_cards else {}),
              **({'wardrobeAssignments': section['wardrobeAssignments']} if section.get('wardrobeAssignments') else {}),
-             **({'text': section['text']} if group_cards or (
-                 stored_cards and section['text'] not in current_request) else {})}
+             **({'requestTextRange': card_references[i]} if i in card_references else
+                {'text': section['text']} if group_cards or stored_cards else {})}
             for i, section in enumerate(cards)
         ]
     gemma_initial = not repairing and model in ('gemma4-26b-a4b-it', 'google/gemma-4-26B-A4B-it')
@@ -379,7 +453,29 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
     for key in ('history', 'baseline', 'scenarioTitles', 'pythonExtractedHints'):
         if key in payload and not payload[key]:
             del payload[key]
-    messages = [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}]
+    spatial_design = not repairing and job.get('previsExecution') == 'spatial_v1' and job.get('spatialLayout') is None
+    content = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+    images = []
+    if spatial_design:
+        from .spatial_phases import record_requirements
+        record_requirements(job, registry_source, registry['objects'])
+        from .full_space import background_parts
+        from .spatial_preflight import spatial_source_requirements
+        from ..scene.scene_execution_links import _mentions_entity
+        from .spatial_coverage import source_coverage
+        coverage = source_coverage(registry_source)
+        job['requiredSpatialCoverage'] = coverage
+        if coverage:
+            payload['requiredSpatialCoverage'] = [{k:v for k,v in row.items() if k != 'quote'} for row in coverage]
+        requirements = spatial_source_requirements(registry_source, registry['objects'], _mentions_entity)
+        job['sourceSpatialRequirements'] = requirements
+        if requirements:
+            payload['requiredSpatialEvidence'] = requirements
+        content = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+        images = await background_parts(job)
+        if images:
+            content = [{'type': 'input_text', 'text': content}, *images]
+    messages = [{'role': 'user', 'content': content}]
     budget_key='runtimeRepairDesignBudget' if feedback else 'designBudget'
     limit = max(RUNTIME_CORRECTION_LIMIT, int(causal_repair)) if repairing else DESIGN_ATTEMPT_LIMIT
     budget = job.setdefault(budget_key, {'used': 0, 'limit': limit})
@@ -389,6 +485,12 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
     instructions = REPAIR_INSTRUCTIONS if repairing else PLAN_INSTRUCTIONS + '\n' + KOREAN_ATMOSPHERE_RULE + '\n' + FRONT_CAMERA_RULE
     if gemma_initial:
         instructions = INITIAL_SEQUENCE_INSTRUCTIONS + '\n\n' + instructions
+    if compact_spatial:
+        from .spatial_phases import SEMANTIC_INSTRUCTIONS
+        instructions = SEMANTIC_INSTRUCTIONS + '\n' + KOREAN_ATMOSPHERE_RULE + '\n' + FRONT_CAMERA_RULE
+    if cards and card_references:
+        instructions += (' sourceCards.requestTextRange is a zero-based [start,end) character span in request;'
+                         ' use that original card text as evidence. Include explicit camera-only cards too.')
     while budget['used'] < attempt_limit:
         budget['used'] += 1
         attempt = budget['used']
@@ -401,6 +503,36 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             'text': {'format': {'type': 'json_schema', 'name': 'previs_scene_design',
                                 'strict': True, 'schema': direction_wire_schema(source=registry_source, object_registry=job['objectRegistry'], sections=cards, assets=candidates if not repairing else (), group_cards=group_cards)}},
         }
+        if spatial_design:
+            from .full_space import SPATIAL_INSTRUCTIONS, spatial_schema
+            from .spatial_execution import connected_stage_schema
+            schema = body['text']['format']['schema']
+            schema['properties']['connectedStage'] = connected_stage_schema()
+            schema['properties'] = {'spatialDesign': spatial_schema(strict=True), **schema['properties']}
+            schema['required'] = ['spatialDesign', *schema['required'], 'connectedStage']
+            body['instructions'] += '\n' + SPATIAL_INSTRUCTIONS
+            body['instructions'] += ' Reuse spatialDesign area IDs in connectedStage rooms.'
+            body['instructions'] += (
+                ' connectedStage must be a JSON object with rooms and connections arrays. For a source-described '
+                'walk between two explicitly connected interiors, give each named room and link their shared '
+                'opening. Otherwise return empty arrays. Each room needs id, label, local floor bounds '
+                '[minX,minY,maxX,maxY] and height in meters. Give the connecting side and verbatim travel '
+                'sourceQuote. Keep all character and prop placements in shared world XYZ with Z up, '
+                'and keep wall-mounted props upright. Do not duplicate structural walls for the same room.')
+        if compact_spatial:
+            from .spatial_phases import request_components, semantic_schema, source_has_dimensions
+            explicit_geometry = source_has_dimensions(registry_source)
+            schema = body['text']['format']['schema']
+            if not explicit_geometry:
+                schema['properties'].pop('connectedStage', None)
+                schema['required'].remove('connectedStage')
+                body['instructions'] = (instructions + '\n' + SPATIAL_INSTRUCTIONS.split(
+                    'If people actually cross between multiple interiors, also fill', 1)[0]
+                    + '\nUse spatialDesign.openings for actual room connections. '
+                      'Preserve path_follow, within_area, around_object, follow and alongside when requested. '
+                      'Distinguish shot transitions from in-shot camera movement.')
+            body['text']['format']['schema'] = semantic_schema(schema, explicit_geometry=explicit_geometry)
+            job['spatialDesignInput'] = request_components(payload, body, images)
         if causal_repair:
             body['instructions'] += (
                 ' Repair the causal sequence in the affected source cards. Trace prerequisite actions, '
@@ -437,19 +569,62 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             job['initialDesignModel']=actual_model
         adapter_started=time.monotonic()
         job['rawSceneModelResponse'] = response
+        if compact_spatial:
+            job['spatialDesignInput']['providerUsage'] = response.get('usage')
         if any(p.get('type') == 'refusal' for o in response.get('output', []) for p in o.get('content', [])):
             raise RuntimeError('선택 모델의 안전 정책으로 장면 설계가 거절되었습니다.')
         value = registered = None
         asset_proposals = []
         try:
             value = extract_scene_object(response)
+            if compact_spatial:
+                from .spatial_phases import record_proposal
+                record_proposal(job, value)
+            if spatial_design and 'spatialDesign' in value:
+                from .full_space import repair_environment_group
+                from .spatial_coverage import complete_spatial_coverage
+                proposal = value.pop('spatialDesign')
+                job['spatialRawDesign'] = proposal
+                proposal = await complete_spatial_coverage(request, job, proposal, registry_source, registry, emit)
+                if not (job.get('spatialCoverage') or {}).get('repair'):
+                    proposal = await repair_environment_group(request, actual_model, proposal, registry_source, job)
+                job['spatialDesignForExecution'] = proposal
+            if not repairing and 'connectedStage' in value and job.get('previsExecution') == 'spatial_v1':
+                job['autoSpatialStage'] = value.get('connectedStage')
+                value = {key: item for key, item in value.items() if key != 'connectedStage'}
             if group_cards:
                 value = flatten_card_beats(value, len(cards))
             asset_proposals = value.get('assetBindings', []) if isinstance(value, dict) and not repairing else []
             if isinstance(value, dict) and 'assetBindings' in value:
                 value = {key: item for key, item in value.items() if key != 'assetBindings'}
-            job['rawSceneDirection'] = value
-            candidate = deepcopy(value)
+            if compact_spatial:
+                from .spatial_phases import hydrate_direction
+                candidate = hydrate_direction(value, registry_source)
+            else:
+                candidate = deepcopy(value)
+            job['rawSceneDirection'] = deepcopy(candidate)
+            if job.get('previsExecution') == 'spatial_v1':
+                from .spatial_execution import bind_initial_room_positions, bind_spatial_camera_focus, bind_spatial_passage_references
+                from .spatial_route_chain import bind_environment_ids, prepare_internal_route_references
+                environment_ids = bind_environment_ids(candidate, job.get('spatialDesignForExecution'), registry_source)
+                job['spatialEnvironmentIdBindings'] = environment_ids
+                route_binding = prepare_internal_route_references(
+                    candidate, job.get('spatialDesignForExecution'), registry_source, job['objectRegistry'])
+                if route_binding:
+                    job['spatialRouteReferences'] = route_binding
+                    emit('log', f"[previs-space] 공간 참조 연결 · {len(route_binding['references'])}건")
+                elif not repairing:
+                    job.pop('spatialRouteReferences', None)
+                bind_spatial_camera_focus(candidate, job.get('spatialDesignForExecution'), registry_source)
+                bindings = bind_spatial_passage_references(
+                    candidate, job.get('spatialDesignForExecution'), registry_source)
+                placements = bind_initial_room_positions(candidate, job.get('spatialDesignForExecution'), registry_source)
+                if placements or not repairing:
+                    job['spatialInitialRoomPositions'] = placements
+                if bindings or not repairing:
+                    job['spatialPassageBindings'] = bindings
+                if bindings:
+                    emit('log', f'[previs-space] 이동 목적 공간 연결 · {len(bindings)}건')
             hand_details = omit_previs_hand_details(candidate, registry_source)
             if hand_details:
                 job.setdefault('directionAdjustments', []).extend(hand_details)
@@ -457,14 +632,29 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             if not repairing and isinstance(candidate, dict) and (
                 gemma_initial or job.get('previsMode') == 'gemma_json'
             ):
-                from .posture_support import posture_support_issues, repair_posture_support
+                from .posture_support import bind_source_seated_support, posture_support_issues, repair_posture_support
                 findings = posture_support_issues(candidate, registry_source)
                 job['postureSupportDesign'] = {'issues': findings}
+                if findings:
+                    candidate, deterministic = bind_source_seated_support(
+                        candidate, findings, candidates=job['objectRegistry'].get('candidateIds', ())
+                        if job.get('previsPartialExecution') else ())
+                    if deterministic:
+                        job['postureSupportDesign']['pythonBindings'] = deterministic
+                        findings = posture_support_issues(candidate,registry_source)
+                        emit('log',f'[previs-support] 원문에 지정된 착석 지지 연결 · {len(deterministic)}건')
                 if findings:
                     emit('log', f'[previs-support] 최초 설계 지지 누락·충돌 · {len(findings)}건')
                     revision = await repair_posture_support(request, job, candidate, registry_source, findings, emit)
                     if revision is not None:
                         candidate = revision
+            from ..layout.meeting_layout import bind_opening_table_posture
+            from ..scene.scene_ownership import normalize_source_pickup
+            bind_opening_table_posture(candidate, registry_source)
+            normalize_source_pickup(candidate, registry_source)
+            if job.get('previsPartialExecution'):
+                from ..scene.scene_ownership import normalize_previs_prop_actions
+                job.setdefault('directionAdjustments', []).extend(normalize_previs_prop_actions(candidate, registry_source))
             registered = _registered_direction(candidate, job, registry_source,stage='raw_registry',emit=emit,warning_only=True)
             adapter_source = current_request if revising else request_sources(current_request, history)
             adapter_args = {'duration': job['duration'], 'titles': job.get('scenarioTitles') or ()}
@@ -551,7 +741,8 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                 else:
                     recovered = recover_scene(recovery_input,
                         source=current_request if revising else request_sources(current_request, history), duration=job['duration'],
-                        titles=job.get('scenarioTitles') or (), skip_overlapping_actions=bool(warnings_only))
+                        titles=job.get('scenarioTitles') or (), skip_overlapping_actions=bool(warnings_only),
+                        partial_execution=bool(job.get('previsPartialExecution')))
                 _registered_direction(recovered['direction'], job, registry_source,stage='recovered_registry',emit=emit,warning_only=True)
                 _verify_execution(recovered['execution'],job,emit)
                 recovery_audit['status']='revalidated'
@@ -618,7 +809,8 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                 'unverified_track_reference': '대상 참조가 확정되지 않은 동작만 최종 영상에 위임합니다.',
                 'unverified_throw_trajectory': '던지는 팔 동작은 유지하고 미확정 소품 궤적은 최종 영상에 위임합니다.',
                 'unverified_track_physics': '실행 조건을 충족하지 못한 소품 물리 동작만 최종 영상에 위임합니다.',
-                'overlapping_action_skipped': '같은 인물의 같은 동작 채널에서 겹친 후속 동작을 건너뛰었습니다.',
+                'overlapping_action_skipped': '같은 인물의 같은 동작 채널에서 겹친 동작을 건너뛰었습니다.',
+                'invalid_execution_item_skipped': '보정할 수 없는 실행 항목을 건너뛰고 원문 지시를 유지합니다.',
                 'unverified_locomotion_prop': '이동은 유지했지만 함께 사용하는 소품과 손 연결은 미확정입니다.',
                 'unverified_continuity_deferred': '충돌하는 연속성 값은 미확정으로 남겼습니다.',
                 'unverified_movement_destination': '이동 목적지를 확정할 수 없어 프리비즈에서는 제자리를 유지하고 원래 동작을 최종 영상에 위임합니다.',
@@ -656,4 +848,5 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
     if repairing:
         budget.update(status='rejected',revalidation={'status':'failed','issues':deepcopy(failures)})
     emit('checkpoint', None)
-    raise RuntimeError('장면 정규화·실행 검증 실패: ' + str(detail))
+    raise SceneDesignError('장면 정규화·실행 검증 실패: ' + str(detail),
+                           failures[-1].get('issues') if failures else None, stage='scene_normalization')

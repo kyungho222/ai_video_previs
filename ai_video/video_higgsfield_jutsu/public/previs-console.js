@@ -88,40 +88,19 @@ export function scenarioOnlyRequirements(requirements, scenario) {
 
 const DEFAULT_PREVIS_MODE = 'gemma_json';
 
-export function bindPrevisChatModel(mode, select) {
+export function bindPrevisChatModel(select) {
   let config = null;
-  let declarativeModel = '';
-  let directModel = '';
-  const available = value => [...select.options].some(option => option.value === value && !option.disabled);
-  const sync = () => {
-    if (!config) return;
-    if (mode.value !== 'declarative') {
-      const defaultModel = available(config.directBlenderModel)
-        ? config.directBlenderModel
-        : [...select.options].find(option => option.value && !option.disabled)?.value;
-      select.value = (available(directModel) ? directModel : defaultModel) || '';
-    } else {
-      select.value = declarativeModel;
-    }
-  };
-  mode.value = DEFAULT_PREVIS_MODE;
-  sync();
-  mode.addEventListener('change', sync);
-  select.addEventListener('change', () => {
-    if (mode.value !== 'declarative') directModel = select.value;
-    else declarativeModel = select.value;
-  });
   return {
     configure(value) {
       config = value;
-      declarativeModel = select.value;
-      sync();
+      if (select.selectedOptions[0]?.disabled || !select.value) {
+        select.value = [...select.options].find(option => option.value && !option.disabled)?.value || '';
+      }
     },
-    directReady: () => Boolean(config?.directBlenderModel && select.value && available(select.value)),
-    directError: () => config && !config.directBlenderModel
-      ? '현재 서버에서 Gemma 기본 방식을 사용할 수 없습니다.'
+    ready: () => Boolean(config?.directBlenderModel && select.value && !select.selectedOptions[0]?.disabled),
+    error: () => config && !config.directBlenderModel
+      ? '현재 서버에서 Gemma JSON 방식을 사용할 수 없습니다.'
       : '사용 가능한 프리비즈 채팅 모델을 선택하세요.',
-    declarativeModel: () => declarativeModel,
   };
 }
 
@@ -180,13 +159,6 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         guideDirectoryButton.disabled = false;
       }
     });
-  }
-  const modeSelect = $('previs-mode');
-  const currentPrevisMode = () => modeSelect?.value || DEFAULT_PREVIS_MODE;
-  function selectPrevisMode(mode = DEFAULT_PREVIS_MODE) {
-    if (!modeSelect || !mode || modeSelect.value === mode) return;
-    modeSelect.value = mode;
-    modeSelect.dispatchEvent(new Event('change'));
   }
   const previsTasks = createPrevisTasks(sessionStorage, 'previs.activeJobs.v2:' + location.pathname);
   const jobChoices = new Map();
@@ -399,7 +371,6 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     if (chatSubmitting || shortformBusy || wanSubmitting.size) return;
     editorVersion++;
     previsTasks.dismissRetry();
-    selectPrevisMode();
     sourceLoadEpoch++;
     sourcesLoading = false;
     if ($('load-previs')) $('load-previs').disabled = false;
@@ -784,10 +755,9 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       message('시나리오가 수정되었습니다. 시나리오 탭에서 프리비즈 준비를 다시 눌러 주세요.', 'error');
       return;
     }
-    const previsMode = currentPrevisMode();
-    const directScript = previsMode === 'direct_blender';
-    const usesGemmaDefault = previsMode !== 'declarative';
-    const revisionJob = (revisionSettings?.mode ?? 'declarative') === previsMode ? revisionSourceJobId : null;
+    const previsMode = DEFAULT_PREVIS_MODE;
+    const executionOption = {previsExecution:'spatial_v1'};
+    const revisionJob = revisionSettings?.mode !== 'direct_blender' ? revisionSourceJobId : null;
     const duration = Number($('duration').value);
     let requirements = $('input').value.trim();
     if (!revisionJob) requirements = scenarioOnlyRequirements(requirements, scenarioPrompt);
@@ -814,7 +784,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       message('시나리오와 요청사항은 합계 8,000자 이내로 입력하세요.', 'error');
       return;
     }
-    if (refreshChatModels && (usesGemmaDefault ? !previsChatModel?.directReady() : !getWorkSettings().model)) {
+    if (refreshChatModels && !previsChatModel?.ready()) {
       setBusy(true);
       try {
         await refreshChatModels();
@@ -822,10 +792,9 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         setBusy(false);
       }
     }
-    if (currentPrevisMode() !== previsMode) return;
     const settings = getWorkSettings();
-    if (usesGemmaDefault && !previsChatModel?.directReady()) {
-      message(previsChatModel?.directError() || 'Gemma 기본 방식 설정을 불러올 수 없습니다.', 'error');
+    if (!previsChatModel?.ready()) {
+      message(previsChatModel?.error() || '프리비즈 채팅 모델을 불러올 수 없습니다.', 'error');
       return;
     }
     if (!settings.model) {
@@ -834,17 +803,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     }
     const alongsideRunningPrevis = activePrevis?.jobId && previsTasks.watching.has(activePrevis.jobId);
     const submissionSessionId = (!revisionJob && (alongsideRunningPrevis || revisionSourceJobId)) ? null : sessionId;
-    const payload = directScript ? {
-      ...settings, previsMode, duration, aspect:$('aspect').value,
-      contentFilterEnabled:settings.contentFilterEnabled !== false,
-      ...(revisionJob ? {sourceJobId:revisionJob, sessionId:submissionSessionId, message:requirements}
-        : scenarioSessionId ? {sessionId:scenarioSessionId, message:requirements, ...(scenarioDraft ? {timingMode:'event'} : {})}
-        : scenarioDraft ? {
-          message:requirements, scenarioScenes:scenarioDraft.scenes, scenarioTitle:scenarioDraft.title,
-          timingMode:'event'
-        } : {message:text})
-    } : scenarioSessionId ? {
-      ...settings, previsMode,
+    const payload = scenarioSessionId ? {
+      ...settings, ...executionOption, previsMode,
       contentFilterEnabled: settings.contentFilterEnabled !== false,
       sessionId: scenarioSessionId,
       ...(scenarioDraft ? {timingMode:'event'} : {}),
@@ -857,7 +817,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         timingMode:'event'
       } : {}),
       ...(revisionJob ? {sourceJobId:revisionJob} : {}),
-      ...settings, previsMode, duration, aspect:$('aspect').value,
+      ...settings, ...executionOption, previsMode, duration, aspect:$('aspect').value,
       scenarioTitles:pendingScenarioTitles
     };
     const submittedScenarioSessionId = scenarioSessionId;
@@ -880,7 +840,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       return;
     }
     message(requirements || '저장된 시나리오로 프리비즈를 생성합니다.', 'user');
-    const pending = pendingPrevis(directScript ? 'Gemma가 상황을 분석한 뒤 Blender 설계 코드를 작성합니다.' : '요청하신 프리비즈를 구성하고 있습니다.');
+    const pending = pendingPrevis('요청하신 프리비즈를 구성하고 있습니다.');
     let job;
     const trace = generationTrace('프리비즈 생성', '/api/previs/generate', payload);
     try {
@@ -1047,7 +1007,6 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
               previsTasks.dismissRetry();
               revisionSourceJobId = context.sourceJobId;
               revisionSettings = {duration: context.duration, aspect: context.aspect, mode: context.previsMode};
-              selectPrevisMode(context.previsMode || 'declarative');
               sessionId = context.sessionId;
               scenarioSessionId = null;
               scenarioDraft = null;
@@ -1190,7 +1149,6 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       if (item.kind === 'job' && media.length) {
         revisionSourceJobId = item.jobId;
         revisionSettings = item.duration ? {duration: item.duration, aspect: item.aspect, mode: item.previsMode} : null;
-        selectPrevisMode(item.previsMode);
         sessionId = item.sessionId;
         scenarioSessionId = null;
         scenarioDraft = null;
@@ -1383,24 +1341,6 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     let audioPicker;
     const countAssets = audio => selectedAssets.filter(asset => (asset.role === 'audio') === audio).length;
 
-    const styleControls = document.createElement('details');
-    const styleSummary = document.createElement('summary');
-    styleSummary.textContent = '캐릭터 착용 스타일 등록';
-    const styleActor = document.createElement('select');
-    styleActor.setAttribute('aria-label', '스타일 캐릭터');
-    const styleOutfit = document.createElement('select');
-    styleOutfit.setAttribute('aria-label', '스타일 복장');
-    const styleName = document.createElement('input');
-    styleName.placeholder = '프롬프트에 사용할 의상 이름';
-    styleName.setAttribute('aria-label', '스타일 이름');
-    styleName.maxLength = 120;
-    const styleRegister = document.createElement('button');
-    styleRegister.type = 'button';
-    styleRegister.textContent = '착용 참조 등록';
-    const styleStatus = document.createElement('p');
-    styleStatus.setAttribute('role', 'status');
-    styleControls.append(styleSummary, styleActor, styleOutfit, styleName, styleRegister, styleStatus);
-
     async function registerAsset(asset) {
       if (asset.id) return asset.id;
       if (asset.stylesheet) {
@@ -1417,56 +1357,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       return asset.id;
     }
 
-    styleRegister.onclick = async () => {
-      const character = styleActor.value === '' ? null : selectedAssets[Number(styleActor.value)];
-      const outfit = styleOutfit.value === '' ? null : selectedAssets[Number(styleOutfit.value)];
-      const name = styleName.value.trim();
-      if (panelLocked() || !character || !outfit || !name) {
-        styleStatus.textContent = '캐릭터와 복장 에셋을 선택하고 의상 이름을 입력하세요.';
-        return;
-      }
-      panelBusy = true;
-      updatePanel();
-      styleStatus.textContent = '저장된 착용 참조를 확인합니다. 최초 등록 시 이미지를 생성합니다…';
-      try {
-        const characterAssetId = await registerAsset(character);
-        const wardrobeAssetId = await registerAsset(outfit);
-        const consoleSettings = getWorkSettings();
-        const {db_name, chatbotid, mb_id} = consoleSettings.db_name ? consoleSettings : (workSettings ?? consoleSettings);
-        const saved = await request('/api/video/worn-styles', {
-          method: 'POST',
-          headers: {'content-type': 'application/json'},
-          body: JSON.stringify({characterAssetId, wardrobeAssetId, name, db_name, chatbotid, mb_id,
-                                usageLogEnabled: consoleSettings.usageLogEnabled})
-        });
-        styleStatus.textContent = saved.reused ? '저장된 착용 참조를 불러왔습니다. ' : '착용 참조를 저장했습니다. ';
-        const view = document.createElement('a');
-        view.href = apiUrl(saved.url);
-        view.target = '_blank';
-        view.rel = 'noopener';
-        view.textContent = '참조 이미지 보기';
-        styleStatus.append(view);
-      } catch (error) {
-        styleStatus.textContent = error.message;
-      } finally {
-        panelBusy = false;
-        renderAssets();
-        updatePanel();
-      }
-    };
-
     function renderAssets() {
-      for (const [select, role, label] of [[styleActor, 'character', '캐릭터 선택'], [styleOutfit, 'object', '복장 선택']]) {
-        const previous = select.selectedOptions[0]?.asset;
-        select.replaceChildren(new Option(label, ''));
-        selectedAssets.forEach((asset, index) => {
-          if (asset.role !== role) return;
-          const option = new Option(asset.file.name, index);
-          option.asset = asset;
-          select.append(option);
-          if (asset === previous) select.value = String(index);
-        });
-      }
       previews.replaceChildren();
       const audioLimit = config.referenceAudioLimit ?? 0;
       assetCount.textContent = '이미지 ' + countAssets(false) + '/' + (config.referenceImageLimit ?? 10) + '개 · 음원 ' + countAssets(true) + '/' + audioLimit + '개 · 이미지 에셋은 Image 번호로 참조할 수 있습니다.';
@@ -1571,7 +1462,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       },
       onStateChange: () => updatePanel()
     });
-    assets.append(stylesheetPicker.element, styleControls);
+    assets.append(stylesheetPicker.element);
     const promptHelp = document.createElement('p');
     promptHelp.className = 'wan-help';
     promptHelp.textContent = '짧은 수정 요청만 입력해도 됩니다. 생략한 카메라·행동·씬 흐름은 프리비즈와 기존 장면 설명에서 이어받습니다. 에셋 전용 방식은 영상의 실제 동작을 참조할 수 없습니다.';

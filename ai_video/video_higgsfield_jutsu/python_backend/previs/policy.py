@@ -75,11 +75,11 @@ with requirements.beats. Include prerequisites, the directed reaction and the re
 For explicitly requested physical outcomes, also add requirements with kind=measurement,
 a verbatim sourceQuote and the implementing beats. Use these machine-readable values and
 ordered subjects: gaze [actor,target]; initial_hold [holder,item] for an item already held at the start;
-acquire [holder,item] for a grip acquired on screen; retain [holder,item]; open [actor,item];
+acquire [holder,item] for a grip acquired on screen; retain [holder,item]; open [actor,item]; close [actor,item];
 hold_to_chest [holder,item]. For continued handling across a cut, retain must cover the pickup
 beat and the following handling beats. Emit separate checks for different outcomes even when
 they share a quote. Use registered IDs. A check describes the goal independently of whether the
-action was authored correctly. For readables whose covers open, use read_book to animate the cover.
+action was authored correctly. For a readable with a cover, use read_book to open it and close_book to close it.
 Split successive actions that occupy the same channel into distinct beats. A change of view, speech,
 or a generic reach is insufficient for an authored entrance, exit, or object manipulation.
 Allocate brief transitions and gestures enough time to register, and preserve the total card window.

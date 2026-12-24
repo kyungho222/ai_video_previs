@@ -70,6 +70,28 @@ def correct_scene(design, *, request=None):
             continue
         role = scene_prop_key(subject)
         use_aliases=roles.count(role)<=1
+        if (request and role in wall_objects and subject.get('sizeMode') == 'dimensions'
+                and ident not in explicit_dimensions and motion_time is None
+                and not source_requests_elevation(request, subject, use_aliases=use_aliases)):
+            width, depth, height = subject['size']
+            if 0 < height <= .25 and min(width, depth) >= 5 * height:
+                subject['size'] = [width, height, depth]
+                changes.append({'subject': ident, 'field': 'size', 'before': [width, depth, height],
+                                'after': subject['size'][:], 'reason': 'wall_fixture_dimension_axes'})
+            walls = [subjects.get(r.get('target'), {}) for r in relations
+                     if r.get('subject') == ident and r.get('kind') in ('inside', 'attached_to')]
+            walls = [wall for wall in walls if scene_environment_type(wall) == 'wall']
+            if len(walls) == 1:
+                wall = walls[0]
+                yaw = wall['yaw'] + (90 if wall['size'][1] > wall['size'][0] else 0)
+                if abs((subject['yaw'] - yaw + 90) % 180 - 90) > 1e-6:
+                    before = subject['yaw']
+                    subject['yaw'] = (yaw + 180) % 360 - 180
+                    for track in result['tracks']:
+                        if track['subject'] == ident and track['action'] == 'idle':
+                            track['yaw'] = subject['yaw']
+                    changes.append({'subject': ident, 'field': 'yaw', 'before': before,
+                                    'after': subject['yaw'], 'reason': 'wall_fixture_mount_axis'})
         if source_requests_elevation(opening, subject, use_aliases=use_aliases):
             continue
         if motion_time is not None and not any(

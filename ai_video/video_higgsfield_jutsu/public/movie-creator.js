@@ -42,6 +42,38 @@ const staleStoryboardMessage = "공용 배역·의상을 반영하려면 이미�
 const doc = () => project.document;
 const moviePath = () => "movies/" + project.id;
 
+const usageSettingsKey = "movie-creator.usage-settings";
+function usageSettings() {
+  return {
+    db_name: $("usage-db-name").value.trim() || undefined,
+    chatbotid: $("usage-chatbot-id").value.trim() || undefined,
+    mb_id: $("usage-member-id").value.trim() || undefined,
+    usageLogEnabled: $("usage-enabled").checked,
+  };
+}
+function initUsageSettings() {
+  let saved;
+  try {
+    saved = JSON.parse(localStorage.getItem(usageSettingsKey));
+  } catch { /* Use the default when browser storage is unavailable. */ }
+  const settings = saved ?? {
+    db_name: "dev_user",
+    chatbotid: "651ac4ef-9f0f-44d4-9f54-1062bd0194ea",
+    mb_id: "kyunghol",
+  };
+  $("usage-db-name").value = settings.db_name ?? "";
+  $("usage-chatbot-id").value = settings.chatbotid ?? "";
+  $("usage-member-id").value = settings.mb_id ?? "";
+  $("usage-enabled").checked = settings.usageLogEnabled !== false;
+  for (const id of ["usage-db-name", "usage-chatbot-id", "usage-member-id", "usage-enabled"]) {
+    $(id).addEventListener("change", () => {
+      try { localStorage.setItem(usageSettingsKey, JSON.stringify(usageSettings())); }
+      catch { /* The current form remains available. */ }
+    });
+  }
+}
+initUsageSettings();
+
 function el(tag, value, className) {
   const node = document.createElement(tag);
   if (value !== undefined) node.textContent = value;
@@ -818,7 +850,7 @@ function planning() {
     if (!idea) throw new Error("제작 요청을 입력하세요.");
     notice("Gemma가 기획안을 작성 중입니다.");
     const previous = doc().plan;
-    const result = await request(moviePath() + "/plan", {brief: idea, group});
+    const result = await request(moviePath() + "/plan", {...usageSettings(), brief: idea, group});
     if (!result.plan) throw new Error("구조화된 기획안을 받지 못했습니다. 서버 버전을 확인하세요.");
     doc().plan = result.plan;
     planSaveFeedback = undefined;
@@ -904,7 +936,7 @@ function storyRequestPanel() {
 function storySettings() {
   const summary = doc().summary.trim();
   if (!summary) throw new Error("기획안을 먼저 입력하세요.");
-  return {title: doc().title, summary, duration: 60, aspect: doc().aspect};
+  return {...usageSettings(), title: doc().title, summary, duration: 60, aspect: doc().aspect};
 }
 function storyboardSignature() {
   return JSON.stringify([doc().aspect,
@@ -968,7 +1000,7 @@ async function generateStoryboardImage() {
   notice("전체 장면을 한 장의 이미지 콘티로 생성 중입니다.");
   const signature = storyboardSignature();
   const lookSignature = storyboardLookSignature();
-  const result = await storyRequest("이미지 콘티 생성", moviePath() + "/storyboard", {});
+  const result = await storyRequest("이미지 콘티 생성", moviePath() + "/storyboard", usageSettings());
   if (!Array.isArray(result.frames) || result.frames.length !== doc().scenes.length) {
     throw new Error("콘티의 프레임 수가 장면 수와 일치하지 않습니다.");
   }
@@ -1158,7 +1190,7 @@ async function preparePrevis(clip, {replace, correction = ""} = {}) {
   const cast = doc().planStatus === "confirmed" ? doc().plan?.characters ?? [] : [];
   const clipCast = clip.characterIds ? cast.filter(actor => clip.characterIds.includes(actor.id)) : cast;
   attempt.previsRequest = {
-    sessionId: uuid(), duration: clip.duration, aspect: doc().aspect, assets,
+    ...usageSettings(), sessionId: uuid(), duration: clip.duration, aspect: doc().aspect, assets,
     message: correction ? message + "\n프리비즈 보정 요청: " + correction : message, scenarioTitle: clip.title,
     scenarioScenes: [{title: clip.title, prompt: clip.prompt, direction: clip.direction, durationSeconds: clip.duration}],
     ...(clipCast.length ? {
@@ -1218,7 +1250,7 @@ async function submitVideo(clip, source) {
       throw new Error("영상 모델의 인증 및 지원 길이를 확인하세요.");
     }
     const body = {
-      requestId: uuid(), source: {jobId: source.previsId, mediaIndex: source.mediaIndex},
+      ...usageSettings(), requestId: uuid(), source: {jobId: source.previsId, mediaIndex: source.mediaIndex},
       prompt: clipMessage(clip, clip.transition === "continuous" ? previousClip(clip) : null),
       duration: clip.duration, resolution: settings.resolutions[0], region: settings.region,
       provider: settings.provider, model: settings.model, assets: await checkAssets(),

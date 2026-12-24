@@ -191,6 +191,29 @@ def count_scene_review(job, kind, code, emit):
         emit("log", f"[previs-review] 장면 조회·수정 {budget['used']}/{budget['limit']}")
 
 
+def _measured_spatial_destinations(job):
+    space = job.get('spatialImplementation') or {}
+    bounds = {row['id']: row['bounds'] for row in space.get('areas', ())}
+    report = (job.get('runtimeValidation') or {}).get('boundaryPassage') or {}
+    measured = set()
+    if report.get('status') != 'verified_samples':
+        return measured
+    for binding in space.get('passageBindings', ()):
+        area = bounds.get(binding['area'])
+        if not area:
+            continue
+        for crossing in report.get('checks', ()):
+            if (crossing.get('subject') != binding['subject']
+                    or crossing.get('boundary') != binding['opening']
+                    or crossing.get('sourceCard') != binding['sourceCard']
+                    or binding['sourceQuote'] not in crossing.get('sourceQuote', '')):
+                continue
+            position = crossing.get('measuredEnd')
+            if position and area[0] < position[0] < area[2] and area[1] < position[1] < area[3]:
+                measured.add((binding['sourceCard'], binding['subject'], crossing['action']))
+    return measured
+
+
 def completion_outcome(job):
     quality = job.get('intentQuality')
     from copy import deepcopy
@@ -202,6 +225,10 @@ def completion_outcome(job):
                        'message': '요청 장면을 복구하지 못해 최소 프리비즈를 저장했습니다.'})
     issues.extend(deepcopy((job.get('executionPreflight') or {}).get('issues', [])))
     issues.extend(deepcopy((job.get('scopedPreflight') or {}).get('issues', [])))
+    space_report = job.get('spatialImplementation')
+    if isinstance(space_report, dict) and space_report.get('status') == 'incomplete':
+        issues.extend({**row, 'status': row.get('status','unverified'),
+                       'completionTarget':'previs_spatial_design'} for row in space_report.get('issues', ()))
     visual_reviews = job.get('previsVisualReviews') or ()
     if visual_reviews:
         issues.extend({**row, 'kind': 'previs_visual_review', 'stage': 'previs_visual_review',
@@ -222,10 +249,16 @@ def completion_outcome(job):
             match.update(issue)
         else:
             issues.append(issue)
+    verified_destinations = _measured_spatial_destinations(job)
     for warning in job.get('pythonValidationWarnings',[]):
-        # Keep the complete stage records in diagnostics; present the actionable
-        # detail once in the completion summary.
+        # A preflight placeholder remains in diagnostics. A measured crossing
+        # through the bound opening into the destination settles that warning.
         for row in warning.get('issues') or [warning]:
+            original = row.get('originalAction') or {}
+            cards = row.get('sourceCards') or ()
+            if (row.get('reason') == 'unverified_movement_destination' and len(cards) == 1
+                    and (cards[0], original.get('subject'), original.get('action')) in verified_destinations):
+                continue
             detail = deepcopy(row)
             detail.setdefault('kind', detail.get('reason') or 'python_validation_unmet')
             detail.setdefault('status', warning.get('status', 'warning'))
@@ -233,14 +266,23 @@ def completion_outcome(job):
                     'kind', 'path', 'subject', 'target', 'sourceQuote', 'message'
             )) for existing in issues):
                 issues.append(detail)
-    remaining=semantic_completion_handoff(job['sceneDirection'],job.get('request','')) if job.get('sceneDirection') else []
+    for skip in job.get('previsValidationSkips', ()):
+        for row in skip.get('issues', ()):
+            detail = {**deepcopy(row), 'stage': skip['stage'], 'completionTarget': 'final_video_model'}
+            detail.setdefault('status', 'unverified')
+            if not any(all(existing.get(key) == detail.get(key) for key in (
+                    'kind', 'path', 'subject', 'target', 'sourceCard', 'reason', 'message'
+            )) for existing in issues):
+                issues.append(detail)
+    remaining = semantic_completion_handoff(job['sceneDirection'], job.get('request',''),
+        observed_camera_cards=job.get('observedCameraCards', ())) if job.get('sceneDirection') else []
     for issue in remaining:
         if issue not in issues:issues.append(issue)
     from .quality_control import video_grip_detail
     completion_issues = [issue for issue in issues if issue.get('stage') != 'previs_runtime_validation'
                          and not (video_grip_detail(issue) or issue.get('passageDetail'))]
     incomplete = any(issue.get('status') != 'unverified' for issue in completion_issues) or any(
-        issue.get('completionTarget') == 'final_video_model'
+        issue.get('completionTarget') in ('final_video_model', 'previs_spatial_design')
         for issue in completion_issues
     )
     if not issues and (quality or {}).get('status') == 'mismatch':
@@ -269,15 +311,17 @@ def completion_result(job, message="프리비즈 MP4 생성이 완료되었습�
     job.update(deepcopy(outcome))
     gate = job.get('sceneRenderGate') or {}
     return {"message": message, "media": job["media"], "intentQuality": job.get('intentQuality'),
-            "previsModelHandoff": bool(gate.get('issues') or any(
+            "previsValidationSkips": deepcopy(job.get('previsValidationSkips', [])),
+            "previsModelHandoff": bool(job.get('previsValidationSkips') or gate.get('issues') or any(
                 row.get('passageDetail') for row in gate.get('videoGripDetails', ()))),
             "previsFallbackMode": (job.get('previsFallback') or {}).get('mode'), **outcome}
 
 
 async def finalize_current_previs(client, job, history, emit, *, settled_operation=None, render_source=None):
     """Retrieve a published video, or render the last settled scene, without another AI turn."""
-    if critical_visibility_issues(job.get('runtimeValidation') or {}):
-        raise RuntimeError('필수 피사체 가시성이 확보되지 않아 정상 MP4 렌더링을 시작할 수 없습니다.')
+    from .execution import gate_required_visibility
+
+    gate_required_visibility(job, job.get('runtimeValidation') or {}, emit)
     if (gate := job.get('sceneRenderGate')) and gate.get('status') not in RENDERABLE_SCENE_GATE_STATES:
         raise RuntimeError('핵심 실행 검증 결과가 확정되지 않아 MP4 렌더링을 시작할 수 없습니다.')
     if job.get("unresolvedValidation"):
@@ -400,7 +444,9 @@ async def finalize_current_previs(client, job, history, emit, *, settled_operati
             "artifactRef": {"tool": name, "arguments": arguments},
         }
         job.setdefault("media", []).append(item)
-        warnings = (operation.get("result") or {}).get("validationWarnings", [])
+        render_result = operation.get("result") or {}
+        warnings = render_result.get("validationWarnings", [])
+        gate_required_visibility(job, {"visibility": render_result.get("visibilityValidation")}, emit)
         job["finalization"].update(
             state="completed", operationId=operation["id"], qualityWarnings=warnings
         )
@@ -514,7 +560,7 @@ async def finalize_current_previs(client, job, history, emit, *, settled_operati
         )
         raise RuntimeError("초기 장면을 확정하지 못해 렌더링할 수 없습니다. 마지막 원인: " + detail)
     operation_id = "finalize-previs-" + uuid4().hex[:16]
-    render_code = render_source or "result=render_previs(allow_quality_warnings=True)"
+    render_code = render_source or "result=render_previs()"
     arguments = {
         "projectId": project_id,
         "operationId": operation_id,

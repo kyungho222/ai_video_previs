@@ -713,9 +713,10 @@ def create_video_router(service):
             options["sceneProjectId"] = explicit_project
         elif previous_job and previous_job["options"].get("sceneProjectId"):
             options["sceneProjectId"] = previous_job["options"]["sceneProjectId"]
-        original_upload = bool(mode == "video" and source.get("uploadedId") and not options.get("sceneProjectId"))
+        from .camera_mp4 import uses_original_reference_mp4
+        original_reference = uses_original_reference_mp4(source, reference_scene or {}, options, mode)
         if (not user_template and mode in ("video", "spatial_motion")
-                and character_motion == "independent" and not original_upload):
+                and character_motion == "independent" and not original_reference):
             try:
                 project_id = scene_project_id(service, source, options.get("sceneProjectId"))
             except VideoError as error:

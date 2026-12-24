@@ -16,8 +16,9 @@ from .planning import plan_scene, _record_validation_warning, reject_invalid_obj
 from .rendering import RENDERABLE_SCENE_GATE_STATES, finalize_current_previs
 from ..scene.scene_recovery import fallback_previs_scene
 from ..integrations.remote_tools import operation_recovery_needed
-from .execution import run_scene, SceneDesignError, SceneQualityGateError, execution_validation_issues
-from .projects import invoke, ensure_project
+from .execution import run_scene, SceneDesignError, SceneQualityGateError, execution_validation_issues, record_previs_validation_skip
+from .projects import ExternalPrevisError, invoke, ensure_project
+from .spatial_coverage import COVERAGE_REPAIR_STAGE
 from .jobs import execute_job
 from ..storage.media_archive import ArchiveError
 from .quality_control import REPAIR_LIMIT, REPAIR_STAGE
@@ -70,7 +71,7 @@ async def _build_with_regeneration(request, client, job, history, emit, *, warni
                     raise
                 emit('log', '[previs-recovery] 원격 실행 접수 전 연결 재개')
                 output = await run_scene(client, job, job.get('sceneDesign') or design, history, emit,
-                                         correction_request=request, review_request=request, prepared='executionBytes' in job.get('sceneAdapter', {}))
+                                         correction_request=request, review_request=request, resume_prepared='preparedExecution' in job)
             has_rendered_video = any(item.get('mediaType') == 'video/mp4' for item in (output.get('media') or ()))
             if output.get('completionStatus') == 'incomplete' and not (
                 has_rendered_video and (job.get('validationWarningsOnly') or output.get('previsModelHandoff'))
@@ -111,9 +112,7 @@ async def _build_with_regeneration(request, client, job, history, emit, *, warni
 
 
 async def build_scene(request, client, job, history, emit):
-    if job.get('regenerateIncomplete') and not job.get('validationWarningsOnly'):
-        return await _build_with_regeneration(request, client, job, history, emit,
-                                              warnings_only=bool(job.get('validationWarningsOnly')))
+    job['previsPartialExecution'] = True
     return await _build_scene_attempt(request, client, job, history, emit)
 
 
@@ -129,22 +128,24 @@ async def _build_scene_attempt(request, client, job, history, emit):
         design = await plan_scene(request, job, history, emit)
     except SceneObjectLinkError as error:
         _record_validation_warning(job, {'issues': error.issues}, 'subject_handoff')
-        if job.get('gemmaOnlyEvaluation'):
+        record_previs_validation_skip(job, 'object_registration', error.issues, emit)
+        if not job.get('previsPartialExecution'):
             raise
-        design = fallback_previs_scene(job, prefer_existing=False)
+        design = fallback_previs_scene(job)
         emit('log', '[previs-validation] 객체 검증 미확정 · 최소 장면으로 렌더링 · 원문 연출은 영상에 위임')
     except recoverable as error:
         # A provider refusal is not a faulty execution contract to work around.
         response=job.get('rawSceneModelResponse') or {}
         if any(p.get('type')=='refusal' for o in response.get('output',[]) for p in o.get('content',[])):
             raise
-        if isinstance(error, SceneValidationError) and any(
+        if not job.get('previsPartialExecution') and isinstance(error, SceneValidationError) and any(
                 row.get('kind') == 'cast_capacity' for row in error.issues):
             record(error, 'planning')
             raise
         record(error,'planning')
-        if job.get('gemmaOnlyEvaluation'):
+        if not job.get('previsPartialExecution') or not isinstance(error, (SceneValidationError, SceneDesignError, ValueError, KeyError, TypeError, AttributeError)):
             raise
+        record_previs_validation_skip(job, 'planning', getattr(error, 'issues', None) or [{'message': str(error)}], emit)
         design=fallback_previs_scene(job)
         emit('log',f"[previs-fallback] 설계 오류 기록 · 대체 방식={job['previsFallback']['mode']} · 추가 AI 호출 없음")
     resumed_before_submission = False
@@ -154,8 +155,8 @@ async def _build_scene_attempt(request, client, job, history, emit):
         try:
             return await run_scene(client, job, design, history, emit, correction_request=request,
                                    **({'review_request': request} if request is not None else {}),
-                                   **({'prepared': True} if prepared else {}))
-        except (SceneQualityGateError, SceneObjectLinkError):
+                                   resume_prepared=prepared)
+        except (SceneQualityGateError, SceneObjectLinkError, ExternalPrevisError):
             raise
         except recoverable as error:
             if isinstance(error, SceneValidationError):
@@ -167,7 +168,7 @@ async def _build_scene_attempt(request, client, job, history, emit):
                     raise
                 resumed_before_submission = True
                 design = job.get('sceneDesign') or design
-                prepared = 'executionBytes' in job.get('sceneAdapter', {})
+                prepared = 'preparedExecution' in job
                 emit('log', '[previs-recovery] 연결 복구 후 직전 설계로 진행 · AI 재설계 없음')
                 continue
             record(error,'execution')
@@ -184,11 +185,15 @@ async def _build_scene_attempt(request, client, job, history, emit):
                 except recoverable as final_error:
                     record(final_error,'finalization')
                     raise
-            if job.get('gemmaOnlyEvaluation') or job.get('previsFallback',{}).get('used'):
+            if (not job.get('previsPartialExecution') or job.get('previsFallback', {}).get('mode') == 'minimal'
+                    or operations and not isinstance(error, SceneDesignError)
+                    or not isinstance(error, (SceneDesignError, ValueError, TypeError, KeyError, AttributeError))):
                 # Bounded recovery, no repeated or placeholder rebuilding on the same fault.
                 raise
             if (job.get('projectCreation') or {}).get('state') in ('submitted','unconfirmed'):
                 raise
+            record_previs_validation_skip(job, 'execution_preparation',
+                                         getattr(error, 'issues', None) or [{'message': str(error)}], emit)
             design=fallback_previs_scene(job,prefer_existing=False)
             prepared = False
             emit('log','[previs-fallback] 실행 오류 기록 · 최소 구성으로 대체 후 렌더링 계속 · 대체 최대 1회')
@@ -204,7 +209,10 @@ async def run(agent, job, history, emit):
     direct_script = job.get('previsMode') == DIRECT_BLENDER
     gemma_json = job.get('previsMode') == GEMMA_JSON_MODE
     spatial = job.get('previsExecution') == 'spatial_v1'
-    await agent._connect(job, emit)
+    supplied_spatial = spatial and job.get('spatialLayout') is not None
+    deferred_remote = spatial and not supplied_spatial and not direct_script
+    if not deferred_remote:
+        await agent._connect(job, emit)
     default_model = canonical_model(DIRECT_BLENDER_MODEL) if direct_script or gemma_json else agent.model
     model = job.get('chatModel') or default_model
     job['chatModel'] = model
@@ -220,7 +228,8 @@ async def run(agent, job, history, emit):
     job['designBudget'] = {'used': 0, 'limit': DESIGN_ATTEMPT_LIMIT}
     # Keep the current scene pipeline and record quality findings without blocking the render.
     repair_budget = None
-    if not direct_script and not spatial:
+    job['previsPartialExecution'] = True
+    if not direct_script and not supplied_spatial:
         job['regenerateIncomplete'] = True
         job['validationWarningsOnly'] = True
         job['scopedExecutionQuality'] = True
@@ -234,7 +243,7 @@ async def run(agent, job, history, emit):
             execution_review = stage_label in ('프리비즈 실행 전 AI 검증', '프리비즈 요청·영상 일치 검증')
             repair_stage = stage_label in (
                 REPAIR_STAGE, PARTIAL_REPAIR_STAGE, DESIGN_REPAIR_STAGE, PREFLIGHT_REPAIR_STAGE, HYBRID_MOTION_STAGE,
-                '프리비즈 손 점유 설계 보정', '프리비즈 자세 지지 보정',
+                '프리비즈 손 점유 설계 보정', '프리비즈 자세 지지 보정', COVERAGE_REPAIR_STAGE,
             )
             if repair_stage and repair_budget is not None:
                 job['aiRepairBudget'] = repair_budget
@@ -315,7 +324,8 @@ async def run(agent, job, history, emit):
                 async with asyncio.timeout(timeout):
                     response = await request_openai(
                         http, agent.api_key, path, body, emit, stage_label=stage_label,
-                        allow_fallback=not (gemma_only or admission or repair_record or repair_stage or execution_review or direct_stage),
+                        allow_fallback=not (gemma_only or admission or repair_record or repair_stage or execution_review
+                                            or direct_stage or stage_label=='previs_spatial_environment_repair'),
                         usage_sink=record_usage, job_id=job['id'], session_id=job.get('sessionId'),
                         max_attempts=1 if spatial or initial_design or repair_stage or execution_review else 2,
                         **design_options)
@@ -342,14 +352,35 @@ async def run(agent, job, history, emit):
         mode_label = 'AI 모델 직접 Blender 설계' if direct_script else 'JSON 설계'
         emit('log', f'[previs-mode] 설계 시작 · 방식={mode_label}')
         try:
-            if direct_script:
-                return await execute_direct_previs(request, agent.client, job, history, emit)
-            if spatial:
+            if direct_script or supplied_spatial:
+                from ..blender_previs.generation import CodeRepairExhausted
                 from .spatial_execution import run_spatial
-                return await run_spatial(job, agent.client, request, history, emit)
-            job['executionStructure'] = {'path': 'legacy', 'version': 1}
-            emit('log', '[previs-mode] 실행 구조 legacy · 버전 1')
-            result = await build_scene(request, agent.client, job, history, emit)
+
+                try:
+                    if direct_script:
+                        return await execute_direct_previs(request, agent.client, job, history, emit)
+                    return await run_spatial(job, agent.client, request, history, emit)
+                except (CodeRepairExhausted, ValueError) as error:
+                    response = job.get('rawSceneModelResponse') or {}
+                    if any(part.get('type') == 'refusal' for item in response.get('output', ())
+                           for part in item.get('content', ())):
+                        raise
+                    record_previs_validation_skip(job, 'previs_implementation',
+                                                  [{'message': str(error)}], emit)
+                    design = fallback_previs_scene(job)
+                    return await run_scene(agent.client, job, design, history, emit)
+            from .full_space import FULL_SPACE_VERSION
+            job['executionStructure'] = {'path': 'spatial_v1' if spatial else 'legacy',
+                                         'version': FULL_SPACE_VERSION if spatial else 1, 'fallback': False}
+            emit('log', f"[previs-mode] 실행 구조 {job['executionStructure']['path']} · "
+                        f"버전 {job['executionStructure']['version']}")
+            client = agent.client
+            if deferred_remote:
+                from .projects import DeferredPrevisConnection
+                client = DeferredPrevisConnection(agent)
+            job['executionStructure']['renderer'] = 'higgsfield'
+            emit('log', '[previs-mode] 렌더러 · Higgsfield Blender')
+            result = await build_scene(request, client, job, history, emit)
             archive = getattr(agent, 'archive', None)
             if archive is not None and any(item.get('mediaType') == 'video/mp4' for item in job.get('media', ())):
                 from .previs_visual_review import review_previs

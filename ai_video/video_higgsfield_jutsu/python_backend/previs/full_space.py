@@ -1,0 +1,543 @@
+from copy import deepcopy
+import json
+import math
+from pathlib import Path
+import re
+
+
+FULL_SPACE_VERSION = 17
+
+KINDS = {
+    'tree': ('cylinder', (.25, .25, 1.6), (.32, .20, .12), 'canopy'),
+    'plant': ('sphere', (.55, .55, .65), (.23, .51, .23), None),
+    'flowers': ('sphere', (.55, .55, .3), (.84, .27, .45), None),
+    'furniture': ('box', (1.05, .48, .75), (.55, .36, .22), None),
+    'architecture': ('box', (.25, .25, 2.25), (.65, .65, .6), None),
+    'surface': ('box', (1.4, .9, .025), (.47, .36, .29), None),
+    'light': ('sphere', (.28, .28, .4), (.95, .83, .49), None),
+    'decor': ('box', (.36, .25, .35), (.43, .48, .51), None),
+}
+
+
+def spatial_schema(*, strict=False):
+    from ..scene.scene_contract import TEXT, array, obj
+
+    def choice(*values):
+        return {'type': 'string', 'enum': list(values)}
+
+    def rows(properties, limit):
+        return {**array(obj(properties)), 'maxItems': limit}
+
+    schema = obj({
+        'areas': rows({'id': TEXT, 'label': TEXT, 'kind': choice('interior', 'exterior'),
+                       'sourceQuote': TEXT, 'imageId': TEXT}, 8),
+        'openings': rows({'from': TEXT, 'to': TEXT, 'kind': choice('window', 'door', 'open'),
+                          'objectId': TEXT, 'sourceQuote': TEXT}, 16),
+        'environment': rows({'id': TEXT, 'label': TEXT, 'area': TEXT, 'kind': choice(*KINDS),
+                             'placement': choice('left', 'right', 'back', 'center', 'edge'),
+                             'sourceQuote': TEXT, 'imageId': TEXT, 'objectId': TEXT}, 64),
+        'shots': rows({'sourceCard': {'type': 'integer'}, 'area': TEXT, 'targetId': TEXT,
+                       'mode': choice('pan_to_space', 'environment_only'), 'sourceQuote': TEXT}, 40),
+    })
+    if not strict:
+        schema['properties']['environment']['items']['required'].remove('objectId')
+    return schema
+
+
+SPATIAL_INSTRUCTIONS = '''
+Before planning action beats, populate spatialDesign with one stable area per distinct space, both interior
+and visible exterior. Include all major background features, including static furnishings and outdoor features
+even if nobody interacts with them. Give trees, shrubs and flowers separate entries when requested.
+Do not duplicate cast. When a registered prop also forms the environment, include its exact objectId
+to assign both roles to the same entity; use an empty objectId for distinct new items. Put features in environment
+with relative placement only. Do not repeat the same area or object per scene. Reuse registered IDs in opening.objectId for
+interacted-with doors and windows. An exterior visible through a window is a separate area linked by a window,
+not a doorway. Include source quotes copied verbatim in the original language. Use imageId only for features
+recognizable in the attached background image with that ID. For inferred rows use empty evidence fields.
+For an explicitly requested pan toward an exterior or a shot showing only the setting, supply the sourceCard
+(zero-based) and destination area in spatialDesign.shots with the exact source quote. Omit ordinary actor shots
+from this array. targetId can name an environment ID or be empty to frame the whole area. Keep interaction choreography in beats and do not insert
+environment IDs into the action-level camera focus. Use simple IDs. Return no coordinate or size estimates for
+environment; Python will lay out the area. If people actually cross between multiple interiors, also fill
+connectedStage so the existing walk path can be verified; otherwise keep its arrays empty.
+Use path_follow for movement along a path surface, within_area for movement within a region, around_object for
+movement around a fixture, and follow/alongside for a person. Keep the registered ID and cite the action.
+Distinguish cuts between viewpoints from tracking, horizontal pans, vertical tilts, dolly (push or pull)
+and orbits inside a shot. Use end_elevation only for a tilt and preserve the intended vertical direction.
+'''
+
+
+async def background_parts(job):
+    import asyncio
+    from ..spatial.spatial_guides import image_data_url
+
+    backgrounds = [asset for asset in job.get('previsCharacterAssets', ()) if asset.get('role') == 'background']
+    parts, entries = [], []
+    asset_paths = job.get('previsBackgroundAssetPaths', {})
+    for asset in backgrounds:
+        path = asset_paths.get(asset['id'])
+        try:
+            if not path or not Path(path).is_file():
+                raise FileNotFoundError
+            encoded = await asyncio.to_thread(image_data_url, path, 768)
+        except (OSError, ValueError):
+            entries.append({'id': asset['id'], 'status': 'unavailable'})
+            continue
+        entries.append({'id': asset['id'], 'status': 'submitted'})
+        parts.extend([{'type': 'input_text', 'text': 'Background image ID: ' + asset['id']},
+                      {'type': 'input_image', 'image_url': encoded}])
+    job['spatialBackgroundImages'] = entries
+    return parts
+
+
+async def repair_environment_group(request, model, proposal, source, job):
+    import httpx
+    from ..scene.contract_validation import contract_issues
+    from ..scene.scene_response_adapter import extract_scene_object
+    from ..scene.scene_contract import obj
+
+    if contract_issues(proposal, spatial_schema()) or job.get('spatialEnvironmentRepair'):
+        return proposal
+    entries = [row for row in proposal['environment'] if row['kind'] in ('plant', 'decor', 'furniture')
+               and re.search(r'(?:과|와)\s|\band\b|[,·]', row['label'], re.I)
+               and row['sourceQuote'] and row['sourceQuote'] in source]
+    if len(entries) != 1:
+        return proposal
+    original = entries[0]
+    schema = obj({'environment': {**spatial_schema(strict=True)['properties']['environment'], 'minItems':2,'maxItems':5}})
+    body = {'model':model, 'max_output_tokens':1200,
+            'instructions':'Split only the supplied compound environment entry into the different physical '
+                           'objects explicitly present in its sourceQuote. Keep area and sourceQuote exactly '
+                           'the same. Use unique IDs and existing categories. If they cannot be split, give an empty array.',
+            'input':[{'role':'user','content':json.dumps(original, ensure_ascii=False)}],
+            'text':{'format':{'type':'json_schema','name':'previs_environment_group','strict':True,'schema':schema}}}
+    record = job.setdefault('spatialEnvironmentRepair', {'target':original['id'],'status':'requested'})
+    try:
+        response = await request('responses',body,stage_label='previs_spatial_environment_repair')
+        value = extract_scene_object(response)
+        if contract_issues(value,schema):
+            raise ValueError('invalid_environment_repair')
+        rows = value['environment']
+        if any(row['area']!=original['area'] or row['sourceQuote']!=original['sourceQuote'] for row in rows):
+            raise ValueError('environment_repair_changed_evidence')
+        existing = {row['id'] for row in proposal['environment'] if row is not original}
+        if len({row['id'] for row in rows}) != len(rows) or existing.intersection(row['id'] for row in rows):
+            raise ValueError('environment_repair_duplicate_id')
+    except (ValueError, RuntimeError, OSError, TimeoutError, KeyError, TypeError, httpx.HTTPError) as error:
+        record.update(status='unverified',reason=type(error).__name__)
+        return proposal
+    replacement = {**proposal,
+                   'environment':[item for row in proposal['environment'] for item in (rows if row is original else [row])],
+                   'shots':[{**row,'targetId':''} if row['targetId']==original['id'] else row for row in proposal['shots']]}
+    record.update(status='applied', ids=[row['id'] for row in rows])
+    return replacement
+
+
+def _evidence(row, source, images):
+    quote = row.get('sourceQuote', '').strip()
+    image = row.get('imageId', '')
+    return {'source': 'image_observed' if image in images else 'source_explicit' if quote and quote in source else 'inferred',
+            'sourceQuote': quote if quote in source else '',
+            'imageId': image if image in images else ''}
+
+
+def _box(left, bottom, right, top):
+    return [round(a, 4) for a in (left, bottom, right, top)]
+
+
+def _walls(rect, height, omit=()):
+    x, y, a, b = rect
+    for side, wall in {'west': [x-.06,y,x+.06,b], 'east': [a-.06,y,a+.06,b],
+                       'south': [x,y-.06,a,y+.06], 'north': [x,b-.06,a,b+.06]}.items():
+        if side not in omit:
+            yield {'rect': wall, 'height': height}
+
+
+def _place_static_objects(center, size, bounds, occupied, travel):
+    from .space_prototype.space import crosses
+
+    half_x, half_y = size[0]/2+.10, size[1]/2+.10
+    left,bottom,right,top = bounds
+    candidates = [center]
+    candidates.extend((left+(right-left)*i/8,bottom+(top-bottom)*j/8)
+                      for i in range(1,8) for j in range(1,8))
+    for x,y in sorted(candidates, key=lambda point: math.dist(point, center)):
+        footprint = (x-half_x,y-half_y,x+half_x,y+half_y)
+        a,b,c,d = footprint
+        if not (left<=a and bottom<=b and c<=right and d<=top):
+            continue
+        if any(max(a,box[0]) < min(c,box[2]) and max(b,box[1]) < min(d,box[3]) for box in occupied):
+            continue
+        clearance = (a-.28,b-.28,c+.28,d+.28)
+        if any(crosses(start,end,clearance) for start,end in travel):
+            continue
+        occupied.append(footprint)
+        return x,y
+    return None
+
+
+class SpatialTopologyUnconfirmed(ValueError):
+    """The authored room connection has no validated physical layout."""
+
+
+def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
+    from ..scene.contract_validation import contract_issues
+    from ..resources.scene_props import scene_prop_key
+    from .space_prototype.space import physical_set_geometry, identifier
+
+    proposal = job.get('spatialDesignForExecution') or job.get('spatialRawDesign')
+    report = job.setdefault('spatialImplementation', {})
+    report.update(status='incomplete', issues=[])
+    if not isinstance(proposal, dict) or contract_issues(proposal, spatial_schema()):
+        raise ValueError('전체 공간 설계 누락 또는 형식 오류')
+    areas = {row['id']: row for row in proposal['areas']}
+    if not areas or len(areas) != len(proposal['areas']) or not all(identifier(key) for key in areas):
+        raise ValueError('전체 공간에 유일한 공간 ID가 필요합니다.')
+    source = job.get('scenePrompt') or job.get('request', '')
+    images = {row['id'] for row in job.get('spatialBackgroundImages', ()) if row['status'] == 'submitted'}
+    primary = next((key for key, row in areas.items() if row['kind'] == 'interior'), next(iter(areas)))
+    room_bounds = {}
+    connected_rects = space.get('roomBounds', {})
+    proposed_rooms = (job.get('spatialTopologyInferred') or job.get('autoSpatialStage') or {}).get('rooms', ())
+    for key,row in areas.items():
+        if key in connected_rects:
+            room_bounds[key] = connected_rects[key][:]
+            continue
+        peers = [candidate['id'] for candidate in proposed_rooms
+                 if candidate.get('label') == row['label'] and candidate.get('id') in connected_rects]
+        if len(peers) == 1:
+            room_bounds[key] = connected_rects[peers[0]][:]
+    registered = {row['id']: row for row in plan['subjects']}
+    left, bottom, right, top = space['bounds']
+    if primary not in room_bounds:
+        room_bounds[primary] = _box(min(left-1,-3), min(bottom-1,-2.5), max(right+1,3), max(top+1,2.5))
+    indoor = room_bounds[primary]
+    walls = list(space.get('walls', ()))
+    openings = list(space.get('openings', ()))
+    portals = {}
+    issues = report['issues']
+    issues.extend({'kind':'spatial_path_unresolved',**row} for row in report.get('movementResolution',())
+                  if row['status']=='unresolved')
+    if (job.get('spatialEnvironmentRepair') or {}).get('status') == 'unverified':
+        issues.append({'kind':'environment_group_unverified','id':job['spatialEnvironmentRepair']['target']})
+    if len([a for a in areas.values() if a['kind']=='interior']) > 1 and topology != 'validated':
+        raise SpatialTopologyUnconfirmed('복수 실내 공간의 연결과 통행 경로가 확인되지 않았습니다.')
+    if areas[primary]['kind'] == 'interior' and not walls:
+        for link in proposal['openings']:
+            if (link['kind'] != 'window' or link['from'] != primary
+                    or link['to'] and (link['to'] not in areas or areas[link['to']]['kind'] != 'exterior')):
+                continue
+            window = registered.get(link['objectId'])
+            if window is None and not link['objectId']:
+                options = [row for row in registered.values() if scene_prop_key(row) == 'window']
+                window = options[0] if len(options) == 1 else None
+            if window is None or scene_prop_key(window) != 'window':
+                raise ValueError('외부 공간에 연결할 창문 ID를 찾지 못했습니다.')
+            x, y, z = window['position']
+            width, depth, height = window['size']
+            if height < depth:
+                depth, height = height, depth
+            actors = [row['position'] for row in registered.values() if row['kind']=='human']
+            actor_x = sum(p[0] for p in actors)/len(actors) if actors else 0
+            actor_y = sum(p[1] for p in actors)/len(actors) if actors else 0
+            # Use the wall orientation best supported by the positions of the shot subjects.
+            axis = int(abs(y-actor_y) > abs(x-actor_x))
+            cross = 1-axis
+            center = [x,y]
+            outward = 1 if center[axis] >= (actor_x,actor_y)[axis] else -1
+            endpoints = [track['position'][axis] for track in plan['tracks']
+                         if track.get('target') == window['id']
+                         and track['action'] in ('walk','run','move','idle')
+                         and registered[track['subject']]['kind']=='human']
+            if endpoints and not window.get('geometryLocked'):
+                clearance = max([.90, *(float((track.get('motion') or {}).get('clearance') or 0)+.10
+                                         for track in plan['tracks'] if track.get('target')==window['id'])])
+                extent = max(outward*value for value in endpoints) + clearance
+                center[axis] = outward * max(extent,outward*center[axis])
+            x,y = center
+            wall_edge = axis + (2 if outward > 0 else 0)
+            indoor[wall_edge] = center[axis]
+            width = min(max(width, 1.0), 3.0)
+            low = min(max(z-.15,.55),1.05)
+            high = min(low + max(height,1.1),2.65)
+            window.update(position=[x,y,low], size=[width,.10,high-low],
+                          yaw=90 if axis==0 else 0, geometryLocked=True)
+            for track in plan['tracks']:
+                if track.get('target') != window['id']:
+                    continue
+                if track['action'] in ('walk','run','move'):
+                    track['yaw'] = (track['yaw']+180)%360-180
+                if track['action']=='idle' and any(
+                        other['subject']==track['subject'] and other.get('target')==window['id']
+                        and other.get('channel')=='gaze' and other['start']<track['end'] and other['end']>track['start']
+                        for other in plan['tracks']):
+                    px,py,_ = track['position']
+                    heading = math.degrees(math.atan2(px-x,y-py))
+                    prior = next((row['yaw'] for row in reversed(plan['tracks'])
+                                  if row['subject']==track['subject'] and row['end']<=track['start']
+                                  and row['action'] in ('walk','run','move','turn') and row.get('bodyPart')!='head'),
+                                 track['yaw'])
+                    if abs((heading-prior+180)%360-180)>55:
+                        track.update(action='turn', bodyPart='body', end=min(track['end'],track['start']+.42),yaw=heading)
+            start, end = center[:], center[:]
+            start[cross] -= width/2
+            end[cross] += width/2
+            openings.append({'from':start,'to':end,'vertical':[low,high]})
+            if not link['to']:
+                continue
+            outdoor = indoor[:]
+            outdoor[axis], outdoor[axis+2] = sorted((center[axis], center[axis]+outward*6))
+            outdoor[cross], outdoor[cross+2] = center[cross]-3.6, center[cross]+3.6
+            room_bounds[link['to']] = outdoor
+            portals[link['to']] = {'center':center,'axis':axis,'outward':outward,'height':(low+high)/2,
+                                  'objectId':window['id']}
+            break
+        walls.extend(_walls(indoor, 2.9))
+    if areas[primary]['kind']=='exterior':
+        from ..scene.scene_execution_links import _mentions_entity
+        area_anchors = {key: {row.get('objectId') for row in proposal['environment'] if row['area'] == key}
+                        for key in areas}
+        for key,row in areas.items():
+            if key in room_bounds or row['kind']!='exterior':
+                continue
+            quote = row['sourceQuote']
+            if not quote or quote not in source:
+                continue
+            anchors = [item for item in registered.values() if item['kind']=='prop'
+                       and _mentions_entity(row['label'],item) and _mentions_entity(quote,item)]
+            parent_is_named = areas[primary]['label'].casefold() in quote.casefold()
+            if parent_is_named:
+                declared = [registered[ident] for ident in area_anchors[key] if ident in registered
+                            and _mentions_entity(quote, registered[ident])]
+                if len(declared) == 1:
+                    anchors = declared
+            if len(anchors)==1:
+                anchor = anchors[0]
+                x,y,_ = anchor['position']
+                width,depth,_ = anchor['size']
+                angle=math.radians(anchor['yaw'])
+                c,s=abs(math.cos(angle)),abs(math.sin(angle))
+                half_x,half_y=max(1.,(width*c+depth*s)/2),max(1.,(width*s+depth*c)/2)
+                rect = _box(x-half_x,y-half_y,x+half_x,y+half_y)
+                if parent_is_named:
+                    rect = [max(rect[i], indoor[i]) if i < 2 else min(rect[i], indoor[i]) for i in range(4)]
+                    if rect[0] >= rect[2] or rect[1] >= rect[3]:
+                        continue
+                    report.setdefault('subareas', {})[key] = {'parent': primary, 'anchor': anchor['id'],
+                                                             'sourceQuote': quote}
+                room_bounds[key] = rect
+    missing = set(areas)-room_bounds.keys()
+    if missing:
+        raise ValueError('공간 위치 미확정 · ' + ', '.join(sorted(missing)))
+    from ..resources.scene_motion import sample_track
+    from .space_prototype.space import footprint
+
+    travel = []
+    for track in plan['tracks']:
+        if track['action'] in ('walk','run','move') and registered[track['subject']]['kind']=='human':
+            start = sample_track(plan, track['subject'], track['start'])['position']
+            points = [start, *track.get('motionPath',()), track['position']]
+            travel.extend(zip(points, points[1:]))
+    occupied = [footprint(fixture) for fixture in space.get('fixtures', ()) if fixture['size'][2] > .10]
+    occupied.extend((point[0]-.35,point[1]-.35,point[0]+.35,point[1]+.35)
+                    for row in registered.values() if row['kind']=='human' for point in [row['position']])
+    from .spatial_integration import resolve_environment_identity, roles_for
+
+    environment, merged = [], []
+    aliases, claimed = {}, set()
+    used = set(registered)
+    references = {row[key] for row in plan['tracks']
+                  for key in ('subject', 'target', 'interactionTarget', 'releaseTarget') if row.get(key)}
+    environment_recoveries = []
+    registry = job.setdefault('objectRegistry', {}).setdefault('objects', [])
+    # A measured repair may compile the same job again. Rebuild only the
+    # environment contribution and keep the registered object entries.
+    registry[:] = [row for row in registry if row.get('source') != 'spatial_environment']
+    registry_by_id = {row['id']:row for row in registry}
+    for row in proposal['environment']:
+        ident, area = row['id'], row['area']
+        if identifier(ident) and area in room_bounds:
+            canonical = resolve_environment_identity(row, registered, room_bounds[area], source, claimed)
+            if canonical:
+                aliases[ident] = canonical
+                claimed.add(canonical)
+                used.add(ident)
+                entry = registry_by_id.get(canonical)
+                if entry is None:
+                    entry = {'id':canonical,'kind':'prop','label':registered[canonical]['label'],
+                             'source':'scene_design','required':True,'assetIds':[]}
+                    registry.append(entry)
+                    registry_by_id[canonical] = entry
+                roles = sorted(roles_for(canonical,plan) | {'environment'})
+                entry.update(spatialRoles=roles,spatialArea=area)
+                merged.append({'proposalId':ident,'objectId':canonical,'area':area,'roles':roles,
+                               **_evidence(row,source,images)})
+                continue
+        object_id = row.get('objectId')
+        evidence = _evidence(row, source, images)
+        if (object_id and object_id not in registered and object_id not in references
+                and evidence['source'] in ('source_explicit', 'image_observed')
+                and identifier(ident) and ident not in used and area in room_bounds):
+            environment_recoveries.append({'id': ident, 'obsoleteReference': object_id,
+                                          'area': area, 'evidence': evidence['source']})
+            object_id = None
+        if object_id or not identifier(ident) or ident in used or area not in room_bounds:
+            issues.append({'kind':'environment_reference','id':ident})
+            continue
+        used.add(ident)
+        x,y,a,b = room_bounds[area]
+        ordinal = sum(obj['area']==area for obj in environment)
+        u,v = {'left':(.23,.55), 'right':(.77,.55), 'back':(.5,.76), 'center':(.5,.52), 'edge':(.8,.8)}[row['placement']]
+        u = min(.84,max(.16,u + ((ordinal % 3)-1)*.11))
+        v = min(.84,max(.16,v + ((ordinal//3)%3-1)*.12))
+        center = [x+u*(a-x), y+v*(b-y)]
+        if area in portals:
+            port=portals[area]
+            axis=port['axis']
+            center[axis]=port['center'][axis]+port['outward']*(2.4+ordinal%3*.55)
+            center[1-axis]=port['center'][1-axis]+((ordinal%5)-2)*.56
+        shape,size,color,detail = KINDS[row['kind']]
+        if row['kind']=='plant' and areas[area]['kind']=='exterior':
+            size = (1.05,.90,1.08)
+        if row['kind'] != 'surface':
+            center = _place_static_objects(center, size, room_bounds[area], occupied, travel)
+            if center is None:
+                issues.append({'kind':'environment_placement_unresolved','id':ident,'area':area})
+                continue
+        environment.append({'id':ident,'label':row['label'],'area':area,
+                            'kind':row['kind'],'position':[round(n,4) for n in center]+[size[2]/2],
+                            'shape':shape,'size':list(size),'color':list(color),'detail':detail,
+                            **_evidence(row,source,images)})
+        registry.append({'id':ident,'kind':'prop','label':row['label'],'role':row['kind'],
+                         'source':'spatial_environment','required':False,'assetIds':[],
+                         'spatialArea':area,'spatialRoles':['environment']})
+    bounds = [min(r[0] for r in room_bounds.values()), min(r[1] for r in room_bounds.values()),
+              max(r[2] for r in room_bounds.values()), max(r[3] for r in room_bounds.values())]
+    geometry = physical_set_geometry({**space, 'bounds':bounds,'walls':walls,'openings':openings,'height':2.9})
+    geometry['environment'] = environment
+    geometry['environmentRefs'] = [{'id':row['objectId'],'area':row['area']} for row in merged]
+    geometry['areas'] = [{'id':key,'label':areas[key]['label'],'kind':areas[key]['kind'],'bounds':rect,
+                          **_evidence(areas[key],source,images)} for key,rect in room_bounds.items() if key in areas]
+    geometry['camera'] = []
+    if prepare_camera is not None:
+        prepare_camera()
+    shot_proposals = list(proposal['shots'])
+    declared_views = {row['id']: row['area'] for row in (*environment, *merged)
+                      if 'id' in row}
+    declared_views.update({row['proposalId']: row['area'] for row in merged})
+    # The shot can name a background feature that belongs to the spatial set, not the actor registry.
+    for raw in (job.get('rawSceneDirection') or {}).get('beats', ()):
+        card = raw.get('card')
+        camera = raw.get('camera') or {}
+        targets = [key for key in (camera.get('focus') or ()) if key in declared_views]
+        if (camera.get('movement') == 'pan' and len(targets) == 1
+                and not any(shot['sourceCard'] == card for shot in shot_proposals)
+                and camera.get('directionEvidence') and camera['directionEvidence'] in source):
+            shot_proposals.append({'sourceCard': card, 'area': declared_views[targets[0]],
+                                   'targetId': targets[0], 'mode': 'pan_to_space',
+                                   'sourceQuote': camera['directionEvidence']})
+    for placement in job.get('spatialInitialRoomPositions', ()):
+        bounds = room_bounds.get(placement['area'])
+        actor = registered.get(placement['subject'])
+        if not bounds or not actor or not (bounds[0] < actor['position'][0] < bounds[2]
+                                            and bounds[1] < actor['position'][1] < bounds[3]):
+            raise ValueError(f"초기 인물 공간 배치 불일치 · {placement['area']}")
+    if job.get('spatialInitialRoomPositions'):
+        report['initialRoomPositions'] = job['spatialInitialRoomPositions'][:]
+    for key, portal in portals.items():
+        if any(row['area']==key for row in shot_proposals):
+            continue
+        # The existing direction already names the registered opening and requests a pan.
+        # An unambiguous window-to-area link supplies its missing destination.
+        camera_cards = {row.get('sourceCard',index) for index,row in enumerate(plan['scenes'])
+                        if row['camera']['movement']=='pan' and portal['objectId'] in row['camera']['focus']}
+        if len(camera_cards)==1:
+            shot_proposals.append({'sourceCard':next(iter(camera_cards)),'area':key,'targetId':'','mode':'pan_to_space'})
+    from ..scene.scene_intent import source_scene_sections
+
+    cards = source_scene_sections(source)
+    existing_pans = {row['sourceCard'] for row in shot_proposals}
+    for index, shot in enumerate(plan['scenes']):
+        card = shot.get('sourceCard', index)
+        if card in existing_pans or not 0 <= card < len(cards) or shot['camera']['movement'] != 'pan':
+            continue
+        text = cards[card]['text']
+        if not re.search(r'(?:배경|공간|가구|풍경|background|scenery|room|furnishings).{0,35}(?:팬|pan)|'
+                         r'(?:팬|pan).{0,35}(?:배경|공간|가구|풍경|background|scenery|room|furnishings)', text, re.I):
+            continue
+        eligible = {row['area'] for row in (*environment, *merged)}
+        named = {ident for ident in eligible if areas[ident]['label'].casefold() in text.casefold()}
+        targets = named or eligible
+        if len(targets) == 1:
+            shot_proposals.append({'sourceCard':card,'area':next(iter(targets)),
+                                   'targetId':'','mode':'pan_to_space'})
+            existing_pans.add(card)
+    for shot in shot_proposals:
+        area, card = shot['area'], shot['sourceCard']
+        if area not in room_bounds or not 0 <= card < 40:
+            raise ValueError('환경 촬영의 공간 또는 씬을 확인할 수 없습니다.')
+        rect=room_bounds[area]
+        authored_target = shot['targetId']
+        target_room = authored_target if authored_target in room_bounds and authored_target != area else None
+        if target_room:
+            authored_target = ''
+        portal = portals.get(area)
+        # The portal is the visual route. Its window is not the scenery destination.
+        if authored_target == area or portal and authored_target == portal.get('objectId'):
+            authored_target = ''
+        target_id = aliases.get(authored_target, authored_target)
+        mode = shot['mode']
+        quote = shot.get('sourceQuote', '')
+        if quote and quote in source and re.search(r'팬(?:\s|\(|하|한|촬)|\bpan(?:s|ning)?\b', quote, re.I):
+            mode = 'pan_to_space'
+        selected=next((row for row in environment if row['id']==target_id and row['area']==area),None)
+        if target_id in registered:
+            subject = registered[target_id]
+            if subject['kind'] != 'prop':
+                continue  # The existing character camera owns this target.
+            selected = {'position':subject['position'][:]}
+            selected['position'][2] += subject['size'][2]*.5
+        if target_id and selected is None:
+            issues.append({'kind':'scenery_target_unresolved','target':shot['targetId'],'area':area})
+        target_rect = room_bounds[target_room] if target_room else rect
+        target=[(target_rect[0]+target_rect[2])/2,(target_rect[1]+target_rect[3])/2,.85]
+        if selected:
+            target=selected['position'][:]
+        elif area in portals:
+            points = [row['position'] for row in environment if row['area']==area]
+            if points:
+                target = [sum(col)/len(points) for col in zip(*points)]
+                target[2] = max(target[2],.65)
+        origin=[target[0],rect[1]+.42,1.55]
+        if target_room:
+            axis = int(abs(target[1]-(rect[1]+rect[3])/2) > abs(target[0]-(rect[0]+rect[2])/2))
+            origin = [(rect[0]+rect[2])/2, (rect[1]+rect[3])/2, 1.55]
+            origin[axis] = rect[axis+2]-.42 if target[axis] < origin[axis] else rect[axis]+.42
+        if area in portals:
+            port=portals[area]
+            axis=port['axis']
+            origin=[*port['center'],port['height']]
+            origin[axis]-=port['outward']*1.25
+            origin[1-axis]+=.82
+        geometry['camera'].append({'sourceCard':card,'area':area,'mode':mode,'target':target,'origin':origin,
+                                   'actorHold':.56 if mode=='pan_to_space' else 0.,
+                                   **({'targetId':target_id} if target_id and selected else {})})
+    for key in portals:
+        if not any(row['area']==key for row in geometry['camera']):
+            issues.append({'kind':'exterior_shot_unspecified','area':key})
+        if not any(row['area']==key for row in (*environment,*merged)):
+            raise ValueError('창밖 공간의 환경 객체 설계가 누락되었습니다.')
+    if any(row['status'] != 'submitted' for row in job.get('spatialBackgroundImages', ())):
+        issues.append({'kind':'background_image_unavailable'})
+    if images and not any(row['source']=='image_observed' for row in (*environment,*merged)):
+        issues.append({'kind':'background_objects_unconfirmed'})
+    report.update(status='incomplete' if issues else 'designed',areas=geometry['areas'], environment=environment,
+                  mergedEnvironment=merged, environmentReferenceRepairs=environment_recoveries,
+                  openings=openings, sceneryShots=geometry['camera'], physicalWalls=len(geometry['walls']),
+                  scopedRepair=job.get('spatialEnvironmentRepair'), coordinateSource='python_inferred_layout')
+    job['spatialNormalizedDesign']=deepcopy(report)
+    context = plan['spatialContext']
+    context['setGeometry'] = geometry
+    if 'connectedStage' not in context and areas[primary]['kind']=='interior':
+        context['connectedStage'] = {'rooms':{primary:indoor},'connections':[]}
+    return plan

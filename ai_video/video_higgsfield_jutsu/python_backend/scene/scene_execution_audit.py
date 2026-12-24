@@ -294,7 +294,11 @@ def initial_direction_evidence(source, cards, registry):
             add(card, "camera", quote)
         if len(actors) == 1:
             for clause in re.split(r"[.!?\n]", mask_dialogue(_SOURCE_STAGING.split(text, maxsplit=1)[0])):
-                for label in contextual_gaze_targets(clause).values():
+                labels = set(contextual_gaze_targets(clause).values())
+                if not _SOURCE_NEGATION.search(clause):
+                    labels.update(match[1] for match in re.finditer(
+                        r'([가-힣]+?)(?:을|를)\s*(?:바라(?:보|본|볼|봤)|응시)', clause))
+                for label in sorted(labels):
                     targets = object_reference_candidates(subjects, label, kind="prop")
                     if len(targets) == 1:
                         add(card, "gaze", clause, actor=actors[0]["id"], target=next(iter(targets)))

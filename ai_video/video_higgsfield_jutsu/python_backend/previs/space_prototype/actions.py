@@ -3,8 +3,9 @@
 from dataclasses import dataclass
 import math
 
-from ...resources.scene_motion import sample_track
-from .space import blockers, crosses, inside, resolve_travel, route
+from ...resources.scene_motion import human_pose, sample_track
+from ...scene.scene_ownership import proxy_pickup_reachable
+from .space import stays_in_rooms, blockers, crosses, inside, resolve_travel, route
 
 ACTOR_RADIUS = .24
 
@@ -162,6 +163,8 @@ def compile_actions(space, subjects, selections, *, shots=()):
                 path = route(space, origin, goal, ACTOR_RADIUS, (state["support"],))
             yaw = yaw_toward(path[-2], goal, yaw)
             track.update(position=goal, yaw=yaw)
+            if (action.get("goal") or {}).get("relation") == "near":
+                track["target"] = action["goal"]["targetId"]
             if path[1:-1]:
                 track["motionPath"] = path[1:-1]
             state.update(position=goal, yaw=yaw, support=None)
@@ -207,9 +210,22 @@ def compile_actions(space, subjects, selections, *, shots=()):
             else:
                 raise ValueError(f"Unknown look target: {target}.")
         elif entry.target in ("prop", "surface"):
-            hand = action.get("hand") or "right"
+            hand = action.get("hand")
+            if hand is None:
+                matching = [side for (owner, side), item in holdings.items()
+                            if owner == subject and (target == item if verb == "hold" else verb == "put_down")]
+                hand = matching[0] if len(matching) == 1 else "right"
+                if (verb == "pick_up" and (subject, hand) in holdings
+                        and (subject, "left") not in holdings and target in props
+                        and state["posture"] == "standing"):
+                    pose = human_pose({"action": "idle", "phase": 0, "seconds": 0})
+                    if proxy_pickup_reachable(origin, pose["joints"]["L_Shoulder"], yaw,
+                                              props[target], by_id[target]):
+                        hand = "left"
             if hand not in ("left", "right"):
                 raise ValueError("A pickup or placement requires one valid hand.")
+            if verb == "put_down" and action.get("hand") is None and len(matching) > 1:
+                raise ValueError(f"{subject}: identify the hand or prop to place.")
             held = holdings.get((subject, hand))
             if verb == "pick_up":
                 if (target not in props or target in fixtures or held or target in holdings.values()
@@ -257,7 +273,9 @@ def check_paths(space, plan, duration, *, evaluated_positions=None):
             prior = previous.get(actor, state)
             exempt = {row.get(key) for row in (state, prior) for key in ("target", "postureTarget")
                       if row.get("action") in ("sit", "lie_down", "stand_up") and row.get(key) in fixtures}
+            room_bounds = space.get("roomBounds")
             if (not inside(point, space["bounds"], ACTOR_RADIUS)
+                    or room_bounds and not stays_in_rooms(prior["position"], point, room_bounds.values())
                     or any(crosses(prior["position"], point, rect)
                            for rect in blockers(space, ACTOR_RADIUS, exempt))):
                 issues.add(("fixture_or_boundary", actor))

@@ -76,10 +76,11 @@ def prepare_source_dialogue(design, source, duration, registry=(), *, text_requi
     if not str(source or '').strip():
         return design, {'cues': [], 'issues': [], 'recoveredTracks': 0}
     subjects = {row['id']: row for row in design['subjects'] if row['kind'] == 'human'}
-    labels = {row['id']: row.get('label', '') for row in registry}
+    identities = {row['id']: row for row in registry}
     cast = []
     for ident, subject in subjects.items():
-        aliases = [labels.get(ident, ''), subject.get('label', '')]
+        identity = identities.get(ident, {})
+        aliases = [identity.get('label', ''), subject.get('label', ''), *identity.get('aliases', ())]
         cast.append({'character_id': ident, 'source_object_ids': [ident], 'label': subject.get('label'),
                      'aliases': list(dict.fromkeys(name for label in aliases if label
                                                    for name in (label, label.replace(' ', ''))))})

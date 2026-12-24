@@ -124,16 +124,19 @@ def create_previs_router(service):
         if not isinstance(body, dict):
             raise HTTPException(400, detail="장면 내용을 입력하세요.")
         body = bind_usage_tenant(request, body)
-        mode = body.get("previsMode", "declarative")
+        console_generation = request.url.path.endswith("/api/previs/generate")
+        default_mode = GEMMA_JSON_MODE if console_generation else "declarative"
+        mode = body.get("previsMode", default_mode)
         if mode not in ("declarative", DIRECT_BLENDER, GEMMA_JSON_MODE):
             raise HTTPException(400, detail="지원하지 않는 프리비즈 방식입니다.")
         direct_script = mode == DIRECT_BLENDER
-        execution_path = body.get("previsExecution", "legacy")
+        default_execution = "spatial_v1" if console_generation and mode == GEMMA_JSON_MODE else "legacy"
+        execution_path = body.get("previsExecution", default_execution)
         spatial_layout = body.get("spatialLayout")
         if (execution_path not in ("legacy", "spatial_v1")
-                or execution_path == "spatial_v1" and (mode != GEMMA_JSON_MODE or spatial_layout is None)
+                or execution_path == "spatial_v1" and mode != GEMMA_JSON_MODE
                 or execution_path == "legacy" and spatial_layout is not None):
-            raise HTTPException(400, detail="공통 공간 실행에는 gemma_json과 확정 공간 데이터가 필요합니다.")
+            raise HTTPException(400, detail="공통 공간 실행에는 Gemma JSON 설계가 필요합니다.")
         header_session_id = request.headers.get("sessionId")
         body_session_id = body.get("sessionId")
         lowercase_session_id = body.get("sessionid")
@@ -310,7 +313,9 @@ def create_previs_router(service):
             if mode == GEMMA_JSON_MODE:
                 reuse_settings['previsMode'] = mode
             if execution_path != "legacy":
-                reuse_settings.update(previsExecution=execution_path, spatialLayout=spatial_layout)
+                from .full_space import FULL_SPACE_VERSION
+                reuse_settings.update(previsExecution=execution_path, spatialLayout=spatial_layout,
+                                      spatialContractVersion=FULL_SPACE_VERSION)
             if timing_mode:
                 reuse_settings['timingMode'] = timing_mode
             if scenario is not None and has_direction:
@@ -353,7 +358,7 @@ def create_previs_router(service):
                     baseline_duration=(revision_base or {}).get('duration'))
             except ValueError as error:
                 raise HTTPException(400, detail=str(error)) from None
-            if execution_path != "legacy":
+            if spatial_layout is not None:
                 from .spatial_execution import validate_layout
                 try:
                     validate_layout(spatial_layout, duration)
@@ -439,6 +444,18 @@ def create_previs_router(service):
             job['previsCharacterAssets'] = assets
         elif revision_base and 'previsCharacterAssets' in revision_base:
             job['previsCharacterAssets'] = revision_base['previsCharacterAssets']
+        if execution_path == 'spatial_v1':
+            background_paths = {}
+            for asset in job.get('previsCharacterAssets', ()):
+                if asset.get('role') != 'background':
+                    continue
+                try:
+                    _, path = await asyncio.to_thread(service.video_manager.assets.get, asset['id'])
+                except (OSError, ValueError):
+                    continue
+                background_paths[asset['id']] = str(path)
+            if background_paths:
+                job['previsBackgroundAssetPaths'] = background_paths
         if previs_cast is not None:
             job['previsCast'] = previs_cast
         elif previous_snapshot.get('previsCast'):
@@ -508,9 +525,10 @@ def create_previs_router(service):
                 "baseVersion",
                 "request",
                 "previsMode", "previsExecution", "executionStructure", "requiredActionTrace", "modelCallTrace",
-                "spatialRawDesign", "spatialNormalizedDesign", "spatialDesignIssues", "spatialExecutionError",
-                "spatialQualityWarnings", "spatialShotDesign",
-                "spatialPartialExecution", "spatialImplementation",
+                "spatialRawDesign", "spatialRouteReferences", "spatialReferenceSkips", "previsValidationSkips", "executionFailure", "spatialEnvironmentIdBindings", "spatialNormalizedDesign", "spatialDesignIssues", "spatialExecutionError",
+                "spatialQualityWarnings", "spatialShotDesign", "spatialArrivalMarkers",
+                "spatialPartialExecution", "spatialImplementation", "spatialCapabilityReview",
+                "spatialBackgroundImages",
                 "scenePrompt",
                 "plan",
                 "sceneDesign",

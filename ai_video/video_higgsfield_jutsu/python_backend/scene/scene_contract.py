@@ -12,7 +12,7 @@ ACTIONS = HUMAN_GESTURES + HUMAN_POSTURES + HEAD_ACTIONS + ARM_ACTIONS + PROP_AC
            'slap', 'turn', 'jump', 'fall', 'lie_down', 'fly', 'move')
 KINDS = ('human', 'quadruped', 'bird', 'prop')
 FRAMINGS = ('wide', 'full', 'medium', 'close')
-MOVEMENTS = ('locked', 'track', 'orbit', 'push', 'pull', 'pan', 'handheld')
+MOVEMENTS = ('locked', 'track', 'orbit', 'push', 'pull', 'pan', 'tilt', 'handheld')
 
 
 def obj(properties):
@@ -33,6 +33,7 @@ CAMERA = obj({'focus': array(TEXT), 'framing': {'type': 'string', 'enum': list(F
               'azimuth': NUMBER, 'end_azimuth': NUMBER, 'elevation': CAMERA_ELEVATION})
 # Optional for archived scenes; strict authored directions require transition.
 CAMERA['properties']['transition'] = {'type': 'string', 'enum': ['cut', 'continuous']}
+CAMERA['properties']['end_elevation'] = CAMERA_ELEVATION
 # Server-owned execution intent; deliberately excluded from the model's wire schema.
 CAMERA['properties']['directionPolicy'] = obj({
     'reference': {'type':'string','enum':['world','subject','group']},
@@ -48,6 +49,7 @@ CAMERA['properties']['directionPolicy']['properties']['lockAzimuth'] = {'type': 
 CAMERA['properties']['directionPolicy']['properties']['panTarget'] = TEXT
 CAMERA['properties']['directionPolicy']['properties']['panSettleEarly'] = {'type': 'boolean'}
 CAMERA['properties']['directionPolicy']['properties']['authoredViewPath'] = {'type': 'boolean'}
+CAMERA['properties']['directionPolicy']['properties']['reframeAtStart'] = {'type': 'boolean'}
 SCENE_SCHEMA = obj({
     'description': TEXT,
     'subjects': array(obj({'id': TEXT, 'label': TEXT, 'kind': {'type': 'string', 'enum': list(KINDS)},
@@ -79,9 +81,29 @@ SCENE_SCHEMA['properties']['spatialContext'] = obj({
     'setGeometry': obj({
         'floorBounds': {**array(NUMBER), 'minItems': 4, 'maxItems': 4},
         'walls': array(obj({'center': VECTOR, 'size': VECTOR})),
+        'areas': array(obj({'id': TEXT, 'label': TEXT, 'kind': TEXT, 'bounds': {**array(NUMBER), 'minItems': 4, 'maxItems': 4},
+                            'source': TEXT, 'sourceQuote': TEXT, 'imageId': TEXT})),
+        'environmentRefs': array(obj({'id':TEXT,'area':TEXT})),
+        'environment': array(obj({'id': TEXT, 'label': TEXT, 'area': TEXT, 'kind': TEXT,
+                                  'position': VECTOR, 'shape': TEXT, 'size': VECTOR, 'color': VECTOR,
+                                  'detail': {'type': ['string', 'null']}, 'source': TEXT,
+                                  'sourceQuote': TEXT, 'imageId': TEXT})),
+        'camera': array(obj({'sourceCard': {'type': 'integer'}, 'area': TEXT, 'mode': TEXT,
+                             'origin': VECTOR, 'target': VECTOR, 'actorHold': NUMBER})),
+
     }),
 })
+SCENE_SCHEMA['properties']['spatialContext']['properties']['setGeometry']['properties']['camera']['items']['properties']['targetId'] = TEXT
+_room_rect = {**array(NUMBER), 'minItems': 4, 'maxItems': 4}
+SCENE_SCHEMA['properties']['spatialContext']['properties']['connectedStage'] = obj({
+    'rooms': {'type': 'object', 'additionalProperties': _room_rect},
+    'connections': array(obj({'id': TEXT, 'from': TEXT, 'to': TEXT,
+                             'aperture': {**array({**array(NUMBER), 'minItems': 2, 'maxItems': 2}),
+                                          'minItems': 2, 'maxItems': 2},
+                             'vertical': {**array(NUMBER), 'minItems': 2, 'maxItems': 2}})),
+})
 SCENE_SCHEMA['properties']['spatialContext']['required'] = []
+SCENE_SCHEMA['properties']['spatialContext']['properties']['setGeometry']['required'] = ['floorBounds', 'walls']
 # Optional for archived executions; required by the new authored wire schema.
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['initialState'] = obj({
     'posture': {'type':['string','null'], 'enum':[None,'standing','sitting','floor_sitting','crouching','lying_down','prone','kneeling']},
@@ -120,7 +142,7 @@ SCENE_SCHEMA['properties']['tracks']['items']['properties']['locomotionPosture']
     'type': 'string', 'enum': ['crouch'],
 }
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['motion']['properties']['mode']={
-    'type':['string','null'],'enum':[None,'approach','follow','alongside','pass_by','retreat','slow','backward','sideways','detour','stairs_up','stairs_down','ramp','linear','ballistic','drop','bounce','roll','dribble']}
+    'type':['string','null'],'enum':[None,'approach','follow','alongside','pass_by','retreat','slow','backward','sideways','detour','stairs_up','stairs_down','ramp','path_follow','within_area','around_object','linear','ballistic','drop','bounce','roll','dribble']}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['motionPath'] = {
     **array({'type':'array','items':{'type':'number','minimum':-50,'maximum':50},'minItems':3,'maxItems':3}),
     'minItems':1,'maxItems':32,
@@ -450,37 +472,10 @@ def validate_scene(value, duration, scene_count=None):
             if t.get('action') not in ('reach','point','handshake','hold_hands','high_five','fist_bump','shared_heart','link_arms'):
                 fail(path+'.handPosition','world hand positions require a supported hand-contact action')
         number(t.get('yaw'), -720, 720, path + '.yaw')
-    # Intent reservations, not proof of physical grip: a receiving hand cannot
-    # simultaneously own a different prop. Release frees its hand at completion.
-    reservations={(link.get('owner'),link.get('hand')):link.get('prop')
-        for link in value.get('initialOwnership',[]) if isinstance(link,dict)
-        and isinstance(link.get('owner'),str) and isinstance(link.get('prop'),str)
-        and kinds.get(link.get('owner'))=='human' and kinds.get(link.get('prop'))=='prop'
-        and link.get('hand') in ('left','right')}
-    events=[];rejected=set()
-    for i,t in rows('tracks'):
-        if (not isinstance(t,dict) or not isinstance(t.get('subject'),str) or not isinstance(t.get('target'),str)
-                or kinds.get(t.get('subject'))!='human' or kinds.get(t.get('target'))!='prop'
-                or t.get('hand') not in (None,'left','right')
-                or not finite(t.get('start')) or not finite(t.get('end'))):continue
-        if t.get('ownership')=='release':events.append((t['end'],0,i,'release'))
-        elif t.get('action')=='hold' and t.get('ownership')=='transfer':
-            events.extend(((t['start'],2,i,'receive'),(t['end'],3,i,'transfer_end')))
-        elif t.get('action')=='hold':events.append((t['start'],1,i,'hold'))
-    for _,_,i,operation in sorted(events):
-        t=value['tracks'][i];key=(t['subject'],t.get('hand') or 'right');prop=t['target']
-        if operation=='release':
-            for k in [k for k,p in reservations.items() if k[0]==t['subject'] and p==prop]:reservations.pop(k)
-        elif operation in ('hold','receive'):
-            if key in reservations and reservations[key]!=prop:
-                issues.append({'path': f'tracks[{i}].hand', 'kind': 'occupied_hand',
-                               'message': 'hand is already holding a different prop; release or use a free hand',
-                               'subject': key[0], 'hand': key[1], 'heldProp': reservations[key],
-                               'target': prop, 'start': t['start']})
-                rejected.add(i)
-            else:reservations[key]=prop
-        elif i not in rejected:
-            for k in [k for k,p in reservations.items() if p==prop and k[0]!=t['subject']]:reservations.pop(k)
+    from .scene_ownership import plan_hand_reservations
+
+    ownership_issues, _ = plan_hand_reservations(value, kinds)
+    issues.extend(ownership_issues)
     scenes = value.get('scenes')
     if scene_count and isinstance(scenes, list) and len(scenes) != scene_count:
         fail('scenes', 'scenes must match scenario card count: ' + str(scene_count))
@@ -755,8 +750,23 @@ def execution_scene(value, duration, *, titles=(), request=''):
     for key in design:
         if design[key] != source.get(key):
             repairs.append(key + ': 실행 가능한 필수값·범위로 보정')
+    from .scene_ownership import assign_inferred_operation_hands
+
+    repairs.extend(str(change) for change in assign_inferred_operation_hands(design, request))
     try:
-        return validate_scene(design, duration, len(titles) or None), repairs
+        try:
+            return validate_scene(design, duration, len(titles) or None), repairs
+        except SceneValidationError as error:
+            from .scene_passage import repair_opening_reservations
+
+            changes = repair_opening_reservations(design, request, error.issues)
+            from .scene_ownership import repair_inferred_hands
+
+            changes.extend(repair_inferred_hands(design, request))
+            if not changes:
+                raise
+            repairs.extend(str(change) for change in changes)
+            return validate_scene(design, duration, len(titles) or None), repairs
     except SceneValidationError as error:
         # Issue indices refer to these sorted and normalized tracks.
         error.execution_candidate = design

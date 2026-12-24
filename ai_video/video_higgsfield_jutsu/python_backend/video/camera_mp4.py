@@ -19,6 +19,15 @@ CAMERA_MP4_RULE = (
 )
 
 
+def uses_original_reference_mp4(source, source_scene, options, mode):
+    if options.get('sceneProjectId') or options.get('cameraActorReference'):
+        return False
+    if mode == 'video' and source.get('uploadedId'):
+        return True
+    # Saved previews from the retired local renderer have no remote scene to re-render.
+    return (source_scene.get('executionStructure') or {}).get('renderer') == 'local_blender'
+
+
 def uses_camera_staging(options, *, sends_video, confirmed, provider=None):
     return sends_video and (
         provider == "wan"

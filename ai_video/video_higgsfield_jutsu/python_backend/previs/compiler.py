@@ -183,11 +183,15 @@ def _specialized_source(path, inputs, groups=None, *, unused=None):
     return _pack_runtime(_omit_runtime_calls(source, unused))
 
 
-def _interaction_source(path, actions, *, initial_hinge=False):
+def _interaction_source(path, actions, *, initial_hinge=False, has_passage=False):
     if actions.isdisjoint(PROP_INTERACTION_ACTIONS):
         # Shared interpolation still drives fixtures, attachments and placement.
         source = path.read_text('utf-8')
-        names = {'_prop_ease', '_operation_geometry'} if initial_hinge else {'_prop_ease'}
+        names = {'_prop_ease'}
+        if initial_hinge:
+            names.add('_operation_geometry')
+        if has_passage:
+            names.add('_hinge_leaf_intersects')
         return _pack_runtime('\n'.join(ast.get_source_segment(source, node) for node in ast.parse(source).body
                                       if isinstance(node, ast.FunctionDef) and node.name in names) + '\n')
     # These helpers consume operation rows emitted only by the listed actions.
@@ -215,6 +219,9 @@ def _interaction_source(path, actions, *, initial_hinge=False):
 
 def _motion_source(path, plan, actions, modes):
     unused = {}
+    if modes.isdisjoint({'path_follow','within_area','around_object'}):
+        unused['_measure_spatial_path_position'] = 'None'
+        unused['_measure_spatial_path_progress'] = 'None'
     if actions.isdisjoint({'walk', 'run'}):
         unused['_scene_human_gait'] = '0'
     if 'jump' not in actions:
@@ -232,6 +239,13 @@ def _scene_runtime_source(path, plan):
     unused = {}
     if not plan.get('displayChanges'):
         unused['_scene_animate_displays'] = 'None'
+    modes = {(track.get('motion') or {}).get('mode') for track in tracks}
+    from ..resources.scene_motion import OBJECT_FLIGHT_MODES
+    if modes.isdisjoint(OBJECT_FLIGHT_MODES):
+        unused['_scene_measure_object_contacts'] = '[]'
+    if 'drop' not in modes:
+        unused['_scene_drop_landing'] = "released['position']"
+
     if not any(t.get('passage') for t in tracks):
         unused['_scene_gate_passages'] = 'None'
     if not any('signalSwitchAt' in s or 'doorOpenAt' in s or s.get('doorInitialOpen') for s in plan['subjects']):
@@ -260,6 +274,36 @@ def _scene_runtime_source(path, plan):
         unused['_scene_camera_azimuth'] = "setup['azimuth']"
     if 'pull' not in movements:
         unused['_scene_camera_pull'] = 'distance'
+    if 'tilt' not in movements:
+        unused['_scene_tilt_pose'] = 'original'
+        source = _replace_source_nodes(source, [(node, 'pass') for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.If) and any(isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Name) and call.func.id=='_scene_tilt_pose'
+                for statement in node.body if not isinstance(statement,(ast.For,ast.If,ast.While))
+                for call in ast.walk(statement))])
+    geometry = plan.get('spatialContext', {}).get('setGeometry', {})
+    interiors = {row['id'] for row in geometry.get('areas', ()) if row['kind'] == 'interior'}
+    if not any(row['mode'] == 'environment_only' and row['area'] in interiors for row in geometry.get('camera', ())):
+        source = _replace_source_nodes(source, [(node, 'pass') for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.If) and isinstance(node.test, ast.BoolOp)
+            and ast.unparse(node.test.values[0]) == "scenic_shot['mode'] == 'environment_only'"])
+    connected_stage = plan.get('spatialContext', {}).get('connectedStage') or {}
+    if not connected_stage:
+        source = _replace_source_nodes(source, [(node, 'pass') for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.If) and ast.unparse(node.test) == 'stage and (not interior)'])
+    elif not connected_stage.get('connections'):
+        unused['_scene_passage_follow_pose'] = 'None'
+        replacements = [(node, 'pass') for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.If) and (ast.unparse(node.test) in ('destination_rooms', 'rear_track is not None')
+                or isinstance(node.test, ast.BoolOp) and isinstance(node.test.op, ast.And)
+                and isinstance(node.test.values[0], ast.Name)
+                and node.test.values[0].id in ('has_aperture_route', 'has_connections'))]
+        replacements.sort(key=lambda item: (item[0].lineno, item[0].col_offset))
+        source = _replace_source_nodes(source, replacements)
+    if not plan.get('spatialContext',{}).get('setGeometry',{}).get('environmentRefs'):
+        source = _replace_source_nodes(source, [(node, 'pass') for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.If) and any(isinstance(value,ast.Name) and value.id=='environment_refs'
+                                                for value in ast.walk(node.test))])
     return _pack_runtime(_omit_runtime_calls(source, unused))
 
 
@@ -281,7 +325,7 @@ def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _e
         _runtime_source(resources / 'scene_visibility_policy.py'),
         _interaction_source(resources / 'scene_interaction.py', actions, initial_hinge=any(
             subject.get('doorInitialOpen') and scene_prop_key(subject) in ('door','fridge')
-            for subject in plan['subjects'])),
+            for subject in plan['subjects']), has_passage=any(track.get('passage') for track in plan['tracks'])),
     ]
     if not actions.isdisjoint(ENVIRONMENT_PROP_ACTIONS):
         sources.append(_specialized_source(resources / 'scene_environment_actions.py', {
@@ -289,7 +333,7 @@ def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _e
         }, {'_HELD_TASKS': _HELD_TASKS}))
     if any(track['action'] in PAIR_ACTIONS + ('handshake',) and track.get('target') for track in plan['tracks']):
         sources.append(_specialized_source(resources / 'scene_pairing.py', {'_scene_pair_goals': ('action', actions)}))
-    expression_preview = _expression_preview and not actions.isdisjoint(EXPRESSION_ACTIONS)
+    expression_preview = _expression_preview if not actions.isdisjoint(EXPRESSION_ACTIONS) else False
     if expression_preview:
         sources.append(_runtime_source(resources / 'scene_expression.py'))
     if any(subject['kind'] in ('quadruped', 'bird') for subject in plan['subjects']):
@@ -299,12 +343,24 @@ def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _e
         sources.append(motion_code + '\n')
         runtime = re.sub(r'\bsample_track(?=\()', '_hybrid_sample', runtime)
     sources.append(runtime)
+    # Evidence stays on the saved contract. Blender only reads layout and mesh fields.
+    geometry = plan.get('spatialContext',{}).get('setGeometry')
+    if geometry is not None:
+        for name,keys in (('areas',('id','kind','bounds')),
+                          ('environment',('id','area','kind','shape','position','size','color','detail'))):
+            if name in geometry:
+                geometry[name] = [{key:row[key] for key in keys if key in row} for row in geometry[name]]
     # Scene data is always parsed as JSON; the remote tool receives reviewed Python source.
     payload = json.dumps(plan, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
     imports = 'import json\n'
     argument = repr(payload)
     if compact_data:
-        encoded = base64.b64encode(zlib.compress(payload.encode('utf-8'))).decode('ascii')
+        payload_bytes = payload.encode('utf-8')
+        alternatives = []
+        for strategy in (zlib.Z_DEFAULT_STRATEGY, zlib.Z_FILTERED):
+            compressor = zlib.compressobj(level=9, memLevel=9, strategy=strategy)
+            alternatives.append(compressor.compress(payload_bytes) + compressor.flush())
+        encoded = base64.b64encode(min(alternatives, key=len)).decode('ascii')
         decoder = f'_scene_zlib.decompress(_scene_base64.b64decode({encoded!r}))'
         codec_imports = 'import base64 as _scene_base64\nimport zlib as _scene_zlib\n'
         if len(decoder) + len(codec_imports) < len(argument.encode('utf-8')):
@@ -313,6 +369,6 @@ def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _e
     entry = ('_scene_plan=json.loads(' + argument + ')\n'
              + 'result=_jutsu_export_scene_diagnostics(build_declarative_scene(_scene_plan,'
             + repr(duration) + ',' + repr(aspect)
-            + (',expression_preview=True' if expression_preview else '')
+            + (',expression_preview=' + repr(expression_preview) if expression_preview else '')
             + '),name=' + repr(diagnostics_filename(job_id)) + ')\n')
     return imports + select_runtime_dependencies(sources, entry) + entry

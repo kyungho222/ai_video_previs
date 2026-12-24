@@ -336,6 +336,148 @@ def _compact_python_spacing(source):
     return source
 
 
+def _deduplicate_mapping_keys(source):
+    """Share repeated literal keys in the generated transport without dropping scene data."""
+    from collections import defaultdict
+    from ..previs.compiler import _replace_source_nodes
+
+    tree = ast.parse(source)
+    # The compiled declarative runtime does not contain future imports. Preserve
+    # other helper callers that have a module prologue with special ordering.
+    if ast.get_docstring(tree) or any(isinstance(node, ast.ImportFrom) and node.module == '__future__'
+                                    for node in tree.body):
+        return source
+    uses = defaultdict(dict)
+    def add(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) >= 4:
+            uses[node.value][(node.lineno,node.col_offset)] = node
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript):
+            add(node.slice)
+        elif isinstance(node, ast.Dict):
+            for key in node.keys:
+                add(key)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args:
+            if node.func.attr in ('get', 'setdefault', 'pop'):
+                add(node.args[0])
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, ast.alias):
+            names.add(node.asname or node.name.split('.')[0])
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler,
+                               ast.MatchAs, ast.MatchStar)):
+            names.add(node.name)
+        elif isinstance(node, ast.MatchMapping):
+            names.add(node.rest)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names.update(node.names)
+    assignments, replacements, aliases = [], [], {}
+    for key, nodes in sorted(uses.items(), key=lambda item: -len(item[0])*len(item[1])):
+        alias = f'_k{len(aliases)}'
+        while alias in names:
+            alias += '_'
+        assignment = f'{alias}={key!r}\n'
+        gain = len(nodes) * (len(repr(key).encode('utf-8')) - len(alias)) - len(assignment.encode('utf-8'))
+        if gain <= 0:
+            continue
+        aliases[alias] = key
+        assignments.append(assignment)
+        replacements.extend((node, alias) for node in nodes.values())
+    if not assignments:
+        return source
+    replacements.sort(key=lambda row: (row[0].lineno, row[0].col_offset))
+    compact = ''.join(assignments) + _replace_source_nodes(source, replacements)
+
+    class RestoreKeys(ast.NodeTransformer):
+        def visit_Name(self, node):
+            if node.id in aliases:
+                return ast.copy_location(ast.Constant(aliases[node.id]), node)
+            return node
+
+    try:
+        parsed = ast.parse(compact)
+    except SyntaxError:
+        return source
+    parsed.body = parsed.body[len(assignments):]
+    restored = RestoreKeys().visit(parsed)
+    return compact if ast.dump(restored) == ast.dump(tree) else source
+
+
+def _compact_scene_identifiers(source):
+    """Shorten generated runtime identifiers while preserving its public bindings."""
+    from collections import Counter
+    import symtable
+
+    tree = ast.parse(source)
+    tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    names = Counter(token.string for token in tokens if token.type == tokenize.NAME)
+    nodes = list(ast.walk(tree))
+    literal_words = {
+        word for node in nodes if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        for word in re.findall(r'[A-Za-z_]\w*', node.value)
+    }
+    # Python 3.11 can expose a complete f-string as one token.
+    for token in tokens:
+        if token.type == tokenize.STRING:
+            literal_words.update(re.findall(r'[A-Za-z_]\w*', token.string))
+    named_api = {node.attr for node in nodes if isinstance(node, ast.Attribute)}
+    named_api.update(node.arg for node in nodes if isinstance(node, ast.keyword))
+    helpers = {node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+               and node.name.startswith('_scene_') and node.name not in literal_words | named_api}
+    # Do not rename locals in code that can inspect their original names.
+    reflection = any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                     and node.func.id in ('locals', 'vars', 'eval', 'exec') for node in nodes)
+    if not reflection:
+        module = symtable.symtable(source, '<cloud-scene>', 'exec')
+        external = set(module.get_identifiers()) | named_api
+        locals_used = set()
+        pending = list(module.get_children())
+        while pending:
+            table = pending.pop()
+            pending.extend(table.get_children())
+            for symbol in table.get_symbols():
+                if (table.get_type() == 'class' or symbol.is_global() or symbol.is_parameter()
+                        or symbol.is_imported()):
+                    external.add(symbol.get_name())
+                elif symbol.is_local():
+                    locals_used.add(symbol.get_name())
+        helpers.update(locals_used - external)
+    if not helpers:
+        return source
+    aliases = {}
+    for index, name in enumerate(sorted(helpers, key=lambda name: (-(len(name) - 4) * names[name], name))):
+        alias = f'_sh{index}'
+        while alias in names or alias in literal_words:
+            alias += '_'
+        if len(alias) < len(name):
+            aliases[name] = alias
+
+    def replace_names(code, replacements):
+        lines = code.splitlines(keepends=True)
+        for token in reversed(list(tokenize.generate_tokens(io.StringIO(code).readline))):
+            if token.type == tokenize.NAME and token.string in replacements:
+                row, start = token.start
+                end = token.end[1]
+                line = lines[row - 1]
+                lines[row - 1] = line[:start] + replacements[token.string] + line[end:]
+        return ''.join(lines)
+
+    compact = replace_names(source, aliases)
+    restored = replace_names(compact, {alias: name for name, alias in aliases.items()})
+    if restored == source:
+        try:
+            compile(compact, '<compact-cloud-scene>', 'exec')
+        except SyntaxError:
+            return source
+        return compact
+    return source
+
+
 def prepare_cloud_python(code, requirements=None):
     if not isinstance(code, str):
         raise ValueError("Python code required")
@@ -404,7 +546,12 @@ def prepare_cloud_python(code, requirements=None):
         body = _compact_python_spacing(body)
         if len((prelude + body).encode('utf-8')) > HIGGSFIELD_PYTHON_BYTES:
             prelude = _compact_python_spacing(prelude)
-    return prelude + body
+    prepared = prelude + body
+    if "build_declarative_scene" in build_calls and len(prepared.encode('utf-8')) > HIGGSFIELD_PYTHON_BYTES:
+        prepared = _deduplicate_mapping_keys(prepared)
+        if len(prepared.encode('utf-8')) > HIGGSFIELD_PYTHON_BYTES:
+            prepared = _compact_scene_identifiers(prepared)
+    return prepared
 
 
 def split_scene_render(code):

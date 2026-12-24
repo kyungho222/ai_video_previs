@@ -226,7 +226,8 @@ async def execute_direct_previs(request, client, job, history, emit):
             script = await generate_script(request, job, emit, repair=detail, repair_limit=repair_limit)
         except CodeRepairExhausted as exhausted:
             if renderable is None:
-                raise RuntimeError(f'Blender 보정 {MAX_REPAIRS}회 소진 · 렌더링 가능한 장면 없음 · {exhausted}') from exhausted
+                raise CodeRepairExhausted(
+                    f'Blender 보정 {MAX_REPAIRS}회 소진 · 렌더링 가능한 장면 없음 · {exhausted}') from exhausted
             settled, script, source, remaining = renderable
             if settled is not operation:
                 # A failed mutation can leave the previously inspected revision intact.

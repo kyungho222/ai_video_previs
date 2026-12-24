@@ -1,11 +1,24 @@
 """Evaluate source-backed physical goals against Blender samples."""
 import math
+import re
 
 from .scene_intent import operation_only_measurement, source_quote_match, source_scene_sections
 
 
-KINDS = ('gaze', 'initial_hold', 'acquire', 'retain', 'open', 'hold_to_chest')
+KINDS = ('gaze', 'initial_hold', 'acquire', 'retain', 'open', 'close', 'hold_to_chest')
 STAGE = 'previs_measurement_extraction'
+_CLOSING = re.compile(r'닫(?:고|는다|은|으며|아)|덮(?:고|는다|은|으며|어)|\b(?:clos(?:e[sd]?|ing)|shut(?:s|ting)?)\b', re.I)
+_OPENING = re.compile(r'열(?:고|어|며|었다)|펼(?:쳐|친|친다)|\bopen(?:s|ed|ing)?\b', re.I)
+_NEGATED = re.compile(r'않|\b(?:not|never)\b', re.I)
+
+
+def _directional_predicate(goal, quote):
+    if goal != 'open' or not isinstance(quote, str):
+        return goal
+    # Older contracts used the only available aperture predicate for closing too.
+    if _CLOSING.search(quote) and not _OPENING.search(quote) and not _NEGATED.search(quote):
+        return 'close'
+    return goal
 
 
 async def extract_measurement_requirements(request, job, plan, source, emit):
@@ -43,7 +56,8 @@ async def extract_measurement_requirements(request, job, plan, source, emit):
                     'direction even when actions are absent from the animation. Use gaze for looking toward a '
                     'named target, initial_hold for an item already in hand at the start of the video, '
                     'acquire for a transition into possession, retain for the same item carried across a cut, '
-                    'open for visibly opening an item, and hold_to_chest for cradling an item against the body. '
+                    'open for a visible opening transition, close for a visible closing transition, '
+                    'and hold_to_chest for cradling an item against the body. '
                     'Never infer possession of a control from pressing it. '
                     'For retain, include both sides of the cut and any continuing handling cards. '
                     'Copy a short verbatim sourceQuote. Use only the registered actor and target IDs. '
@@ -94,8 +108,9 @@ def _measured_state(kind, actor_id, target_id, actor, target):
         if gaze.get('target') == target_id and gaze.get('status') != 'unverified' and type(error) in (int, float):
             return error
         return None
-    if kind == 'open':
-        return target.get('openingAngle')
+    if kind in ('open', 'close'):
+        angle = target.get('openingAngle')
+        return angle if type(angle) in (int, float) and math.isfinite(angle) else None
     if held is None:
         return None
     if not held:
@@ -111,6 +126,25 @@ def _measured_state(kind, actor_id, target_id, actor, target):
     return distance <= .30 * math.dist(head, pelvis)
 
 
+def _open_passage_bindings(plan, sections):
+    from .scene_intent import source_quote_match
+    from .scene_passage import _INITIAL_OPEN_DOOR, _source_initial_open
+
+    props = {row['id']: row for row in plan.get('subjects', ()) if row['kind'] == 'prop'}
+    for track in plan.get('tracks', ()):
+        passage = track.get('passage') or {}
+        boundary = props.get(passage.get('boundary'))
+        quote = passage.get('sourceQuote')
+        card = track.get('sourceCard')
+        if (boundary and quote and type(card) is int and 0 <= card < len(sections)
+                and source_quote_match(quote, sections[card]['text'])
+                and _source_initial_open(quote, boundary)
+                and not _OPENING.search(_INITIAL_OPEN_DOOR.sub('', quote))):
+            yield {'kind': 'measurement', 'value': 'open', 'sourceQuote': quote,
+                   'subjects': [track['subject'], boundary['id']], 'beats': [track['sourceBeat']],
+                   'sourceCards': [card], 'passage': track}
+
+
 def audit_measurement_requirements(plan, frames, direction, source):
     """Use only evaluated data. Unknown geometry and absent samples remain unverified."""
     from .scene_execution_audit import _interval_coverage
@@ -122,21 +156,46 @@ def audit_measurement_requirements(plan, frames, direction, source):
     checked = set()
     if (direction or {}).get('extractionStatus') in ('unverified', 'no_conditions_returned'):
         yield {'status': 'unverified', 'reason': direction['extractionStatus']}
-    for req in (direction or {}).get('requirements', ()):
+    passages = list(_open_passage_bindings(plan, sections))
+    covered = set()
+    requirements = [dict(row) for row in (direction or {}).get('requirements', ())]
+    for req in requirements:
+        if req.get('value') != 'open':
+            continue
+        quote = req.get('sourceQuote')
+        matches = [row for row in passages if tuple(req.get('beats') or ()) == tuple(row['beats']) and quote
+                   and source_quote_match(quote, row['sourceQuote'])]
+        if len(matches) == 1:
+            binding = matches[0]
+            # A uniquely identified door passage is stronger evidence than
+            # an inferred object ID. Keep a conflicting known object unresolved.
+            actor, door = binding['subjects']
+            supplied = req.get('subjects') or ()
+            conflicting = any(ident in subjects and ident not in (actor, door) for ident in supplied)
+            if not conflicting:
+                covered.add(tuple(binding['subjects']) + tuple(binding['beats']))
+                req.update(subjects=[actor, door], passage=binding['passage'])
+    requirements.extend(row for row in passages if tuple(row['subjects']) + tuple(row['beats']) not in covered)
+    for req in requirements:
         if req.get('kind') != 'measurement':
             continue
         goal, quote = req.get('value'), req.get('sourceQuote')
+        passage = req.get('passage')
         ids = req.get('subjects') or []
         beats = tuple(req.get('beats') or ())
         if not source_quote_match(quote, source):
             yield {'status': 'unverified', 'predicate': goal, 'reason': 'source_evidence_missing'}
             continue
+        original_goal = goal
+        goal = _directional_predicate(goal, quote)
         key = (goal, quote, tuple(ids), beats)
         if key in checked:
             continue
         checked.add(key)
         shots = [shot for shot in plan.get('scenes', ()) if shot.get('sourceBeat') in beats]
         facts = {'predicate': goal, 'sourceQuote': quote, 'sourceBeats': list(beats)}
+        if goal != original_goal:
+            facts['originalPredicate'] = original_goal
         if (goal not in KINDS or len(ids) != 2
                 or subjects.get(ids[0]) != 'human' or ids[0] == ids[1]
                 or (ids[1] not in subjects and (goal, ids[1]) != ('gaze', 'camera'))
@@ -152,6 +211,9 @@ def audit_measurement_requirements(plan, frames, direction, source):
             continue
         actor, target = ids
         start, end = min(s['start'] for s in shots), max(s['end'] for s in shots)
+        if passage is not None:
+            start, end = passage['start'], passage['end']
+            facts['state'] = 'open_during_passage'
         if goal == 'acquire' and start == 0 and any(
                 link.get('owner') == actor and link.get('prop') == target
                 and (source_quote_match(quote, link.get('evidence'))
@@ -177,7 +239,7 @@ def audit_measurement_requirements(plan, frames, direction, source):
         result = {**facts, 'subject': actor, 'target': target, 'start': start, 'end': end,
                   'sampledFrames': len(observations), 'measuredSamples': len(observed),
                   'status': 'unverified', 'reason': 'insufficient_measurements'}
-        if goal == 'open' and observations and not observed:
+        if goal in ('open', 'close') and observations and not observed:
             result['reason'] = 'opening_geometry_unavailable'
         if not observed:
             yield result
@@ -190,7 +252,15 @@ def audit_measurement_requirements(plan, frames, direction, source):
             matched = min(values) <= 12
         elif goal == 'open':
             result['openingDegrees'] = round(max(values), 3)
-            matched = max(values) >= 35 and max(values) - values[0] >= 30
+            if passage is not None:
+                result['minimumOpeningDegrees'] = round(min(values), 3)
+                matched = min(values) >= 35 and complete
+            else:
+                matched = max(values) >= 35 and max(values) - values[0] >= 30
+        elif goal == 'close':
+            result.update(initialOpeningDegrees=round(values[0], 3), finalOpeningDegrees=round(values[-1], 3))
+            # A prop that was already closed, or reopened before the cut, did not complete the transition.
+            matched = values[-1] <= 15 and max(values) - values[-1] >= 30
         elif goal == 'acquire':
             matched = False in values and any(values[values.index(False)+1:]) and bool(values[-1])
         elif goal == 'hold_to_chest':
@@ -223,7 +293,7 @@ def audit_measurement_requirements(plan, frames, direction, source):
                 times = {round(t*24) for t, value in observed if value}
                 cuts = {round(s['start']*24) for s in shots if s['start'] > start}
                 matched = all({cut-1, cut} <= times for cut in cuts)
-        if matched and (goal not in ('acquire', 'retain') or complete):
+        if matched and (goal not in ('acquire', 'retain', 'close') or complete):
             result.update(status='matched', reason='measured_in_samples')
         elif complete:
             result.update(status='mismatch', reason='measured_condition_not_met')

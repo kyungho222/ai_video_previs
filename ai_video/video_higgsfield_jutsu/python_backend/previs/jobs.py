@@ -1,6 +1,7 @@
 """Previs task lease, events, archival and terminal usage handling."""
 import asyncio
 import logging
+import httpx
 import sqlite3
 import time
 from pathlib import Path
@@ -146,6 +147,14 @@ async def execute_job(self, job, history):
         )
         raise
     except Exception as exc:
+        from .projects import ExternalPrevisError
+        job['executionFailure'] = {
+            'category': 'storage' if isinstance(exc, ArchiveError) else
+                        'external_service' if isinstance(exc, (ExternalPrevisError, httpx.HTTPError,
+                                                               TimeoutError, ConnectionError)) else 'previs',
+            'errorType': type(exc).__name__,
+            'preparedExecutionRetained': 'preparedExecution' in job,
+        }
         message = str(exc).strip() or type(exc).__name__
         logger.error("[작업 %s] 프리비즈 생성 실패 · %s · %s",
                      job["id"], type(exc).__name__, log_message(message))

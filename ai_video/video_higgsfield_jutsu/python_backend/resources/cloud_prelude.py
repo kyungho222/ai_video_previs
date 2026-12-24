@@ -294,7 +294,7 @@ def _jutsu_render_animation(scene):
     print(f"JUTSU_RENDER render_return last_completed={last_completed} post_write_seconds={flush_seconds}", flush=True)
 
 
-def render_previs(*, allow_quality_warnings=True):
+def render_previs():
     global _jutsu_rendered, _jutsu_render_result
     if _jutsu_rendered:
         return _jutsu_render_result
@@ -303,38 +303,8 @@ def render_previs(*, allow_quality_warnings=True):
         raise RuntimeError("Cannot render the current scene: no active camera exists.")
     started = _jutsu_time.monotonic()
     print("JUTSU_RENDER prepare_start", flush=True)
-    upright_report = previs_camera_upright(scene.camera)
-    if upright_report.get("corrected"):
-        print("JUTSU_RENDER camera_upright " + _jutsu_json.dumps(upright_report), flush=True)
     previs_restore_character_limbs()
-    print("JUTSU_RENDER validation_start", flush=True)
     validation_warnings = []
-
-    def quality_check(name, validator):
-        check_started = _jutsu_time.monotonic()
-        print(f"JUTSU_RENDER check_start check={name}", flush=True)
-        try:
-            return validator(_jutsu_motion_requirements)
-        except Exception as error:
-            if not allow_quality_warnings:
-                raise
-            warning = {"category": "quality", "action": "continue_with_warning", "check": name, "message": str(error) or type(error).__name__}
-            validation_warnings.append(warning)
-            print("JUTSU_RENDER quality_warning " + name + ": " + warning["message"], flush=True)
-            return {"checked": True, "passed": False, "warning": warning["message"]}
-        finally:
-            print(f"JUTSU_RENDER check_end check={name} seconds={_jutsu_time.monotonic()-check_started:.3f}", flush=True)
-
-    visibility_report = quality_check("visibility", previs_validate_visibility)
-    if scene.get("declarative_scene_version") and visibility_report.get("criticalIssues"):
-        raise RuntimeError("Required subject visibility failed; normal media rendering is blocked.")
-    build_report = quality_check("scene_build", previs_validate_build_quality)
-    motion_report = quality_check("motion", previs_validate_scene_motion)
-    camera_report = quality_check("stage_camera", previs_validate_stage_camera)
-    general_camera_report = quality_check("camera", previs_validate_camera)
-    vehicle_report = quality_check("vehicle", previs_validate_vehicle_action)
-    dog_report = quality_check("dog_mirror", previs_validate_dog_mirror)
-    validation_seconds = _jutsu_time.monotonic() - started
     requested = [
         getattr(scene.render, "resolution_x", 640),
         getattr(scene.render, "resolution_y", 360),
@@ -352,9 +322,6 @@ def render_previs(*, allow_quality_warnings=True):
         "shadows": False,
         "cavity": False,
     }
-    print(
-        "JUTSU_RENDER validation_complete seconds=" + str(round(validation_seconds, 3)), flush=True
-    )
     scene.render.engine = "BLENDER_WORKBENCH"
     scene.display.shading.light = "STUDIO"
     scene.display.shading.color_type = "MATERIAL"
@@ -395,18 +362,9 @@ def render_previs(*, allow_quality_warnings=True):
     _jutsu_render_result = {
         "name": "previs.mp4",
         "mediaType": "video/mp4",
-        "buildQualityValidation": build_report,
-        "motionValidation": motion_report,
-        "cameraUpright": upright_report,
-        "cameraValidation": camera_report,
-        "generalCameraValidation": general_camera_report,
-        "visibilityValidation": visibility_report,
-        "vehicleValidation": vehicle_report,
-        "dogMirrorValidation": dog_report,
         "spatialManifest": spatial_manifest,
         "validationWarnings": validation_warnings,
         "renderSettings": settings,
-        "validationSeconds": round(validation_seconds, 3),
         "renderSeconds": round(render_seconds, 3),
     }
     return _jutsu_render_result

@@ -12,7 +12,11 @@ from ...scene.scene_response_adapter import extract_scene_object
 
 
 def selection_body(packet, model):
-    return {"model": model, "instructions": packet["instructions"] + " For every walk or run, provide a goal. "
+    connected_route = (" For travel across two or more connected rooms, select relation at, set the final "
+                       "registered destination mark as targetId and set viaAreaId to null. The server routes "
+                       "through the shared openings. Use along only for action within one walkable area."
+                       if packet["input"].get("connections") else "")
+    return {"model": model, "instructions": packet["instructions"] + connected_route + " For every walk or run, provide a goal. "
             "For along, choose a destination mark in the named walkable area. "
             "For near, use a fixture with an approach mark. Use registered IDs. "
             "For turn_body, set target to the registered world object or floor mark the actor turns toward. "

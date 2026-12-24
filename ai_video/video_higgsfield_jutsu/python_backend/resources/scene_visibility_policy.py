@@ -181,17 +181,34 @@ def validate_environment_execution(plan, frames, *, excluded_by_frame=None, rest
             state=(actor or {}).get('state') or {}
             if state.get('action') in ('jump','fly','fall') or state.get('posture') == 'fall':
                 continue
+            # The seat is the departure support. As the actor rises, the floor
+            # contact check covers the feet instead of comparing them with the seat.
+            seated_departure = (state.get('action') == 'stand_up'
+                                and state.get('posture') == 'sit'
+                                and state.get('target') == relation['target'])
+            if seated_departure and state.get('phase', 0) > 0:
+                if state['phase'] >= .8:
+                    bounds = (actor or {}).get('meshBounds') or {}
+                    ground = frame.get('groundHeight')
+                    bottom = bounds.get('min')
+                    distance = abs(bottom[2] - ground) if bottom and ground is not None else None
+                    checks.append({'kind': 'stand_up_ground_contact', 'subject': relation['subject'],
+                                   'time': time, 'departedSupport': relation['target'], 'verticalError': distance,
+                                   'status': 'unverified' if distance is None else
+                                             'observed' if distance <= .06 + 1e-8 else 'missing'})
+                continue
             surface=(target or {}).get('supportSurface')
             point=(actor or {}).get('worldPosition')
             if declarations.get(relation['subject'],{}).get('kind')=='prop' and point:
                 base=(actor or {}).get('worldBounds',{}).get('min')
                 point=[*point[:2],base[2]] if base else None
             posture_contact = ('sit','sit_up','kneel','lie_down','lie_prone')
-            if state.get('action') in ('crouch', 'stand_up') or state.get('posture') == 'crouch':
+            if not seated_departure and (state.get('action') in ('crouch', 'stand_up')
+                                         or state.get('posture') == 'crouch'):
                 bounds = (actor or {}).get('meshBounds') or {}
                 point = [*point[:2], bounds['min'][2]] if point and bounds.get('min') else None
-            if (state.get('action') in posture_contact or state.get('posture') in posture_contact
-                    and state.get('action') not in ('crouch', 'stand_up')):
+            if (seated_departure or state.get('action') in posture_contact
+                    or state.get('posture') in posture_contact and state.get('action') not in ('crouch', 'stand_up')):
                 point=(actor or {}).get('postureContact')
                 if not point and (state.get('action')=='sit' or state.get('posture')=='sit'):
                     # Older recorded samples used the nominal pelvis as their seat point.

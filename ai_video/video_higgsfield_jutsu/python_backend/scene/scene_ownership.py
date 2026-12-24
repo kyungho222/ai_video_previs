@@ -1,0 +1,340 @@
+"""Timeline reservations for portable props, independent of measured Blender grips."""
+
+import math
+import re
+
+from ..resources.scene_motion import bimanual_hold_pair, human_pose, sample_track, _scene_rotate_xy
+from ..resources.scene_props import scene_local_prop_parts, scene_part_bounds
+
+_HANDS = ("left", "right")
+_AUTHORED_HAND = re.compile(
+    r"왼\s*손|오른\s*손|양\s*손|두\s*손|\b(?:left|right|both|two|each)[ -]+hands?\b", re.I,
+)
+
+
+def normalize_source_pickup(direction, source):
+    from .scene_execution_links import _mentions_entity
+    from .scene_intent import source_scene_sections
+    from ..resources.scene_props import scene_prop_key
+
+    if not isinstance(direction, dict):
+        return
+    cards = source_scene_sections(source)
+    objects = {row['id']: row for row in direction.get('subjects', ())}
+    for beat in direction.get('beats', ()):
+        card = beat.get('card')
+        if type(card) is not int or not 0 <= card < len(cards):
+            continue
+        text = cards[card]['text']
+        for action in beat.get('actions', ()):
+            prop = objects.get(action.get('target'))
+            if (action.get('action') == 'hold' and action.get('ownership') == 'release'
+                    and action.get('releaseTarget') and action.get('interactionTarget') == action['releaseTarget']):
+                action['interactionTarget'] = None
+            if (action.get('action') != 'grab_overhead' or not prop or prop.get('kind') != 'prop'
+                    or scene_prop_key(prop) in ('subway_strap', 'door', 'fridge', 'chair', 'table')
+                    or action.get('interactionTarget') not in (None, prop['id'])):
+                continue
+            phrases = [line for line in re.split(r'[.!?。\n]', text)
+                       if _mentions_entity(line, prop)
+                       and re.search(r'집어\s*(?:들|든)|들어\s*손에|손에\s*든|pick(?:s|ed)?\s+up', line, re.I)
+                       and not re.search(r'머리\s*위|천장|overhead', line, re.I)]
+            if len(phrases) == 1:
+                action.update(action='hold', ownership='keep', interactionTarget=None)
+
+
+def normalize_previs_prop_actions(direction, source):
+    """Prefer source-backed representative operations over ambiguous grip instructions."""
+    from ..resources.scene_props import scene_prop_key
+    from .scene_execution_links import _mentions_entity
+    from .scene_intent import source_scene_sections
+
+    cards = source_scene_sections(source)
+    objects = {row['id']: row for row in direction.get('subjects', ())}
+    changes = []
+    for index, beat in enumerate(direction.get('beats', ())):
+        card = beat.get('card')
+        if type(card) is not int or not 0 <= card < len(cards):
+            continue
+        actions = beat.get('actions', ())
+        absorbed = set()
+        for slot, action in enumerate(actions):
+            prop = objects.get(action.get('target'))
+            if not prop or prop.get('kind') != 'prop':
+                continue
+            kind = scene_prop_key(prop)
+            verb = action.get('action')
+            clauses = [line for line in re.split(r'[.!?。\n]', cards[card]['text']) if _mentions_entity(line, prop)]
+            replacement = None
+            if verb == 'hold' and action.get('ownership') in (None, 'keep'):
+                if kind == 'book' and any(re.search(r'덮|닫|\bclos(?:e|es|ed|ing)\b', line, re.I) for line in clauses):
+                    replacement = 'close_book'
+                if kind == 'bag' and any(re.search(r'메고|멘다|메는|어깨.{0,12}걸|\b(?:wear|shoulder)\w*\b', line, re.I)
+                                         for line in clauses):
+                    replacement = 'wear_bag'
+            if verb == 'grab_overhead' and kind in ('cup', 'drink', 'bottle') and clauses and not any(
+                    re.search(r'머리\s*위|천장|overhead', line, re.I) for line in clauses):
+                if any(row['subject'] == action['subject'] and row.get('target') == prop['id']
+                       and row.get('action') == 'drink' for row in actions):
+                    absorbed.add(slot)
+                    changes.append({'path': f'beats[{index}].actions[{slot}]', 'reason': 'pickup_in_drink',
+                                    'before': verb, 'after': 'drink'})
+            if replacement or action.get('interactionTarget') == prop['id'] and verb in ('hold', 'open_door', 'close_door'):
+                if replacement:
+                    action.update(action=replacement, ownership=None)
+                    changes.append({'path': f'beats[{index}].actions[{slot}]', 'reason': 'representative_prop_action',
+                                    'before': verb, 'after': replacement})
+                if action.get('interactionTarget') == prop['id']:
+                    action['interactionTarget'] = None
+        if absorbed:
+            beat['actions'] = [row for slot, row in enumerate(actions) if slot not in absorbed]
+    return changes
+
+
+def plan_hand_reservations(plan, kinds, *, operations=None):
+    """Keep initial, active and in-transfer reservations scoped to an actor and hand."""
+    issues, alternatives, occupied, sources, incoming, events = [], {}, {}, {}, {}, []
+    auxiliary = {}
+    initial = plan.get("initialOwnership")
+    for i, link in enumerate(initial if isinstance(initial, list) else ()):
+        if not isinstance(link, dict):
+            continue
+        actor, prop, hand = (link.get(k) for k in ("owner", "prop", "hand"))
+        if not all(isinstance(key, str) for key in (actor, prop, hand)):
+            continue
+        if kinds.get(actor) != "human" or kinds.get(prop) != "prop" or hand not in _HANDS:
+            continue
+        slot = actor, hand
+        if slot in occupied or prop in occupied.values():
+            issues.append({"path": f"initialOwnership[{i}]", "kind": "initial_ownership_conflict",
+                           "message": "initial hand and prop must each have a single reservation"})
+            continue
+        occupied[slot] = prop
+    tracks = plan.get("tracks")
+    if not isinstance(tracks, list):
+        return issues, alternatives
+    for i, row in enumerate(tracks):
+        if not isinstance(row, dict):
+            continue
+        actor, prop, hand = (row.get(k) for k in ("subject", "target", "hand"))
+        start, end = row.get("start"), row.get("end")
+        if (not isinstance(actor, str) or not isinstance(prop, str)
+                or kinds.get(actor) != "human" or kinds.get(prop) != "prop"
+                or hand not in (None, *_HANDS)
+                or not all(type(t) in (int, float) and math.isfinite(t) for t in (start, end))
+                or end <= start):
+            continue
+        if row.get("ownership") == "release":
+            events.append((end, 0, i, "release"))
+        elif row.get("action") == "wear_bag":
+            events.append((end, 0, i, "wear"))
+        elif operations is not None and row.get("action") in ('open_door', 'close_door'):
+            events.append((start, 5, i, "operate"))
+        elif row.get("action") == "hold":
+            if row.get("ownership") == "transfer":
+                events.extend(((start, 4, i, "receive"), (end, 1, i, "handover")))
+            else:
+                # Blender treats the right hand as primary for a two-hand grip.
+                events.append((start, 2 if hand != "left" else 3, i, "hold"))
+
+    def clear(slots):
+        for slot in slots:
+            occupied.pop(slot)
+            sources.pop(slot, None)
+            auxiliary.pop(slot, None)
+
+    for time, _, i, operation in sorted(events):
+        row = tracks[i]
+        actor, prop, hand = row["subject"], row["target"], row.get("hand") or "right"
+        slot = actor, hand
+        clear([key for key, stop in auxiliary.items() if stop <= time])
+        slots = [key for key, target in occupied.items() if prop == target]
+        if operation == "operate":
+            other = "right" if hand == "left" else "left"
+            if slot in occupied and (actor, other) not in occupied:
+                operations[i] = other
+            continue
+        if operation == "wear":
+            if prop not in incoming:
+                clear([key for key in slots if key[0] == actor])
+            continue
+        if operation == "release":
+            matches = [key for key in slots if key[0] == actor and row.get("hand") in (None, key[1])]
+            if matches and prop in incoming and time < tracks[incoming[prop]]["end"]:
+                issues.append({"path": f"tracks[{i}].ownership", "kind": "release_during_transfer",
+                               "message": "a separate release cannot end before the handover finishes"})
+            elif prop not in incoming:
+                clear(matches)
+            continue
+        if operation == "handover":
+            if incoming.get(prop) == i:
+                clear([key for key in slots if key[0] != actor])
+                incoming.pop(prop)
+            continue
+        if slot in occupied and occupied[slot] != prop and not (
+                operation == "hold" and len(slots) == 1 and slots[0][0] == actor):
+            issues.append({"path": f"tracks[{i}].hand", "kind": "occupied_hand",
+                           "message": "hand is already holding a different prop; release or use a free hand",
+                           "subject": actor, "hand": hand, "heldProp": occupied[slot],
+                           "target": prop, "start": row["start"]})
+            other = "right" if hand == "left" else "left"
+            if (actor, other) not in occupied and operation == "hold" and not slots:
+                alternatives[i] = other
+            continue
+        if operation == "receive":
+            if len({key[0] for key in slots}) != 1 or slot in slots or any(key[0] == actor for key in slots) or prop in incoming:
+                issues.append({"path": f"tracks[{i}].ownership", "kind": "transfer_without_unique_donor",
+                               "message": "a handover requires one existing owner and a distinct receiver"})
+                continue
+            incoming[prop] = i
+        elif slots and slot not in slots and not any(
+                key[0] == actor and key in sources and bimanual_hold_pair(tracks[sources[key]], row)
+                for key in slots):
+            existing = [side for owner, side in slots if owner == actor]
+            issues.append({"path": f"tracks[{i}].hand", "kind": "prop_already_held",
+                           "message": "preserve the current grip until release or confirmed handover",
+                           "subject": actor, "target": prop, "hand": hand, "heldHands": existing,
+                           "start": row["start"], "trackIndex": i})
+            if len(slots) == len(existing) == 1:
+                alternatives[i] = existing[0]
+            continue
+        if operation == "hold" and slots and slot not in slots:
+            auxiliary[slot] = row["end"]
+        occupied[slot] = prop
+        sources[slot] = i
+    return issues, alternatives
+
+
+def assign_inferred_operation_hands(plan, request):
+    from .scene_intent import source_scene_sections
+    from ..scenario.sections import mask_dialogue
+
+    if not request.strip():
+        return []
+    cards = source_scene_sections(request) or [{'text': request}]
+    kinds = {row['id']: row['kind'] for row in plan['subjects']}
+    operations = {}
+    plan_hand_reservations(plan, kinds, operations=operations)
+    changes = []
+    for index, hand in operations.items():
+        row = plan['tracks'][index]
+        card = row.get('sourceCard')
+        if type(card) is not int:
+            card = next((shot.get('sourceCard', i) for i, shot in enumerate(plan['scenes'])
+                         if shot['start'] <= row['start'] < shot['end']), -1)
+        if len(cards) == 1:
+            card = 0
+        if 0 <= card < len(cards) and not _AUTHORED_HAND.search(mask_dialogue(cards[card]['text'])):
+            changes.append({'reason': 'free_operation_hand', 'subject': row['subject'],
+                            'target': row['target'], 'time': row['start'],
+                            'before': row.get('hand') or 'right', 'hand': hand})
+            row['hand'] = hand
+    return changes
+
+
+def proxy_pickup_reachable(actor_position, shoulder_local, yaw, prop_position, prop, hand_position=None):
+    """Check the same proxy arm span as Blender before proposing a different hand."""
+    shoulder = [a + b for a, b in zip(actor_position, _scene_rotate_xy(shoulder_local, yaw))]
+    if hand_position is None:
+        low, high = scene_part_bounds(scene_local_prop_parts(prop))
+        local = [(lo + hi) * size / 2 for lo, hi, size in zip(low, high, prop["size"])]
+        hand_position = [a + b for a, b in zip(prop_position, _scene_rotate_xy(local, prop["yaw"]))]
+    return math.dist(shoulder, hand_position) <= .58
+
+
+def _reachable(plan, row, prop, hand, reaches):
+    if (any(link.get("prop") == prop["id"] for link in plan.get("initialOwnership", ()))
+            or any(t["start"] < row["start"] and (t["subject"] == prop["id"]
+                       or t.get("target") == prop["id"] and t["action"] == "hold")
+                   for t in plan["tracks"] if t is not row)):
+        return False  # A previously held prop needs the measured release pose.
+    for track in [*reaches, row]:
+        time = (track["start"] + track["end"]) / 2
+        sample = sample_track(plan, row["subject"], time)
+        pose = human_pose(sample)
+        if pose["pitch"] or pose["rootLift"] or pose["jump"]:
+            return False
+        prop_sample = sample_track(plan, prop["id"], time)
+        if not proxy_pickup_reachable(sample["position"], pose["joints"][hand[0].upper() + "_Shoulder"],
+                                      sample["yaw"], prop_sample["position"],
+                                      {**prop, "yaw": prop_sample["yaw"]}, track.get("handPosition")):
+            return False
+    return True
+
+
+def repair_inferred_hands(plan, request):
+    """Reassign a conservative subset of inferred pickups and retain the grip through release."""
+    from .scene_intent import source_scene_sections
+    from ..scenario.sections import mask_dialogue
+
+    if not request.strip():
+        return []
+    sections = source_scene_sections(request) or [{"text": request}]
+    objects = {row["id"]: row for row in plan["subjects"]}
+    kinds = {key: row["kind"] for key, row in objects.items()}
+    changes = []
+    for _ in plan["tracks"]:
+        issues, alternatives = plan_hand_reservations(plan, kinds)
+        held = {issue["trackIndex"] for issue in issues if issue["kind"] == "prop_already_held"}
+        repaired = False
+        for index, alternate in alternatives.items():
+            row = plan["tracks"][index]
+            actor, prop = row["subject"], row["target"]
+            end = next((t["end"] for t in plan["tracks"] if t["start"] >= row["end"]
+                        and t["subject"] == actor and t.get("target") == prop
+                        and t.get("ownership") == "release"), float("inf"))
+            related = [t for t in plan["tracks"] if t["subject"] == actor and t.get("target") == prop
+                       and row["start"] <= t["start"] < end
+                       and (t.get("channel") == "gesture" or t["action"] == "hold" or t.get("ownership") == "release")]
+            reaches = [t for t in plan["tracks"] if t["subject"] == actor and t.get("target") == prop
+                       and t["action"] == "reach" and abs(t["end"] - row["start"]) <= 1/24]
+            related.extend(reaches)
+            if index in held:
+                card = row.get("sourceCard")
+                if type(card) is not int:
+                    card = next((shot.get("sourceCard", i) for i, shot in enumerate(plan["scenes"])
+                                 if shot["start"] <= row["start"] < shot["end"]), -1)
+                if len(sections) == 1:
+                    card = 0
+                if 0 <= card < len(sections) and not _AUTHORED_HAND.search(mask_dialogue(sections[card]["text"])):
+                    before = row.get("hand") or "right"
+                    row["hand"] = alternate
+                    changes.append({"reason": "preserve_current_grip", "subject": actor, "target": prop,
+                                    "start": row["start"], "before": before, "hand": alternate})
+                    repaired = True
+                    break
+                continue
+            if any(t.get("ownership") == "transfer" or any(
+                    other is not t and bimanual_hold_pair(t, other) for other in plan["tracks"])
+                   for t in related):
+                continue
+            cards = set()
+            for t in related:
+                shot = next((i for i, s in enumerate(plan["scenes"])
+                             if s["start"] <= t["start"] < s["end"]), None)
+                cards.add(t.get("sourceCard", plan["scenes"][shot].get("sourceCard", shot)
+                            if shot is not None else -1) if len(sections) > 1 else 0)
+            if any(not 0 <= card < len(sections) for card in cards):
+                continue
+            if any(_AUTHORED_HAND.search(mask_dialogue(sections[card]["text"])) for card in cards):
+                continue
+            if any(t["subject"] == actor and t.get("channel") == "gesture" and t.get("target") != prop
+                   and t.get("hand") in (None, alternate) and t["start"] < end
+                   and t["end"] > min(track["start"] for track in related) for t in plan["tracks"]):
+                continue
+            if any(c["subject"] == actor and c["hand"] == alternate and c["start"] < end
+                   and c["end"] > row["start"] for c in plan.get("executionLinks", {}).get("contacts", ())):
+                continue
+            if not _reachable(plan, row, objects[prop], alternate, reaches):
+                continue
+            before = row.get("hand") or "right"
+            for t in related:
+                t["hand"] = alternate
+            changes.append({"reason": "reachable_free_hand",
+                            "subject": actor, "target": prop,
+                            "start": row["start"], "before": before, "hand": alternate})
+            repaired = True
+            break
+        if not repaired:
+            break
+    return changes

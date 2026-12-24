@@ -88,6 +88,7 @@ def track_movie_job(stage, *, service=None, root=None):
                 raise HTTPException(422, "영화 작업 ID 또는 클립 ID 형식을 확인하세요.")
             ledger = MovieJobs(root if root is not None else runtime_base(service.root) / "runtime" / "movie")
             operation_id = await run_in_threadpool(ledger.start, project_id, stage, clip_id)
+            request.state.movie_operation_id = operation_id
             log.info("[movie-job] project=%s operation=%s stage=%s", project_id, operation_id, stage)
 
             async def record(state, child_id=None, http_status=None):

@@ -19,8 +19,10 @@ TABLE_ITEMS = {'laptop':(-.21,.18), 'document':(.10,.17), 'pen':(.22,.17),
                'bottle':(.34,.03), 'projector':(0,-.27)}
 SEATED_AT_TABLE = re.compile(r'(?:테이블|탁자|책상)\s*(?:에\s*둘러|(?:앞|옆|주변)에\s*)앉|'
                             r'\b(?:sit(?:s|ting)?|seated)\s+(?:at|around|beside)\b', re.I)
-OPPOSITE_AT_TABLE = re.compile(r'(?:테이블|탁자|책상)\s*(?:에|(?:을|를)?\s*사이에\s*두고)'
-                              r'[^.!?。\n]{0,55}마주\s*앉', re.I)
+OPPOSITE_AT_TABLE = re.compile(r'(?:테이블|탁자|책상)\s*(?:에|(?:을|를)?\s*사이에\s*두고|(?:의\s*)?(?:양편|양쪽|맞은편))'
+                              r'[^.!?。\n]{0,65}마주\s*앉|'
+                              r'\b(?:sit(?:s|ting)?|seated)\b[^.!?\n]{0,55}\b(?:opposite|across from)\b'
+                              r'[^.!?\n]{0,55}\btable\b', re.I)
 
 
 def meeting_seat_count(request):
@@ -33,6 +35,29 @@ def meeting_seat_count(request):
         return 0
     token = match[1].casefold()
     return int(token) if token.isdigit() else counts[token]
+
+
+def bind_opening_table_posture(direction, source):
+    from ..scene.scene_execution_links import _mentions_entity
+    from ..scene.scene_intent import source_scene_sections
+
+    if not isinstance(direction, dict):
+        return
+    cards = source_scene_sections(source)
+    actors = {row['id']: row for row in direction.get('subjects', ())
+              if row.get('kind') == 'human' and (row.get('initialState') or {}).get('posture') == 'sitting'}
+    chairs = [row for row in direction.get('subjects', ()) if scene_prop_key(row) == 'chair']
+    if not cards or len(actors) != 2 or len(chairs) != 1:
+        return
+    if not any(OPPOSITE_AT_TABLE.search(clause) and all(_mentions_entity(clause, actor) for actor in actors.values())
+               for clause in re.split(r'[.!?。\n]', cards[0]['text'])):
+        return
+    for beat in direction.get('beats', ()):
+        if beat.get('card') != 0:
+            continue
+        for action in beat.get('actions', ()):
+            if action.get('subject') in actors and action.get('action') == 'idle' and not action.get('target'):
+                action.update(action='sit', target=chairs[0]['id'])
 
 
 def _xy(obj, x, y):
@@ -74,6 +99,7 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
         return result, links, report
     table = tables[0]
     authored_supports = {}
+    shared_seat = None
     if authored_seating_only:
         for row in links:
             evidence = row.get('evidence')
@@ -89,6 +115,30 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
             if row['scope'] == 'entire' and not OPPOSITE_AT_TABLE.search(row['evidence']):
                 continue
             authored_supports[row['subject']] = row
+        if len(actors) == 2 and not authored_supports:
+            from ..scene.scene_execution_links import _mentions_entity
+
+            chair_ids = {obj['id'] for obj in subjects if scene_prop_key(obj) == 'chair'}
+            actor_ids = {actor['id'] for actor in actors}
+            common = {row['target'] for row in links if row.get('kind') == 'supported_by'
+                      and row.get('scope') in ('initial', 'entire') and row.get('target') in chair_ids
+                      and row.get('subject') in actor_ids
+                      and all(any(link.get('target') == row['target'] and link.get('subject') == actor_id
+                                  and link.get('kind') == 'supported_by'
+                                  and link.get('scope') in ('initial', 'entire') for link in links)
+                              for actor_id in actor_ids)}
+            evidence = [clause for clause in clauses if OPPOSITE_AT_TABLE.search(clause)
+                        and all(_mentions_entity(clause, actor) for actor in actors)]
+            if not common:
+                common = {seat for seat in chair_ids if all(any(
+                    track['subject'] == actor_id and track.get('target') == seat
+                    and track['action'] == 'sit' and track['start'] == 0 for track in tracks)
+                    for actor_id in actor_ids)}
+            if (len(common) == len(evidence) == 1 and all(
+                    not actor.get('geometryLocked') and (actor.get('initialState') or {}).get('posture') == 'sitting'
+                    for actor in actors)):
+                shared_seat = next(iter(common))
+                authored_supports = {actor['id']: {'evidence': evidence[0]} for actor in actors}
         if not authored_supports:
             return design, relations, report
     tx, ty, tz = table['position']
@@ -99,9 +149,9 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
         angle = math.radians(table['yaw'])
         dx, dy = [actors[1]['position'][i] - actors[0]['position'][i] for i in (0, 1)]
         local = (dx * math.cos(angle) + dy * math.sin(angle), -dx * math.sin(angle) + dy * math.cos(angle))
-        axis = max(range(2), key=lambda i: abs(local[i]))
-        if abs(local[axis]) > 0:
-            distance = math.copysign((width, depth)[axis] / 2 + .46, local[axis])
+        axis = (0 if depth > width else 1) if shared_seat else max(range(2), key=lambda i: abs(local[i]))
+        if shared_seat or abs(local[axis]) > 0:
+            distance = math.copysign((width, depth)[axis] / 2 + .46, local[axis] or 1.)
             offsets = (distance, 0) if axis == 0 else (0, distance)
             opposite_positions = {actors[0]['id']: _xy(table, -offsets[0], -offsets[1]),
                                   actors[1]['id']: _xy(table, *offsets)}
@@ -156,6 +206,8 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
     count_by_seat={seat:sum(r.get('target')==seat and r.get('kind')=='supported_by' for r in links) for seat in used}
     listeners=[a for a in actors if a is not presenter]
     ordered=([presenter] if presenter else [])+listeners
+    if shared_seat:
+        used.discard(shared_seat)
     occupied_seats=[]
     for index,actor in enumerate(ordered):
         ident=actor['id']
@@ -181,7 +233,7 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
             if (authored_seating_only and not _support_contains(table, actor['position'])
                     and not any(math.dist(actor['position'][:2],xy)<.55 for xy in occupied_seats)):
                 seat_xy=actor['position'][:2]
-            if _support_contains(table, actor['position']):
+            if shared_seat or _support_contains(table, actor['position']):
                 seat_xy = opposite_positions.get(ident, seat_xy)
             candidates=[c for c in chairs if c['id'] not in used and c['id'] not in generated
                         and not _support_contains(table,c['position'])
@@ -190,7 +242,8 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
             seat=min(candidates,key=lambda c:math.dist(c['position'][:2],seat_xy),default=None)
             yaw=face_camera_yaw(seat_xy,table['position'],actor['yaw'])
             if seat is None:
-                seat=next((c for c in chairs if c['id'] not in used and c['id'] in generated),None)
+                seat=next((c for c in chairs if c['id'] not in used
+                           and (c['id'] in generated or c['id'] == shared_seat and not c.get('geometryLocked'))),None)
                 if seat:
                     seat.update(position=[*seat_xy,tz],yaw=yaw)
                 else:
@@ -204,17 +257,36 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
             links.append({'subject':ident,'target':seat['id'],'kind':'supported_by','scope':'initial',
                           'referenceFrame':'world',
                           'evidence':authored_supports[ident]['evidence'] if authored_seating_only else request})
+        hip_xy = (_xy(seat, 0., seat['size'][1] * .24) if shared_seat else seat['position'][:2])
         if authored_seating_only:
+            first = result['scenes'][0]
             for track in tracks:
-                if (track['subject'] == ident and track['action'] == 'sit' and track['start'] == 0
-                        and track.get('target') in (None, table['id'])):
+                if (track['subject'] == ident and track['action'] == 'sit'
+                        and (track['start'] == 0 and track.get('target') in (None, table['id'])
+                             or shared_seat and track.get('target') == shared_seat
+                             and (track['start'] == 0 or track.get('initialPosture')))):
                     before = deepcopy(track)
                     track['target'] = seat['id']
+                    if shared_seat:
+                        track['position'] = [*hip_xy, track['position'][2]]
+                        track['yaw'] = seat['yaw']
+                        if track['start'] == 0:
+                            track.update(initialPosture=True, sourceCard=first.get('sourceCard', 0),
+                                         sourceBeat=first.get('sourceBeat', 0))
                     report['changes'].append({'subject':ident,'field':'target','before':before,
                         'after':deepcopy(track),'sourceQuote':authored_supports[ident]['evidence'],
                         'reason':'table_seating_uses_chair_support'})
         actor['initialState']={'facingTarget':None, **(actor.get('initialState') or {}), 'posture':'sitting'}
-        actor['position']=[*seat['position'][:2],actor['position'][2]]
+        before = actor['position'][:]
+        actor['position']=[*hip_xy,actor['position'][2]]
+        if shared_seat and (actor['initialState'].get('facingPart') != 'body'
+                            or not actor['initialState'].get('facingTarget')):
+            actor['yaw'] = seat['yaw']
+        if shared_seat:
+            for track in tracks:
+                if (track['subject'] == ident and track.get('position') == before
+                        and action_channel(track['action'], track.get('bodyPart')) != 'movement'):
+                    track['position'] = actor['position'][:]
         if not actor['initialState'].get('facingTarget'):
             actor['yaw']=face_camera_yaw(actor['position'],table['position'],actor['yaw'])
         report['changes'].append({'id':ident,'seat':seat['id'],'reason':'distinct_meeting_seat'})

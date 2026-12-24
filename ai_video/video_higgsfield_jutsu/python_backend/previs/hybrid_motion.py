@@ -99,12 +99,30 @@ def compile_motion(rows, proposals):
 
 
 async def prepare_motion(request, job, design, emit):
-    if job.get("previsMode") != "gemma_json" or not request or (job.get("previsFallback") or {}).get("mode") == "minimal":
-        return ""
     rows = candidates(job, design)
+    if job.get('previsExecution') == 'spatial_v1':
+        from .dynamic_motion import classify_execution_capability
+        job['motionCapabilities'] = [
+            {'id': event['eventId'], 'action': event['action'],
+             'capability': classify_execution_capability(event.get('acceptableActions', ())),
+             'represented': any(track['subject'] == event.get('subject')
+                                and track.get('sourceCard') == event.get('sourceCard', event.get('card'))
+                                and track['action'] in event.get('acceptableActions', ()) for track in design['tracks'])}
+            for event in job.get('sourceRequiredEvents', ())
+        ]
+    job['hybridEligibility'] = {
+        'eligibleTracks': [row['index'] for row in rows],
+        'evaluatedTrackCount': len(design['tracks']),
+        'policy': 'unresolved_free_gesture_or_move_with_source_beat',
+    }
+    if job.get("previsMode") != "gemma_json" or not request or (job.get("previsFallback") or {}).get("mode") == "minimal":
+        job['hybridEligibility']['status'] = 'generation_disabled'
+        return ""
     if not rows:
+        job['hybridEligibility']['status'] = 'no_eligible_tracks'
         emit('log', '[previs-hybrid] 작업 전용 Python 생성 생략 · 지원 대상 트랙 0개')
         return ""
+    job['hybridEligibility']['status'] = 'eligible'
     source = job.get("scenePrompt") or job.get("request") or ""
     for row in rows:
         row["evidence"] = [req["sourceQuote"] for req in (job.get("sceneDirection") or {}).get("requirements", [])

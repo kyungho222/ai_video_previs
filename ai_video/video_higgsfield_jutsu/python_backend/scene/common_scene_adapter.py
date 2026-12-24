@@ -96,7 +96,10 @@ def complete_authored_execution_values(direction, *, source='', recover_invalid=
     """Resolve absent execution values and recognizable semantic aliases in Python."""
     changes = _restore_driving_head_gestures(direction, source)
     changes.extend(_restore_explicit_motion_links(direction, source))
-    changes.extend(inherit_action_positions(direction, source=source, recover_invalid=recover_invalid))
+    positions_inferred = inherit_action_positions(direction, source=source, recover_invalid=recover_invalid)
+    changes.extend(positions_inferred)
+    derived_positions = {row['path'] for row in positions_inferred
+                         if row['reason'] == 'missing_destination_preserved_position'}
     subjects, beats = direction.get('subjects'), direction.get('beats')
     if not isinstance(subjects, list) or not isinstance(beats, list):
         return changes
@@ -182,8 +185,13 @@ def complete_authored_execution_values(direction, *, source='', recover_invalid=
                     action.update(target=interaction_target, interactionTarget=None)
                     changes.append({'path': path, 'before': before, 'after': {'target': interaction_target},
                                     'reason': 'single_prop_operation_target_resolved'})
+            choices = roots.get(actor, [])
+            if (len(choices) == 1 and action_channel(action.get('action'), action.get('bodyPart')) == 'gesture'
+                    and path + '.position' in derived_positions):
+                action['position'] = deepcopy(choices[0]['position'])
+                changes.append({'path': path + '.position', 'subject': actor,
+                                'after': action['position'], 'reason': 'derived_gesture_shares_root_position'})
             if isinstance(actor, str) and actor in beat_heading and action.get('yaw') is None:
-                choices = roots.get(actor, [])
                 yaw = choices[0]['yaw'] if len(choices) == 1 else beat_heading[actor]
                 action['yaw'] = yaw
                 changes.append({'path': path + '.yaw', 'subject': actor, 'after': yaw,
@@ -699,6 +707,9 @@ def prepare_scene_execution(design, *, relations, request, limits=None, revision
     execution,dependencies=recalculate_relative_execution(execution,effective_request)
     from .scene_state import resolve_scene_flow
     execution,flow_resolution=resolve_scene_flow(execution,source=effective_request)
+    from .scene_relations import restore_source_gaze
+    execution, arrival_gaze = restore_source_gaze(execution, effective_request)
+    gaze_changes.extend(arrival_gaze)
     relation_quality.update(provenance=provenance,relativeExecution=dependencies,
                            distanceCorrections=distance_changes,initialOwnership=ownership,gazeRecovery=gaze_changes)
     if provenance['distances']:

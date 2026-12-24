@@ -12,6 +12,10 @@ _SILENT = re.compile(
     r'|(?:무대사|무발화)\s*[.!。]?[ \t]*$)'
 )
 _SCENE = re.compile(r'^(?:장면|씬|scene|shot)\s*(\d+)', re.I)
+_EXPLICIT_SCENE = re.compile(
+    r'(?<!\w)(?:장면|씬|scene|shot)[ \t]*(\d+)(?:\s*(?:번)?\s*(?:에서|에는|에)(?![가-힣])'
+    r'|[ \t]*[:：]|\b(?=[ \t]*,))', re.I,
+)
 
 
 _TIMING = re.compile(r'\s*\(\s*\d+(?:\.\d+)?\s*초?\s*[~–—-]\s*\d+(?:\.\d+)?\s*초?\s*\)\s*$')
@@ -60,8 +64,13 @@ def authored_dialogue(source, proposed, read_lines, max_scenes):
         if len(matches) != 1:
             continue
         scene = matches[0]
-        if scene is None and type(row.get('scene')) is int and 1 <= row['scene'] <= max_scenes:
-            scene = row['scene']
+        if scene is None:
+            # A model-proposed beat is binding only when the source assigns it a scene.
+            scene_numbers = {int(match[1]) for match in _EXPLICIT_SCENE.finditer(QUOTED.sub(' ', evidence))}
+            if len(scene_numbers) == 1:
+                explicit_scene = next(iter(scene_numbers))
+                if 1 <= explicit_scene <= max_scenes:
+                    scene = explicit_scene
         # Existing literal speaker and scene assignments take precedence.
         known = [line for line in lines if line['text'] == words]
         if known:

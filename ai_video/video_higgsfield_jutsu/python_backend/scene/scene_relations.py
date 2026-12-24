@@ -692,8 +692,10 @@ def prioritize_relations(design, relations, request):
         support = _qualitative_shared_seat(relation, kept, objects, request)
         if support:
             seat_spacing.append({**relation, 'support':support, 'reason':'qualitative_shared_seat_spacing'})
-        else:
+        elif (evidence := relation.get('evidence')) and evidence in request and _MEASURED_DISTANCE.search(evidence):
             distances.append(relation)
+        else:
+            suppressed.append({'relation': deepcopy(relation), 'reason': 'exact_distance_missing_source_measure'})
     kept=[r for r in kept if r.get('kind')!='distance']
     return kept,{'status':'classified','relations':rows,'suppressed':suppressed,'distances':distances,
                 'seatSpacing':seat_spacing,'scopeChanges':scope_changes}
@@ -1147,7 +1149,8 @@ def recalculate_relative_execution(design,request):
             amount=re.search(r'(\d+(?:\.\d+)?)\s*(?:m\b|미터)',quote,re.I)
             motion={'reference':'target','distance':.6 if step else float(amount[1]) if amount else None,'evidence':quote}
         if motion.get('reference')!='target' or motion.get('mode') in (
-                'backward','sideways','detour','stairs_up','stairs_down','ramp'):continue
+                'backward','sideways','detour','stairs_up','stairs_down','ramp',
+                'path_follow','within_area','around_object'):continue
         origin=sample_track(result,t['subject'],t['start'])['position']
         target=sample_track(result,t['target'],t['start'])['position']
         actor=objects[t['subject']];partner=objects[t['target']]
@@ -1303,6 +1306,47 @@ def connect_legacy_gaze(design,request):
             changes.append({'subject':t['subject'],'target':t['target'],'before':before,'after':deepcopy(t),
                             'sourceQuote':lock_match.group(0),'reason':'source_head_turn_uses_structured_target'})
     return result,changes
+
+
+def restore_source_gaze(design, request):
+    from .scene_execution_audit import initial_direction_evidence
+    from .scene_intent import source_scene_sections
+    from ..resources.scene_motion import scene_is_gaze
+
+    registry = [dict(row, required=True) for row in design['subjects']]
+    cards = source_scene_sections(request)
+    cues = initial_direction_evidence(request, cards, registry).get('sceneCues', ())
+    tracks = list(design['tracks'])
+    restored = []
+    for card in cues:
+        for cue in card['cues']:
+            if cue['kind'] != 'gaze':
+                continue
+            actor, target = cue['actor'], cue['target']
+            shot = next((row for row in design['scenes'] if row.get('sourceCard') == card['card']), None)
+            if not shot:
+                continue
+            active = [row for row in tracks if row['subject'] == actor
+                      and row['start'] < shot['end'] and row['end'] > shot['start']]
+            if any(row.get('target') == target and scene_is_gaze(row) for row in active):
+                continue
+            travel = [row for row in active if row.get('target') == target and row['action'] in ('walk','run','move')]
+            if len(travel) != 1 or any(scene_is_gaze(row) and row['end'] > travel[0]['end'] for row in active):
+                continue
+            arrival = travel[0]
+            start, end = arrival['end'], shot['end']
+            if end - start < 1 / 24:
+                continue
+            track = {key: arrival[key] for key in ('subject','target','position','yaw','sourceCard','sourceBeat')
+                     if key in arrival}
+            track.update(action='turn', channel='gaze', bodyPart='head', tracking='continuous',
+                         start=start, end=end, sourceCard=card['card'])
+            tracks.append(track)
+            restored.append({'subject': actor, 'target': target, 'sourceQuote': cue['sourceQuote'],
+                             'reason': 'gaze_after_registered_arrival', 'start': start, 'end': end})
+    if not restored:
+        return design, restored
+    return {**design, 'tracks': sorted(tracks, key=lambda row: row['start'])}, restored
 
 
 def prepare_initial_contacts(design, relations, request):

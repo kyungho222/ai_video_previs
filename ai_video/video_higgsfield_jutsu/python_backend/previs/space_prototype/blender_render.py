@@ -78,6 +78,42 @@ def decorate(space, proxies, runtime, *, shared_set=False):
         primitive(subject + "_Marker", "box", (0, 0, 0), (1.65, 1.8, 1.1), color, torso)
 
 
+def measured_environment_inventory(scene, plan, space):
+    """Match stage fixture IDs to Blender roots and check their shot-boundary transforms."""
+    roots = {obj["previs_entity_id"]: obj for obj in scene.objects if obj.get("previs_entity_id")}
+    planned = {obj["id"]: obj for obj in plan["subjects"] if obj["kind"] == "prop"}
+    frames = sorted({scene.frame_start, scene.frame_end} | {
+        min(scene.frame_end, round(shot["start"] * scene.render.fps) + scene.frame_start)
+        for shot in plan["scenes"]})
+    inventory = []
+    for fixture in (space or {}).get("fixtures", ()):
+        ident = fixture["id"]
+        root = roots.get(ident)
+        row = {"id": ident, "label": fixture["label"], "evidence": fixture["evidence"],
+               "planned": ident in planned, "rendered": root is not None}
+        if root is None:
+            row["reason"] = "missing_from_blender" if row["planned"] else "missing_from_execution_plan"
+        else:
+            samples = []
+            for frame in frames:
+                scene.frame_set(frame)
+                samples.append((list(root.matrix_world.translation), root.matrix_world.to_quaternion()))
+            expected = [*fixture["center"], fixture.get("baseHeight", 0)]
+            row.update(root=root.name, meshCount=sum(child.type == "MESH" for child in root.children_recursive),
+                       position=expected, stable=all(math.dist(position, expected) <= .01
+                                                     and abs(rotation.rotation_difference(samples[0][1]).angle) <= .01
+                                                     for position, rotation in samples))
+        inventory.append(row)
+    openings = []
+    for opening in (space or {}).get("openings", ()):
+        prefix = f"Set_{opening['id']}_"
+        meshes = sorted(obj.name for obj in scene.objects if obj.type == "MESH" and obj.name.startswith(prefix))
+        openings.append({"id": opening["id"], "kind": opening["kind"], "evidence": opening["evidence"],
+                         "rendered": bool(meshes), "meshes": meshes})
+    return {"sampleFrames": frames, "fixtures": inventory, "openings": openings,
+            "blenderPropIds": sorted(ident for ident, obj in roots.items() if obj.get("previs_kind") == "prop")}
+
+
 def render(job_file):
     job = json.loads(job_file.read_text(encoding="utf-8"))
     folder = job_file.resolve().parent
@@ -194,12 +230,18 @@ def render(job_file):
             image.unlink()
         frames.rmdir()
     report = {"validation": result["declarativeValidation"], "wallOcclusions": sorted(wall_hits),
+              "environmentInventory": measured_environment_inventory(scene, job["plan"], job["space"]),
               "subjects": result["subjectCount"], "buildSeconds": built - start,
               "renderSeconds": time.perf_counter() - built,
               "frameCount": len(range(scene.frame_start, scene.frame_end + 1, step)),
               "runtimeContacts": measured.get("interactionEvents", []),
               "objectPositions": measured.get("objectPositions", {}), "evaluatedPaths": actual_paths,
-              "verifiedActionIds": verified_actions}
+              "verifiedActionIds": verified_actions,
+              "connectedCameraBlockedFrames": [row["frame"] for row in measured.get("cameraMotionWarnings", ())
+                                               if row.get("reason") == "connected_camera_path_blocked"]}
+    if job["plan"].get("spatialContext", {}).get("connectedStage"):
+        from ai_video.video_higgsfield_jutsu.python_backend.scene.scene_passage import classify_frame_departures
+        report["frameDepartures"] = classify_frame_departures(job["plan"], measured, job["plan"]["description"])
     (folder / "blender-metrics.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
 

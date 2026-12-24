@@ -168,12 +168,14 @@ def unreliable_mp4_reason(source):
 
 def ensure_video_reference(source):
     source = source or {}
-    if source.get('previsExecution') == 'spatial_v1' and (source.get('sceneRenderGate') or {}).get('status') != 'ready':
-        raise ValueError('공통 공간 프리비즈의 통합 검증이 확인되지 않았습니다.')
-    if (source.get('sceneRenderGate') or {}).get('status') == 'blocked_required_locomotion':
+    from .rendering import RENDERABLE_SCENE_GATE_STATES
+
+    status = (source.get('sceneRenderGate') or {}).get('status')
+    if status == 'blocked_required_locomotion':
         raise ValueError('필수 이동을 구현하지 못한 프리비즈입니다. 이동 경로를 수정한 후 영상을 요청하세요.')
-    if ((source.get('previsFallback') or {}).get('mode') == 'minimal'
-            and (source.get('sceneRenderGate') or {}).get('status') != 'ready_with_warnings'):
+    if source.get('previsExecution') == 'spatial_v1' and status not in RENDERABLE_SCENE_GATE_STATES:
+        raise ValueError('공통 공간 프리비즈의 통합 검증이 확인되지 않았습니다.')
+    if (source.get('previsFallback') or {}).get('mode') == 'minimal' and status != 'ready_with_warnings':
         raise ValueError('설계 복구에 실패한 최소 프리비즈입니다. 프리비즈를 다시 생성한 후 영상을 요청하세요.')
 
 
@@ -387,7 +389,8 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
     for scene in design.get('scenes',[]):
         if scene.get('sourceBeat') in corrected:scene['sourceCard']=corrected[scene['sourceBeat']]
     represented={s.get('sourceCard') for s in design.get('scenes',[])}
-    handoff=semantic_completion_handoff(direction,scene_source) if source.get('sceneDirection') else []
+    handoff = semantic_completion_handoff(direction, scene_source,
+        observed_camera_cards=source.get('observedCameraCards', ())) if source.get('sceneDirection') else []
     for item in handoff:
         deferred.append({'kind':'unresolved_execution_input','stage':'previs','purpose':'structure',
                          'validationStatus':'unverified',**deepcopy(item)})
@@ -553,6 +556,51 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
     return contract
 
 
+def _measured_room_route(contract, event, window):
+    stage = ((contract.get('execution') or {}).get('spatialContext') or {}).get('connectedStage')
+    if not stage:
+        return ''
+    start, end = event['interval']
+    if window:
+        start, end = max(start, window[0]), min(end, window[1])
+    points = [(frame['time'], obj['worldPosition']) for frame in contract.get('samples', ())
+              if start - 1e-6 <= frame['time'] <= end + 1e-6 for obj in frame.get('subjects', ())
+              if obj['id'] == event['subject'] and 'worldPosition' in obj]
+    crossings = []
+    for connection in stage['connections']:
+        a, b = connection['aperture']
+        axis = int(abs(a[1] - b[1]) < abs(a[0] - b[0]))
+        side = 1 - axis
+        if abs(a[axis] - b[axis]) > 1e-6:
+            continue
+        plane = a[axis]
+        low, high = sorted([a[side], b[side]])
+        origin, destination = connection['from'], connection['to']
+        rect = stage['rooms'][origin]
+        source_side = (rect[axis] + rect[axis + 2]) / 2 - plane
+        for (t0, p0), (t1, p1) in zip(points, points[1:]):
+            left, right = p0[axis] - plane, p1[axis] - plane
+            if not (left < 0 <= right or right < 0 <= left):
+                continue
+            fraction = -left / (right - left)
+            crossing_side = p0[side] + (p1[side] - p0[side]) * fraction
+            if not low <= crossing_side <= high:
+                continue
+            pair = (origin, destination) if source_side * (right - left) < 0 else (destination, origin)
+            crossings.append((t0 + (t1 - t0) * fraction, pair, axis, (low + high) / 2, 1 if right > left else -1))
+    crossings.sort()
+    if not crossings or any(a[1][1] != b[1][0] for a, b in zip(crossings, crossings[1:])):
+        return ''
+    names = [crossings[0][1][0], *(row[1][1] for row in crossings)]
+    route = ' → '.join(name.replace('_', ' ') for name in names)
+    instruction = f'Preserve the connected rooms and doorway order: {route}.'
+    if len(crossings) > 1 and all(
+            row[2] == crossings[0][2] and row[4] == crossings[0][4] and abs(row[3] - crossings[0][3]) < .2
+            for row in crossings):
+        instruction += ' The doorway centers share a straight axis; do not turn into a side doorway.'
+    return instruction
+
+
 def required_locomotion_direction(contract, duration, window=None, *, clip_local=False):
     """Emit one timed obligation per verified travel event; clip without restarting it."""
     if not contract or not contract.get('requiredLocomotion'):
@@ -573,7 +621,10 @@ def required_locomotion_direction(contract, duration, window=None, *, clip_local
             if clip_local:
                 start, end = start - window[0], end - window[0]
         clock = 'clip time' if window and clip_local else 'global time'
-        lines.append(f"{start:.3f}–{end:.3f}s ({clock}): {phase}. Direction: {event['sourceQuote']}")
+        line = f"{start:.3f}–{end:.3f}s ({clock}): {phase}. Direction: {event['sourceQuote']}"
+        topology = _measured_room_route(contract, event, [time / scale for time in window] if window else None)
+        separator = ' ' if line.endswith(('.', '!', '?', '。')) else '. '
+        lines.append(f'{line}{separator}{topology}' if topology else line)
     return '\n'.join(lines)
 
 

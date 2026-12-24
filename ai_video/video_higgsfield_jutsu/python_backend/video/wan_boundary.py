@@ -258,6 +258,11 @@ async def review_boundary(manager, job, metadata, prompt, assets, media_types, l
             raise VideoError(f'WAN 최종 연출 검증 실패 · {error}') from error
         if len(prompt) > limit:
             raise VideoError('WAN 제출 한도 내에 검증된 연출을 전달할 수 없습니다.')
+    if "reference_video" in media_types:
+        from .adapters.wan import wan_reference_render_prompt
+
+        prompt = wan_reference_render_prompt(prompt, media_types, limit)
+        report["referenceAppearance"] = "rebuild_from_brief_and_assets"
     report["promptSha256"] = hashlib.sha256(prompt.encode()).hexdigest()
     if direction.get("vocalCueContract") or silence:
         logger.info("[wan-speech] 작업 %s · 구간 %s~%s초 · 발화 씬 검사 %s · 무발화 구간 %s · 중복·구간 외 큐 제거 %d건",
