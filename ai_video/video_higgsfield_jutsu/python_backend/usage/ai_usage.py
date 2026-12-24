@@ -14,6 +14,13 @@ COLUMNS = (
     "provider_request_id", "raw_usage", "created_at",
 )
 SUCCESS = {'completed', 'succeeded', 'success'}
+SCENARIO = 'shortform_scenario'
+PREVIS = 'shortform_previs'
+VIDEO = 'shortform_video'
+MOVIE_PLAN = 'movie_plan'
+MOVIE_SCENARIO = 'movie_scenario'
+MOVIE_CLIP = 'movie_clip'
+MOVIE_MAKING = 'movie_making'
 TERMINAL_VIDEO_STATES = {"SUCCEEDED", "FAILED", "CANCELED", "UNKNOWN"}
 
 

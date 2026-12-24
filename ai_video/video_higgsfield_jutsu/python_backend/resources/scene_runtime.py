@@ -336,17 +336,13 @@ def _scene_apply_human(rig, sample, frame, target=None, *, preserve_root=False):
     arm_action=sample.get('gesture_action') or sample['action']
     lowering=arm_action=='lower_arms' and sample.get('gesture_start') is not None
     pose=human_pose({**sample,'gesture_from':None} if lowering else sample)
-    if 'face' in rig or 'expressionMouth' in rig:
-        expression=_scene_expression_values(sample)
-        _scene_expression_body(sample,pose,expression)
-        if 'face' in rig:
-            _scene_face_key(rig['face'],sample,expression,frame)
-        else:
-            _scene_expression_mouth_key(rig['expressionMouth'],expression,frame)
+    if rig.get('bodyExpressions'):
+        bend, lift, head_pitch = _scene_expression_values(sample)
+        _scene_expression_body(sample, pose, bend, lift)
         if 'headYaw' not in sample:
             elapsed=sample.get('expressionSeconds',0)
             unease=sample.get('expressionWeights',{}).get('embarrassed',0)
-            sample={**sample,'headPitch':expression[8],'headYaw':8*unease*_scene_math.sin(6*elapsed)}
+            sample={**sample,'headPitch':head_pitch,'headYaw':8*unease*_scene_math.sin(6*elapsed)}
     root, parts = rig['root'], rig['parts']
     if lowering:
         interval=sample['gesture_start']
@@ -850,7 +846,8 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames,interval=
         angles=list(dict.fromkeys(angles+[(angles[0]+a)%360 for a in offsets]))
     best=None;attempts=[]
     policy = setup.get('directionPolicy') or {}
-    allow_adjustment = (setup['movement'] in ('locked','track') and not setup.get('interior')
+    adjustable = setup['movement'] in ('locked','track') or setup['movement']=='pan' and len(actors)>1
+    allow_adjustment = (adjustable and not setup.get('interior')
                         and setup.get('_continuousAzimuth') is None
                         and policy.get('reference', 'world') == 'world'
                         and policy.get('view', 'any') in ('any', 'side', 'front', 'back')
@@ -1019,7 +1016,7 @@ def _scene_camera_pose(camera, scene, points, setup, phase):
     corners = camera.data.view_frame(scene=scene)
     tan_x = max(abs(p.x / p.z) for p in corners)
     tan_y = max(abs(p.y / p.z) for p in corners)
-    margin = .70 if setup['framing'] == 'wide' else .86
+    margin = .70 if setup['framing'] == 'wide' or len(setup['focus']) > 2 else .86
     distance = .5
     for p in points:
         local = inverse @ (p - target)
@@ -1101,7 +1098,8 @@ def _scene_connected_camera_step(prior, destination, stage, distance):
 
 
 def _scene_connected_camera_pose(scene, camera, position, target, points, stage, prior, *, keep_angle,
-                                  focus_roots=(), destination_rooms=(), preferred=None, previous_ray=None, rear_track=None):
+                                  focus_roots=(), destination_rooms=(), preferred=None, previous_ray=None, rear_track=None,
+                                  heads_only=False):
     """Fit inside the set, with a limited angle search only for inferred views."""
     from bpy_extras.object_utils import world_to_camera_view
     from mathutils import Quaternion, Vector
@@ -1142,7 +1140,8 @@ def _scene_connected_camera_pose(scene, camera, position, target, points, stage,
     for root in focus_roots:
         if root.get('previs_geometry_role') == 'region':
             continue
-        parts = [obj for obj in root.children_recursive if obj.name.rsplit('_', 1)[-1] in ('Head', 'Torso')]
+        visible_parts = ('Head',) if heads_only else ('Head', 'Torso')
+        parts = [obj for obj in root.children_recursive if obj.name.rsplit('_', 1)[-1] in visible_parts]
         if parts:
             probes.extend((root, part.matrix_world.translation.copy()) for part in parts)
         else:
@@ -1265,12 +1264,13 @@ def _scene_connected_camera_pose(scene, camera, position, target, points, stage,
             if fitted:
                 return fitted
     if not has_connections and not keep_angle:
+        heights = (1.25, 1.65, 2.2) if heads_only else (1.25, 1.65)
         for lo_x, lo_y, hi_x, hi_y in stage['rooms'].values():
             local = [Vector((lo_x + u*(hi_x-lo_x), lo_y + v*(hi_y-lo_y), z))
                      for u in (.13, .34, .5, .66, .87) for v in (.13, .34, .5, .66, .87)
-                     for z in (1.25, 1.65)]
+                     for z in heights]
             for candidate in sorted(local, key=lambda point: (point-position).length_squared):
-                if (candidate-target).angle(offset) > _scene_math.radians(40.):
+                if (candidate-target).angle(offset) > _scene_math.radians(70. if heads_only else 40.):
                     continue
                 if fitted := evaluate(candidate):
                     return fitted
@@ -1515,6 +1515,16 @@ def _scene_build_camera(scene, rigs, plan):
                 settled_locked_poses[lock_key] = (position.copy(), target.copy())
             if setup['movement'] == 'pan':
                 target = _scene_pan_look_at(points)
+                if (not stage and len(setup['focus']) > 1 and not policy.get('panTarget')
+                        and all('Head' in rigs[key]['parts'] for key in setup['focus'])):
+                    # Budget a small horizontal sweep inside the group envelope.
+                    span = setup['end_azimuth'] - setup['azimuth']
+                    sweep = max(-5., min(5., span or 5.))
+                    offset = _scene_math.radians(sweep * (u*u*(3-2*u)-.5))
+                    dx, dy = target.x-position.x, target.y-position.y
+                    c, s = _scene_math.cos(offset), _scene_math.sin(offset)
+                    target.x = position.x + c*dx - s*dy
+                    target.y = position.y + s*dx + c*dy
         else:
             if setup_key not in resolved_setups:
                 review_frames=[frame]
@@ -1717,8 +1727,34 @@ def _scene_build_camera(scene, rigs, plan):
                     scene, camera, last_connected_position, previous_target, visible_points, stage,
                     last_connected_position, keep_angle=True, focus_roots=roots, preferred=last_connected_position,
                     previous_ray=previous_ray, rear_track=rear)
+            if fitted is None and not has_aperture_route and len(roots)>1 and not keep_angle:
+                # A fixture can mask a torso during group travel. Retain a real
+                # in-room camera and all projected bodies before relaxing the
+                # angle further, and keep head visibility as a hard constraint.
+                camera.data.lens = 32
+                desired, aim = _scene_camera_pose(camera, scene, visible_points, setup, u)
+                fitted = _scene_connected_camera_pose(
+                    scene, camera, desired, aim, visible_points, stage, None, keep_angle=False,
+                    focus_roots=roots, heads_only=True, preferred=last_connected_position)
+                if fitted:
+                    motion_warnings.append({'frame':frame,'shot':index,'reason':'group_camera_in_room_fallback'})
             if fitted:
                 position, camera.data.lens, target = fitted
+                if setup['movement']=='pan' and len(setup['focus'])>1 and not policy.get('panTarget'):
+                    # Keep the selected in-room position and pan only as far as
+                    # the full group remains within the lens envelope.
+                    span = setup['end_azimuth'] - setup['azimuth']
+                    offset = _scene_math.radians(max(-5.,min(5.,span or 5.))*(u*u*(3-2*u)-.5))
+                    trial = position + Vector(_scene_rotate_xy(target-position, _scene_math.degrees(offset)))
+                    camera.location = position
+                    camera.rotation_euler = (trial-position).to_track_quat('-Z','Y').to_euler()
+                    # Set a fixed wider lens for the whole pan. Otherwise an
+                    # exact-fit room camera has no room to rotate a few degrees.
+                    camera.data.lens = max(12., fitted[1]*.87)
+                    bpy.context.view_layer.update()
+                    if all(p.z>0 and .025<=p.x<=.975 and .025<=p.y<=.975
+                           for p in (world_to_camera_view(scene,camera,point) for point in visible_points)):
+                        target = trial
             else:
                 # Do not jump outside the set when framing has no feasible
                 # continuation. Preserve the real visibility failure for audit.
@@ -2273,7 +2309,7 @@ def _scene_drop_landing(scene, rigs, track, origin):
         max(p[2] for p in target_points) + bottom_offset]
 
 
-def _scene_build_rigs(scene, plan, expression_preview):
+def _scene_build_rigs(scene, plan, body_expressions):
     import bpy
     rigs = {}
     component_targets={t.get('target') for t in plan['tracks'] if t['action'] in (
@@ -2282,13 +2318,8 @@ def _scene_build_rigs(scene, plan, expression_preview):
     for s in plan['subjects']:
         if s['kind'] == 'human':
             rig = previs_humanoid(s['id'], (0, 0, 0), (*s['color'], 1))
-            if expression_preview and any(t['subject']==s['id'] and t['action'] in EXPRESSION_ACTIONS for t in plan['tracks']):
-                if expression_preview == 'mouth':
-                    rig['expressionMouth'] = _scene_expression_mouth(s['id'],rig['parts']['Head'])
-                    _scene_expression_mouth_key(rig['expressionMouth'],_EXPRESSION_POSES['neutral'],1)
-                else:
-                    rig['face']=_scene_face_create(s['id'],rig['parts']['Head'])
-                    _scene_face_key(rig['face'],{},_EXPRESSION_POSES['neutral'],1)
+            if body_expressions and any(t['subject']==s['id'] and t['action'] in EXPRESSION_ACTIONS for t in plan['tracks']):
+                rig['bodyExpressions'] = True
             point_sides={side for t in plan['tracks'] if t['subject']==s['id'] and t['action']=='point'
                          for side in ({'left': ('L',), 'right': ('R',)}.get(t.get('hand'), ('L', 'R')))}
             if any(t['subject']==s['id'] and t['action'] in ('press_button','use_phone','zoom_phone','type_keyboard','use_mouse')
@@ -2690,7 +2721,7 @@ def _scene_gate_passages(tracks, rigs, subjects, samples, previous, blocked, his
             sample.update(position=pending['position'],yaw=pending['yaw'],action='idle',rootMotion=None)
 
 
-def build_declarative_scene(plan, duration, aspect, *, expression_preview=False):
+def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
     import bpy
     from mathutils import Vector
     import time as _phase_clock
@@ -2727,7 +2758,7 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
             environment_meshes[row['id']] = _scene_primitive(
                 mesh.name+'_crown','sphere',(x,y,z+row['size'][2]*.58),(1.45,1.35,1.3),(.23,.49,.19))
     prop_interactions = any(t['action'] in PROP_INTERACTION_ACTIONS for t in plan['tracks'])
-    rigs, component_targets = _scene_build_rigs(scene, plan, expression_preview)
+    rigs, component_targets = _scene_build_rigs(scene, plan, body_expressions)
     _scene_animate_displays(scene, rigs, plan)
     bpy.context.view_layer.update()
     def world_positions():
@@ -3460,7 +3491,7 @@ def build_declarative_scene(plan, duration, aspect, *, expression_preview=False)
         'contacts':screen_composition['contactValidation'],
         'visibility': visibility, 'camera': {'passed': quality['status'] == 'matched', 'issues': quality['issues']},
         'framingChecked': True, 'frames': len(samples)},
-        'serverCorrection': {'mouthPreviewEnabled': any('expressionMouth' in rig for rig in rigs.values()), 'postureWarnings': [
+        'serverCorrection': {'mouthPreviewEnabled': False, 'postureWarnings': [
             {'subject':actor,'target':target or None,'reason':reason}
             for actor,target,reason in sorted(posture_issues)], 'objectPositions': object_positions, 'cameraQuality': quality, 'cameraMotionWarnings': json.loads(scene.camera['previs_motion_warnings']),
                              'phaseTiming':{'scene_construction':_built_at-_phase_start,'camera_calculation':_camera_at-_built_at,

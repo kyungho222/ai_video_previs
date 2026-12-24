@@ -8,9 +8,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
+from ai_video.image_settings import IMAGE_MODEL as MODEL, IMAGE_QUALITY as QUALITY
 from ai_video.video_higgsfield_jutsu.python_backend.usage.ai_usage import usage_row
 
-MODEL = "gpt-image-2"
 IMAGE_API = "https://api.openai.com/v1/images"
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 _style_catalog = json.loads(Path(__file__).with_name("styles.json").read_text(encoding="utf-8"))
@@ -95,7 +95,7 @@ def image_attempt(prompt: str, profile, style_id: str = DEFAULT_STYLE, *, source
             f"\n\nMandatory rendering style for every panel: {style['direction']}"
         ),
         "size": profile.generation_size,
-        "quality": "medium",
+        "quality": QUALITY,
         "n": 1,
         "output_format": "png",
     }, source_images=source_images, character_photo=character_photo)

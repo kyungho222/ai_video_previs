@@ -467,7 +467,9 @@ def automatic_space_plan(job, design):
     if context.get('setGeometry'):
         return plan
     topology = job.get('autoSpatialStage')
-    semantic = job.get('spatialDesignForExecution') or job.get('spatialRawDesign') or {}
+    from .full_space import normalize_spatial_design
+    semantic = normalize_spatial_design(job.get('spatialDesignForExecution') or job.get('spatialRawDesign'), job)
+    job['spatialDesignForExecution'] = semantic
     if isinstance(topology, dict) and isinstance(semantic, dict):
         exterior = {row['id'] for row in semantic.get('areas', ())
                     if isinstance(row, dict) and row.get('kind') == 'exterior'}
@@ -534,6 +536,13 @@ def automatic_space_plan(job, design):
     support_headings = resolve_seat_facing(plan,source)
     restore_tracking_path(plan, source)
     spatial_movements = resolve_spatial_tracks(plan,source)
+    from .ensemble_blocking import preserve_group_camera, resolve_group_actions, resolve_shared_seating
+    group_changes, group_issues = resolve_group_actions(plan, source, job.get('sceneDirection') or {})
+    shared_seats = resolve_shared_seating(plan)
+    overflow = {(row['sourceCard'],row['support']) for row in shared_seats if row['placement']=='adjacent_floor'}
+    group_issues.extend({'kind':'shared_support_capacity','sourceCard':card,'target':support,
+                         'completionTarget':'final_video_model'} for card,support in sorted(overflow))
+    preserve_group_camera(plan, source, group_changes, shared_seats)
     mutual_gaze = resolve_mutual_gaze(plan,source)
     points = [row['position'] for row in plan['subjects']]
     points.extend(point for row in plan['tracks'] for point in [row['position'], *row.get('motionPath', ())])
@@ -587,14 +596,15 @@ def automatic_space_plan(job, design):
         structure.pop('topologyReason', None)
     job['spatialImplementation'] = {'layout': layout, 'connectedRooms': bool(context.get('connectedStage')),
                                     'movementResolution':spatial_movements, 'supportHeadings':support_headings,
-                                    'groundingCorrections':grounded,'mutualGazeCorrections':mutual_gaze}
+                                    'groundingCorrections':grounded,'mutualGazeCorrections':mutual_gaze,
+                                    'ensembleActions':group_changes,'sharedSeating':shared_seats}
     if seating['changes']:
         job['spatialImplementation']['seatingLayout'] = seating
     if fixture_placements:
         job['spatialImplementation']['fixturePlacements'] = fixture_placements
     if fixture_normalization:
         job['spatialImplementation']['fixtureNormalization'] = [fixture_normalization]
-    from .full_space import SpatialTopologyUnconfirmed, compile_spatial_design
+    from .full_space import compile_spatial_design
     def prepare_camera():
         job['spatialImplementation'].update(cameraMovement=resolve_tracking_direction(plan, source),
                                             cameraTransitions=resolve_camera_cuts(plan, source))
@@ -603,13 +613,12 @@ def automatic_space_plan(job, design):
     base_plan = deepcopy(plan) if partial else plan
     try:
         plan = compile_spatial_design(job, plan, space, topology_review, prepare_camera=prepare_camera)
-        if binding := job.get('spatialRouteReferences'):
-            from .spatial_route_chain import apply_internal_route_references
-            job['spatialImplementation']['resolvedRouteReferences'] = apply_internal_route_references(
-                plan, space, binding, source)
+        if group_issues:
+            report = job['spatialImplementation']
+            report.setdefault('issues', []).extend(group_issues)
+            report['status'] = 'incomplete'
     except ValueError as error:
-        topology_unconfirmed = isinstance(error, SpatialTopologyUnconfirmed)
-        if not topology_unconfirmed and not partial:
+        if not partial:
             job['spatialImplementation'].update(status='incomplete', reason=str(error),
                                                 proposal=deepcopy(semantic))
             structure.update(spatialStatus='incomplete', physicalWalls=0)
@@ -620,14 +629,24 @@ def automatic_space_plan(job, design):
         plan = base_plan
         context = plan['spatialContext']
         prepare_camera()
-        skip = {'kind': 'room_connection_unconfirmed' if topology_unconfirmed else 'spatial_design_unconfirmed',
-                'status': 'skipped', 'message': str(error)}
+        skip = {'kind': 'spatial_design_unconfirmed', 'status': 'skipped', 'message': str(error)}
         report = job['spatialImplementation']
         report.update(status='incomplete', reason=str(error), topologySkip=skip, areas=[], environment=[],
                       openings=[], sceneryShots=[], physicalWalls=len(context['setGeometry']['walls']),
                       connectedRooms=False, proposal=deepcopy(semantic))
         report['issues'].append(skip)
         structure.update(topology='skipped', topologyReason=str(error), topologyEvidence=None)
+    report = job['spatialImplementation']
+    if skip := report.get('topologySkip'):
+        structure.update(topology='skipped', topologyReason=skip['message'], topologyEvidence=None)
+    if binding := job.get('spatialRouteReferences'):
+        from .spatial_route_chain import apply_internal_route_references
+        route_issues = []
+        report['resolvedRouteReferences'] = apply_internal_route_references(
+            plan, space, binding, source, skipped=route_issues if partial else None)
+        if route_issues:
+            report['issues'].extend(route_issues)
+            report['status'] = 'incomplete'
     structure.update(spatialStatus=job['spatialImplementation']['status'],
                      physicalWalls=job['spatialImplementation']['physicalWalls'],
                      environmentCount=len(job['spatialImplementation']['environment']))

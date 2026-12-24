@@ -42,7 +42,7 @@ from .database import DEFAULT_CHATBOT_ID, DEFAULT_DB_NAME, register_generation
 from .description import describe_asset
 from .history import asset_filename, asset_paths, delete_history, list_history, save_history, write_file
 from .provider import (
-    DEFAULT_STYLE, MAX_IMAGE_BYTES, MODEL, RENDER_STYLES, AssetProviderError, generate_png, image_attempt,
+    DEFAULT_STYLE, MAX_IMAGE_BYTES, MODEL, QUALITY, RENDER_STYLES, AssetProviderError, generate_png, image_attempt,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -330,6 +330,7 @@ def create_asset_router(
         database = request_database(request)
         return {
             "model": MODEL,
+            "quality": QUALITY,
             "profiles": {kind: profile.metadata() for kind, profile in PROFILES.items()},
             "style": RENDER_STYLES[DEFAULT_STYLE]["label"],
             "defaultStyle": DEFAULT_STYLE,

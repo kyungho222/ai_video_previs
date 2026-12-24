@@ -13,6 +13,8 @@ from .sections import (
 
 MIN_SCENES = 3
 MAX_SCENES = 40
+MOVIE_SCENE_MIN_SECONDS = 4
+MOVIE_SCENE_MAX_SECONDS = 15
 COMMON_GUIDE_TITLE = '공통 연출 가이드'
 DIALOGUE_SPEAKER_PREFIX = r'(?:(?:화자|speaker)[ \t]*[:：][ \t]*)?'
 

@@ -581,14 +581,16 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                 from .spatial_phases import record_proposal
                 record_proposal(job, value)
             if spatial_design and 'spatialDesign' in value:
-                from .full_space import repair_environment_group
+                from .full_space import normalize_spatial_design, repair_environment_group
                 from .spatial_coverage import complete_spatial_coverage
                 proposal = value.pop('spatialDesign')
                 job['spatialRawDesign'] = proposal
+                job.pop('spatialInputNormalization', None)
+                proposal = normalize_spatial_design(proposal, job)
                 proposal = await complete_spatial_coverage(request, job, proposal, registry_source, registry, emit)
                 if not (job.get('spatialCoverage') or {}).get('repair'):
                     proposal = await repair_environment_group(request, actual_model, proposal, registry_source, job)
-                job['spatialDesignForExecution'] = proposal
+                job['spatialDesignForExecution'] = normalize_spatial_design(proposal, job)
             if not repairing and 'connectedStage' in value and job.get('previsExecution') == 'spatial_v1':
                 job['autoSpatialStage'] = value.get('connectedStage')
                 value = {key: item for key, item in value.items() if key != 'connectedStage'}
@@ -712,7 +714,6 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             reject_invalid_object_links(job, issues, 'scene_design')
             warnings_only = job.get('validationWarningsOnly')
             if job.get('regenerateIncomplete') and not warnings_only:
-                from .execution import SceneDesignError
                 raise SceneDesignError(str(error), issues) from error
             from ..scene.scene_recovery import recover_scene
             recovery_audit={'stage':'registry_recovery','status':'started','timestamp':time.time(),'limit':128,'decisions':[],'omitted':0}

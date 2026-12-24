@@ -13,13 +13,14 @@ from ..service.pipeline_log import logger
 from ..policy.prompt_filter import (
     PROMPT_FILTER_MODEL, apply_presentation_rules, filter_user_prompts, model_object, check_local_terms,
 )
-from .contract import (MAX_SCENES, MIN_SCENES, SCENARIO_DIALOGUE_FORMAT, SCENARIO_FORMAT, resolve_scenario_duration,
+from .contract import (MAX_SCENES, MIN_SCENES, MOVIE_SCENE_MAX_SECONDS, MOVIE_SCENE_MIN_SECONDS,
+                       SCENARIO_DIALOGUE_FORMAT, SCENARIO_FORMAT, resolve_scenario_duration,
                        strip_scenario_banner, validate_authored_timing)
 from .policy import (DIRECTION_INSTRUCTIONS, SCENARIO_ATMOSPHERES, SCENARIO_DIALOGUE_INSTRUCTIONS,
                      SCENARIO_INSTRUCTIONS)
 from .action_words import ACTION_WORDING, normalize_generated_action_words
 from .dialogue import authored_dialogue
-from .response import normalize_scenario_response, scenario_dialogue_issues, spoken_lines
+from .response import movie_scene_count_bounds, normalize_scenario_response, scenario_dialogue_issues, spoken_lines
 from .sections import mask_dialogue
 
 
@@ -58,6 +59,15 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
                             dialogue_source=None, movie_context=None, studio_timing=False):
     source_text = title + '\n' + summary
     duration = resolve_scenario_duration({'duration':duration}, source_text)
+    studio_timing = studio_timing or movie_context is not None
+    minimum, maximum = MIN_SCENES, MAX_SCENES
+    if studio_timing and duration is not None:
+        if type(duration) is not int:
+            raise RuntimeError("영화 전체 길이는 초 단위 정수로 지정하세요.")
+        authored_timing = '\n'.join((title, summary if dialogue_source is None else dialogue_source))
+        minimum, maximum = movie_scene_count_bounds(duration, authored_timing)
+        if minimum > maximum:
+            raise RuntimeError(f"{duration}초를 씬당 4~15초로 구성할 수 없습니다. 전체 길이를 확인하세요.")
     usage = []
     def capture(row):
         usage.append(row)
@@ -75,7 +85,7 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         admission_cache.put(title, review_summary, cache_model, review)
     if cached_review is not None and review is cached_review:
         logger.info("[요청 %s] 동일 입력의 사전검사 재사용 · 유효기간 연장 없음", request_id)
-    source = {'title': title, 'summary': summary, 'duration': duration, 'minimumScenes': MIN_SCENES}
+    source = {'title': title, 'summary': summary, 'duration': duration, 'minimumScenes': minimum}
     authored = (title, summary) if dialogue_source is None else ("", dialogue_source)
     intent_source = {**source, "title": authored[0], "summary": authored[1]}
     if dialogue_source is not None:
@@ -141,20 +151,28 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         dialogue_rule += ' Preserve explicitly requested repetitions at their assigned beats and counts.'
     else:
         dialogue_rule += ' In this brief, each speaker delivers any given line once across the entire video.'
-    studio_timing = studio_timing or movie_context is not None
     scene_format = deepcopy(SCENARIO_FORMAT) if studio_timing else SCENARIO_FORMAT
     timing_rule = ""
     if studio_timing:
-        card = scene_format["schema"]["properties"]["scenes"]["items"]
-        card["properties"]["durationSeconds"] = {"type": "integer", "minimum": 4, "maximum": 15}
+        scene_array = scene_format["schema"]["properties"]["scenes"]
+        card = scene_array["items"]
+        card["properties"]["durationSeconds"] = {
+            "type": "integer", "minimum": MOVIE_SCENE_MIN_SECONDS, "maximum": MOVIE_SCENE_MAX_SECONDS,
+        }
         of_scene = {"type": "string", "minLength": 1, "maxLength": 500}
         card["properties"].update(openingState=of_scene, endingState=of_scene,
                                   storyTransition={"type": "string", "enum": ["cut", "continue"]})
         card["required"].extend(("durationSeconds", "openingState", "endingState", "storyTransition"))
-        total = f" The sum of durationSeconds must be exactly {duration} seconds." if duration is not None else ""
+        total = ""
+        if duration is not None:
+            scene_array.update(minItems=minimum, maxItems=maximum)
+            total = (f" Use {minimum} to {maximum} scenes. The sum of durationSeconds must be exactly "
+                     f"{duration} seconds. Check the sum and each integer duration before returning.")
         timing_rule = (
             "\nChoose each scene's durationSeconds based on the amount of dialogue, action, reactions and pacing. "
-            "A brief scene can take 8 seconds and a slower scene 12 seconds. Do not divide the total evenly by default. "
+            "Give a short insert or reaction fewer seconds and an action or dialogue scene enough time to play. "
+            "Choose the scene count and lengths together so short scenes can stay short and longer scenes can breathe. "
+            "Do not divide the total evenly or set every scene to the maximum by default. "
             "Preserve any explicitly requested scene length within the supported 4 to 15 second range. "
             "Keep this planned duration in durationSeconds, outside the scene prose. The value is the clip generation length. "
             "Plan one connected story across all scenes. Give each scene an openingState and endingState that describe "
@@ -203,14 +221,15 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
     }
     body = apply_presentation_rules("responses", body, review["generationRules"])
     logger.info("[요청 %s] 시나리오 AI 생성 시작 · 모델 %s · 전체 %s초 · 최소 씬 %d개",
-                request_id, model, duration, MIN_SCENES)
+                request_id, model, duration, minimum)
     max_attempts = 3
     attempt_body = body
     for attempt in range(1, max_attempts + 1):
         response = await _request_cards(attempt_body, api_key, transport, capture, "숏폼 시나리오 생성")
         try:
             scenes = normalize_scenario_response(response, title=title, summary=summary, duration=duration,
-                                                 request_id=request_id, movie_context=movie_context, studio_timing=studio_timing)
+                                                 request_id=request_id, movie_context=movie_context,
+                                                 studio_timing=studio_timing, dialogue_source=dialogue_source)
         except RuntimeError as error:
             logger.warning('[요청 %s] 시나리오 카드 검증 실패 · 시도 %d/%d · %s',
                            request_id, attempt, max_attempts, error)

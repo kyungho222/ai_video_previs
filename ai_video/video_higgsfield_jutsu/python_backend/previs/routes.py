@@ -14,7 +14,8 @@ from fastapi.responses import FileResponse, Response
 from ..usage.ai_usage import report_usage
 from .previs_diagnostics import build_previs_diagnostics
 from ..storage.store import revision_instruction
-from ..usage.usage_registration import (PREVIS, bind_usage_tenant, registration_options,
+from ..usage.ai_usage import MOVIE_CLIP, PREVIS
+from ..usage.usage_registration import (bind_usage_tenant, registration_options,
                                        prepare_previs_usage, record_request_usage, same_usage_scope)
 from ..storage.repositories import runtime_base
 from ..service.pipeline_log import log_request, logger as pipeline_logger
@@ -261,6 +262,7 @@ def create_previs_router(service):
         admission_context = {**work_metadata, **registration_options(body)}
         admission_state = 'failed'
         admitted = False
+        revision_base = None
         assets = []
         if 'assets' in body or 'category' in body:
             from ..assets.stylesheet_assets import normalize_stylesheet_selection, StylesheetError
@@ -333,7 +335,6 @@ def create_previs_router(service):
                                      request.state.pipeline_id, reused['jobId'], reused['job_id'])
                 return reused
             baseline_prompt = service.store.prompt_context(session_id, new_scene=new_scene)
-            revision_base=None
             revision_source=body.get('sourceJobId')
             if not revision_source and session_id and not baseline_prompt and not new_scene:
                 previous_source=service.usage_history.latest_completed_session_job(session_id)
@@ -409,8 +410,10 @@ def create_previs_router(service):
             raise HTTPException(409, detail=str(exc)) from None
         finally:
             if not admitted:
+                studio_clip = movie_context or (revision_base or {}).get('movieProductionContext')
                 record_request_usage(service, inspection_usage, admission_context,
-                                     request_id=request.state.pipeline_id, job_type=PREVIS, state=admission_state)
+                                     request_id=request.state.pipeline_id,
+                                     job_type=MOVIE_CLIP if studio_clip else PREVIS, state=admission_state)
         previous_snapshot = job.get('baseSnapshot') or {}
         if scenario is not None and (has_direction or timing_mode == 'event'):
             from ..scenario.sessions import scenario_direction_snapshot

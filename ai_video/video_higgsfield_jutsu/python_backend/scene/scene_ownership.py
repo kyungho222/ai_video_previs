@@ -45,12 +45,14 @@ def normalize_source_pickup(direction, source):
 
 def normalize_previs_prop_actions(direction, source):
     """Prefer source-backed representative operations over ambiguous grip instructions."""
-    from ..resources.scene_props import scene_prop_key
+    from ..resources.scene_props import scene_prop_key, scene_support_is_planar
     from .scene_execution_links import _mentions_entity
     from .scene_intent import source_scene_sections
+    from .scene_relations import _PLACEMENT_RELEASE
 
     cards = source_scene_sections(source)
     objects = {row['id']: row for row in direction.get('subjects', ())}
+    initial_grips = direction.get('initialOwnership') or ()
     changes = []
     for index, beat in enumerate(direction.get('beats', ())):
         card = beat.get('card')
@@ -65,6 +67,24 @@ def normalize_previs_prop_actions(direction, source):
             kind = scene_prop_key(prop)
             verb = action.get('action')
             clauses = [line for line in re.split(r'[.!?。\n]', cards[card]['text']) if _mentions_entity(line, prop)]
+            if verb == 'release' and action.get('ownership') in (None, 'release'):
+                support = objects.get(action.get('releaseTarget') or prop['id'])
+                if support and support['kind'] == 'prop' and scene_support_is_planar(support):
+                    mentions = [line for line in re.split(r'[.!?。\n]', cards[card]['text'])
+                                if _PLACEMENT_RELEASE.search(line) and _mentions_entity(line, support)]
+                    candidates = {row['prop'] for row in initial_grips
+                                  if isinstance(row, dict) and row.get('owner') == action.get('subject')
+                                  and row.get('prop') in objects and row['prop'] != support['id']
+                                  and prop['id'] in (support['id'], row['prop'])
+                                  and any(_mentions_entity(line, objects[row['prop']]) for line in mentions)}
+                    if len(candidates) == 1:
+                        held = next(iter(candidates))
+                        action.update(action='hold', target=held, ownership='release',
+                                      releaseTarget=support['id'], interactionTarget=None)
+                        changes.append({'path': f'beats[{index}].actions[{slot}]',
+                                        'reason': 'source_supported_release', 'before': verb,
+                                        'after': 'hold', 'target': held, 'releaseTarget': support['id']})
+                        continue
             replacement = None
             if verb == 'hold' and action.get('ownership') in (None, 'keep'):
                 if kind == 'book' and any(re.search(r'덮|닫|\bclos(?:e|es|ed|ing)\b', line, re.I) for line in clauses):

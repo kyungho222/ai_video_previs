@@ -52,6 +52,20 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 button:disabled { opacity: .47; cursor: default; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .actions { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+.production-status { width: 100%; margin-top: 1rem; border-collapse: collapse; text-align: left; font-size: .83rem; }
+.production-status th, .production-status td { padding: .38rem .45rem; border-top: 1px solid var(--border); }
+.production-status thead th { color: var(--muted); font-size: .76rem; }
+.production-status thead th:not(:first-child) { width: 6.2rem; }
+.production-status tbody th { font-weight: 550; overflow-wrap: anywhere; }
+.production-status a { color: inherit; text-decoration: none; }
+.production-status a:hover { color: var(--accent); text-decoration: underline; }
+.clip-status { display: inline-block; padding: .13rem .42rem; border-radius: .35rem; color: var(--muted); white-space: nowrap; }
+.clip-status[data-state="completed"], .clip-status[data-state="adopted"] { color: #b6d9bb; background: #27362a; }
+.clip-status[data-state="active"], .clip-status[data-state="queued"], .clip-status[data-state="submitting"],
+.clip-status[data-state="incomplete"] { color: #ffca9e; background: #3b2b20; }
+.clip-status[data-state="failed"], .clip-status[data-state="expired"] { color: var(--error); background: #402724; }
+.clip-alternatives { border-top: 1px solid var(--border); padding-top: .7rem; }
+.clip-alternatives > .stack { margin-top: .7rem; }
 #notice { background: #30271f; border: 1px solid #684e3d; border-radius: 8px; padding: .8rem; margin-bottom: 1rem; overflow-wrap: anywhere; }
 #notice.error, .error { color: var(--error); }
 .attempt { border-top: 1px solid var(--border); padding: .65rem 0; display: grid; gap: .45rem; }

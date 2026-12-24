@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
+from ai_video.image_settings import IMAGE_QUALITY
 from ..video.errors import GuideError
 from ..assets.asset_diagnostics import asset_rows, log_asset_event
 
@@ -113,6 +114,7 @@ async def prepare_guide_bundle(builder, *, source, assets, directory, brief, inp
         "mappingRequest": mapping_request,
         "model": builder.model,
         "imageModel": builder.image_model,
+        "imageQuality": IMAGE_QUALITY,
         "brief": brief,
         "count": count,
         "inputFormat": input_format,

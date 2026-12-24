@@ -34,7 +34,8 @@ from .prompts import DEFAULT_VIDEO_PROMPT, PROMPT_POLICY_VERSION
 from ..spatial.camera_reference import scene_project_id, source_scene_reference
 from ..policy.work_settings import request_work_metadata, effective_chat_model, DEFAULT_VIDEO_ANALYSIS_MODEL
 from ..movie_jobs import track_movie_job
-from ..usage.usage_registration import (VIDEO, bind_usage_tenant, prepare_video_usage, record_request_usage,
+from ..usage.ai_usage import MOVIE_CLIP, VIDEO
+from ..usage.usage_registration import (bind_usage_tenant, prepare_video_usage, record_request_usage,
                                        registration_options, same_usage_scope, video_source_usage)
 from .models import (registered_video_models, resolve_video_model, supports_video_output, validate_video_input,
                      wan_fallback_resolution)
@@ -123,7 +124,7 @@ def create_video_router(service):
                 async def generate_image(payload):
                     key = await openai_accounts.resolve_openai_key(service.config.get("OPENAI_API_KEY"))
                     editor = OpenAIGuideImageEditor(
-                        key, model=service.config.get("SPATIAL_GUIDE_IMAGE_MODEL", "gpt-image-2"),
+                        key,
                         transport=service.transport, usage_stage="worn_style_image",
                     )
                     async with worn_style_slots:
@@ -725,18 +726,31 @@ def create_video_router(service):
                 options["sceneProjectId"] = project_id
         options["referenceMode"] = mode
         from ..movie_production import movie_clip_context
-        context = (saved_options.get("movieProductionContext") if previous_job else
-                   await asyncio.to_thread(movie_clip_context, request, manager.root))
+        studio_context = (saved_options.get("movieProductionContext") if previous_job else
+                          await asyncio.to_thread(movie_clip_context, request, manager.root))
         source_context = source_record.get("movieProductionContext") or {}
-        if context and any(context.get(key) and source_context.get(key) and context[key] != source_context[key]
-                           for key in ("projectId", "clipId")):
+        if studio_context and any(studio_context.get(key) and source_context.get(key)
+                                  and studio_context[key] != source_context[key]
+                                  for key in ("projectId", "clipId")):
             raise HTTPException(409, detail="이 프리비즈는 다른 스튜디오 프로젝트 또는 클립에 연결돼 있습니다.")
-        context = context or source_context
+        context = studio_context or source_context
         if context:
             options["movieProductionContext"] = context
+        movie_references = (saved_options.get("movieReferences") or {}) if previous_job else {}
+        if studio_context and not previous_job:
+            from .movie_references import movie_reference_options
+
+            try:
+                movie_references = await asyncio.to_thread(movie_reference_options, manager, studio_context,
+                                                           options.get("aspect"))
+            except VideoError as error:
+                raise HTTPException(409, detail=str(error)) from None
+        movie_image_count = len(movie_references)
+        if movie_references:
+            options["movieReferences"] = movie_references
         opening = body.get("storyboardFrame", saved_options.get("storyboardFrame"))
         if opening is not None:
-            from ..movie_storyboard import storyboard_file
+            from ..movie_storyboard import STORYBOARD_STYLE, storyboard_file
 
             if (not isinstance(opening, dict) or not {"projectId", "boardId", "index"}.issubset(opening)
                     or mode != "spatial" or body.get("spatialInput", saved_options.get("spatialInput")) != "first_frame"):
@@ -748,6 +762,8 @@ def create_video_router(service):
                 )
             except (OSError, ValueError, TypeError):
                 raise HTTPException(409, detail="저장된 콘티 첫 프레임을 확인하지 못했습니다.") from None
+            if frame.get("style") == STORYBOARD_STYLE:
+                raise HTTPException(400, detail="손그림 콘티는 영상의 첫 프레임으로 고정할 수 없습니다.")
             if context and not previous_job and any(context.get(key) for key in ("cast", "visualStyle", "setting")):
                 if frame.get("lookSha256") != context["lookSha256"]:
                     raise HTTPException(409, detail="공용 배역·의상을 반영하려면 이미지 콘티를 다시 생성하세요.")
@@ -772,6 +788,8 @@ def create_video_router(service):
             )
             if opening is not None and spatial_input != "first_frame":
                 raise HTTPException(400, detail="콘티 첫 프레임은 다른 참조 모드와 함께 설정할 수 없습니다.")
+            if movie_references and spatial_input != "references":
+                raise HTTPException(400, detail="영화 콘티와 연결 프레임을 함께 쓰려면 영상 또는 이미지 참조 방식을 선택하세요.")
             if provider == "wan" and spatial_input == "first_frame" and duration not in WAN_FIRST_FRAME_DURATION:
                 raise HTTPException(400, detail="WAN 시작 프레임 방식은 2~30초를 지원합니다.")
             music_reference = audio_options.get("musicEnabled") and not audio_options.get("voiceEnabled")
@@ -792,7 +810,8 @@ def create_video_router(service):
                         2
                         if spatial_input == "first_last"
                         else spatial_guide_budget(
-                            len(assets), min(3, capabilities.reference_image_limit - len(assets))
+                            len(assets) + movie_image_count,
+                            min(3, capabilities.reference_image_limit - len(assets) - movie_image_count)
                             if requested_mode == "text_continuity" and count == "auto" else count,
                             image_limit=capabilities.reference_image_limit
                         )
@@ -804,7 +823,7 @@ def create_video_router(service):
                 adapter.build_media(
                     mode,
                     spatial_input,
-                    [{"url": "asset"} for _ in assets] if spatial_input == "references" else [],
+                    [{"url": "asset"}] * (len(assets) + movie_image_count) if spatial_input == "references" else [],
                     [{"url": "guide"} for _ in range(count)],
                     "motion" if mode == "spatial_motion" else None,
                 )
@@ -822,6 +841,8 @@ def create_video_router(service):
             assets = [asset for asset in assets if asset['id'] not in excluded]
             asset_groups = {role: [asset for asset in items if asset['id'] not in excluded]
                             for role, items in asset_groups.items()}
+        if movie_references and mode == "text":
+            raise HTTPException(400, detail="선택한 영상모델은 영화 콘티 또는 연결 프레임을 참조할 수 없습니다.")
         if SHORTFORM_PHOTO_CHARACTER_LIMIT_ENABLED and not (previous_job or {}).get("provider_id"):
             photo_reference_characters = {
                 character_id for asset in assets if (character_id := photo_reference_character_id(asset))
@@ -844,7 +865,7 @@ def create_video_router(service):
                 resolution,
                 region,
                 (
-                    len(assets)
+                    len(assets) + movie_image_count
                     if mode in ("images", "video")
                     or options.get("spatialInput", "references") == "references"
                     else 0
@@ -931,7 +952,9 @@ def create_video_router(service):
         finally:
             if not created:
                 record_request_usage(service, inspection_usage, admission_context,
-                                     request_id=request.state.pipeline_id, job_type=VIDEO, state=admission_state)
+                                     request_id=request.state.pipeline_id,
+                                     job_type=MOVIE_CLIP if options.get('movieProductionContext') else VIDEO,
+                                     state=admission_state)
         if job["options"].get(ACCOUNT_DB_FIELD) != account_db:
             raise HTTPException(403, detail="기존 영상 작업과 OpenAI 계정이 일치하지 않습니다.")
         if created and selection and selection["fallbackReason"]:

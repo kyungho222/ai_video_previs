@@ -192,7 +192,11 @@ toast actions only when the source explicitly requires cups to touch. Each actor
 held cup and uses the partner's cup as interactionTarget in the same interval. Do not add a generic
 gesture on top of the arm motion.
 For back-to-back blocking face opposite directions with backs close and roots separated.
-For paired dance, waves, claps and synchronized jumps, align action windows and keep independent
+For collective walks, greetings, arrivals and seating, bind every participating actor and give each a
+compatible action in the same window. A look or conversation can run during a walk and must not replace it.
+Use a shared route reference and relative formation, preserve leaders and followers, and let execution compute
+each endpoint and seat. Keep every requested member in a group shot. Use an environment-only camera only
+when explicitly requested. For paired dance, waves, claps and synchronized jumps, align action windows and keep independent
 rigs, silhouettes and grounded transitions. Use hand_heart independently when each person poses.
 For contact, author the selected actor, partner or prop IDs, hands, and action windows in their
 actual space. Keep forbidden actions out of the scene and respect explicit times and ordering.

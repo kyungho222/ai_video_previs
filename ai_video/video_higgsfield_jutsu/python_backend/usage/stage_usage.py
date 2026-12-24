@@ -22,6 +22,7 @@ def aggregate_stage_usage(rows, context, *, state):
     if not identity:
         raise ValueError('stage job_id or request_id required')
     stage = context['job_type']
+    identity_stage = context.get('usage_identity_stage', stage)
     unique = {}
     video_attempted = False
     for row in rows:
@@ -43,7 +44,7 @@ def aggregate_stage_usage(rows, context, *, state):
         groups[(*context['videoModel'], 'video', 'second')] = []
     for signature, calls in groups.items():
         provider, model, modality, unit = signature
-        row = {'id': str(uuid5(NAMESPACE_URL, json.dumps(['stage-usage-v1', stage, identity, *signature]))),
+        row = {'id': str(uuid5(NAMESPACE_URL, json.dumps(['stage-usage-v1', identity_stage, identity, *signature]))),
                'job_id': context.get('job_id'), 'job_type': stage,
                'provider': provider, 'model': model, 'modality': modality, 'billing_unit': unit,
                'call_status': 'completed',

@@ -749,6 +749,9 @@ def normalize_initial_ownership(design, request=''):
                     matches.append(line.strip())
         matches=list(dict.fromkeys(matches))
         return matches[0] if matches and (not unique or len(matches)==1) else None
+    reserved_hands = {(resolve(row.get('owner'), 'human'), row['hand']) for row in rows
+                      if isinstance(row, dict) and isinstance(row.get('owner'), str)
+                      and row.get('hand') in ('left', 'right')}
     kept=[]
     for index,original in enumerate(rows):
         if not isinstance(original,dict):kept.append(original);continue
@@ -793,6 +796,21 @@ def normalize_initial_ownership(design, request=''):
                 and evidence and _mentions_entity(evidence,objects[other['prop']]) for other in rows)
             if evidence and not competing:
                 link['evidence']=evidence;reason='unique_source_ownership_evidence'
+        evidence = link.get('evidence')
+        if (prop and owner and prop['kind'] == 'prop' and owner['kind'] == 'human'
+                and link.get('hand') == 'both' and isinstance(evidence, str) and evidence
+                and evidence in initial and _mentions_entity(evidence, prop)
+                and re.search(r'두\s*손|양손|\bboth hands\b|\btwo hands\b', evidence, re.I)):
+            available = next((hand for hand in ('right', 'left')
+                              if (owner['id'], hand) not in reserved_hands), None)
+            if available is not None:
+                link['hand'] = available
+                reserved_hands.add((owner['id'], available))
+                reason = 'two_hand_grip_represented_by_one_hand'
+            else:
+                changes.append({'path': f'initialOwnership[{index}]', 'before': original,
+                                'after': None, 'reason': 'two_hand_grip_no_available_hand'})
+                continue
         if link!=original:changes.append({'path':f'initialOwnership[{index}]','before':original,'after':deepcopy(link),'reason':reason})
         kept.append(link)
     result['initialOwnership']=kept

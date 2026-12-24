@@ -21,9 +21,10 @@ from .movie_planning import (
     BRIEF_LIMIT, PLAN_GROUPS, PLAN_LIMIT, generate_movie_plan, planning_options, validate_plan,
 )
 from .movie_storyboard import render_storyboard, storyboard_file
-from .movie_production import look_digest, production_cast, project_look
+from .movie_production import adopted_clip_attempt, look_digest, movie_timeline_clips, production_cast, project_look
 from .policy.prompt_filter import PromptFilterError, check_prompt_injection
 from .policy.work_settings import request_work_metadata
+from .usage.ai_usage import MOVIE_MAKING, MOVIE_PLAN, MOVIE_SCENARIO
 from .usage.stage_usage import STAGE_USAGE_SINK
 from .usage.usage_registration import bind_usage_tenant, record_request_usage, registration_options
 from .spatial.spatial_guides import GuideError
@@ -350,26 +351,21 @@ def asset_snapshots(manager, ids):
 def timeline(document):
     items = []
     prior = None
-    for clip in document["clips"]:
-        if clip.get("excludedFromEdit") is True:
-            continue
-        attempts = clip.get("attempts")
-        chosen = clip.get("selected")
-        attempt = next((item for item in attempts if isinstance(item, dict) and
-                        item.get("videoId") == chosen and item.get("state") == "completed" and
-                        item.get("planVersion") == clip.get("planVersion")), None) if isinstance(attempts, list) else None
-        if not chosen or attempt is None:
+    for clip in movie_timeline_clips(document["clips"]):
+        attempt = adopted_clip_attempt(clip)
+        if attempt is None:
             raise HTTPException(422, "모든 클립에서 현재 계획에 맞는 완료 영상을 하나씩 선택하세요.")
+        chosen = attempt["videoId"]
         if clip.get("transition") == "continuous" and (
-                not prior or not prior[1] or
-                prior != (attempt.get("previousVideo"), attempt.get("previousState"), attempt.get("previousEnd"))):
+                not prior or
+                prior != (attempt.get("previousVideo"), attempt.get("previousState") or "", attempt.get("previousEnd"))):
             raise HTTPException(422, "앞 클립의 채택 버전 또는 종료 상태가 바뀌었습니다. 연속 클립을 다시 제작하세요.")
         start, length = clip.get("inFrame"), clip.get("frames")
         if type(start) is not int or type(length) is not int or start < 0 or length <= 0 or start + length > 60 * FPS:
             raise HTTPException(422, "편집에 사용할 시작점과 길이를 확인하세요.")
         items.append((validate_uuid(chosen), start, length))
         observed = clip.get("observedOut")
-        prior = (chosen, observed.strip() if isinstance(observed, str) else None, start + length)
+        prior = (chosen, observed.strip() if isinstance(observed, str) else "", start + length)
     if sum(item[2] for item in items) != TOTAL_FRAMES:
         raise HTTPException(422, "출력하려면 타임라인의 합계가 60초여야 합니다.")
     return items
@@ -477,7 +473,7 @@ def create_movie_router(service, manager):
         assets = await run_in_threadpool(asset_snapshots, manager, [asset.get("id") for asset in document["assets"]])
         references = [{key: asset[key] for key in ("id", "role", "label")} for asset in assets]
         title = document["title"] if document["title"] != "새 영화" else None
-        with movie_usage(service, request, body, "movie_plan") as usage_sink:
+        with movie_usage(service, request, body, MOVIE_PLAN) as usage_sink:
             return await generate_movie_plan(service, title=title, brief=brief.strip(), options=options,
                                              assets=references, current=current, group=group, usage_sink=usage_sink)
 
@@ -503,7 +499,7 @@ def create_movie_router(service, manager):
                 await run_in_threadpool(manager.assets.get, asset["id"])
                 for asset in selected if asset["role"] != "audio"
             ]
-            with movie_usage(service, request, body, "movie_storyboard"):
+            with movie_usage(service, request, body, MOVIE_SCENARIO):
                 return await render_storyboard(service, project_id, document, assets, manager.root)
         except PromptFilterError as error:
             raise HTTPException(error.status_code, str(error)) from None
@@ -574,6 +570,7 @@ def create_movie_router(service, manager):
     @router.post("/{project_id}/render")
     @track_movie_job("export", root=projects.root)
     async def render(project_id: str, request: Request):
+        body = await read_document(request, allow_empty=True)
         project_id = validate_uuid(project_id)
         project = await run_in_threadpool(projects.get, project_id)
         document = project["document"]
@@ -596,7 +593,10 @@ def create_movie_router(service, manager):
                         raise HTTPException(410, f"클립 {index}의 원본이 만료되었거나 삭제되었습니다.") from None
                     sources.append((path, start, frames))
                 try:
-                    await run_in_threadpool(render_movie, sources, document["aspect"], output)
+                    with movie_usage(service, request, body, MOVIE_MAKING) as usage_sink:
+                        await run_in_threadpool(render_movie, sources, document["aspect"], output)
+                        usage_sink({"provider": "local", "model": "ffmpeg", "modality": "video",
+                                    "billing_unit": "job", "quantity": 1, "call_status": "completed"})
                 except HTTPException:
                     raise
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):

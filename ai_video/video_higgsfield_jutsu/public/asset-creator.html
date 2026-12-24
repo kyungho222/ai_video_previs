@@ -462,7 +462,7 @@
         styleSelect.replaceChildren(...config.styles.map(({id, label}) => new Option(label, id)));
         styleSelect.value = config.defaultStyle;
       }
-      document.querySelector("#model").textContent = config.model;
+      document.querySelector("#model").textContent = [config.model, config.quality].filter(Boolean).join(" · ");
       if (config.database) {
         const defaults = config.database;
         tenantLocked = defaults.tenantLocked === true;

@@ -194,12 +194,10 @@ async def _prepare_spatial_guides(
         optimize_request,
         OpenAIGuideImageEditor(
             api_key,
-            model=self.service.config.get("SPATIAL_GUIDE_IMAGE_MODEL", "gpt-image-2"),
             transport=self.service.transport,
             presentation_rules=presentation,
         ),
         model=video_analysis_model(self.service, options),
-        image_model=self.service.config.get("SPATIAL_GUIDE_IMAGE_MODEL", "gpt-image-2"),
     )
     scenario_guides = limit_scenario_frames(
         metadata.get("scenarioSnapshots", []), options.get("spatialGuideCount", 3),

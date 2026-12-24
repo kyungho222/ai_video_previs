@@ -9,7 +9,7 @@ import time
 from threading import Lock
 
 from ..storage.video_paths import VideoJobPaths
-from .ai_usage import COLUMNS
+from .ai_usage import COLUMNS, MOVIE_SCENARIO, SCENARIO
 from ..storage.retention_policy import is_expired
 from ..storage.repositories import runtime_base
 from ..storage.store import redact
@@ -318,12 +318,12 @@ class UsageHistory:
             return sum(values) if values else None
 
         scenario_usage = unique_usage(row for row in self.usage(job_id)
-                                     if scenario and row.get('job_type') == 'shortform_scenario')
+                                     if scenario and row.get('job_type') in (SCENARIO, MOVIE_SCENARIO))
         previs_rows = []
         all_usage = list(scenario_usage)
         for record in previs:
             rows = unique_usage(row for row in self.usage(record['jobId'])
-                                if row.get('job_type') != 'shortform_scenario')
+                                if row.get('job_type') not in (SCENARIO, MOVIE_SCENARIO))
             all_usage.extend(rows)
             previs_rows.append({**{key: record.get(key) for key in
                                   ('jobId', 'sceneId', 'version', 'state', 'createdAt')},

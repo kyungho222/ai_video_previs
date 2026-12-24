@@ -11,7 +11,7 @@ import sqlite3
 
 from fastapi import HTTPException
 
-from .ai_usage import SUCCESS
+from .ai_usage import MOVIE_CLIP, PREVIS, SCENARIO, SUCCESS, VIDEO
 from .stage_usage import submit_stage_usage
 from .usage_database import UsageDatabase, resolve_member_id, usage_database_allowed
 from .video_create_log import prepare_video_log_options, record_video_creation
@@ -20,9 +20,6 @@ from .wan_pricing import price_wan_usage
 from ..policy.work_settings import request_work_metadata
 
 logger = logging.getLogger('uvicorn.error')
-SCENARIO = 'shortform_scenario'
-PREVIS = 'shortform_previs'
-VIDEO = 'shortform_video'
 TERMINAL = {'completed', 'failed'}
 
 
@@ -96,16 +93,16 @@ class ScenarioUsage:
             return
         try:
             for row in self.rows:
-                history.record_usage(self.context['job_id'], {**row, 'job_type': SCENARIO,
+                history.record_usage(self.context['job_id'], {**row, 'job_type': self.context['job_type'],
                                                              'request_id': self.context['request_id']})
         except (OSError, ValueError, sqlite3.Error) as error:
             logger.warning('[사용기록] 시나리오 기록 지연 · job=%s · %s',
                            self.context['job_id'], type(error).__name__)
 
 
-async def begin_scenario_usage(service, body, *, job_id, session_id, request_id, execution_id=None):
+async def begin_scenario_usage(service, body, *, job_id, session_id, request_id, execution_id=None, job_type=SCENARIO):
     context = {**request_work_metadata(body), **registration_options(body),
-               'job_id': job_id, 'session_id': session_id, 'request_id': request_id, 'job_type': SCENARIO}
+               'job_id': job_id, 'session_id': session_id, 'request_id': request_id, 'job_type': job_type}
     if execution_id:
         context['execution_job_id'] = execution_id
     context['usageMemberId'] = (await asyncio.to_thread(resolve_member_id, context, service.config)
@@ -150,7 +147,9 @@ def record_previs_usage(service, job_id):
                    'usageLogOverride': job.get('usageLogOverride') is True,
                    'job_id': job.get('productionJobId') or job.get('usageJobId') or job_id, 'execution_job_id': job_id,
                    'session_id': job.get('sessionId'),
-                   'request_id': job.get('requestId'), 'job_type': PREVIS}
+                   'request_id': job.get('requestId'),
+                   'job_type': MOVIE_CLIP if job.get('movieProductionContext') else PREVIS,
+                   'usage_identity_stage': PREVIS}
         if 'usageMemberId' in job:
             context['usageMemberId'] = job['usageMemberId']
         rows = [event['value'] for event in snapshot['events'] if event['type'] == 'ai_usage']
@@ -292,7 +291,9 @@ def record_video_usage(manager, job_id):
                    'job_id': options.get('productionJobId') or options.get('usageJobId') or source.get('usageJobId') or source_id or job_id,
                    'execution_job_id': job_id, 'source_job_id': source_id,
                    'scenario_job_id': options.get('videoLogScenarioJobId') or source.get('scenarioSessionId'),
-                   'session_id': options.get('usageSessionId') or source.get('sessionId'), 'request_id': options.get('usageRequestId'), 'job_type': VIDEO}
+                   'session_id': options.get('usageSessionId') or source.get('sessionId'), 'request_id': options.get('usageRequestId'),
+                   'job_type': MOVIE_CLIP if options.get('movieProductionContext') else VIDEO,
+                   'usage_identity_stage': VIDEO}
         if report_upload and not usage_database_allowed(context['db_name'], override=context['usageLogOverride']):
             log_upload_skipped(job_id, '최종 영상', 'DB 등록 대상 아님')
         if options.get('model'):

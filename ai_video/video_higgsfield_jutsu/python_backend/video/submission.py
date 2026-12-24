@@ -225,6 +225,21 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         if spatial:
             raise VideoError("15초를 넘는 Hailuo 영상에는 MP4 참조 또는 이미지·텍스트 참조를 사용하세요.")
         segmented = True
+    movie_references = options.get("movieReferences") or {}
+    movie_image_start, movie_images, movie_suffix = 0, [], ""
+    if movie_references:
+        from .movie_references import movie_reference_prompt, prepare_movie_reference_images
+
+        if segmented or mode == "text" or spatial and spatial_input != "references":
+            raise VideoError("이 영상 입력 방식은 영화 콘티와 연결 프레임을 함께 전달할 수 없습니다.")
+        movie_image_start = len(asset_files) + (len(bundle["guides"]) if spatial else 0)
+        if movie_image_start + len(movie_references) > capabilities.reference_image_limit:
+            raise VideoError("콘티와 직전 영상 프레임을 포함한 참조 이미지 수가 모델 한도를 초과합니다.")
+        movie_images = await asyncio.to_thread(
+            prepare_movie_reference_images, self, movie_references, guide_directory / "movie-references",
+            capabilities.image_min_side,
+        )
+        movie_suffix = movie_reference_prompt(movie_image_start, movie_images)
     assembly_limit = capabilities.assembly_prompt_limit
     budget_prompt = prepared["prompt"]
     if event_mode and capabilities.provider == 'wan' and not segmented:
@@ -243,7 +258,7 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
             preserve_context=bool((metadata.get('vocalOverlap') or {}).get('unresolved')),
         )
         audio_expected = bool(options.get('voiceClips') or options.get('audioAssets'))
-        audio_suffix = _audio_reference_prompt_suffix(options, event_mode, audio_expected)
+        audio_suffix = _audio_reference_prompt_suffix(options, event_mode, audio_expected) + movie_suffix
         hailuo_prompt = _fit_hailuo_prompt(
             prompt, audio_suffix, options, capabilities, event_mode, direction, metadata, job_id, update)
     if self.service.config.get('PREVIS_STORAGE_MODE') == 'server':
@@ -314,6 +329,12 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
                 guide_directory / guide["name"], options["region"], media_type="image/png"
             )
             guide_frames.append({"url": url, "time": guide["time"]})
+    for image in movie_images:
+        url = await client.upload(image["path"], options["region"], media_type="image/png")
+        if spatial:
+            guide_frames.append({"url": url, "time": 0.0})
+        else:
+            reference_images.append({"url": url, "role": "layout"})
     reference_audio = []
     if voice_master is not None:
         reference_audio = [await client.upload(voice_master, options["region"], media_type="audio/wav")]
@@ -343,6 +364,11 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
                     referenceVideoKind='camera_staging' if separated else 'original' if sends_video else None,
                     imageCount=sum(t in ('reference_image','first_frame','last_frame') for t in media_types),
                     startingImageCount=media_types.count('first_frame'))
+    if movie_images:
+        delivery["movieReferences"] = [
+            {"imageIndex": index, "purpose": image["purpose"], "sha256": image["sha256"]}
+            for index, image in enumerate(movie_images, movie_image_start + 1)
+        ]
     if camera_fallback:
         delivery['videoExclusionReason'] = camera_fallback['reason']
     if capabilities.provider == 'replicate_video' and image_assets:
@@ -376,7 +402,7 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         delivery['modelReferenceSha256'] = (metadata['sourceIdentity'].get('sha256') if model_reference == reference else
             (await asyncio.to_thread(bind_source_identity, job['source'], model_reference))['sha256'])
     metadata['referenceDelivery'] = delivery
-    audio_suffix = _audio_reference_prompt_suffix(options, event_mode, bool(reference_audio))
+    audio_suffix = _audio_reference_prompt_suffix(options, event_mode, bool(reference_audio)) + movie_suffix
     if hailuo_prompt is None:
         submitted_prompt, metadata['promptCleanup'] = finalize_submission_prompt(
             prepared['prompt'], direction.get('vocalCueContract', ()), user_template=user_template or event_mode,
@@ -425,6 +451,8 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
             raise VideoError(f'최종 제출 발화 검증 실패 · {error}') from error
     if not spatial or spatial_input == 'references':
         verify_wardrobe_delivery(direction, submitted_prompt, image_assets)
+    if movie_suffix and not all(line in submitted_prompt for line in movie_suffix.strip().splitlines()):
+        raise VideoError("최종 제출문에 영화 콘티 또는 연결 프레임의 역할이 누락됐습니다.")
     if event_mode:
         delivery['voiceSource'] = ('audio_reference' if reference_audio and (
                                    voice_master or options.get('audioMode') == 'voice_reference'

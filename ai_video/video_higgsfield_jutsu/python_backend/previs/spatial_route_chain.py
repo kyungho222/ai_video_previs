@@ -278,7 +278,7 @@ def prepare_internal_route_references(direction, semantic, source, registry):
             'opening': opening and (opening.get('objectId') or opening['id']), 'references': references}
 
 
-def apply_internal_route_references(plan, space, binding, source):
+def apply_internal_route_references(plan, space, binding, source, *, skipped=None):
     """Validate preserved destinations and bind directional actions to final room coordinates."""
     from math import atan2, degrees
     from ..resources.scene_motion import sample_track
@@ -292,7 +292,7 @@ def apply_internal_route_references(plan, space, binding, source):
         actor, card, area = ref['subject'], ref['sourceCard'], ref['area']
         kind = ref['kind']
         rect = bounds.get(area)
-        interval = cards[card]['range']
+        interval = cards[card]['range'] if 0 <= card < len(cards) else None
         tracks = [row for row in plan['tracks'] if row['subject'] == actor and row.get('sourceCard') == card
                   and (row['action'] in _WALK if kind == 'movement' else row['action'] == ref.get('action'))]
         if rect and interval and (tracks or kind == 'state'):
@@ -316,7 +316,9 @@ def apply_internal_route_references(plan, space, binding, source):
             issues.append({'path': 'spatialRouteReferences', 'objectId': actor,
                            'message': f'{kind} has no executable track or room {area} on source card {card + 1}'})
     if issues:
-        raise SceneValidationError(issues)
+        if skipped is None:
+            raise SceneValidationError(issues)
+        skipped.extend({'kind': 'spatial_action_reference_skipped', **issue} for issue in issues)
     return matched
 
 

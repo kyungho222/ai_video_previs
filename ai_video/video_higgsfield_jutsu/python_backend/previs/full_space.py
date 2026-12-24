@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 
-FULL_SPACE_VERSION = 17
+FULL_SPACE_VERSION = 21
 
 KINDS = {
     'tree': ('cylinder', (.25, .25, 1.6), (.32, .20, .12), 'canopy'),
@@ -42,6 +42,80 @@ def spatial_schema(*, strict=False):
     if not strict:
         schema['properties']['environment']['items']['required'].remove('objectId')
     return schema
+
+
+def normalize_spatial_design(proposal, job):
+    """Project model output onto the execution contract and retain discarded evidence."""
+    from ..scene.contract_validation import contract_issues
+    from ..scene.scene_intent import source_scene_sections
+    from .space_prototype.space import identifier
+
+    if not isinstance(proposal, dict):
+        return {}
+    schema = spatial_schema()
+    properties = schema['properties']
+    evidence = {key: deepcopy(value) for key, value in proposal.items() if key not in properties}
+    defaults = {'sourceQuote': '', 'imageId': '', 'objectId': '', 'targetId': ''}
+    normalized, issues = {}, []
+    source = job.get('scenePrompt') or job.get('request', '')
+    cards = source_scene_sections(source)
+    for group, spec in properties.items():
+        source = proposal.get(group, [])
+        normalized[group] = rows = []
+        if not isinstance(source, list):
+            issues.append({'kind': 'spatial_collection_skipped', 'path': group, 'reason': 'expected array'})
+            continue
+        row_spec = spec['items']
+        fields = row_spec['properties']
+        seen = set()
+        for index, raw in enumerate(source):
+            path = f'{group}[{index}]'
+            if not isinstance(raw, dict) or len(rows) >= spec['maxItems']:
+                reason = 'expected object' if not isinstance(raw, dict) else 'array limit'
+                issues.append({'kind': 'spatial_record_skipped', 'path': path, 'reason': reason})
+                continue
+            row = {}
+            for key, value in raw.items():
+                where = f'{path}.{key}'
+                if key not in fields:
+                    evidence[where] = deepcopy(value)
+                elif not contract_issues(value, fields[key]):
+                    row[key] = deepcopy(value)
+                else:
+                    evidence[where] = deepcopy(value)
+            for key in defaults.keys() & fields.keys():
+                row.setdefault(key, defaults[key])
+            if group == 'environment':
+                row.setdefault('placement', 'center')
+            if group == 'shots' and 'sourceCard' not in row and row['sourceQuote']:
+                matches = [index for index, card in enumerate(cards) if row['sourceQuote'] in card['text']]
+                if len(matches) == 1:
+                    row['sourceCard'] = matches[0]
+            problems = contract_issues(row, row_spec, path)
+            ident = row.get('id')
+            if problems or ('id' in fields and (not ident or not identifier(ident) or ident in seen)):
+                issues.append({'kind': 'spatial_record_skipped', 'path': path,
+                               'reason': [item['path'] for item in problems] or 'invalid or duplicate ID'})
+                continue
+            if ident:
+                seen.add(ident)
+            rows.append(row)
+
+    areas = {row['id'] for row in normalized['areas']}
+    for group, keys in (('openings', ('from', 'to')), ('environment', ('area',)), ('shots', ('area',))):
+        retained = []
+        for row in normalized[group]:
+            missing = [key for key in keys if row[key] not in areas and not (key == 'to' and row[key] == '')]
+            if missing:
+                issues.append({'kind': 'spatial_reference_skipped', 'path': group,
+                               'fields': {key: row[key] for key in missing}, 'record': row})
+            else:
+                retained.append(row)
+        normalized[group] = retained
+    diagnostic = job.setdefault('spatialInputNormalization', {'metadata': {}, 'issues': []})
+    diagnostic['metadata'].update(evidence)
+    diagnostic['issues'].extend(item for item in issues if item not in diagnostic['issues'])
+    return normalized
 
 
 SPATIAL_INSTRUCTIONS = '''
@@ -176,23 +250,18 @@ def _place_static_objects(center, size, bounds, occupied, travel):
     return None
 
 
-class SpatialTopologyUnconfirmed(ValueError):
-    """The authored room connection has no validated physical layout."""
-
-
 def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
-    from ..scene.contract_validation import contract_issues
     from ..resources.scene_props import scene_prop_key
     from .space_prototype.space import physical_set_geometry, identifier
 
-    proposal = job.get('spatialDesignForExecution') or job.get('spatialRawDesign')
+    proposal = normalize_spatial_design(job.get('spatialDesignForExecution') or job.get('spatialRawDesign'), job)
+    normalization = job.get('spatialInputNormalization') or {}
     report = job.setdefault('spatialImplementation', {})
-    report.update(status='incomplete', issues=[])
-    if not isinstance(proposal, dict) or contract_issues(proposal, spatial_schema()):
-        raise ValueError('전체 공간 설계 누락 또는 형식 오류')
-    areas = {row['id']: row for row in proposal['areas']}
-    if not areas or len(areas) != len(proposal['areas']) or not all(identifier(key) for key in areas):
-        raise ValueError('전체 공간에 유일한 공간 ID가 필요합니다.')
+    report.update(status='incomplete', issues=list(normalization.get('issues', ())),
+                  inputNormalization=deepcopy(normalization))
+    areas = {row['id']: row for row in proposal.get('areas', ())}
+    if not areas:
+        raise ValueError('실행 가능한 공간 설계가 없습니다.')
     source = job.get('scenePrompt') or job.get('request', '')
     images = {row['id'] for row in job.get('spatialBackgroundImages', ()) if row['status'] == 'submitted'}
     primary = next((key for key, row in areas.items() if row['kind'] == 'interior'), next(iter(areas)))
@@ -221,7 +290,10 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
     if (job.get('spatialEnvironmentRepair') or {}).get('status') == 'unverified':
         issues.append({'kind':'environment_group_unverified','id':job['spatialEnvironmentRepair']['target']})
     if len([a for a in areas.values() if a['kind']=='interior']) > 1 and topology != 'validated':
-        raise SpatialTopologyUnconfirmed('복수 실내 공간의 연결과 통행 경로가 확인되지 않았습니다.')
+        skip = {'kind': 'room_connection_unconfirmed', 'status': 'skipped',
+                'message': '복수 실내 공간의 연결과 통행 경로가 확인되지 않았습니다.'}
+        issues.append(skip)
+        report['topologySkip'] = skip
     if areas[primary]['kind'] == 'interior' and not walls:
         for link in proposal['openings']:
             if (link['kind'] != 'window' or link['from'] != primary
@@ -232,7 +304,9 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
                 options = [row for row in registered.values() if scene_prop_key(row) == 'window']
                 window = options[0] if len(options) == 1 else None
             if window is None or scene_prop_key(window) != 'window':
-                raise ValueError('외부 공간에 연결할 창문 ID를 찾지 못했습니다.')
+                issues.append({'kind': 'opening_object_unresolved', 'from': link['from'],
+                               'to': link['to'], 'objectId': link['objectId']})
+                continue
             x, y, z = window['position']
             width, depth, height = window['size']
             if height < depth:
@@ -282,7 +356,9 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
             start, end = center[:], center[:]
             start[cross] -= width/2
             end[cross] += width/2
-            openings.append({'from':start,'to':end,'vertical':[low,high]})
+            openings.append({'from': start, 'to': end, 'vertical': [low, high],
+                             'kind': link['kind'], 'objectId': window['id'],
+                             'fromArea': link['from'], 'toArea': link['to']})
             if not link['to']:
                 continue
             outdoor = indoor[:]
@@ -327,8 +403,7 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
                                                              'sourceQuote': quote}
                 room_bounds[key] = rect
     missing = set(areas)-room_bounds.keys()
-    if missing:
-        raise ValueError('공간 위치 미확정 · ' + ', '.join(sorted(missing)))
+    issues.extend({'kind': 'area_position_unresolved', 'area': key} for key in sorted(missing))
     from ..resources.scene_motion import sample_track
     from .space_prototype.space import footprint
 
@@ -436,16 +511,19 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
             shot_proposals.append({'sourceCard': card, 'area': declared_views[targets[0]],
                                    'targetId': targets[0], 'mode': 'pan_to_space',
                                    'sourceQuote': camera['directionEvidence']})
+    verified_placements = []
     for placement in job.get('spatialInitialRoomPositions', ()):
         bounds = room_bounds.get(placement['area'])
         actor = registered.get(placement['subject'])
         if not bounds or not actor or not (bounds[0] < actor['position'][0] < bounds[2]
                                             and bounds[1] < actor['position'][1] < bounds[3]):
-            raise ValueError(f"초기 인물 공간 배치 불일치 · {placement['area']}")
-    if job.get('spatialInitialRoomPositions'):
-        report['initialRoomPositions'] = job['spatialInitialRoomPositions'][:]
+            issues.append({'kind': 'initial_room_position_unresolved', **placement})
+            continue
+        verified_placements.append(placement)
+    if verified_placements:
+        report['initialRoomPositions'] = verified_placements
     for key, portal in portals.items():
-        if any(row['area']==key for row in shot_proposals):
+        if any(key in (row['area'], row['targetId']) for row in shot_proposals):
             continue
         # The existing direction already names the registered opening and requests a pan.
         # An unambiguous window-to-area link supplies its missing destination.
@@ -472,15 +550,30 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
             shot_proposals.append({'sourceCard':card,'area':next(iter(targets)),
                                    'targetId':'','mode':'pan_to_space'})
             existing_pans.add(card)
+    camera_cards = {row.get('sourceCard', index) for index, row in enumerate(plan['scenes'])}
     for shot in shot_proposals:
         area, card = shot['area'], shot['sourceCard']
-        if area not in room_bounds or not 0 <= card < 40:
-            raise ValueError('환경 촬영의 공간 또는 씬을 확인할 수 없습니다.')
+        if area not in room_bounds or card not in camera_cards:
+            issues.append({'kind': 'scenery_shot_unresolved', 'area': area, 'sourceCard': card})
+            continue
+        group_view = any(row.get('sourceCard', index) == card and sum(
+            registered[key]['kind'] == 'human' for key in row['camera']['focus'] if key in registered
+        ) > 1 for index, row in enumerate(plan['scenes']))
+        quote = shot.get('sourceQuote') or ''
+        camera_on_people = (quote in source and re.search(
+            r'인물(?:들)?을 따라|단체|\b(?:group shot|across the (?:cast|people))\b', quote, re.I))
+        if group_view and (camera_on_people or shot['mode'] == 'environment_only'):
+            # A spatial establishing proposal cannot displace an authored group shot.
+            continue
         rect=room_bounds[area]
         authored_target = shot['targetId']
         target_room = authored_target if authored_target in room_bounds and authored_target != area else None
         if target_room:
             authored_target = ''
+            if target_room in portals:
+                area = target_room
+                rect = room_bounds[area]
+                target_room = None
         portal = portals.get(area)
         # The portal is the visual route. Its window is not the scenery destination.
         if authored_target == area or portal and authored_target == portal.get('objectId'):
@@ -526,7 +619,7 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
         if not any(row['area']==key for row in geometry['camera']):
             issues.append({'kind':'exterior_shot_unspecified','area':key})
         if not any(row['area']==key for row in (*environment,*merged)):
-            raise ValueError('창밖 공간의 환경 객체 설계가 누락되었습니다.')
+            issues.append({'kind': 'exterior_environment_missing', 'area': key})
     if any(row['status'] != 'submitted' for row in job.get('spatialBackgroundImages', ())):
         issues.append({'kind':'background_image_unavailable'})
     if images and not any(row['source']=='image_observed' for row in (*environment,*merged)):
@@ -538,6 +631,10 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
     job['spatialNormalizedDesign']=deepcopy(report)
     context = plan['spatialContext']
     context['setGeometry'] = geometry
-    if 'connectedStage' not in context and areas[primary]['kind']=='interior':
+    ensemble = bool(report.get('ensembleActions') or report.get('sharedSeating'))
+    # The retained primary room still has physical walls when its links are
+    # unresolved. Use its real bounds for group framing without claiming a link.
+    if ('connectedStage' not in context and areas[primary]['kind']=='interior'
+            and (ensemble or not report.get('topologySkip'))):
         context['connectedStage'] = {'rooms':{primary:indoor},'connections':[]}
     return plan

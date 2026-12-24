@@ -15,6 +15,7 @@ from ..scene.contract_validation import contract_issues
 from pathlib import Path
 import httpx
 from PIL import Image, ImageOps
+from ai_video.image_settings import IMAGE_MODEL
 from ..compat.video_errors import VideoError
 from ..compat.video_prompt import PREVIS_RULES
 from ..previs.previs_reference import scene_brief_for_frame
@@ -579,7 +580,7 @@ def validate_mapping(mapping, assets, frames, scene_manifest, *, allow_ambiguous
 
 
 class SpatialGuideBuilder:
-    def __init__(self, request, image_editor, *, model="gpt-6.1-terra", image_model="gpt-image-2", character_layout="single"):
+    def __init__(self, request, image_editor, *, model="gpt-6.1-terra", image_model=IMAGE_MODEL, character_layout="single"):
         self.request = request
         self.image_editor = image_editor
         self.model = model

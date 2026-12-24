@@ -7,17 +7,22 @@ from ..policy.prompt_filter import check_local_terms, model_object
 from .contract import (
     MAX_SCENES,
     MIN_SCENES,
+    MOVIE_SCENE_MAX_SECONDS,
+    MOVIE_SCENE_MIN_SECONDS,
+    _TIME_TOKEN,
+    _scenario_seconds,
     validate_authored_timing,
     clean_scene_output,
     format_scene_prompt,
     move_scene_title_time_to_body,
     number_scenario_cast,
+    resolve_scenario_duration,
     scenario_banner,
     strip_generated_character_voices,
     use_demographic_cast_labels,
 )
 from .dialogue import QUOTED, authored_dialogue_issues, prose_dialogue, speaker_key
-from .sections import GUIDE_HEADING, SCENE_HEADING, order_scenario_sections, scenario_sections
+from .sections import GUIDE_HEADING, SCENE_HEADING, mask_dialogue, order_scenario_sections, scenario_sections
 
 
 _SPOKEN_LINE = re.compile(
@@ -143,7 +148,79 @@ def _normalize_card(scene, index, request_id):
     return {'title': scene_title, 'prompt': prompt}
 
 
-def normalize_scenario_response(response, *, title, summary, duration, request_id, movie_context=None, studio_timing=False):
+def movie_scene_count_bounds(duration, authored_text):
+    from ..scene.scene_intent import source_scene_sections
+
+    minimum = max(MIN_SCENES, (duration + MOVIE_SCENE_MAX_SECONDS - 1) // MOVIE_SCENE_MAX_SECONDS)
+    maximum = min(MAX_SCENES, duration // MOVIE_SCENE_MIN_SECONDS)
+    if minimum < maximum and minimum * MOVIE_SCENE_MAX_SECONDS == duration:
+        sections = source_scene_sections(authored_text)
+        fixed_timeline = len(sections) == minimum and all(section['range'] for section in sections)
+        fixed_count = re.search(
+            rf'(?i)(?:정확히|총)\s*(?:(?:씬|장면)\s*{minimum}\s*개|{minimum}\s*개(?:의)?\s*(?:씬|장면))'
+            rf'|\bexactly\s+{minimum}\s+scenes?\b',
+            mask_dialogue(authored_text),
+        )
+        if not fixed_timeline and not fixed_count:
+            minimum += 1
+    return minimum, maximum
+
+
+def movie_scene_durations(scenes, duration, authored_text):
+    minimum, maximum = MOVIE_SCENE_MIN_SECONDS, MOVIE_SCENE_MAX_SECONDS
+    if type(duration) is int:
+        min_scenes, max_scenes = movie_scene_count_bounds(duration, authored_text)
+        if not min_scenes <= len(scenes) <= max_scenes:
+            raise RuntimeError(f"전체 {duration}초에서 장면별 길이를 배분하려면 씬을 "
+                               f"{min_scenes}~{max_scenes}개로 구성하세요. 현재 {len(scenes)}개입니다.")
+    proposed = []
+    for scene in scenes:
+        try:
+            proposed.append(_scenario_seconds(scene.get("durationSeconds")))
+        except ValueError:
+            proposed.append(None)
+    valid = [type(seconds) is int and minimum <= seconds <= maximum for seconds in proposed]
+    if all(valid) and (duration is None or sum(proposed) == duration):
+        return proposed
+
+    # Preserve authored timing. A total-duration declaration alone does not fix individual scenes.
+    authored_timing = False
+    for line in mask_dialogue(authored_text).splitlines():
+        markers = list(_TIME_TOKEN.finditer(line))
+        if not markers:
+            continue
+        try:
+            total_only = len(markers) == 1 and markers[0][1] is None and duration is not None and (
+                resolve_scenario_duration({}, line) == duration)
+        except ValueError:
+            total_only = False
+        if not total_only:
+            authored_timing = True
+            break
+    if type(duration) is not int or authored_timing:
+        if not all(valid):
+            raise RuntimeError(f"씬 {valid.index(False) + 1}의 durationSeconds를 "
+                               f"{minimum}~{maximum}초 정수로 지정하세요.")
+        raise RuntimeError(f"씬 길이 합계가 {sum(proposed)}초입니다. 전체 {duration}초에 맞추세요.")
+
+    bounded = [None if seconds is None else min(maximum, max(minimum, seconds)) for seconds in proposed]
+    unspecified = bounded.count(None)
+    fallback = ((duration - sum(seconds for seconds in bounded if seconds is not None)) / unspecified
+                if unspecified else minimum)
+    fallback = min(maximum, max(minimum, fallback))
+    preferred = [fallback if seconds is None else seconds for seconds in bounded]
+    lengths = [round(seconds) for seconds in preferred]
+    difference = duration - sum(lengths)
+    step = 1 if difference > 0 else -1
+    for _ in range(abs(difference)):
+        index = min((i for i, length in enumerate(lengths) if minimum <= length + step <= maximum),
+                    key=lambda i: (valid[i], abs(lengths[i] + step - preferred[i]) - abs(lengths[i] - preferred[i])))
+        lengths[index] += step
+    return lengths
+
+
+def normalize_scenario_response(response, *, title, summary, duration, request_id, movie_context=None,
+                                studio_timing=False, dialogue_source=None):
     try:
         scenes = model_object(response)["scenes"]
     except (AttributeError, KeyError, TypeError, ValueError):
@@ -195,10 +272,9 @@ def normalize_scenario_response(response, *, title, summary, duration, request_i
             missing = ", ".join(cast[ident] for ident in cast if ident not in used)
             raise RuntimeError(f"시나리오에 확정 배역이 누락됐습니다 ({missing}).")
     if studio_timing or movie_context is not None:
-        for index, (raw, scene) in enumerate(zip(scenes, normalized), 1):
-            seconds = raw.get("durationSeconds")
-            if type(seconds) is not int or not 4 <= seconds <= 15:
-                raise RuntimeError(f"씬 {index}의 durationSeconds를 4~15초 정수로 지정하세요.")
+        authored = '\n'.join((title, summary if dialogue_source is None else dialogue_source))
+        lengths = movie_scene_durations(scenes, duration, authored)
+        for index, (raw, scene, seconds) in enumerate(zip(scenes, normalized, lengths), 1):
             scene["durationSeconds"] = seconds
             for key in ("openingState", "endingState"):
                 state = raw.get(key)
@@ -209,9 +285,6 @@ def normalize_scenario_response(response, *, title, summary, duration, request_i
             if transition not in ("cut", "continue") or index == 1 and transition != "cut":
                 raise RuntimeError(f"씬 {index}의 storyTransition을 확인하세요. 첫 씬은 cut이어야 합니다.")
             scene["storyTransition"] = transition
-        total = sum(scene["durationSeconds"] for scene in normalized)
-        if duration is not None and total != duration:
-            raise RuntimeError(f"씬 durationSeconds 합계가 {total}초입니다. 전체 길이 {duration}초에 맞추세요.")
     from ..audio.voice_diagnostics import log_scenario_voice_trace
     log_scenario_voice_trace(request_id, scenes, normalized)
     return normalized

@@ -307,7 +307,7 @@ def _scene_runtime_source(path, plan):
     return _pack_runtime(_omit_runtime_calls(source, unused))
 
 
-def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _expression_preview=False,
+def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, body_expressions=False,
                   motion_code="", display_changes=(), control_holds=()):
     plan = validate_scene(plan, duration)
     if display_changes:
@@ -333,8 +333,8 @@ def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _e
         }, {'_HELD_TASKS': _HELD_TASKS}))
     if any(track['action'] in PAIR_ACTIONS + ('handshake',) and track.get('target') for track in plan['tracks']):
         sources.append(_specialized_source(resources / 'scene_pairing.py', {'_scene_pair_goals': ('action', actions)}))
-    expression_preview = _expression_preview if not actions.isdisjoint(EXPRESSION_ACTIONS) else False
-    if expression_preview:
+    body_expressions = body_expressions and not actions.isdisjoint(EXPRESSION_ACTIONS)
+    if body_expressions:
         sources.append(_runtime_source(resources / 'scene_expression.py'))
     if any(subject['kind'] in ('quadruped', 'bird') for subject in plan['subjects']):
         sources.append(_runtime_source(resources / 'scene_animals.py'))
@@ -369,6 +369,6 @@ def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, _e
     entry = ('_scene_plan=json.loads(' + argument + ')\n'
              + 'result=_jutsu_export_scene_diagnostics(build_declarative_scene(_scene_plan,'
             + repr(duration) + ',' + repr(aspect)
-            + (',expression_preview=' + repr(expression_preview) if expression_preview else '')
+            + (',body_expressions=True' if body_expressions else '')
             + '),name=' + repr(diagnostics_filename(job_id)) + ')\n')
     return imports + select_runtime_dependencies(sources, entry) + entry

@@ -4,6 +4,7 @@ from uuid import uuid4
 from ..service.pipeline_log import logger
 from ..policy.prompt_filter import PromptFilterError
 from .generation import generate_scenario
+from ..usage.ai_usage import MOVIE_SCENARIO, SCENARIO
 from ..usage.usage_registration import begin_scenario_usage
 
 
@@ -20,7 +21,8 @@ async def create_scenario(service, body, *, model, request_id, admission_cache, 
     session_id = str(uuid4())
     scenario_job_id = session_id
     usage = await begin_scenario_usage(service, body, job_id=scenario_job_id,
-                                       session_id=session_id, request_id=request_id)
+                                       session_id=session_id, request_id=request_id,
+                                       job_type=MOVIE_SCENARIO if studio_timing or movie_context else SCENARIO)
     stage_state = 'failed'
     try:
         started = time.monotonic()

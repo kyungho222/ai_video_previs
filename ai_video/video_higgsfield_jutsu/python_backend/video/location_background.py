@@ -7,6 +7,7 @@ import logging
 
 import httpx
 from PIL import Image
+from ai_video.image_settings import IMAGE_MODEL, IMAGE_QUALITY
 
 from ..integrations.openai_accounts import openai_accounts
 from ..assets.asset_roles import canonical_asset_role
@@ -39,8 +40,7 @@ async def prepare_location_backgrounds(service, reference, directory, contract, 
         return []
     source_duration = contract['duration']
     scale = output_duration / source_duration
-    model = service.config.get('SPATIAL_GUIDE_IMAGE_MODEL', 'gpt-image-2')
-    edit = OpenAIGuideImageEditor(key, model=model, transport=service.transport, presentation_rules=presentation)
+    edit = OpenAIGuideImageEditor(key, transport=service.transport, presentation_rules=presentation)
     directory.mkdir(parents=True, exist_ok=True)
     backgrounds = []
     replaced_count = 0
@@ -85,9 +85,9 @@ async def prepare_location_backgrounds(service, reference, directory, contract, 
                 json.dumps([scene.get('description', '') for scene in span], ensure_ascii=False)
             )
             images = [{'image_url': image_data_url(path)} for path in paths]
-            body = {'images': images, 'prompt': prompt, 'size': '1536x1024', 'quality': 'medium',
+            body = {'images': images, 'prompt': prompt, 'size': '1536x1024', 'quality': IMAGE_QUALITY,
                     'output_format': 'png', 'n': 1, 'background': 'opaque'}
-            digest = hashlib.sha256(json.dumps([model, presentation, body], sort_keys=True).encode()).hexdigest()
+            digest = hashlib.sha256(json.dumps([IMAGE_MODEL, presentation, body], sort_keys=True).encode()).hexdigest()
             target = destination / f'{digest}.png'
             if not target.is_file():
                 content = await edit(body)

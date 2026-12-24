@@ -14,6 +14,40 @@ from .scenario.sections import mask_dialogue
 from .storage.repositories import runtime_base
 
 
+def movie_scene_key(clip):
+    scenario_id, index = clip.get("scenarioJobId"), clip.get("sceneIndex")
+    if type(index) is not int:
+        frame = clip.get("storyboardFrame")
+        index = frame.get("index") if isinstance(frame, dict) else None
+    if type(index) is not int:
+        return (clip.get("id") if isinstance(clip.get("id"), str) else None,)
+    if isinstance(scenario_id, str) and scenario_id:
+        return scenario_id, index
+    return index, *(clip[key] if isinstance(clip.get(key), str) else "" for key in ("title", "prompt", "direction"))
+
+
+def adopted_clip_attempt(clip):
+    chosen = clip.get("selected")
+    attempts = clip.get("attempts")
+    if not chosen or not isinstance(attempts, list):
+        return None
+    return next((row for row in attempts if isinstance(row, dict)
+                 and row.get("videoId") == chosen and row.get("state") == "completed"
+                 and row.get("planVersion") == clip.get("planVersion")), None)
+
+
+def movie_timeline_clips(clips):
+    selected = {}
+    for clip in clips:
+        key = movie_scene_key(clip)
+        current = selected.setdefault(key, None)
+        if clip.get("excludedFromEdit") is True:
+            continue
+        if current is None or (adopted_clip_attempt(current) is None and adopted_clip_attempt(clip) is not None):
+            selected[key] = clip
+    return [clip for clip in selected.values() if clip is not None]
+
+
 def production_cast(document):
     if document.get("planStatus") != "confirmed":
         return []
@@ -108,7 +142,9 @@ def movie_clip_context(request, runtime_root):
     scenario_job = clip.get("scenarioJobId")
     scene_index = clip.get("sceneIndex", frame.get("index"))
     current_scenario = not scenario_job or scenario_job == document.get("scenarioJobId")
-    prior_clip = next((row for row in reversed(clips[:index]) if row.get("excludedFromEdit") is not True), None)
+    timeline = movie_timeline_clips(clips)
+    position = next((i for i, row in enumerate(timeline) if movie_scene_key(row) == movie_scene_key(clip)), 0)
+    prior_clip = timeline[position - 1] if position else None
     previous = None
     if clip.get("transition") == "continuous" and prior_clip:
         previous = prior_clip.get("observedOut")
@@ -123,6 +159,8 @@ def movie_clip_context(request, runtime_root):
     look = project_look(document)
     context = {**look, "lookSha256": look_digest(look), "previousVisual": previous[-520:],
                "projectId": project["id"], "clipId": clip_id}
+    if frame:
+        context["storyboardLayout"] = {key: frame.get(key) for key in ("projectId", "boardId", "index")}
     if scenario_job:
         context["scenarioJobId"] = scenario_job
     if type(scene_index) is int and scene_index >= 0:
@@ -131,6 +169,13 @@ def movie_clip_context(request, runtime_root):
         context["storyTransition"] = clip["storyTransition"]
     if prior_clip and clip.get("transition") == "continuous":
         context["previousClipId"] = prior_clip["id"]
+        selected = prior_clip.get("selected") if adopted_clip_attempt(prior_clip) else None
+        context["previousBoundary"] = {
+            "jobId": selected, "startFrame": prior_clip.get("inFrame"),
+            "frameCount": prior_clip.get("frames"),
+        }
+    if clip.get("transition") == "continuous" and not prior_clip:
+        context["previousBoundary"] = {}
     if document.get("planStatus") != "confirmed":
         return context
     fields = clip

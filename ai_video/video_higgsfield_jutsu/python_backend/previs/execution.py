@@ -563,7 +563,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         from .spatial_phases import record_execution
         record_execution(job, design)
     compile_options = {'motion_code': motion_code, 'display_changes': display_changes, 'control_holds': control_holds,
-                       '_expression_preview': 'mouth' if job.get('previsExecution') == 'spatial_v1' else False}
+                       'body_expressions': job.get('previsExecution') == 'spatial_v1'}
     job['previsControlHolds'] = control_holds
     if display_changes:
         job['previsDisplayChanges'] = display_changes

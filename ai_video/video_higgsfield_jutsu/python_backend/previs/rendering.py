@@ -214,6 +214,26 @@ def _measured_spatial_destinations(job):
     return measured
 
 
+def _merge_occlusion_issues(issues):
+    result, by_cause = [], {}
+    for row in issues:
+        blockers = tuple(sorted(row.get('occluders') or ()))
+        if row.get('kind') != 'required_subject_occluded' or not blockers or not row.get('subject'):
+            result.append(row)
+            continue
+        key = (row.get('shot'), row.get('startFrame'), row.get('endFrame'), blockers)
+        if key not in by_cause:
+            by_cause[key] = len(result)
+            result.append(row)
+            continue
+        index = by_cause[key]
+        prior = result[index]
+        selected = row if row.get('stage') == 'previs_runtime_validation' else prior
+        subjects = list(dict.fromkeys([*prior.get('affectedSubjects', [prior['subject']]), row['subject']]))
+        result[index] = {**selected, **({'affectedSubjects':subjects} if len(subjects)>1 else {})}
+    return result
+
+
 def completion_outcome(job):
     quality = job.get('intentQuality')
     from copy import deepcopy
@@ -228,7 +248,7 @@ def completion_outcome(job):
     space_report = job.get('spatialImplementation')
     if isinstance(space_report, dict) and space_report.get('status') == 'incomplete':
         issues.extend({**row, 'status': row.get('status','unverified'),
-                       'completionTarget':'previs_spatial_design'} for row in space_report.get('issues', ()))
+                       'completionTarget':row.get('completionTarget','previs_spatial_design')} for row in space_report.get('issues', ()))
     visual_reviews = job.get('previsVisualReviews') or ()
     if visual_reviews:
         issues.extend({**row, 'kind': 'previs_visual_review', 'stage': 'previs_visual_review',
@@ -293,6 +313,9 @@ def completion_outcome(job):
     verified=bool(quality and quality.get('semanticStatus') in ('matched','verified') and not incomplete and not outstanding)
     passage_passed = bool((job.get('runtimeValidation') or {}).get('boundaryPassage', {}).get('checks')
                           and issues and not outstanding)
+    # Multiple stages report the same obstruction. Keep the measured interval
+    # and retain every affected subject when the blocker and timing are equal.
+    issues = _merge_occlusion_issues(issues)
     compliance={'status':'violated' if violated else 'matched_samples' if verified else 'unverified',
                 'issues':issues,'scope':'previs_execution_and_available_measurements'}
     status='incomplete' if incomplete else 'completed' if verified or passage_passed else 'unverified'
@@ -313,6 +336,8 @@ def completion_result(job, message="프리비즈 MP4 생성이 완료되었습�
     return {"message": message, "media": job["media"], "intentQuality": job.get('intentQuality'),
             "previsValidationSkips": deepcopy(job.get('previsValidationSkips', [])),
             "previsModelHandoff": bool(job.get('previsValidationSkips') or gate.get('issues') or any(
+                row.get('completionTarget') == 'final_video_model'
+                for row in outcome['requestCompliance']['issues']) or any(
                 row.get('passageDetail') for row in gate.get('videoGripDetails', ()))),
             "previsFallbackMode": (job.get('previsFallback') or {}).get('mode'), **outcome}
 

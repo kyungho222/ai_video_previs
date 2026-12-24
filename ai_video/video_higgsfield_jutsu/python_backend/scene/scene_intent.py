@@ -388,7 +388,7 @@ _CAMERA_PHASE_BOUNDARY = re.compile(
     r'|(?<=[샷업])(?:에서|부터)\s*'
     r'|(?<=클로즈업)하(?:며|고)\s*(?=(?:서서히\s*)?(?:뒤로\s*물러|멀어|줌\s*아웃))'
     r'|(?:잡고|담고|비추고|촬영하고|잡은\s*뒤|담은\s*뒤|비춘\s*뒤|촬영한\s*뒤)[,，]\s*', re.I)
-_CAMERA_ALTERNATION = re.compile(r'교차(?:\s*편집|한다|하며)|\balternat(?:e|es|ing)\b', re.I)
+_CAMERA_ALTERNATION = re.compile(r'교차(?:\s*편집|한다|하며)?|\balternat(?:e|es|ing)\b', re.I)
 _CAMERA_ALTERNATE_PAIR = re.compile(r'(?<=[샷업])(?:과|와)\s*|\s+and\s+', re.I)
 _CAMERA_VIEW = re.compile(r'정면|옆모습|측면|후면|뒷모습|front\s+view|side\s+view|rear\s+view|profile', re.I)
 _CAMERA_GROUP = re.compile(r'전체|(?:두|세|네|다섯|여섯|\d+)\s*(?:사람|명)|투\s*샷|그룹|모두|\bboth\b|\bgroup\b|two[- ]shot', re.I)
@@ -419,7 +419,8 @@ def _camera_source_lines(section):
         if directive and directive[0] == 'camera' and directive[1]:
             lines.append(directive[1])
         elif direction_block and not directive and (_source_camera_framing(clean)
-                or _source_camera_movement(clean) or re.search(r'카메라|\bcamera\b', clean, re.I)):
+                or _source_camera_movement(clean) or _CAMERA_ALTERNATION.search(clean)
+                or re.search(r'카메라|\bcamera\b', clean, re.I)):
             lines.append(clean)
         elif headed and clean:
             if directive:

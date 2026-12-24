@@ -8,6 +8,8 @@ import math
 import re
 import sqlite3
 
+from .ai_usage import MOVIE_CLIP, MOVIE_SCENARIO, SCENARIO, VIDEO
+
 logger = logging.getLogger('uvicorn.error')
 EXCLUDED_USAGE_DATABASES = frozenset({'dev_user'})
 _SYSTEM_DATABASES = frozenset({'mysql', 'information_schema', 'performance_schema', 'sys'})
@@ -139,7 +141,7 @@ class UsageDatabase:
             f"SELECT 1 FROM `{table}` usage_log "
             "JOIN chatbot_video_create_log video_log ON video_log.log_id=CAST(usage_log.job_id AS UNSIGNED) "
             "WHERE usage_log.chatbot_id=%s AND video_log.chatbot_id=%s "
-            "AND usage_log.job_type='shortform_video' AND usage_log.job_id REGEXP '^[0-9]+$' "
+            "AND usage_log.job_type IN ('shortform_video','movie_clip') AND usage_log.job_id REGEXP '^[0-9]+$' "
             "AND IF(JSON_VALID(usage_log.raw_usage), "
             "JSON_UNQUOTE(JSON_EXTRACT(usage_log.raw_usage, '$._tracking.source_job_id')), NULL)=%s "
             "AND IF(JSON_VALID(usage_log.raw_usage), "
@@ -179,7 +181,7 @@ class UsageDatabase:
         table = self._usage_table()
 
         def selected(job_id, job_type, execution_id):
-            if job_type == 'shortform_scenario':
+            if job_type in (SCENARIO, MOVIE_SCENARIO):
                 return job_id == scenario_id
             return execution_id == previs_id or (not execution_id and job_id == previs_id)
 
@@ -194,7 +196,7 @@ class UsageDatabase:
                     "FROM deliveries WHERE json_extract(data,'$.database')=? "
                     "AND json_extract(data,'$.data.chatbot_id')=? "
                     f"AND json_extract(data,'$.data.job_id') IN ({sqlite_params}) "
-                    "AND json_extract(data,'$.data.job_type') IN ('shortform_scenario','shortform_previs') "
+                    "AND json_extract(data,'$.data.job_type') IN ('shortform_scenario','shortform_previs','movie_scenario','movie_clip') "
                     "AND json_extract(data,'$.data.call_status')='success' "
                     "AND json_extract(data,'$.data.total_tokens') IS NOT NULL",
                     (item['database'], chatbot, *ids),
@@ -206,7 +208,7 @@ class UsageDatabase:
             "JSON_UNQUOTE(JSON_EXTRACT(raw_usage,'$._tracking.execution_job_id')) END, "
             "CASE WHEN JSON_VALID(raw_usage) THEN JSON_UNQUOTE(JSON_EXTRACT(raw_usage,'$._tracking.usage_id')) END "
             f"FROM `{table}` WHERE chatbot_id=%s AND job_id IN ({sql_params}) "
-            "AND job_type IN ('shortform_scenario','shortform_previs') "
+            "AND job_type IN ('shortform_scenario','shortform_previs','movie_scenario','movie_clip') "
             "AND call_status='success' AND total_tokens IS NOT NULL",
             (chatbot, *ids),
         )
@@ -262,7 +264,7 @@ class UsageDatabase:
 
     def _link_video_usage(self, item):
         data = item['data']
-        if data.get('job_type') != 'shortform_video' or not data.get('raw_usage'):
+        if data.get('job_type') not in (VIDEO, MOVIE_CLIP) or not data.get('raw_usage'):
             return item
         raw = json.loads(data['raw_usage'])
         tracking = raw.get('_tracking') if isinstance(raw, dict) else None

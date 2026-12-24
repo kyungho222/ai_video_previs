@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 import httpx
 from PIL import Image
+from ai_video.image_settings import IMAGE_MODEL, IMAGE_QUALITY
 from ..video.errors import GuideError
 from ..policy.prompt_filter import MODEL_INPUT_GUARD, attach_presentation_rules
 from ..assets.character_asset_policy import SINGLE_CHARACTER_RULE
@@ -122,10 +123,9 @@ class GuideImageRequestError(GuideError):
 
 
 class OpenAIGuideImageEditor:
-    def __init__(self, api_key, *, model="gpt-image-2", transport=None, presentation_rules="",
+    def __init__(self, api_key, *, transport=None, presentation_rules="",
                  usage_stage="spatial_guide_image"):
         self.api_key = api_key
-        self.model = model
         self.transport = transport
         self.presentation_rules = presentation_rules
         self.usage_stage = usage_stage
@@ -146,7 +146,7 @@ class OpenAIGuideImageEditor:
 
         def record(response, error=None):
             if meter is not None:
-                meter('openai', self.model, response, error, round((time.monotonic() - started) * 1000))
+                meter('openai', IMAGE_MODEL, response, error, round((time.monotonic() - started) * 1000))
 
         try:
             async with httpx.AsyncClient(
@@ -158,7 +158,7 @@ class OpenAIGuideImageEditor:
                 response = await http.post(
                     "https://api.openai.com/v1/images/edits",
                     headers={"Authorization": "Bearer " + self.api_key},
-                    json={**body, "model": self.model},
+                    json={**body, "model": IMAGE_MODEL, "quality": IMAGE_QUALITY},
                 )
         except (httpx.TransportError, asyncio.CancelledError) as error:
             record(None, type(error).__name__)
@@ -534,7 +534,7 @@ async def generate_guide_frames(self, *, frames, bundle, directory, assets, orig
                         for original, asset in visible_assets
                     ],
                     "prompt": prompt,
-                    "quality": "medium",
+                    "quality": IMAGE_QUALITY,
                     "size": f"{size[0]}x{size[1]}",
                     "output_format": "png",
                     "n": 1,

@@ -24,7 +24,7 @@ python -m uvicorn ai_video.asset_creator.app:create_app --factory --host 127.0.0
 
 운영 페이지는 `https://api-aipro.chatbaram.com/v1/previs/api/assets/`에 요청합니다. 숏폼과 같은 백엔드가 에셋 API를 제공하고, 운영 이력과 원본은 `ai_video/runtime/data/design-assets/<DB 이름>/`에 저장합니다. `php8.han.kr` 페이지의 기본값은 DB `dev_user`, 챗봇 ID `651ac4ef-9f0f-44d4-9f54-1062bd0194ea`, 회원 ID `kyunghol`이며 DB 기록은 켜져 있습니다. 저장된 브라우저 입력 이력이 있으면 해당 값이 우선합니다.
 
-- 유형과 설명을 입력하면 GPT Image 2가 16:9 PNG 디자인 시트를 생성합니다. 캐릭터는 6컷, 배경은 5컷, 사물은 3컷이며, Gemma 4 26B가 이미지의 한 줄 설명을 작성합니다.
+- 유형과 설명을 입력하면 GPT Image 2.5 Flare(High)가 16:9 PNG 디자인 시트를 생성합니다. 캐릭터는 6컷, 배경은 5컷, 사물은 3컷이며, Gemma 4 26B가 이미지의 한 줄 설명을 작성합니다.
 - 같은 페이지에서 배경 설명을 바꿔 다시 생성하면 직전 배경을 편집합니다. 수정본은 이력에 별도로 저장되며 새로고침 후에는 신규 생성으로 시작합니다.
 - DB 기록은 기본값이 켜짐입니다. 체크를 해제하면 사용량과 이미지 생성 로그 등록이 꺼집니다. 회원 ID 기본값은 `kyunghol`이며, 입력한 값은 브라우저에서 DB·챗봇 조합별로 기억합니다.
 - 로컬 파일과 이력은 프로젝트 루트의 `generated-assets/`에 저장합니다. 운영 공개 파일은 `/FileUpload/<도메인>/<챗봇 UUID 마지막 부분>/design-asset/`에 저장하며, 공개 URL은 이미지 생성 로그에 기록합니다.

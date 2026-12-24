@@ -10,7 +10,7 @@ python -m uvicorn ai_video.asset_creator.app:create_app --factory --host 127.0.0
 
 [로컬 에셋 생성 페이지](http://127.0.0.1:9010/asset-creator.html)에서 유형과 설명을 입력합니다. 프론트 파일은 `ai_video/video_higgsfield_jutsu/public/asset-creator.html`입니다. 인증에는 기존 `OPENAI_API_KEY` 환경 변수를 사용합니다. 설정은 프로젝트 루트의 `.env`, 숏폼 기능 폴더의 `.env`, 프로세스 환경 순으로 적용됩니다.
 
-기본 모델은 OpenAI [GPT Image 2](https://developers.openai.com/api/docs/guides/image-generation)입니다. Images API에 PNG 한 장을 중간 품질로 요청합니다.
+이미지 모델은 OpenAI [GPT Image 2.5 Flare](https://developers.openai.com/api/docs/models/gpt-image-2.5-flare)입니다. Images API에 PNG 한 장을 High 품질로 요청합니다.
 
 `POST /api/assets/generate`에 `kind`와 `prompt`를 전달하면 생성 후 `imageUrl`을 반환합니다. 파일은 프로젝트 루트의 `generated-assets/{character|background|object}/asset-<Job ID>.png`에 저장됩니다. 디렉터리는 첫 저장 시 생성됩니다. 생성마다 발급한 Job ID, 스타일, 생성 시각, 입력 설명, 모델과 해상도는 같은 위치의 asset-<Job ID>.json 파일에 기록합니다. 페이지의 **생성 이력**에서 최근 10개의 결과를 열 수 있고, **더 보기**로 10개씩 추가할 수 있습니다. 체크박스로 항목을 선택해 삭제하면 로컬 PNG와 이력 JSON이 함께 제거됩니다. 기존 UUID 파일명은 그대로 조회·삭제할 수 있으며, 다운로드에는 새 파일명 규칙을 사용합니다. JSON 기록이 없는 기존 PNG는 파일 저장 시각과 해상도를 표시합니다.
 

@@ -336,15 +336,15 @@ def join_segments(paths, parts, output):
         raise VideoError("연결된 영상의 길이가 요청 길이와 다릅니다.")
 
 
-def extract_boundary_frame(previous, length, output):
+def extract_boundary_frame(previous, length, output, *, fps=REFERENCE_CLIP_FPS):
     """Extract the last picture inside the same trimmed interval used by the join."""
-    frames = round(length * REFERENCE_CLIP_FPS)
+    frames = round(length * fps)
     first_candidate = max(0, frames - 15)
     try:
         output.unlink(missing_ok=True)
         subprocess.run([
             "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(previous),
-            "-an", "-vf", f"fps={REFERENCE_CLIP_FPS},trim=end_frame={frames},select=gte(n\\,{first_candidate})",
+            "-an", "-vf", f"fps={fps},trim=end_frame={frames},select=gte(n\\,{first_candidate})",
             "-fps_mode", "vfr", "-q:v", "2", "-update", "1", str(output),
         ], check=True, capture_output=True, timeout=60)
         if not output.is_file():
