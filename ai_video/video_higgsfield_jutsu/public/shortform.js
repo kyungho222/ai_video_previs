@@ -146,6 +146,17 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
   const step = 0;
   let busy = false;
   let scenarioSessionId = null;
+  let screenplaySettings;
+  const draftButton = find('draft');
+  const screenplayButton = find('draft-screenplay');
+  const screenplayPanel = find('screenplay-panel');
+
+  function showScreenplay(markdown = '') {
+    if (!screenplayPanel) return;
+    find('screenplay').textContent = markdown;
+    screenplayPanel.hidden = !markdown;
+    screenplayPanel.open = Boolean(markdown);
+  }
 
   function sceneRows() {
     return [...scenes.children].filter(row => row.dataset.kind !== 'context' &&
@@ -177,7 +188,8 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
 
   function render() {
     const content = scenario();
-    find('draft').disabled = busy || !find('title').value.trim() || !find('summary').value.trim();
+    draftButton.disabled = busy || !find('title').value.trim() || !find('summary').value.trim();
+    if (screenplayButton) screenplayButton.disabled = draftButton.disabled;
     find('generate').disabled = busy || !content.some(card=>card.kind!=='context');
     if (directionsButton) directionsButton.disabled = busy || !sceneRows().length;
     fields.disabled = busy;
@@ -261,6 +273,8 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
 
   function reset() {
     scenarioSessionId = null;
+    screenplaySettings = undefined;
+    showScreenplay();
     exchange[0] = {};
     find('status').textContent = '';
     renderExchange();
@@ -278,7 +292,10 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
     edited();
     row.querySelector('input').focus();
   };
-  find('draft').onclick = async () => {
+  draftButton.onclick = () => generateScenario(draftButton);
+  if (screenplayButton) screenplayButton.onclick = () => generateScenario(screenplayButton, true);
+
+  async function generateScenario(button, screenplay = false) {
     if (busy) return;
     const title = find('title').value.trim();
     const summary = find('summary').value.trim();
@@ -290,26 +307,34 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
     }
     busy = true;
     setPrevisBusy(true);
-    find('draft').textContent = '시나리오 생성 중…';
+    const label = button.textContent;
+    button.textContent = screenplay ? '각본 생성 중…' : '시나리오 생성 중…';
     find('status').textContent = 'AI가 시나리오를 작성하고 있습니다…';
     render();
     let firstGeneratedRow;
     const payload = {title, summary, ...settings};
     trace(0, 'payload', payload);
     try {
-      const result = await request('/api/shortform/scenario', {
+      const path = screenplay ? '/api/shortform/console/scenario' : '/api/shortform/scenario';
+      const result = await request(path, {
         method: 'POST',
         headers: {'content-type': 'application/json'},
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        ...(screenplay ? {referrer: location.origin + location.pathname, referrerPolicy: 'unsafe-url'} : {})
       });
       trace(0, 'response', result);
       const generated = result.scenes;
       if (!Array.isArray(generated) || generated.length < 3 || generated.length > 40) {
         throw new Error('시나리오 생성 응답의 씬 목록이 올바르지 않습니다. 다시 시도하세요.');
       }
+      if (screenplay && (typeof result.markdown !== 'string' || !result.markdown.trim())) {
+        throw new Error('각본 원문을 받지 못했습니다. 다시 시도하세요.');
+      }
       invalidateScenario?.();
       scenes.replaceChildren();
       scenarioSessionId = result.sessionId;
+      screenplaySettings = screenplay ? {duration: result.duration, aspect: result.aspect} : undefined;
+      showScreenplay(screenplay ? result.markdown : '');
       [firstGeneratedRow] = scenarioEditorCards(generated,{title,summary}).map(scene => addScene(scene));
       find('status').textContent = '시나리오 카드 ' + generated.length + '개를 생성했습니다.' +
         (result.job_id ? ' · 작업 ' + result.job_id.slice(0, 8) : '');
@@ -319,11 +344,11 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
     } finally {
       busy = false;
       setPrevisBusy(false);
-      find('draft').textContent = '시나리오 생성';
+      button.textContent = label;
       render();
       firstGeneratedRow?.querySelector('input').focus();
     }
-  };
+  }
   function savedSceneCards() {
     return assembleEditorCards(scenario().map((card,index) =>
       ({...card,title:card.title || '장면 '+(index+1)})));
@@ -421,7 +446,8 @@ export function initShortform({request, getWorkSettings, setPrevisBusy, prepareS
       }
       const previsCards = savedCards.map((scene, index) => index === 0
         ? {...scene, prompt:stripScenarioBanner(scene.prompt,title,summary)} : scene);
-      const transition = prepareScenario({prompt, sceneTitles, title, scenes:previsCards, sessionId: scenarioSessionId});
+      const transition = prepareScenario({prompt, sceneTitles, title, scenes:previsCards,
+        sessionId: scenarioSessionId, screenplaySettings});
       find('status').textContent = transition?.queued
         ? '진행 중인 작업이 끝나면 새 시나리오로 전환합니다. 추가 요청 없이 보내기를 눌러도 생성됩니다.'
         : '시나리오를 임시 저장했습니다. 프리비즈 탭에서 확인한 뒤 보내기를 누르세요. 추가 요청사항은 선택입니다.';

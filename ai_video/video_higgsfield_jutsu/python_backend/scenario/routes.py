@@ -1,12 +1,13 @@
 """Scenario HTTP validation and response translation."""
 import re
 import unicodedata
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 from fastapi import APIRouter, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 from ..service.pipeline_log import log_request
 from .admission import ScenarioAdmissionCache
-from ..policy.work_settings import request_work_metadata, effective_chat_model
+from ..policy.work_settings import request_work_metadata, resolve_previs_aspect, shortform_text_model
 from ..movie_jobs import PROJECT_JOB_HEADER, track_movie_job
 from ..movie_production import movie_scenario_context
 from .contract import (SCENARIO_DIALOGUE_SOURCE_LIMIT, SCENARIO_REQUEST,
@@ -54,6 +55,25 @@ def _draft_banner(body, defaults):
     return title, summary
 
 
+CONSOLE_SCREENPLAY_PATH = "/api/shortform/console/scenario"
+
+
+def _console_screenplay_request(request, service):
+    origin = request.headers.get("origin", "")
+    try:
+        referrer = urlsplit(request.headers.get("referer", ""))
+    except ValueError:
+        return False
+    if not origin or origin != f"{referrer.scheme}://{referrer.netloc}":
+        return False
+    trusted = (origin in service.origins or service.origin_pattern.fullmatch(origin)
+               or origin == str(request.base_url).rstrip("/")
+               or origin == "https://api-aipro.chatbaram.com")
+    return trusted and (referrer.path.rstrip("/") in ("", "/v1/previs") or referrer.path.rsplit("/", 1)[-1] in {
+        "previs-console01.html", "previs-console-dev.html", "jutsu-remote.html",
+    })
+
+
 def create_shortform_router(service):
     router = APIRouter(prefix="/api/shortform", tags=["shortform"])
     admission_cache = ScenarioAdmissionCache()
@@ -62,6 +82,16 @@ def create_shortform_router(service):
     @log_request("시나리오 생성")
     @track_movie_job("scenario", service=service)
     async def shortform_scenario(request: Request):
+        return await generate(request)
+
+    @router.post("/console/scenario", include_in_schema=False)
+    @log_request("콘솔 각본 생성")
+    async def console_screenplay(request: Request):
+        if not _console_screenplay_request(request, service):
+            raise HTTPException(403, detail="프리비즈 콘솔에서 각본 생성을 요청하세요.")
+        return await generate(request, screenplay=True)
+
+    async def generate(request, *, screenplay=False):
         size = len(await request.body())
         if size > 24576:
             raise HTTPException(413, detail="입력이 너무 깁니다.")
@@ -82,16 +112,20 @@ def create_shortform_router(service):
         if (not isinstance(title, str) or not 1 <= len(title.strip()) <= 120
                 or not isinstance(summary, str) or not 1 <= len(summary.strip()) <= 4000):
             raise HTTPException(400, detail="제목은 1~120자, 내용은 1~4000자로 입력하세요.")
-        movie_context = await run_in_threadpool(movie_scenario_context, request, service)
+        movie_context = None if screenplay else await run_in_threadpool(movie_scenario_context, request, service)
         if movie_context is not None:
             body = {**body, "dialogueSource": movie_context.pop("dialogueSource")}
         _check_scenario_input(title, summary, body.get("dialogueSource", ""))
-        model = effective_chat_model(service, body.get("model", service.default_model))
-        if not isinstance(model, str) or model not in service.chat_models:
-            raise HTTPException(400, detail="허용된 채팅 모델을 선택하세요.")
+        model = shortform_text_model()
         try:
             request_work_metadata(body)
-            duration = resolve_scenario_duration(body, title + '\n' + summary)
+            text = title + '\n' + summary
+            duration = resolve_scenario_duration(body, text)
+            aspect = resolve_previs_aspect(body, text) if screenplay else None
+            if screenplay:
+                duration = duration or 15
+                if type(duration) is not int or not 2 <= duration <= 60:
+                    raise ValueError("각본 영상 길이는 2~60초 사이의 정수로 지정하세요.")
             body = {**body, 'duration': duration}
         except ValueError as error:
             raise HTTPException(400, detail=str(error)) from None
@@ -101,7 +135,8 @@ def create_shortform_router(service):
                 return await create_scenario(service, body, model=model,
                                              request_id=request.state.pipeline_id, admission_cache=admission_cache,
                                              **({"movie_context": movie_context} if movie_context is not None else {}),
-                                             **({"studio_timing": True} if request.headers.get(PROJECT_JOB_HEADER) else {}))
+                                             **({"studio_timing": True} if not screenplay and request.headers.get(PROJECT_JOB_HEADER) else {}),
+                                             **({"screenplay_aspect": aspect} if screenplay else {}))
         except AccountRoutingError as error:
             raise HTTPException(503, detail=str(error)) from None
         except ScenarioGenerationError as error:
@@ -133,9 +168,7 @@ def create_shortform_router(service):
                 session_id = str(UUID(session_id))
             request_work_metadata(body)
             duration = resolve_scenario_duration(body, title + "\n" + summary)
-            model = effective_chat_model(service, body.get("model", service.default_model))
-            if model not in service.chat_models:
-                raise ValueError("허용된 채팅 모델을 선택하세요.")
+            model = shortform_text_model()
         except ValueError as error:
             raise HTTPException(400, detail=str(error)) from None
         request_id = request.state.pipeline_id

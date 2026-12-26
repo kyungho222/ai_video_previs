@@ -10,7 +10,6 @@ from urllib.parse import urlparse
 
 from dotenv import dotenv_values
 from ai_video.jutsu_auth import AuthenticationManager, create_auth_router
-from ai_video.model_gateway import available_models
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Query
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
@@ -18,7 +17,7 @@ from pydantic import BaseModel
 from .previs.routes import create_previs_router
 from .previs.workflow import execute_job
 from .previs.agent import JutsuAgent
-from .previs.policy import DEFAULT_REPAIR_MODEL
+from .policy.work_settings import shortform_text_model
 from .storage.job_repository import VIDEO_QUEUE_LIMIT
 from .storage.history_deletion import HistoryDeletionQueue
 from .storage.runtime_cleanup import IDENTIFIER, RuntimeCleanup
@@ -126,20 +125,9 @@ class Service:
         )
         self.hosts = {urlparse(url).hostname for url in self.origins}
         self.client = python_client = self.auth.client
-        self.default_model = (
-            config.get("PREVIS_DEFAULT_CHAT_MODEL", "gemma4-26b-a4b-it").strip() or "gemma4-26b-a4b-it"
-        )
-        configured_models = [
-            model.strip()
-            for model in config.get(
-                "PREVIS_CHAT_MODELS", "gpt-6.1-terra,gpt-4.1,gpt-4.1-mini"
-            ).split(",")
-            if model.strip()
-        ]
-        self.chat_models = list(dict.fromkeys([self.default_model, *configured_models, *available_models()]))
+        self.default_model = shortform_text_model()
         self.agent = agent or JutsuAgent(
             python_client, config.get("OPENAI_API_KEY"), self.default_model, transport, authentication=self.auth,
-            repair_model=config.get("PREVIS_REPAIR_MODEL", "").strip() or DEFAULT_REPAIR_MODEL,
         )
         self.repositories = repositories if repositories is not None else local_repositories(self.root, transport=transport)
         self.store = self.repositories.previs_jobs

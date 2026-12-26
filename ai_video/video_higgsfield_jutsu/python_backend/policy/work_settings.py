@@ -1,10 +1,10 @@
 """Request metadata shared by the scenario, previs and video stages."""
-from ai_video.model_gateway import canonical_model
 import re
 
-# Temporary override. Set False to restore frontend-selected chat models.
-FORCE_DEFAULT_CHAT_MODEL = False
-DEFAULT_VIDEO_ANALYSIS_MODEL = 'gemma4-26b-a4b-it'
+from ai_video.model_gateway import available_models, canonical_model
+
+# Server-owned model for all shortform text calls. Use a registered API model ID.
+SHORTFORM_TEXT_MODEL = 'google/gemma-4-26B-A4B-it'
 
 
 def resolve_previs_aspect(body, message):
@@ -53,11 +53,10 @@ def resolve_previs_duration(body, message, *, baseline_duration=None):
     return seconds(explicit) if explicit is not None else 5
 
 
-def effective_chat_model(service, requested):
-    if FORCE_DEFAULT_CHAT_MODEL:
-        return (getattr(service, "default_model", None)
-                or service.config.get("PREVIS_DEFAULT_CHAT_MODEL", "gpt-6.1-terra"))
-    return canonical_model(requested)
+def shortform_text_model():
+    if SHORTFORM_TEXT_MODEL not in available_models():
+        raise ValueError('숏폼 텍스트 모델이 모델 목록에 등록되어 있지 않습니다.')
+    return canonical_model(SHORTFORM_TEXT_MODEL)
 
 
 def request_work_metadata(body):
@@ -75,11 +74,3 @@ def request_work_metadata(body):
             raise ValueError('mb_id must be a string of at most 50 characters')
         metadata['mb_id'] = metadata['mb_id'].strip()
     return metadata
-
-
-def video_analysis_model(service, options):
-    if FORCE_DEFAULT_CHAT_MODEL:
-        return effective_chat_model(service, None)
-    settings = options.get("workSettings") or {}
-    return canonical_model(settings.get("model") or options.get("chatModel")
-                           or service.config.get("VIDEO_PROMPT_MODEL") or DEFAULT_VIDEO_ANALYSIS_MODEL)

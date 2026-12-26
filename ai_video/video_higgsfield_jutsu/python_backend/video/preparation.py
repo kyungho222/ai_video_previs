@@ -45,8 +45,8 @@ from ..spatial.camera_reference import (
 from ..storage.media_archive import ArchiveError
 from ..scenario.scenario_snapshots import scenario_frames, capture_scenario_snapshots
 from ..scenario.sessions import deduplicate_scenario_echo
-from ..policy.work_settings import video_analysis_model
-from ..integrations.openai_accounts import openai_accounts
+from ..policy.work_settings import shortform_text_model
+from ..integrations.model_client import shortform_text_available
 from .models import validate_video_input, video_prompt_target
 from .validation import confirmed_background_conflicts, validate_video_request
 from ..previs.previs_timeline import (
@@ -145,8 +145,8 @@ async def _prepare_submission(self, job, owner, reference, folder, update):
                 options[key] = deduplicate_scenario_echo(options[key])
     job = {**job, "options": options}
     scene_flow = options.get("sceneFlowPolicy")
-    analysis_available = bool(self.service.config.get("OPENAI_API_KEY")) or openai_accounts.has_account
-    review_model = video_analysis_model(self.service, options)
+    analysis_available = shortform_text_available(self.service.config.get("OPENAI_API_KEY"))
+    review_model = shortform_text_model()
     presentation = job.get("metadata", {}).get("promptFilter", {}).get("generationRules", "")
 
     async def optimize_request(path, body):

@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from ai_video.model_gateway import canonical_model, model_options
+from ai_video.model_gateway import available_models, canonical_model, model_options
 from fastapi import APIRouter, HTTPException, Request, Query
 from fastapi.responses import FileResponse, Response
 from ..usage.ai_usage import report_usage
@@ -23,10 +23,10 @@ from ..movie_jobs import CLIP_HEADER, track_movie_job
 from ..policy.prompt_filter import filter_user_prompts, PromptFilterError
 from ..integrations.openai_accounts import ACCOUNT_DB_FIELD, AccountRoutingError, openai_accounts, request_account_db
 from ..scenario.sessions import MAX_PRODUCTION_CHARS, deduplicate_scenario_echo, scenario_previs_input, strip_previs_overview
-from ..policy.work_settings import request_work_metadata, effective_chat_model
+from ..policy.work_settings import request_work_metadata, shortform_text_model
 from ..storage.media_archive import MediaExpired, ArchiveError
 from ..storage.retention_policy import is_expired
-from ..blender_previs.generation import MODE as DIRECT_BLENDER, MODEL as DIRECT_BLENDER_MODEL
+from ..blender_previs.generation import MODE as DIRECT_BLENDER
 from .policy import GEMMA_JSON_MODE
 UUID = r"[a-f0-9-]{36}"
 
@@ -107,9 +107,10 @@ def create_previs_router(service):
 
     @router.get("/api/chat/models")
     async def chat_models():
-        return {"models": service.chat_models, "default": canonical_model(service.default_model),
-                "options": model_options(service.config, default=service.default_model),
-                "directBlenderModel": canonical_model(DIRECT_BLENDER_MODEL)}
+        model = shortform_text_model()
+        return {"models": available_models(), "default": model,
+                "options": model_options(service.config, default=model),
+                "directBlenderModel": model, "executionModel": model}
 
     @router.post("/api/previs/generate", status_code=202)
     @router.post("/api/chat", status_code=202, include_in_schema=False)
@@ -222,15 +223,7 @@ def create_previs_router(service):
                     f"장면 내용이 {len(message):,}자로 8,000자를 초과했습니다. 내용을 줄여 주세요."
                 )
             raise HTTPException(400, detail=detail)
-        if mode in (DIRECT_BLENDER, GEMMA_JSON_MODE):
-            requested_model = body.get("model", DIRECT_BLENDER_MODEL)
-            if not isinstance(requested_model, str) or requested_model not in service.chat_models:
-                raise HTTPException(400, detail="허용된 채팅 모델을 선택하세요.")
-            model = canonical_model(requested_model)
-        else:
-            model = effective_chat_model(service, body.get("model", service.default_model))
-        if not isinstance(model, str) or model not in service.chat_models:
-            raise HTTPException(400, detail="허용된 채팅 모델을 선택하세요.")
+        model = shortform_text_model()
         from ..movie_production import movie_clip_context
         from ..scene.object_union import normalize_previs_cast
         movie_context = (await asyncio.to_thread(movie_clip_context, request, runtime_base(service.root))

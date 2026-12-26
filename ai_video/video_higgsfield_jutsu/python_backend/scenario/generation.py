@@ -7,11 +7,12 @@ import re
 
 import httpx
 from ..integrations.model_client import request_openai
+from ..policy.work_settings import shortform_text_model
 from ..integrations.openai_accounts import openai_accounts
 from ..usage.ai_usage import report_usage
 from ..service.pipeline_log import logger
 from ..policy.prompt_filter import (
-    PROMPT_FILTER_MODEL, apply_presentation_rules, filter_user_prompts, model_object, check_local_terms,
+    apply_presentation_rules, filter_user_prompts, model_object, check_local_terms,
 )
 from .contract import (MAX_SCENES, MIN_SCENES, MOVIE_SCENE_MAX_SECONDS, MOVIE_SCENE_MIN_SECONDS,
                        SCENARIO_DIALOGUE_FORMAT, SCENARIO_FORMAT, resolve_scenario_duration,
@@ -22,6 +23,7 @@ from .action_words import ACTION_WORDING, normalize_generated_action_words
 from .dialogue import authored_dialogue
 from .response import movie_scene_count_bounds, normalize_scenario_response, scenario_dialogue_issues, spoken_lines
 from .sections import mask_dialogue
+from .screenplay import SCREENPLAY_FORMAT, SCREENPLAY_INSTRUCTIONS, format_screenplay
 
 
 _ADD_EXCHANGE = re.compile(
@@ -56,7 +58,7 @@ def _requires_dialogue_in_every_scene(evidence):
 
 async def generate_scenario(*, title, summary, model, api_key, transport, request_id=None, usage_sink=None,
                             admission_cache=None, content_filter_enabled=True, duration=None,
-                            dialogue_source=None, movie_context=None, studio_timing=False):
+                            dialogue_source=None, movie_context=None, studio_timing=False, screenplay_aspect=None):
     source_text = title + '\n' + summary
     duration = resolve_scenario_duration({'duration':duration}, source_text)
     studio_timing = studio_timing or movie_context is not None
@@ -74,7 +76,8 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         report_usage(usage_sink, row)
     logger.info("[요청 %s] 시나리오 프롬프트 검사 시작", request_id)
     account_db = openai_accounts.account_db_name
-    cache_model = (PROMPT_FILTER_MODEL, account_db) if account_db is not None else PROMPT_FILTER_MODEL
+    model = shortform_text_model()
+    cache_model = (model, account_db) if account_db is not None else model
     review_summary = summary if dialogue_source is None else summary + '\n\n' + dialogue_source
     cached_review = admission_cache.get(title, review_summary, cache_model) if admission_cache is not None else None
     review = await filter_user_prompts(
@@ -96,8 +99,6 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         'input': [{'role': 'user', 'content': json.dumps(intent_source, ensure_ascii=False)}],
         'text': {'format': SCENARIO_DIALOGUE_FORMAT},
     }, api_key, transport, capture, "시나리오 발화 의도 분석")
-    fallback_route = intent_response.get('_model_route') or {}
-    model = fallback_route.get('model') or model
     try:
         intent = model_object(intent_response)
         scope = intent['scope']
@@ -153,6 +154,10 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
         dialogue_rule += ' In this brief, each speaker delivers any given line once across the entire video.'
     scene_format = deepcopy(SCENARIO_FORMAT) if studio_timing else SCENARIO_FORMAT
     timing_rule = ""
+    if screenplay_aspect:
+        scene_format = SCREENPLAY_FORMAT
+        source["aspect"] = screenplay_aspect
+        timing_rule = "\n" + SCREENPLAY_INSTRUCTIONS
     if studio_timing:
         scene_array = scene_format["schema"]["properties"]["scenes"]
         card = scene_array["items"]
@@ -230,16 +235,20 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
             scenes = normalize_scenario_response(response, title=title, summary=summary, duration=duration,
                                                  request_id=request_id, movie_context=movie_context,
                                                  studio_timing=studio_timing, dialogue_source=dialogue_source)
+            scenes = [{**scene, 'prompt': normalize_generated_action_words(scene['prompt'])} for scene in scenes]
+            screenplay = None
+            if screenplay_aspect:
+                screenplay = format_screenplay(model_object(response), scenes, title=title, summary=summary,
+                                               duration=duration, aspect=screenplay_aspect)
         except RuntimeError as error:
             logger.warning('[요청 %s] 시나리오 카드 검증 실패 · 시도 %d/%d · %s',
                            request_id, attempt, max_attempts, error)
             if attempt == max_attempts:
                 raise
             attempt_body = body
-            if studio_timing:
+            if studio_timing or screenplay_aspect:
                 attempt_body = {**body, "instructions": body["instructions"] + f"\nCorrect the previous output: {error}"}
             continue
-        scenes = [{**scene, 'prompt': normalize_generated_action_words(scene['prompt'])} for scene in scenes]
         cards = [
             {**scene, 'prompt': strip_scenario_banner(scene['prompt'], title, summary)}
             for scene in scenes
@@ -249,7 +258,7 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
             expected=expected_dialogue, silent=silent_scenes, allow_additional=allow_additional,
         )
         if not issue:
-            return {"scenes": scenes, "ai_usage": usage}
+            return {**(screenplay or {"scenes": scenes}), "ai_usage": usage}
         logger.warning('[요청 %s] 시나리오 발화 검증 불일치 · 범위=%s · 시도 %d/%d · %s',
                        request_id, scope, attempt, max_attempts, issue)
         if attempt == max_attempts:
@@ -272,7 +281,7 @@ async def _request_cards(body, api_key, transport, usage_sink, label):
         return await request_openai(
             http, api_key, "responses", body,
             lambda _kind, value: logging.getLogger(__name__).info("%s", value),
-            stage_label=label, usage_sink=usage_sink, fallback_model=PROMPT_FILTER_MODEL,
+            stage_label=label, usage_sink=usage_sink,
         )
 
 

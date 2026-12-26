@@ -419,8 +419,17 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     $('input').focus();
   }
 
-  function applyScenario({prompt, sceneTitles, scenes, title, sessionId: savedSessionId}) {
+  function applyScenario({prompt, sceneTitles, scenes, title, sessionId: savedSessionId, screenplaySettings}) {
     resetConsole();
+    if (screenplaySettings) {
+      const duration = $('duration');
+      const seconds = String(screenplaySettings.duration);
+      if (![...duration.options].some(option => option.value === seconds)) {
+        duration.add(new Option(seconds + '초', seconds));
+      }
+      duration.value = seconds;
+      $('aspect').value = screenplaySettings.aspect;
+    }
     pendingScenarioTitles = sceneTitles;
     scenarioDraft = {scenes, title};
     scenarioPrompt = prompt.trim();
@@ -1655,7 +1664,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         const consoleSettings = getWorkSettings();
         const settings = workSettings ?? consoleSettings;
         const {db_name, chatbotid, mb_id} = consoleSettings.db_name ? consoleSettings : settings;
-        const chatModel = !workSettings && previsChatModel ? previsChatModel.declarativeModel() || undefined : settings.model;
+        const chatModel = consoleSettings.model || settings.model;
         const body = {
           usageLogEnabled: consoleSettings.usageLogEnabled,
           contentFilterEnabled: consoleSettings.contentFilterEnabled !== false,
@@ -2042,9 +2051,9 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       previsTasks.dismissRetry();
       $('input').placeholder = '수정한 시나리오에서 프리비즈 준비를 다시 눌러 주세요.';
     },
-    prepareScenario({prompt, sceneTitles, scenes, title, sessionId: savedSessionId}) {
+    prepareScenario({prompt, sceneTitles, scenes, title, sessionId: savedSessionId, screenplaySettings}) {
       if (!prompt.trim()) throw new Error('시나리오 내용을 입력하세요.');
-      const scenario = {prompt:prompt.trim(), sceneTitles:[...sceneTitles], scenes, title, sessionId:savedSessionId};
+      const scenario = {prompt:prompt.trim(), sceneTitles:[...sceneTitles], scenes, title, sessionId:savedSessionId, screenplaySettings};
       if (chatSubmitting || shortformBusy || wanSubmitting.size) throw new Error('요청을 접수하고 있습니다. 잠시 후 다시 시도하세요.');
       applyScenario(scenario);
       return {queued: false};

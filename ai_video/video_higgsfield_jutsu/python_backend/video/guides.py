@@ -9,7 +9,7 @@ from ..spatial.spatial_guides import GuideError, SpatialGuideBuilder, OpenAIGuid
 from ..scene.scene_flow import FIRST_SCENE_CONTINUITY, continuous_guides
 from ..spatial.camera_reference import source_scene_reference
 from ..scenario.scenario_snapshots import limit_scenario_frames
-from ..policy.work_settings import video_analysis_model
+from ..policy.work_settings import shortform_text_model
 from ..previs.previs_timeline import endpoint_guides, timeline_prompt
 from ..policy.prompt_filter import apply_presentation_rules
 from .results import LostLease
@@ -197,7 +197,7 @@ async def _prepare_spatial_guides(
             transport=self.service.transport,
             presentation_rules=presentation,
         ),
-        model=video_analysis_model(self.service, options),
+        model=shortform_text_model(),
     )
     scenario_guides = limit_scenario_frames(
         metadata.get("scenarioSnapshots", []), options.get("spatialGuideCount", 3),

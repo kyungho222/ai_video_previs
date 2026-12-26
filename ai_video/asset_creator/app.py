@@ -401,7 +401,7 @@ def create_asset_router(
             try:
                 async with openai_accounts.scope(database):
                     review = await filter_user_prompts(
-                        payload.prompt, api_key=config.get("OPENAI_API_KEY"), transport=transport,
+                        payload.prompt, api_key=config.get("OPENAI_API_KEY"), transport=transport, shortform=False,
                     )
                     token = await openai_accounts.resolve_openai_key((config.get("OPENAI_API_KEY") or "").strip())
             except PromptFilterError as error:

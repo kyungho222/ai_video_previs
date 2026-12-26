@@ -1,15 +1,14 @@
 """Previs generation ordering and stable legacy pipeline entry points."""
 import asyncio
-import os
 import time
 import httpx
 from copy import deepcopy
-from ai_video.model_gateway import available_models, canonical_model
 from ai_video.model_gateway.routing import model_provider
 from ..integrations.model_client import request_openai
+from ..policy.work_settings import shortform_text_model
 from ..service.pipeline_log import log_message
 from ..policy.prompt_filter import PROMPT_FILTER_FORMATS, apply_presentation_rules, filter_user_prompts, guard_model_request
-from .policy import DEFAULT_REPAIR_MODEL, DESIGN_ATTEMPT_LIMIT, DESIGN_REPAIR_STAGE, PARTIAL_REPAIR_STAGE, PLAN_INSTRUCTIONS, DEFAULT_INITIAL_DESIGN_MODEL, INITIAL_DESIGN_STAGE, PREFLIGHT_REPAIR_STAGE, RUNTIME_CORRECTION_LIMIT
+from .policy import DESIGN_ATTEMPT_LIMIT, DESIGN_REPAIR_STAGE, PARTIAL_REPAIR_STAGE, PLAN_INSTRUCTIONS, INITIAL_DESIGN_STAGE, PREFLIGHT_REPAIR_STAGE, RUNTIME_CORRECTION_LIMIT
 from .code_proposal import STAGE as SHARED_FIX_STAGE, propose_shared_fix
 from .hybrid_motion import STAGE as HYBRID_MOTION_STAGE
 from .planning import plan_scene, _record_validation_warning, reject_invalid_object_links, SceneObjectLinkError
@@ -22,10 +21,7 @@ from .spatial_coverage import COVERAGE_REPAIR_STAGE
 from .jobs import execute_job
 from ..storage.media_archive import ArchiveError
 from .quality_control import REPAIR_LIMIT, REPAIR_STAGE
-from ..blender_previs.generation import (
-    ANALYSIS_STAGE as BLENDER_ANALYSIS_STAGE, MODE as DIRECT_BLENDER,
-    MODEL as DIRECT_BLENDER_MODEL, STAGE as BLENDER_SCRIPT_STAGE,
-)
+from ..blender_previs.generation import MODE as DIRECT_BLENDER
 from ..blender_previs.execution import execute_direct_previs
 from .policy import DESIGN_REGENERATION_LIMIT, OBJECT_LINK_REGENERATION_LIMIT, GEMMA_JSON_MODE
 from ..scene.scene_contract import SceneValidationError
@@ -200,8 +196,6 @@ async def _build_scene_attempt(request, client, job, history, emit):
 
 INITIAL_DESIGN_TIMEOUT = 110
 INITIAL_GEMMA_ATTEMPT_TIMEOUT = 65
-INITIAL_DESIGN_FALLBACK_MODEL = 'gpt-6.1-terra'
-INITIAL_GPT_FALLBACK_TIMEOUT = 150
 
 
 async def run(agent, job, history, emit):
@@ -213,18 +207,10 @@ async def run(agent, job, history, emit):
     deferred_remote = spatial and not supplied_spatial and not direct_script
     if not deferred_remote:
         await agent._connect(job, emit)
-    default_model = canonical_model(DIRECT_BLENDER_MODEL) if direct_script or gemma_json else agent.model
-    model = job.get('chatModel') or default_model
-    job['chatModel'] = model
-    job['initialDesignRequestedModel'] = (model if direct_script or gemma_json
-                                          else getattr(agent, 'initial_design_model', DEFAULT_INITIAL_DESIGN_MODEL))
-    gemma_only = (gemma_json and os.environ.get('PREVIS_GEMMA_ONLY') == '1'
-                  and canonical_model(model) == canonical_model(DEFAULT_INITIAL_DESIGN_MODEL))
-    job['repairModel'] = model if direct_script or gemma_only else getattr(agent, 'repair_model', DEFAULT_REPAIR_MODEL)
-    if gemma_only:
-        job['gemmaOnlyEvaluation'] = True
-        emit('log', f'[previs-mode] Gemma 단독 검증 · 대체 모델 차단 · 최초 설계 호출당 '
-                    f'{INITIAL_GEMMA_ATTEMPT_TIMEOUT}초 · 타임아웃 재시도 1회')
+    model = shortform_text_model()
+    job.update(chatModel=model, initialDesignRequestedModel=model, repairModel=model)
+    if job.get('workSettings'):
+        job['workSettings'] = {**job['workSettings'], 'model': model}
     job['designBudget'] = {'used': 0, 'limit': DESIGN_ATTEMPT_LIMIT}
     # Keep the current scene pipeline and record quality findings without blocking the render.
     repair_budget = None
@@ -240,6 +226,8 @@ async def run(agent, job, history, emit):
         async def request(path, body, *, stage_label=None):
             response_format = body.get('text', {}).get('format', {}).get('name')
             admission = path == 'responses' and response_format in PROMPT_FILTER_FORMATS
+            if path == 'responses':
+                body = {**body, 'model': model}
             execution_review = stage_label in ('프리비즈 실행 전 AI 검증', '프리비즈 요청·영상 일치 검증')
             repair_stage = stage_label in (
                 REPAIR_STAGE, PARTIAL_REPAIR_STAGE, DESIGN_REPAIR_STAGE, PREFLIGHT_REPAIR_STAGE, HYBRID_MOTION_STAGE,
@@ -250,11 +238,9 @@ async def run(agent, job, history, emit):
                 if repair_budget['used'] >= REPAIR_LIMIT:
                     raise RuntimeError('작업당 AI 설계 보정 한도 2회 도달')
                 repair_budget['used'] += 1
-                body = {**body, 'model': job.get('initialDesignModel') or job['initialDesignRequestedModel']}
                 repair_budget['attempts'].append({'stage': stage_label, 'model': body['model']})
                 emit('log', f"[previs-feedback] AI 보정 {repair_budget['used']}/{REPAIR_LIMIT}회 · {stage_label}")
                 emit('checkpoint', None)
-            direct_stage = stage_label in (BLENDER_ANALYSIS_STAGE, BLENDER_SCRIPT_STAGE, HYBRID_MOTION_STAGE, SHARED_FIX_STAGE)
             repair_record = {
                 PARTIAL_REPAIR_STAGE: 'sceneAdapterCompletion',
                 DESIGN_REPAIR_STAGE: 'runtimeRepairDesignBudget',
@@ -262,15 +248,8 @@ async def run(agent, job, history, emit):
                 '프리비즈 자세 지지 보정': 'postureSupportRepairs',
                 PREFLIGHT_REPAIR_STAGE: 'executionPreflight',
             }.get(stage_label)
-            if gemma_only and path == 'responses' and not admission:
-                body = {**body, 'model': model}
-            if path == 'responses' and not admission:
-                if not repair_record and not repair_stage and not execution_review and not direct_stage and stage_label != INITIAL_DESIGN_STAGE:
-                    body = {**body, 'model': model}
-                elif body.get('model') not in available_models():
-                    raise ValueError('프리비즈 설계·보정 모델이 지원 모델 목록에 없습니다.')
-                if response_format == 'previs_output_review':
-                    stage_label = '프리비즈 요청·영상 일치 검증'
+            if response_format == 'previs_output_review':
+                stage_label = '프리비즈 요청·영상 일치 검증'
             if not admission:
                 body = apply_presentation_rules(path, body, job.get('promptFilter', {}).get('generationRules', ''))
             record = job.get(repair_record) if repair_record else None
@@ -289,14 +268,9 @@ async def run(agent, job, history, emit):
                     requested = body.get('model')
                     call.update(requestedModel=requested, stage=stage_label,
                                 timeout=call['error_code'] in ('ReadTimeout', 'ConnectTimeout', 'TimeoutError'),
-                                fallback=bool(requested and call['model']
-                                              and canonical_model(call['model']) != canonical_model(requested)))
-                    calls = job.setdefault('modelCallTrace', [])
-                    if call['fallback']:
-                        call['fallbackReason'] = next((old['error_code'] for old in reversed(calls)
-                                                       if old['stage'] == stage_label and old['error_code']), None)
-                    calls.append(call)
-                    reason = call.get('fallbackReason') or call['error_code']
+                                fallback=False)
+                    job.setdefault('modelCallTrace', []).append(call)
+                    reason = call['error_code']
                     emit('log', f"[previs-model] {stage_label} · 요청={requested} · 응답={call['model']} · 상태={call['call_status']} · 사유={reason} · {call['latency_ms']}ms")
                 emit('ai_usage', row)
 
@@ -307,13 +281,11 @@ async def run(agent, job, history, emit):
             initial_design = stage_label == INITIAL_DESIGN_STAGE
             gemma_initial = initial_design and model_provider(body.get('model')) == 'gemma'
             timeout = None
-            design_options = {'fallback_model': INITIAL_DESIGN_FALLBACK_MODEL} if initial_design else {}
+            design_options = {}
             if gemma_initial:
                 design_options['gemma_attempt_timeout'] = INITIAL_GEMMA_ATTEMPT_TIMEOUT
-                if not gemma_only:
-                    design_options['fallback_attempt_timeout'] = INITIAL_GPT_FALLBACK_TIMEOUT
-                    emit('log', f'[previs-design] 최초 설계 시간 한도 · Gemma 호출당 {INITIAL_GEMMA_ATTEMPT_TIMEOUT}초 '
-                                f'· 타임아웃 재시도 1회 · {INITIAL_DESIGN_FALLBACK_MODEL} 대체 호출 {INITIAL_GPT_FALLBACK_TIMEOUT}초')
+                emit('log', f'[previs-design] 최초 설계 시간 한도 · Gemma 호출당 {INITIAL_GEMMA_ATTEMPT_TIMEOUT}초 '
+                            '· 타임아웃 재시도 1회')
             elif initial_design:
                 previous_design_wait = (job.get('pipelineTiming') or {}).get('initial_design_total', 0)
                 timeout = INITIAL_DESIGN_TIMEOUT - previous_design_wait
@@ -324,8 +296,6 @@ async def run(agent, job, history, emit):
                 async with asyncio.timeout(timeout):
                     response = await request_openai(
                         http, agent.api_key, path, body, emit, stage_label=stage_label,
-                        allow_fallback=not (gemma_only or admission or repair_record or repair_stage or execution_review
-                                            or direct_stage or stage_label=='previs_spatial_environment_repair'),
                         usage_sink=record_usage, job_id=job['id'], session_id=job.get('sessionId'),
                         max_attempts=1 if spatial or initial_design or repair_stage or execution_review else 2,
                         **design_options)
@@ -402,7 +372,7 @@ async def run(agent, job, history, emit):
                                          stage_label='프리비즈 요청·영상 일치 검증')
 
                 review_started = time.monotonic()
-                review = await review_previs(visual_request, DEFAULT_INITIAL_DESIGN_MODEL, archive, job, emit, reuse_render=True)
+                review = await review_previs(visual_request, model, archive, job, emit, reuse_render=True)
                 job['pipelineTiming']['post_render_review'] = time.monotonic() - review_started
                 result['previsVisualReview'] = {
                     key: review[key] for key in ('status', 'summary', 'checks', 'issues', 'errorType') if key in review

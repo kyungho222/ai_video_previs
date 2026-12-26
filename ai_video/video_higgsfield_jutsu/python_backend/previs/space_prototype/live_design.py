@@ -37,7 +37,7 @@ async def design_selection(packet, root):
     async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=15)) as client:
         response = await request_openai(
             client, config.get("OPENAI_API_KEY"), "responses",
-            selection_body(packet, "google/gemma-4-26B-A4B-it"), lambda *_: None, stage_label="공간 프리비즈 독립 설계",
+            selection_body(packet, "google/gemma-4-26B-A4B-it"), lambda *_: None, stage_label="공간 프리비즈 독립 설계", shortform=False,
             allow_fallback=False, usage_sink=usage.append, max_attempts=1)
     selection = extract_scene_object(response)
     issues = contract_issues(selection, packet["schema"])

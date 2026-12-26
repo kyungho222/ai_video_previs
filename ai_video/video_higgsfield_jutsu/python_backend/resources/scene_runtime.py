@@ -846,7 +846,7 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames,interval=
         angles=list(dict.fromkeys(angles+[(angles[0]+a)%360 for a in offsets]))
     best=None;attempts=[]
     policy = setup.get('directionPolicy') or {}
-    adjustable = setup['movement'] in ('locked','track') or setup['movement']=='pan' and len(actors)>1
+    adjustable = setup['movement'] in ('locked', 'track', 'handheld') or setup['movement']=='pan' and len(actors)>1
     allow_adjustment = (adjustable and not setup.get('interior')
                         and setup.get('_continuousAzimuth') is None
                         and policy.get('reference', 'world') == 'world'
@@ -918,8 +918,11 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames,interval=
                          **({'bodyAngles':body_errors} if body_front else {})})
         if best is None or score<best[0]-1e-6:best=(score,candidate)
         if len(attempts) == 1 and missing and allow_adjustment:
-            offsets = (15, -15, 30, -30, 45, -45) if policy.get('view', 'any') == 'any' else (10, -10, 20, -20)
+            offsets = ((15, -15, 30, -30, 45, -45, 65, -65, 90, -90, 120, -120, 180)
+                       if policy.get('view', 'any') == 'any' else (10, -10, 20, -20))
             angles.extend(angle + offset for offset in offsets)
+        if not missing and score <= 1e-6:
+            break
     scene.frame_set(old_frame);bpy.context.view_layer.update()
     selected=best[1]
     return selected,{'reference':(setup.get('directionPolicy') or {}).get('reference','world'),
@@ -1776,6 +1779,30 @@ def _scene_build_camera(scene, rigs, plan):
             camera.location = position
             camera.rotation_euler = (target-position).to_track_quat('-Z','Y').to_euler()
             bpy.context.view_layer.update()
+        if (not stage and not interior and not scenic_shot and not strict_lock
+                and policy.get('reference', 'world') == 'world' and policy.get('view', 'any') == 'any'
+                and not any(policy.get(flag) for flag in ('allowOcclusion', 'lockPosition', 'lockAzimuth',
+                                                          'stageFront', 'authoredViewPath'))):
+            graph = bpy.context.evaluated_depsgraph_get()
+            probes = [(rigs[key]['root'], part.matrix_world.translation) for key in setup['focus']
+                      for name in ('Head', 'Torso') if (part := rigs[key]['parts'].get(name)) is not None]
+            if any(_previs_visibility_blocker(scene, graph, camera, root, position, point)
+                   for root, point in probes):
+                extent = max(4., (position - target).length * 1.5)
+                open_set = {'rooms': {'camera': [target.x - extent, target.y - extent,
+                                                target.x + extent, target.y + extent]}}
+                saved_lens = camera.data.lens
+                fitted = _scene_connected_camera_pose(scene, camera, position, target, visible_points, open_set,
+                    None, keep_angle=False, focus_roots=roots,
+                    preferred=previous_position if setup['movement'] == 'locked' else None)
+                if fitted:
+                    position, camera.data.lens, target = fitted
+                    motion_warnings.append({'frame': frame, 'shot': index, 'reason': 'obstacle_visibility_refit'})
+                else:
+                    camera.data.lens = saved_lens
+                camera.location = position
+                camera.rotation_euler = (target - position).to_track_quat('-Z', 'Y').to_euler()
+                bpy.context.view_layer.update()
         actual_views = [world_to_camera_view(scene, camera, point) for point in visible_points]
         sampled_target = target
         if setup['movement'] == 'handheld' and not interior and blend >= 1:

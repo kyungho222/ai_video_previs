@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 
-FULL_SPACE_VERSION = 21
+FULL_SPACE_VERSION = 22
 
 KINDS = {
     'tree': ('cylinder', (.25, .25, 1.6), (.32, .20, .12), 'canopy'),
@@ -402,6 +402,12 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
                     report.setdefault('subareas', {})[key] = {'parent': primary, 'anchor': anchor['id'],
                                                              'sourceQuote': quote}
                 room_bounds[key] = rect
+    from .exterior_route import place_exterior_dead_end
+
+    exterior_route = place_exterior_dead_end(proposal, areas, room_bounds, primary, plan,
+                                             space.get('fixtures', ()), source)
+    if exterior_route:
+        report['exteriorRoute'] = exterior_route
     missing = set(areas)-room_bounds.keys()
     issues.extend({'kind': 'area_position_unresolved', 'area': key} for key in sorted(missing))
     from ..resources.scene_motion import sample_track

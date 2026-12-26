@@ -18,7 +18,6 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse
 from pymysql import MySQLError
-from ai_video.model_gateway import canonical_model
 from ..storage.video_paths import VideoJobPaths
 from ..storage.media_archive import MediaExpired, ArchiveError
 from ..scenario.sessions import deduplicate_scenario_echo
@@ -32,7 +31,8 @@ from .media import LimitedUploadRoute, inspect_video, create_previs_upload_route
 from .prompts import DEFAULT_VIDEO_PROMPT, PROMPT_POLICY_VERSION
 
 from ..spatial.camera_reference import scene_project_id, source_scene_reference
-from ..policy.work_settings import request_work_metadata, effective_chat_model, DEFAULT_VIDEO_ANALYSIS_MODEL
+from ..policy.work_settings import request_work_metadata, shortform_text_model
+from ..integrations.model_client import shortform_text_available
 from ..movie_jobs import track_movie_job
 from ..usage.ai_usage import MOVIE_CLIP, VIDEO
 from ..usage.usage_registration import (bind_usage_tenant, prepare_video_usage, record_request_usage,
@@ -408,18 +408,9 @@ def create_video_router(service):
             raise HTTPException(409, detail="기존 영상 작업의 시간 배분 방식이 다릅니다.")
         if timing_mode == 'event' and not source_record.get('scenarioDirection'):
             raise HTTPException(400, detail="사건 중심 시간 배분에 사용할 확정 씬 연출이 없습니다.")
-        default_chat_model = canonical_model(service.config.get("VIDEO_PROMPT_MODEL") or DEFAULT_VIDEO_ANALYSIS_MODEL)
-        chat_model = body.get("chatModel", previous_job["options"].get("chatModel", default_chat_model)
-                              if previous_job else default_chat_model)
-        if work_settings:
-            chat_model = work_settings.get("model") or chat_model
-        elif work_metadata and previous_job is None:
-            work_settings = {"model": chat_model, **work_metadata}
-        chat_model = effective_chat_model(service, chat_model)
+        chat_model = shortform_text_model()
         if work_settings:
             work_settings = {**work_settings, "model": chat_model}
-        if not isinstance(chat_model, str) or chat_model not in getattr(service, "chat_models", [default_chat_model]):
-            raise HTTPException(400, detail="허용된 채팅 모델을 선택하세요.")
         previous_options = previous_job["options"] if previous_job else {}
         if previous_job:
             provider = previous_options.get("provider", legacy_video_provider)
@@ -589,8 +580,7 @@ def create_video_router(service):
             options['aspect'] = body['aspect']
         if previous_job is None or "provider" in previous_job["options"]:
             options.update(provider=provider, model=capabilities.model)
-        if previous_job is None or "chatModel" in previous_job["options"]:
-            options["chatModel"] = chat_model
+        options["chatModel"] = chat_model
         if work_settings:
             options["workSettings"] = work_settings
         options["scenePrompt"] = deduplicate_scenario_echo(manager.scene_prompt(source))
@@ -673,10 +663,9 @@ def create_video_router(service):
         if requested_mode == "text_continuity":
             options["sceneFlowPolicy"] = FIRST_SCENE_CONTINUITY
         if requested_mode in ("compare_references", "compare_first_frame"):
-            if account_db is None and not service.config.get("OPENAI_API_KEY"):
-                raise HTTPException(
-                    503, detail="캐릭터 비교에는 서버의 OPENAI_API_KEY 설정이 필요합니다."
-                )
+            async with openai_accounts.scope(account_db):
+                if not shortform_text_available(service.config.get("OPENAI_API_KEY")):
+                    raise HTTPException(503, detail="캐릭터 비교에 사용할 텍스트 모델 설정을 확인하세요.")
             if not {"character", "background"}.issubset({asset["role"] for asset in assets}):
                 raise HTTPException(
                     400, detail="캐릭터 비교에는 캐릭터와 배경 에셋이 각각 필요합니다."

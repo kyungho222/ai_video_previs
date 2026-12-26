@@ -167,7 +167,9 @@ h1{font-size:21px;margin:3px 0}
 .sf-editor { padding: 10px; display: flex; flex-direction: column; gap: 8px; }
 #sf-fields { display: grid; flex: 1 1 0; grid-template-columns: 64px minmax(0, 1fr); grid-template-rows: repeat(4, auto) minmax(0, 1fr); align-items: start; gap: 8px; border: 0; margin: 0; padding: 0; min-width: 0; min-height: 0; }
 #sf-fields label { padding-top: 8px; font-size: 14px; }
-#sf-draft, .sf-scene-heading, #sf-scenes { grid-column: 1 / -1; }
+.sf-draft-actions, .sf-scene-heading, #sf-scenes { grid-column: 1 / -1; }
+.sf-draft-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+#sf-screenplay-panel[hidden] { display: none; }
 .sf-scene-heading { justify-content: space-between; }
 .sf-scene-heading h3 { font-size: 15px; margin: 0; }
 #sf-scenes { display: grid; grid-auto-rows: max-content; align-self: stretch; gap: 6px; padding: 6px; border: 1px solid var(--sf-line); border-radius: 11px; overflow: auto; overscroll-behavior-y: contain; scrollbar-gutter: stable; }
@@ -235,7 +237,7 @@ h1{font-size:21px;margin:3px 0}
   #shortform-panel .sf-scene .sf-remove{min-width:36px;min-height:40px}
   #shortform-panel #sf-fields .sf-scene input{min-height:40px;font-size:16px;padding:6px 2px}
   #shortform-panel #sf-fields .sf-scene textarea{min-height:150px;font-size:16px;resize:vertical}
-  #shortform-panel :is(#sf-draft,#sf-generate,#sf-reset,#sf-add){min-height:44px}
+  #shortform-panel :is(#sf-draft,#sf-draft-screenplay,#sf-generate,#sf-reset,#sf-add){min-height:44px}
   #sf-generate{width:100%;white-space:normal}
   .sf-exchange{display:flex;flex-direction:column;flex:none}
   .sf-preview{overflow:visible;padding:12px}
@@ -288,7 +290,10 @@ h1{font-size:21px;margin:3px 0}
       <fieldset id="sf-fields">
         <label for="sf-title">제목</label><input id="sf-title" maxlength="120" placeholder="제목을 입력하세요">
         <label for="sf-summary">내용</label><textarea id="sf-summary" rows="2" maxlength="4000" placeholder="핵심 내용을 입력하세요"></textarea>
-        <button id="sf-draft" type="button" disabled>시나리오 생성</button>
+        <div class="sf-draft-actions">
+          <button id="sf-draft" type="button" disabled>시나리오 생성</button>
+          <button id="sf-draft-screenplay" type="button" disabled>각본 형식으로 생성</button>
+        </div>
         <div class="sf-scene-heading"><h3>시나리오 *</h3><button id="sf-directions" type="button">전체 연출 생성·갱신</button><button id="sf-add" type="button" aria-label="장면 추가">+</button></div>
         <div id="sf-scenes"></div>
       </fieldset>
@@ -303,6 +308,10 @@ h1{font-size:21px;margin:3px 0}
         <section class="sf-card sf-preview" aria-labelledby="sf-response-label">
           <h3 id="sf-response-label">Response</h3>
           <p id="sf-status" role="status"></p>
+          <details id="sf-screenplay-panel" hidden>
+            <summary>각본 원문</summary>
+            <pre id="sf-screenplay" tabindex="0"></pre>
+          </details>
           <pre id="sf-response" tabindex="0" aria-labelledby="sf-response-label"></pre>
         </section>
       </div>
@@ -373,7 +382,7 @@ const [{initUsageHistory}, {renderVideoValidation}, {createApiClient}, {initPrev
   import(apiBase + '/usage-history.js?v=development-console'),
   import(apiBase + '/video-validation.js?v=20261214-frame-layout'),
   import(apiBase + '/api-client.js?v=shared-console-api'),
-  import(apiBase + '/previs-console.js?v=previs-higgsfield-render')
+  import(apiBase + '/previs-console.js?v=console-screenplay')
 ]);
 const {
   apiUrl,
@@ -474,7 +483,7 @@ activateHistory = initUsageHistory({request, apiUrl, openHistoryJob:previs.openH
   openVideoJob:previs.openVideoJob, storageScope:devConsole ? 'development' : ''});
 if (document.querySelector('[data-console-view="history"][aria-selected="true"]')) activateHistory();
 
-void import(apiBase + '/shortform.js?v=20261217-scenario-heading')
+void import(apiBase + '/shortform.js?v=console-screenplay')
   .then(({initShortform}) => initShortform({request, ...previs,
     getWorkSettings: () => ({...getWorkSettings(), mb_id: $('sf-mb-id').value.trim() || undefined})}))
   .catch(error => {
@@ -497,14 +506,16 @@ async function refreshModelOptions() {
     for (const select of modelSelects) {
       const previous = select.value;
       select.replaceChildren(...choices.map(item => {
-        const option = new Option(item.label + (item.configured === false ? ' · API 키 미설정' : ''), item.value);
-        option.disabled = item.configured === false;
+        const unavailable = !config.executionModel && item.configured === false;
+        const option = new Option(item.label + (unavailable ? ' · API 키 미설정' : ''), item.value);
+        option.disabled = unavailable;
         return option;
       }));
+      select.title = config.executionModel ? '서버 실행 모델: ' + config.executionModel : '';
       const scenarioDefault = choices.find(item =>
         item.value === 'google/gemma-4-26B-A4B-it' && item.configured !== false
       )?.value ?? config.default;
-      const availablePrevious = choices.some(item => item.value === previous && item.configured !== false);
+      const availablePrevious = [...select.options].some(option => option.value === previous && !option.disabled);
       select.value = availablePrevious ? previous : select.id === 'sf-model' ? scenarioDefault : previsDefault;
       select.disabled = false;
     }

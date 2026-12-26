@@ -75,6 +75,8 @@ def create_app(*, video_router=None, python_client=None, agent=None, previs_root
         VOICE_ASSETS,
     )
 
+    from ai_video.video_higgsfield_jutsu.python_backend.scenario.routes import CONSOLE_SCREENPLAY_PATH
+
     app = FastAPI(title="AI Video Previs")
     origins = [
         value.strip()
@@ -118,7 +120,7 @@ def create_app(*, video_router=None, python_client=None, agent=None, previs_root
     }
     # Register aliases to the same service/store. Include its lifespan only once.
     for route in previs.routes:
-        if isinstance(route, APIRoute):
+        if isinstance(route, APIRoute) and route.path != CONSOLE_SCREENPLAY_PATH:
             for path in ("/AI_video/jutsu" + route.path, clean_paths.get(route.path)):
                 if path:
                     app.router.add_api_route(

@@ -12,6 +12,7 @@ from ai_video.model_gateway import routed_post
 from ..integrations.openai_accounts import AccountRoutingError, openai_routing_options
 from ..usage.ai_usage import model_attempt_meter, report_usage
 from ..compat.scenario_admission import admission_body
+from .work_settings import shortform_text_model
 
 
 FILTER_VERSION = 9
@@ -88,7 +89,7 @@ def guard_model_request(path, body):
     if instructions.startswith((MODEL_INPUT_GUARD, TEXT_ONLY_INPUT_GUARD)):
         return body
     name = body.get('text', {}).get('format', {}).get('name')
-    guard = TEXT_ONLY_INPUT_GUARD if name in ('shortform_scenario', 'scene_admission') else MODEL_INPUT_GUARD
+    guard = TEXT_ONLY_INPUT_GUARD if name in ('shortform_scenario', 'shortform_screenplay', 'scene_admission') else MODEL_INPUT_GUARD
     return {**body, 'instructions': guard + '\n\n' + instructions}
 
 
@@ -283,7 +284,7 @@ def inspection_connection_diagnostic(error, stage):
 
 
 async def filter_user_prompts(*texts, api_key=None, transport=None, request=None, cached=None,
-                              usage_sink=None, combined=True, content_filter_enabled=True):
+                              usage_sink=None, combined=True, content_filter_enabled=True, shortform=True):
     """Reject prohibited text before generation; inspection errors remain retryable."""
     if type(content_filter_enabled) is not bool:
         raise ValueError("contentFilterEnabled는 boolean이어야 합니다.")
@@ -291,7 +292,7 @@ async def filter_user_prompts(*texts, api_key=None, transport=None, request=None
     text = '\n\n'.join(dict.fromkeys(value.strip() for value in texts if value and value.strip()))
     check_local_terms(text, defer_profanity=True)
     profanity_candidates = local_term_matches(text, limit=None)
-    model = PROMPT_FILTER_MODEL
+    model = shortform_text_model() if shortform else PROMPT_FILTER_MODEL
     fingerprint = hashlib.sha256(text.encode()).hexdigest()
     if (isinstance(cached, dict) and cached.get('version') == FILTER_VERSION
             and cached.get('status') == 'passed' and cached.get('fingerprint') == fingerprint

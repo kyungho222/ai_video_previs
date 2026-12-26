@@ -226,7 +226,7 @@ async def generate_movie_plan(service, *, title, brief, options, assets, current
         async with service.slots:
             review = await filter_user_prompts(
                 title or "", brief, *(options.get(key) for key in OPTION_FIELDS),
-                api_key=api_key, transport=service.transport, usage_sink=usage_sink,
+                api_key=api_key, transport=service.transport, usage_sink=usage_sink, shortform=False,
             )
             body = {
                 "model": PLAN_MODEL, "instructions": PLAN_INSTRUCTIONS,
@@ -238,7 +238,7 @@ async def generate_movie_plan(service, *, title, brief, options, assets, current
                                          transport=service.transport, follow_redirects=False) as http:
                 response = await request_openai(
                     http, api_key, "responses", body, lambda _kind, value: log.info("%s", value),
-                    stage_label="영화 기획안 생성", allow_fallback=False, usage_sink=usage_sink,
+                    stage_label="영화 기획안 생성", allow_fallback=False, usage_sink=usage_sink, shortform=False,
                 )
     except PromptFilterError as error:
         raise HTTPException(error.status_code, str(error)) from None

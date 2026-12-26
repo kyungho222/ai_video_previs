@@ -14,8 +14,8 @@ from .validation import continuity_boundaries, validate_video_result
 from .submission_diagnostics import log_unreferenced_object_review
 from ..usage.ai_usage import TERMINAL_VIDEO_STATES, report_usage, usage_row
 from ..usage.usage_registration import record_video_usage
-from ..policy.work_settings import video_analysis_model
-from ..integrations.openai_accounts import openai_accounts
+from ..policy.work_settings import shortform_text_model
+from ..integrations.model_client import shortform_text_available
 from ..audio.bgm import (inspect_audio_activity, inspect_native_audio, keep_audio_in_windows,
                          mix_background_music, remove_native_audio)
 from ..spatial.camera_reference import source_scene_reference
@@ -137,8 +137,8 @@ async def finish_video_audio(candidate, assets, options, *, voice_expected=False
 async def _review_completed_video(self, job, owner, reference, candidate, folder, update):
     job_id = job["id"]
     options = job["options"]
-    analysis_available = bool(self.service.config.get("OPENAI_API_KEY")) or openai_accounts.has_account
-    review_model = video_analysis_model(self.service, options)
+    analysis_available = shortform_text_available(self.service.config.get("OPENAI_API_KEY"))
+    review_model = shortform_text_model()
     optimize_request = self._analysis_request
     update(message="생성 영상의 외형·배치·카메라·동작을 표본 검증합니다.")
     current = self.store.get(job_id)

@@ -51,6 +51,18 @@ button:hover:not(:disabled), .button:hover { border-color: var(--accent); }
 button.primary { background: var(--accent); border-color: var(--accent); color: #24150d; font-weight: 750; }
 button:disabled { opacity: .47; cursor: default; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+#back-to-top {
+  position: fixed;
+  right: max(1rem, env(safe-area-inset-right));
+  bottom: max(1rem, env(safe-area-inset-bottom));
+  z-index: 10;
+  min-height: 44px;
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--accent);
+  font-size: .85rem;
+  font-weight: 750;
+}
 .actions { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
 .production-status { width: 100%; margin-top: 1rem; border-collapse: collapse; text-align: left; font-size: .83rem; }
 .production-status th, .production-status td { padding: .38rem .45rem; border-top: 1px solid var(--border); }
@@ -61,8 +73,10 @@ button:disabled { opacity: .47; cursor: default; }
 .production-status a:hover { color: var(--accent); text-decoration: underline; }
 .clip-status { display: inline-block; padding: .13rem .42rem; border-radius: .35rem; color: var(--muted); white-space: nowrap; }
 .clip-status[data-state="completed"], .clip-status[data-state="adopted"] { color: #b6d9bb; background: #27362a; }
+.clip-status[data-state="ready"] { color: #c9ddff; background: #22354c; }
 .clip-status[data-state="active"], .clip-status[data-state="queued"], .clip-status[data-state="submitting"],
-.clip-status[data-state="incomplete"] { color: #ffca9e; background: #3b2b20; }
+.clip-status[data-state="incomplete"], .clip-status[data-state="waitingForPrevious"],
+.clip-status[data-state="staleBoundary"] { color: #ffca9e; background: #3b2b20; }
 .clip-status[data-state="failed"], .clip-status[data-state="expired"] { color: var(--error); background: #402724; }
 .clip-alternatives { border-top: 1px solid var(--border); padding-top: .7rem; }
 .clip-alternatives > .stack { margin-top: .7rem; }

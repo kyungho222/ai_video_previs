@@ -16,7 +16,8 @@ class ScenarioGenerationError(RuntimeError):
         super().__init__(message)
 
 
-async def create_scenario(service, body, *, model, request_id, admission_cache, movie_context=None, studio_timing=False):
+async def create_scenario(service, body, *, model, request_id, admission_cache, movie_context=None, studio_timing=False,
+                          screenplay_aspect=None):
     title, summary = body["title"], body["summary"]
     session_id = str(uuid4())
     scenario_job_id = session_id
@@ -36,6 +37,7 @@ async def create_scenario(service, body, *, model, request_id, admission_cache, 
                     admission_cache=admission_cache,
                     **({"movie_context": movie_context} if movie_context is not None else {}),
                     **({"studio_timing": True} if studio_timing else {}),
+                    **({"screenplay_aspect": screenplay_aspect} if screenplay_aspect else {}),
                     content_filter_enabled=body.get("contentFilterEnabled", True),
                     **({"dialogue_source": body["dialogueSource"]} if "dialogueSource" in body else {}),
                     **({'duration': body['duration']} if body.get('duration') is not None else {}),
