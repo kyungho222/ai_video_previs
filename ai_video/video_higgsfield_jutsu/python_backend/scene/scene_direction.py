@@ -11,7 +11,6 @@ from ..resources.scene_props import SWING_TOOL_KEYS, is_display_prop, scene_prop
 
 
 _action = deepcopy(SCENE_SCHEMA['properties']['tracks']['items'])
-_action['properties']['action']['enum'].remove('close_book')
 _action['properties'].pop('passage', None)
 _action['properties'].pop('sourceBeat', None)
 _action['properties'].pop('channel', None)
@@ -323,16 +322,19 @@ def ordered_mixed_phases(beat, *, source=None):
         channels = {i: action_channel(row.get('action'), row.get('bodyPart'))
                     for i, row in enumerate(actions) if isinstance(row, dict) and row.get('subject') == actor}
         roots = [i for i, channel in channels.items() if channel in ('movement', 'posture')]
+        leading_operations = {i for i, channel in channels.items()
+                              if i < roots[0] and channel == 'gesture' and actions[i].get('action') == 'close_book'
+                              and actions[i].get('target') and actions[roots[0]].get('action') == 'stand_up'}
         trailing_reaches = {i for i, channel in channels.items()
                             if i > roots[-1] and channel == 'gesture'
                             and actions[i].get('action') == 'reach' and actions[i].get('target')
                             and channels[roots[-1]] == 'movement' and actions[roots[-1]].get('target')}
-        if not trailing_reaches and not any(
+        if not trailing_reaches and not leading_operations and not any(
                 roots[0] < i < roots[-1] and channel == 'gesture' for i, channel in channels.items()):
             continue
         result[actor] = [i for i, channel in channels.items() if i in roots or channel == 'gesture' and (
             roots[0] < i < roots[-1] or actions[i].get('ownership') == 'release'
-            or i in trailing_reaches or i > roots[-1] and actions[i].get('target') == 'camera'
+            or i in leading_operations or i in trailing_reaches or i > roots[-1] and actions[i].get('target') == 'camera'
         )]
     # A source-linked entrance opens the door before travelling through it.
     for index, action in enumerate(actions[:-1]):
@@ -750,7 +752,8 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
             elif actor in ordered_indices and action_index in ordered_indices[actor]:
                 ordered = ordered_indices[actor]
                 slot = ordered.index(action_index)
-                weights = [3 if actor in mixed and action_channel(
+                has_leading_close = actions[ordered[0]].get('action') == 'close_book'
+                weights = [3 if actor in mixed and not has_leading_close and action_channel(
                     actions[i].get('action'), actions[i].get('bodyPart')) == 'movement' else 1 for i in ordered]
                 total = sum(weights)
                 start = cursor + span * sum(weights[:slot]) / total

@@ -375,10 +375,32 @@ def classify_frame_departures(plan, runtime, source):
         frame = warning["frame"]
         if "outside_frame" in warning.get("issues", ()) and frame in camera:
             groups.setdefault((camera[frame]["shot"], tuple(warning.get("focus", ()))), set()).add(frame)
-    if not groups:
-        return []
-    passages = measured_passages(plan, runtime)
     results = []
+    composition = (runtime.get('screenComposition') or {}).get('samples', ())
+    for index, shot in enumerate(shots):
+        policy = shot['camera'].get('directionPolicy') or {}
+        actor = policy.get('exitSubject')
+        if not actor:
+            continue
+        observed = [(frame['frame'], obj) for frame in composition if frame.get('shot') == index
+                    for obj in frame.get('subjects', ()) if obj.get('id') == actor]
+        first = next(((frame, obj) for frame, obj in observed if obj.get('intersectsFrame')), None)
+        tail = [(frame, obj) for frame, obj in observed if frame in camera and
+                (frame - 1) / 24 >= policy['exitStart']]
+        final_frame = max((f for f, sample in camera.items() if sample['shot'] == index), default=0)
+        last = tail[-1] if tail else None
+        outside = last and last[1].get('rendered') and last[1].get('inFront') and not last[1].get('intersectsFrame')
+        fixed = bool(first and last) and all(math.dist(camera[f]['position'], camera[last[0]]['position']) <= .05
+                                           for f, _ in tail if f in camera)
+        verified = bool(first and last and last[0] == final_frame and outside and fixed
+                        and first[0] < last[0])
+        results.append({'shot': index, 'focus': [actor], 'firstFrame': first[0] if first else None,
+                        'lastFrame': last[0] if last else None, 'samples': len(tail),
+                        'status': 'intentional_exit_verified' if verified else 'possible_exit_unverified',
+                        'evidence': 'evaluated_actor_bounds_before_cut'})
+    if not groups:
+        return results
+    passages = measured_passages(plan, runtime)
     for (index, focus), frames in groups.items():
         if not 0 <= index < len(shots):
             continue

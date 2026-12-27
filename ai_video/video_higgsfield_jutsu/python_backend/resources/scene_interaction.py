@@ -245,7 +245,7 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
         if action in _HANDHELD_OPERATIONS and not owner:
             row['failure']='held_prop_required'
             continue
-        if owner and action in ('use_phone','zoom_phone','turn_page') and not sample.get('gesture_hand_specified'):
+        if owner and action in ('use_phone','zoom_phone','turn_page','close_book') and not sample.get('gesture_hand_specified'):
             side='right' if owner=='left' else 'left'
         if action in ENVIRONMENT_PROP_ACTIONS:
             if action in _HELD_TASKS and sample.get('gesture_hand_specified') and owner!=side:
@@ -279,9 +279,9 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
                 if action=='turn_page':
                     # The turning leaf starts at the flat side of the opened book.
                     initial=0.
+                row['heldReadable']=bool(owner)
                 if action=='read_book' and owner:
-                    row['component']=initial+(final-initial)*travel
-                    row['passiveHold']=owner
+                    row.update(component=initial+(final-initial)*travel, terminalValue=final, initialValue=initial)
                     continue
             else:
                 initial=0.
@@ -563,7 +563,8 @@ def _scene_commit_prop_component(row, prop, root, used, record, name, target, ke
         state = 'pageValue' if key=='book_page' else 'componentValue'
         prop[state]=row['component']
         if row.get('closeLeaf'):
-            _operation_geometry(prop,'book_page',min(prop.get('pageValue',0.),row['component']),apply=True)
+            prop['pageValue']=min(prop.get('pageValue',0.),row['component'])
+            _operation_geometry(prop,'book_page',prop['pageValue'],apply=True)
         _operation_geometry(prop,key,row['component'],apply=True)
         for part in prop['componentStart']:
             _pv_key(prop['parts'][part],frame)
@@ -612,6 +613,8 @@ def _scene_commit_interactions(requests,rigs,grips,worn,released,report,scene,fr
             record['expectedComponentValue']=row['terminalValue']
             record['initialComponentValue']=row.get('initialValue',prop.get('componentValue',0.))
             record['mechanismType']=key
+            if row.get('heldReadable'):
+                record['heldReadable']=True
         if row.get('failure'):
             if not record.get('attachedToBody'):
                 record['reason']=row['failure']
@@ -628,11 +631,14 @@ def _scene_commit_interactions(requests,rigs,grips,worn,released,report,scene,fr
             record['samples']+=1
             record['handSamples']=record.get('handSamples',0)+bool(contacts)
             record['maximumError']=max(record['maximumError'],round(error,4))
-            record['matchedSamples']+=error<=tolerance
+            record['matchedSamples']+=error<=tolerance and (bool(contacts) or not row.get('heldReadable'))
         if error>tolerance:
-            if phase>.40:
-                record['reason']='hand_could_not_reach'
-            continue
+            if not row.get('heldReadable'):
+                if phase>.40:
+                    record['reason']='hand_could_not_reach'
+                continue
+            if phase>=.22:
+                record['handApproximationSamples']=record.get('handApproximationSamples',0)+1
         root=prop['root']
         _scene_commit_prop_actuator(row, prop, record, frame)
         if row.get('upright'):

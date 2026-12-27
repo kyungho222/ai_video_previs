@@ -7,6 +7,52 @@ from .scene_contract import action_channel
 from ..resources.scene_motion import _scene_rotate_xy, _TERRAIN_MODES, face_camera_yaw, sample_track, execution_sample_frames
 
 
+def _source_flow_state(plan, scene, goal, source):
+    """Choose an existing terminal state when the source specifies no coordinates."""
+    from .scene_execution_audit import initial_direction_evidence, source_locomotion_events
+    from .scene_execution_links import _mentions_entity
+    from .scene_intent import source_scene_sections
+    from .scene_relations import source_has_coordinates
+    from ..resources.scene_motion import scene_is_gaze
+
+    quote, actor, target = goal.get('sourceQuote'), goal['subject'], goal.get('target')
+    position = goal.get('position')
+    if not source or not quote or quote not in source or (position is not None and source_has_coordinates(quote, position, source)):
+        return None
+    card = scene.get('sourceCard', scene.get('sourceBeat', 0))
+    cards = source_scene_sections(source) or [{'text': source}]
+    if type(card) is not int or not 0 <= card < len(cards) or quote not in cards[card]['text']:
+        return None
+    objects = {row['id']: row for row in plan['subjects']}
+    tracks = [row for row in plan['tracks'] if row['subject'] == actor and
+              row['start'] < scene['end'] and row['end'] > scene['start']]
+    ending = [row for row in tracks if row['end'] >= scene['end'] - .001]
+    if target in objects and goal.get('offset') in (None, [0, 0, 0]):
+        if (_mentions_entity(quote, objects[target]) and re.search(r'앉|착석|\b(?:sit\w*|seat\w*)\b', quote, re.I)
+                and not re.search(r'않|금지|\b(?:not|never)\b', quote, re.I)
+                and any(row['action'] == 'sit' and row.get('target') == target for row in ending)):
+            return 'seat', target, None
+    if target or goal.get('offset') is not None:
+        return None
+    if re.search(r'바라|쳐다|응시|시선|\b(?:look|gaze)\w*\b', quote, re.I):
+        cues = initial_direction_evidence(source, cards, [dict(row, required=True) for row in objects.values()]).get('sceneCues', ())
+        gaze_targets = {cue['target'] for section in cues if section['card'] == card
+                        for cue in section['cues'] if cue['kind'] == 'gaze' and cue['actor'] == actor
+                        and quote in cue['sourceQuote']}
+        compatible = {row.get('target') for row in ending if scene_is_gaze(row)} & gaze_targets
+        if len(compatible) == 1:
+            return 'gaze', next(iter(compatible)), None
+    events = [event for event in source_locomotion_events(source, list(objects.values()))
+              if event['sourceCard'] == card and event['subject'] == actor and not event.get('target')
+              and quote in event['sourceQuote']]
+    matching = [row for row in ending if not row.get('target') and
+                (row.get('motion') or {}).get('reference') not in ('absolute', 'target')
+                and any(row['action'] in event['acceptableActions'] for event in events)]
+    if len(matching) == 1:
+        return 'travel', None, matching[0]['start']
+    return None
+
+
 def resolve_scene_flow(design, *, source=None):
     """Connect source-backed endpoint goals using existing root animation tracks.
 
@@ -75,6 +121,9 @@ def resolve_scene_flow(design, *, source=None):
             if not isinstance(goal.get('sourceQuote'),str) or not goal['sourceQuote'].strip():
                 issue(index,ident,'flow_end_state_evidence_missing');return None
             target=goal.get('target');position=goal.get('position');offset=goal.get('offset')
+            if _source_flow_state(result, scene, goal, source):
+                resolved[ident]=sample_track(result,ident,scene['end'])['position'][:]
+                return resolved[ident]
             if source is not None and not target and position is not None:
                 if not source_has_coordinates(goal['sourceQuote'],position,source):
                     issue(index,ident,'flow_endpoint_coordinates_unconfirmed');return None
@@ -138,6 +187,50 @@ _SPATIAL_OUTCOME = re.compile(
     r'\b(?:move\w*|walk\w*|run\w*|arriv\w*|reach\w*|stop\w*|sit\w*|stand\w*|position|coordinates?)\b', re.I)
 
 
+def _measure_source_flow_state(plan, scene, actor, semantic, frames):
+    kind, target, start = semantic
+    result = {'status':'unverified', 'basis':kind, 'target':target, 'reason':'terminal_state_not_measured'}
+    window = [row for row in frames if scene['start'] <= row['time'] < scene['end']
+              and scene['end'] - row['time'] <= 1/12 + 1e-6]
+    if not window:
+        return result
+    frame = max(window, key=lambda row: row['time'])
+    subjects = {row['id']:row for row in frame['subjects']}
+    sample = subjects.get(actor, {})
+    actual = sample.get('worldPosition')
+    if not actual:
+        return result
+    error = math.dist(actual, sample_track(plan, actor, frame['time'])['position'])
+    if kind == 'seat':
+        from ..resources.scene_visibility_policy import _surface_contains
+
+        contact = sample.get('postureContact')
+        surface = subjects.get(target, {}).get('supportSurface') or {}
+        if contact is None or not surface.get('footprint') or not isinstance(surface.get('height'), (int, float)):
+            return result
+        height_error = abs(contact[2] - surface['height'])
+        matches = (sample.get('state', {}).get('posture') == 'sit' and error <= .08 and height_error <= .05
+                   and _surface_contains(contact, surface['footprint']))
+        result['supportHeightError'] = height_error
+    elif kind == 'gaze':
+        gaze = sample.get('gazeMeasurement') or {}
+        angle = gaze.get('errorDegrees')
+        if gaze.get('target') != target or not isinstance(angle, (int, float)):
+            return result
+        matches = error <= .08 and angle <= 12
+        result['angleError'] = angle
+    else:
+        first = min(frames, key=lambda row: abs(row['time'] - start))
+        origin = next((row.get('worldPosition') for row in first['subjects'] if row['id'] == actor), None)
+        if origin is None or abs(first['time'] - start) > 1/12 + 1e-6:
+            return result
+        distance = math.dist(origin[:2], actual[:2])
+        matches = error <= .08 and distance >= .15
+        result['distanceMetres'] = distance
+    return {**result, 'status':'matched' if matches else 'mismatch', 'time':frame['time'],
+            'maximumError':error, 'reason':'measured_terminal_state' if matches else 'terminal_state_not_met'}
+
+
 def validate_scene_flow_measurements(plan, runtime, *, source=None):
     """Use actual near-endpoint samples, never authored goal presence as success."""
     checks=[];issues=[]
@@ -158,6 +251,14 @@ def validate_scene_flow_measurements(plan, runtime, *, source=None):
             target, position, offset = goal.get('target'), goal.get('position'), goal.get('offset')
             ambiguous = (target and (position is not None or offset is None)
                          or not target and offset is not None)
+            semantic = _source_flow_state(plan, scene, goal, source)
+            if semantic and (not unconfirmed or unconfirmed['reason'] in
+                             ('ambiguous_flow_endpoint', 'flow_endpoint_coordinates_unconfirmed')):
+                row.update(_measure_source_flow_state(plan, scene, row['subject'], semantic, frames))
+                checks.append(row)
+                if row['status'] != 'matched':
+                    issues.append(row)
+                continue
             if unconfirmed or ambiguous:
                 row['reason'] = unconfirmed['reason'] if unconfirmed else 'ambiguous_flow_endpoint'
                 checks.append(row)
@@ -191,6 +292,10 @@ def validate_scene_flow_measurements(plan, runtime, *, source=None):
             checks.append(row)
             if row['status']!='matched':issues.append(row)
     for unresolved in plan.get('flowResolution',{}).get('issues',[]):
+        if (unresolved['reason'] in ('ambiguous_flow_endpoint', 'flow_endpoint_coordinates_unconfirmed')
+                and any(row.get('scene') == unresolved['scene'] and row.get('subject') == unresolved['subject']
+                        and row.get('basis') in ('seat','gaze','travel') for row in checks)):
+            continue
         if not any(all(row.get(key) == value for key, value in unresolved.items()) for row in issues):
             issues.append(dict(unresolved, status='unverified'))
     return {'passed':not issues,'status':'mismatch' if any(i.get('status')=='mismatch' for i in issues) else
@@ -610,6 +715,36 @@ def resolve_scene_state(design, supports, *, source_sections=(), limits=None, fl
                 scene_prop_parts(support.get('label'))==CATALOG[k][1] for k in ('chair','bench','sofa','bed')) else actor['position'][:2]
             reason = 'initial_seat_alignment' if xy != actor['position'][:2] else 'support_surface_root'
             support_kind = scene_prop_key(support.get('label'))
+            opening = source_sections[0]['text'] if source_sections else ''
+            if (seated_initial and actor['kind'] == 'human'
+                    and support_kind in ('chair', 'swivel_chair', 'bench', 'sofa', 'subway_seat')
+                    and not re.search(r'옆으로\s*앉|거꾸로\s*앉|등받이를\s*향해|몸[^.!?]{0,12}(?:돌려|향해)|'
+                                      r'\b(?:sit\w*\s+(?:sideways|backwards)|torso facing)\b', opening, re.I)):
+                initial = actor.get('initialState') or {}
+                # The seated lower body follows the support. Keep any
+                # separately specified look target on the head.
+                if initial.get('facingPart') == 'body' and initial.get('facingTarget'):
+                    initial['facingPart'] = 'head'
+                    changes.append({'subject': ident, 'field': 'initialState.facingPart',
+                                    'before': 'body', 'after': 'head', 'reason': 'seated_facing_uses_head'})
+                if actor['yaw'] != support['yaw']:
+                    changes.append({'subject': ident, 'field': 'yaw', 'before': actor['yaw'],
+                                    'after': support['yaw'], 'reason': 'initial_seated_body_faces_support_front'})
+                    actor['yaw'] = support['yaw']
+                if initial_seat and support_kind in ('chair', 'swivel_chair'):
+                    low, high = scene_support_bounds(support)
+                    # Leave room behind the pelvis while retaining contact
+                    # inside the seat footprint and the same standing exit.
+                    depth = (high[1] - low[1]) * support['size'][1]
+                    offset = _scene_rotate_xy([0., min(.09 * actor['size'][1], depth * .20), 0.], support['yaw'])
+                    xy = [axis + delta for axis, delta in zip(support['position'][:2], offset)]
+                    if xy != actor['position'][:2]:
+                        reason = 'initial_seat_backrest_clearance'
+                for track in tracks:
+                    if track['start'] == 0 and track['action'] == 'sit' and track.get('target') == support['id']:
+                        track['yaw'] = support['yaw']
+                        if track.get('initialPosture'):
+                            change(track, [*xy, base], ident, 'track.position', 'initial_seat_backrest_clearance')
             if (actor['kind'] == 'prop' and not actor.get('geometryLocked')
                     and all(track['action'] == 'idle' for track in tracks)
                     and support_kind in ('table', 'bench')):

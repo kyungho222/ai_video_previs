@@ -50,6 +50,13 @@ CAMERA['properties']['directionPolicy']['properties']['panTarget'] = TEXT
 CAMERA['properties']['directionPolicy']['properties']['panSettleEarly'] = {'type': 'boolean'}
 CAMERA['properties']['directionPolicy']['properties']['authoredViewPath'] = {'type': 'boolean'}
 CAMERA['properties']['directionPolicy']['properties']['reframeAtStart'] = {'type': 'boolean'}
+CAMERA['properties']['directionPolicy']['properties']['propDetail'] = {'type': 'boolean'}
+CAMERA['properties']['directionPolicy']['properties']['followHeading'] = {'type': 'boolean'}
+CAMERA['properties']['directionPolicy']['properties']['rearPullback'] = {'type': 'boolean'}
+CAMERA['properties']['directionPolicy']['properties']['exitSubject'] = TEXT
+CAMERA['properties']['directionPolicy']['properties']['exitStart'] = NUMBER
+CAMERA['properties']['directionPolicy']['properties']['absentSubject'] = TEXT
+
 SCENE_SCHEMA = obj({
     'description': TEXT,
     'subjects': array(obj({'id': TEXT, 'label': TEXT, 'kind': {'type': 'string', 'enum': list(KINDS)},
@@ -67,6 +74,7 @@ for timing_field in ('signalSwitchAt','doorOpenAt','doorOpenDuration','doorClose
     SCENE_SCHEMA['properties']['subjects']['items']['properties'][timing_field]={
         'type':'number','minimum':0,'maximum':120}
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['doorInitialOpen']={'type':'boolean'}
+SCENE_SCHEMA['properties']['subjects']['items']['properties']['bookInitialOpen']={'type':'boolean'}
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['propType'] = TEXT
 SCENE_SCHEMA['properties']['subjects']['items']['properties']['geometryRole'] = {
     'type': 'string', 'enum': ['physical', 'region'],

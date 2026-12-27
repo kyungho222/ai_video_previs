@@ -234,6 +234,22 @@ def _merge_occlusion_issues(issues):
     return result
 
 
+def _measured_hand_detail_keys(validation):
+    """Require a final-state measurement for the same operation and interval."""
+    measurement = (validation or {}).get('requiredMeasurements') or {}
+    matched = {_operation_key(row) for row in measurement.get('checks', ())
+               if row.get('kind') == 'prop_final_state' and row.get('status') == 'matched'
+               and type(row.get('measuredFrame')) is int and row.get('expected') is not None
+               and row.get('observed') is not None}
+    return {_operation_key(row) for row in measurement.get('issues', ())
+            if row.get('kind') == 'prop_interaction' and row.get('handDetailDeferred') is True
+            and _operation_key(row) in matched}
+
+
+def _operation_key(row):
+    return tuple(row.get(field) for field in ('subject', 'target', 'action', 'start', 'end'))
+
+
 def completion_outcome(job):
     quality = job.get('intentQuality')
     from copy import deepcopy
@@ -302,7 +318,8 @@ def completion_outcome(job):
             )) for existing in issues):
                 issues.append(detail)
     remaining = semantic_completion_handoff(job['sceneDirection'], job.get('request',''),
-        observed_camera_cards=job.get('observedCameraCards', ())) if job.get('sceneDirection') else []
+        observed_camera_cards=job.get('observedCameraCards', ()),
+        measured_travel=(job.get('requiredLocomotion') or {}).get('runtime', ())) if job.get('sceneDirection') else []
     for issue in remaining:
         if issue not in issues:issues.append(issue)
     if job.get('eventStateDesign') and job.get('previsControlHolds'):
@@ -320,12 +337,27 @@ def completion_outcome(job):
     )
     if not issues and (quality or {}).get('status') == 'mismatch':
         incomplete = True
-    outstanding = [issue for issue in issues if not issue.get('passageDetail')]
+    validation = job.get('runtimeValidation') or {}
+    measured_hands = _measured_hand_detail_keys(validation)
+    def is_measured_hand_detail(row):
+        return (row.get('kind') == 'prop_interaction' and row.get('handDetailDeferred') is True
+                and _operation_key(row) in measured_hands)
+
+    outstanding = [issue for issue in issues if not issue.get('passageDetail') and not is_measured_hand_detail(issue)]
     violated = (any(issue.get('status') != 'unverified' for issue in outstanding)
                 or (quality or {}).get('status') == 'mismatch' and (bool(outstanding) or not issues))
-    verified=bool(quality and quality.get('semanticStatus') in ('matched','verified') and not incomplete and not outstanding)
-    passage_passed = bool((job.get('runtimeValidation') or {}).get('boundaryPassage', {}).get('checks')
-                          and issues and not outstanding)
+    measurement_only_handoff = (
+        bool(issues) and all(is_measured_hand_detail(row) for row in issues)
+        and bool(visual_reviews) and visual_reviews[-1].get('status') in ('passed', 'issues_found')
+        and (quality or {}).get('semanticStatus') in ('unknown', 'matched', 'verified')
+        and all((validation.get(key) or {}).get('passed') is True for key in (
+            'continuity', 'environment', 'contacts', 'visibility', 'camera', 'executionContract', 'sourceEvidence'))
+        and all(is_measured_hand_detail(row) for row in validation['requiredMeasurements'].get('issues', ())))
+    semantic_verified = ((quality or {}).get('semanticStatus') in ('matched', 'verified')
+                         and not any(is_measured_hand_detail(row) for row in issues))
+    verified = bool(not incomplete and not outstanding and (semantic_verified or measurement_only_handoff))
+    passage_passed = bool(validation.get('boundaryPassage', {}).get('checks')
+                          and issues and all(row.get('passageDetail') for row in issues))
     # Multiple stages report the same obstruction. Keep the measured interval
     # and retain every affected subject when the blocker and timing are equal.
     issues = _merge_occlusion_issues(issues)

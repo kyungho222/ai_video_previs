@@ -267,8 +267,9 @@ def prepare_execution(design, job, emit):
     context_reports=[]
     if isinstance(design.get('spatialContext'),dict):
         design=retain_spatial_context(design,design['spatialContext'].get('relations') or [],diagnostics=context_reports)
-    from ..scene.track_timing import validate_execution_timing
-    design, timing_changes = validate_execution_timing(design, job['duration'], scene_count)
+    from ..scene.track_timing import validate_execution_timing, validate_partial_execution
+    validate_timing = validate_partial_execution if job.get('previsPartialExecution') else validate_execution_timing
+    design, timing_changes = validate_timing(design, job['duration'], scene_count)
     if timing_changes:
         job.setdefault('executionTimingRepairs', []).extend(timing_changes)
         emit('log', f'[previs-timing] 충돌 동작 구간 보정 · {len(timing_changes)}건 · 씬·카메라 유지')
@@ -390,8 +391,9 @@ def prepare_execution(design, job, emit):
     job['sceneAdapter']['cameraTargets'] = camera_targets
     if camera_targets:
         emit('log', '[previs-camera-targets] ' + json.dumps(camera_targets,ensure_ascii=False))
-    from ..scene.track_timing import validate_execution_timing
-    design, timing_changes = validate_execution_timing(design, job['duration'], scene_count)
+    from ..scene.track_timing import validate_execution_timing, validate_partial_execution
+    validate_timing = validate_partial_execution if job.get('previsPartialExecution') else validate_execution_timing
+    design, timing_changes = validate_timing(design, job['duration'], scene_count)
     if timing_changes:
         job.setdefault('executionTimingRepairs', []).extend(timing_changes)
         emit('log', f'[previs-timing] 충돌 동작 구간 보정 · {len(timing_changes)}건 · 씬·카메라 유지')
@@ -406,6 +408,8 @@ def prepare_execution(design, job, emit):
             expected, _ = restore_source_camera_phases(expected, source, sections=source_cards)
     from ..scene.scene_state import resolve_scene_flow
     expected,_=resolve_scene_flow(expected)
+    from ..scene.scene_relations import restore_source_gaze
+    expected, _ = restore_source_gaze(expected, source)
     if job.get('sceneDirection'):
         resolved_relations,_=normalize_relation_references(design,job['sceneDirection'].get('relations') or [])
         _,provenance=prioritize_relations(design,resolved_relations,source)
@@ -430,7 +434,8 @@ def prepare_execution(design, job, emit):
                     f"트랙 보정 {dialogue['recoveredTracks']}개 · 무음 위반 제거 {dialogue.get('removedSilentTracks', 0)}개"
                     f" · 미확정 {len(dialogue['issues'])}건")
         job['sceneAdapter']['unresolved'].extend(dialogue['issues'])
-    design, timing_changes = validate_execution_timing(design, job['duration'], scene_count)
+    validate_timing = validate_partial_execution if job.get('previsPartialExecution') else validate_execution_timing
+    design, timing_changes = validate_timing(design, job['duration'], scene_count)
     if timing_changes:
         job.setdefault('executionTimingRepairs', []).extend(timing_changes)
     from ..scene.scene_execution_audit import apply_dialogue_plan_changes

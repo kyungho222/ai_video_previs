@@ -6,19 +6,17 @@ from ..resources.scene_props import scene_prop_key
 from ..scene.scene_intent import source_scene_sections
 
 
-_EXTERIOR_VIEW = re.compile(
-    r'창\s*(?:밖|너머)|(?:through|beyond|out of) (?:the )?window', re.I)
-_VIEW = re.compile(r'보이|보여|바라|풍경|팬|향해|film|view|look|pan|show', re.I)
 _VERTICAL = re.compile(
     r'공중|계단|경사|층간|층으로|단차|높이|airborne|stairs?|ramp|elevated|upper floor', re.I)
 
 
 def spatial_source_requirements(source, objects, mentions):
-    requirements = []
+    from .spatial_coverage import source_coverage
+
+    requirements = [{'kind': 'exterior_window_view', 'card': row['card']}
+                    for row in source_coverage(source) if row['kind'] == 'window_view']
     for card, section in enumerate(source_scene_sections(source) or [{'text': source}]):
         text = section['text']
-        if _EXTERIOR_VIEW.search(text) and _VIEW.search(text):
-            requirements.append({'kind': 'exterior_window_view', 'card': card})
         for obj in objects:
             if (obj.get('role') in ('walkway', 'path') or scene_prop_key(obj) in ('walkway', 'path')) and mentions(text, obj):
                 requirements.append({'kind': 'walkable_surface', 'card': card, 'objectId': obj['id']})

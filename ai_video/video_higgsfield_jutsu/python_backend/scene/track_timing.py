@@ -1,6 +1,7 @@
 """Repair only conflicting execution intervals within their source scene."""
 from copy import deepcopy
 import math
+import re
 
 from .scene_contract import SceneValidationError, validate_scene, independent_gesture_pair
 
@@ -35,37 +36,82 @@ def validate_execution_timing(plan, duration, scene_count=None):
             else:
                 components.append([row])
         for component in components:
+            if channel == 'posture':
+                initial = next((t for _, t in component if t['action'] == 'sit'
+                                and t.get('initialPosture') and t['start'] == 0 and t.get('target')), None)
+                if initial:
+                    redundant = [(i, t) for i, t in component if t is not initial and t['action'] == 'sit'
+                                 and t.get('target') == initial['target']
+                                 and t['start'] == initial['start'] and t['end'] <= initial['end']]
+                    for index, track in redundant:
+                        for field in ('sourceCard', 'sourceBeat'):
+                            if field in track:
+                                initial.setdefault(field, track[field])
+                        removed.add(index)
+                        changes.append({'subject': actor, 'reason': 'duplicate_initial_seat_merged',
+                                        'before': deepcopy(track), 'after': deepcopy(initial)})
+                    component = [(i, t) for i, t in component if i not in removed]
             if len(component) == 1 and component[0][1]["end"] - component[0][1]["start"] >= 1 / 24 - 1e-9:
                 continue
             # Dialogue timing is governed by its separate source contract.
             if channel == "vocal" or any(t["action"] in ("speak", "sing") for _, t in component):
                 continue
-            cards = {t.get("sourceCard") for _, t in component}
-            shots = [s for s in result.get("scenes", []) if s.get("sourceCard") in cards]
             low = max(0, min(t["start"] for _, t in component))
             high = min(duration, max(t["end"] for _, t in component))
-            if shots:
-                low, high = max(low, min(s["start"] for s in shots)), min(high, max(s["end"] for s in shots))
-            available = high - low
-            # Only a component with too few frames is simplified. Keep its original order.
-            keep = component[:max(0, int(math.floor(available * 24 + 1e-8)))]
-            for index, track in component[len(keep):]:
-                removed.add(index)
-                changes.append({"subject": actor, "reason": "conflicting_track_skipped",
-                                "before": deepcopy(track), "after": None})
-            if not keep:
-                continue
-            weights = [max(1 / 24, t["end"] - t["start"]) for _, t in keep]
-            spare = max(0, available - len(keep) / 24)
             cursor = low
-            for position, ((_, track), weight) in enumerate(zip(keep, weights)):
+            for position, (index, track) in enumerate(component):
+                card = track.get("sourceCard")
+                shots = [shot for shot in result.get("scenes", ())
+                         if card is not None and shot.get("sourceCard") == card]
+                earliest = max(cursor, min((shot["start"] for shot in shots), default=low))
+                latest = min(high, max((shot["end"] for shot in shots), default=high))
+                remaining = len(component) - position - 1
+                end = min(latest, max(earliest + 1 / 24,
+                                      min(track["end"], high - remaining / 24)))
                 before = deepcopy(track)
-                track["start"] = cursor
-                track["end"] = high if position == len(keep) - 1 else cursor + 1 / 24 + spare * weight / sum(weights)
-                cursor = track["end"]
+                if end - earliest < 1 / 24 - 1e-9:
+                    removed.add(index)
+                    changes.append({"subject": actor, "reason": "conflicting_track_skipped",
+                                    "before": before, "after": None})
+                    continue
+                track.update(start=earliest, end=end)
+                cursor = end
                 if track != before:
                     changes.append({"subject": actor, "reason": "conflicting_track_retimed",
                                     "before": before, "after": deepcopy(track)})
     result["tracks"] = sorted((track for index, track in enumerate(tracks) if index not in removed),
                               key=lambda track: track["start"])
     return validate_scene(result, duration, scene_count), changes
+
+
+def validate_partial_execution(plan, duration, scene_count=None):
+    """Discard only locally invalid nonvocal tracks, with their validation evidence."""
+    try:
+        return validate_scene(plan, duration, scene_count), []
+    except SceneValidationError as error:
+        if all(row.get("message") == _TIMING_ERROR for row in error.issues):
+            return validate_execution_timing(plan, duration, scene_count)
+        result = deepcopy(plan)
+        tracks = result.get("tracks", [])
+        invalid = {}
+        for issue in error.issues:
+            if issue.get("message") == _TIMING_ERROR:
+                continue
+            match = re.match(r"^tracks\[(\d+)\](?:[.\[]|$)", issue.get("path", ""))
+            if not match:
+                raise
+            index = int(match[1])
+            if index >= len(tracks) or not isinstance(tracks[index], dict):
+                raise
+            track = tracks[index]
+            if track.get("channel") == "vocal" or track.get("action") in ("speak", "sing"):
+                raise
+            invalid.setdefault(index, []).append(issue)
+        if not invalid:
+            raise
+        changes = [{"subject": tracks[i].get("subject"), "reason": "invalid_track_skipped",
+                    "before": tracks[i], "after": None, "issues": issues}
+                   for i, issues in invalid.items()]
+        result["tracks"] = [track for i, track in enumerate(tracks) if i not in invalid]
+        validated, additional = validate_execution_timing(result, duration, scene_count)
+        return validated, changes + additional

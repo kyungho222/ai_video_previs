@@ -796,13 +796,15 @@ def _scene_view_angles(setup, actors):
         return [(setup['azimuth']+a)%360 for a in (0,30,-30,60,-60,90,-90,120,-120,150,-150,180)]
     if policy['reference']=='world' or not actors:return [setup['azimuth']]
     heading=actors[0]['yaw']
-    if policy['reference']=='subject' and policy.get('view')=='front' and policy.get('frontAnchor')!='body':
+    if (policy['reference'] == 'subject' and policy.get('frontAnchor') != 'body'
+            and (policy.get('view') == 'front' or policy.get('view') == 'side' and setup['framing'] == 'close')):
         heading=actors[0].get('representativeYaw',heading)
     front=(-heading)%360
     view=policy.get('view','front')
     offset=policy.get('offset',180 if view=='back' else 90 if view=='side' else 0)
     seed=(front+offset)%360
-    if policy['reference']=='subject':return [seed]
+    if policy['reference'] == 'subject':
+        return [seed, (front - offset) % 360] if view == 'side' and 'offset' not in policy else [seed]
     # Group front is a stage view. Opposing performers have no shared body
     # heading; choosing the first actor silently changes the shot to a side view.
     if policy['reference']=='group' and 'offset' not in policy:seed=setup['azimuth']%360
@@ -822,6 +824,9 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames,interval=
         measured_frames = [old_frame]
     elif group_view:
         measured_frames = list(frames)
+    elif (setup.get('directionPolicy') or {}).get('propDetail'):
+        step = max(1, (frames[-1] - frames[0]) // 10)
+        measured_frames = sorted(set((*frames, *range(frames[0], frames[-1], step))))
     elif moving:
         measured_frames = sorted(set([frames[0], *frames, frames[-1]]))
     else:
@@ -1020,7 +1025,10 @@ def _scene_camera_pose(camera, scene, points, setup, phase):
     tan_x = max(abs(p.x / p.z) for p in corners)
     tan_y = max(abs(p.y / p.z) for p in corners)
     margin = .70 if setup['framing'] == 'wide' or len(setup['focus']) > 2 else .86
-    distance = .5
+    detail = (setup.get('directionPolicy') or {}).get('propDetail')
+    if detail:
+        margin = .92
+    distance = .20 if detail else .5
     for p in points:
         local = inverse @ (p - target)
         distance = max(distance, local.z + abs(local.x) / (tan_x * margin),
@@ -1102,7 +1110,7 @@ def _scene_connected_camera_step(prior, destination, stage, distance):
 
 def _scene_connected_camera_pose(scene, camera, position, target, points, stage, prior, *, keep_angle,
                                   focus_roots=(), destination_rooms=(), preferred=None, previous_ray=None, rear_track=None,
-                                  heads_only=False):
+                                  heads_only=False, outside_points=()):
     """Fit inside the set, with a limited angle search only for inferred views."""
     from bpy_extras.object_utils import world_to_camera_view
     from mathutils import Quaternion, Vector
@@ -1210,6 +1218,12 @@ def _scene_connected_camera_pose(scene, camera, position, target, points, stage,
             bpy.context.view_layer.update()
             projections = [world_to_camera_view(scene, camera, point) for point in points]
         if all(.02 <= point.x <= .98 and .02 <= point.y <= .98 for point in projections):
+            if outside_points:
+                departure = [world_to_camera_view(scene, camera, point) for point in outside_points]
+                if (not all(point.z > camera.data.clip_start for point in departure)
+                        or not (max(point.x for point in departure) < -.005 or
+                                min(point.x for point in departure) > 1.005)):
+                    return None
             return candidate, camera.data.lens, aim
         return None
 
@@ -1295,6 +1309,171 @@ def _scene_passage_follow_pose(track, root):
     return position, (actor, delta.normalized())
 
 
+def _scene_fit_prop_macro(scene, camera, root, position):
+    """Re-fit the prop after room-constrained camera placement changes lens or aim."""
+    import bpy
+    from bpy_extras.object_utils import world_to_camera_view
+    from mathutils import Vector
+
+    points = _scene_bounds([root], scene, 'full')
+    target = Vector(tuple((min(point[i] for point in points) + max(point[i] for point in points)) / 2
+                          for i in range(3)))
+    if (target - position).length <= .02:
+        return None
+    original_rotation = camera.rotation_euler.copy()
+    camera.rotation_euler = (target - position).to_track_quat('-Z', 'Y').to_euler()
+    bpy.context.view_layer.update()
+    views = [world_to_camera_view(scene, camera, point) for point in points]
+    if any(view.z <= camera.data.clip_start for view in views):
+        camera.rotation_euler = original_rotation
+        bpy.context.view_layer.update()
+        return None
+    extent = max(max(abs(view.x - .5), abs(view.y - .5)) for view in views)
+    if extent > .005:
+        camera.data.lens = min(200., camera.data.lens * .42 / extent)
+        bpy.context.view_layer.update()
+    return target
+
+
+def _scene_rear_gait_pose(scene, camera, rig, position, target, points, floor, previous_offset,
+                          pull_phase=None, forecast_delta=None):
+    """Clear foreground obstructions without orbiting away from the rear shot."""
+    import bpy
+    from bpy_extras.object_utils import world_to_camera_view
+    from mathutils import Vector
+
+    root = rig['root']
+    parts = [(name, rig['parts'][name].matrix_world.translation.copy())
+             for name in ('Head', 'Torso', 'L_Foot', 'R_Foot') if name in rig['parts']]
+    if len(parts) != 4:
+        return position, None, None
+    root_height = root.matrix_world.translation.z
+    graph = bpy.context.evaluated_depsgraph_get()
+    ray = position - target
+    run = ray.xy.length
+    if run < .32:
+        return position, None, None
+    lens = camera.data.lens
+
+    def outside_distance(candidate):
+        return max(0., *(max(floor[i] + .08 - candidate[i], candidate[i] - floor[i+2] + .08)
+                         for i in (0, 1))) if floor else 0.
+
+    def evaluate(offset, *, transition=False):
+        distance, height = offset
+        candidate = target + Vector((ray.x * distance, ray.y * distance, ray.z + height))
+        # If the original camera is outside the stage, a bounded move toward
+        # the stage can start outside it. A proposed destination still fits inside.
+        if offset != (1., 0.) and outside_distance(candidate) > (
+                outside_distance(position) + 1e-6 if transition else 0.):
+            return None
+        if (distance * run < .45 or candidate.z < root_height + .20
+                or abs(candidate.z - target.z) > .90 * distance * run):
+            return None
+        camera.location = candidate
+        camera.rotation_euler = (target - candidate).to_track_quat('-Z', 'Y').to_euler()
+        camera.data.lens = max(10., lens * (candidate - target).length / ray.length)
+        bpy.context.view_layer.update()
+        projections = [world_to_camera_view(scene, camera, point) for point in points]
+        if not projections or any(p.z <= camera.data.clip_start for p in projections):
+            return None
+        fit = max(max(abs(p.x - .5), abs(p.y - .5)) for p in projections)
+        if fit > .48 and offset != (1., 0.):
+            camera.data.lens = max(10., camera.data.lens * .478 / fit)
+            bpy.context.view_layer.update()
+            if any(not (.01 <= view.x <= .99 and .01 <= view.y <= .99)
+                   for view in (world_to_camera_view(scene, camera, point) for point in points)):
+                return None
+        blockers = {name: blocker for name, point in parts
+                    if (blocker := _previs_visibility_blocker(scene, graph, camera, root, candidate, point))}
+        return candidate, camera.data.lens, visibility_score(blockers), blockers
+
+    def visibility_score(blockers):
+        return 8 * (2 - sum(name in blockers for name in ('Head', 'Torso'))) + 2 - sum(
+            name in blockers for name in ('L_Foot', 'R_Foot'))
+
+    def anticipated(fit):
+        if forecast_delta is None or forecast_delta.length < .10:
+            return fit[2]
+        future = {name for name, point in parts if _previs_visibility_blocker(
+            scene, graph, camera, root, fit[0] + forecast_delta, point + forecast_delta)}
+        return visibility_score(future)
+
+    original = (1., 0.)
+    base = evaluate(original)
+    offset, best = original, base
+    def score(fit):
+        # Resolve torso/head visibility now, then anticipate blocking before
+        # trying to improve the current view of the feet.
+        return (fit[2] // 8, anticipated(fit), fit[2]) if fit else (-1, -1, -1)
+
+    best_score = score(best)
+    if best_score != (2, 18, 18):
+        options = [previous_offset] if previous_offset is not None else []
+        for distance in (.88, .76, .64, .52, .42, .33, .26):
+            options.extend((distance, height) for height in (0., .20, .40, -.20, .65))
+        if base is None or min(base[2], best_score[1]) < 16:
+            options.extend((distance, height) for distance in (.88, .72, .53, .35, .23, .16)
+                           for height in (.95, 1.30, 1.65, -.45, -.70))
+        for option in options:
+            fitted = evaluate(option)
+            candidate_score = score(fitted)
+            if candidate_score > best_score:
+                offset, best, best_score = option, fitted, candidate_score
+                if best_score == (2, 18, 18):
+                    break
+    previous = previous_offset or original
+    if offset != previous and best:
+        delta = ((offset[0]-previous[0])*run, offset[1]-previous[1])
+        distance = _scene_math.hypot(*delta)
+        if distance > .14:
+            intermediate = tuple(a+(b-a)*.14/distance for a,b in zip(previous, offset))
+            fitted = evaluate(intermediate, transition=True)
+            # Never jump to clear a foot. A remaining foreground obstruction
+            # is measured honestly while the bounded camera move continues.
+            if fitted:
+                offset, best = intermediate, fitted
+            elif (held := evaluate(previous, transition=True)) is not None:
+                offset, best = previous, held
+    position = best[0] if best else position
+    lens = best[1] if best else lens
+    blockers = best[3] if best else {}
+    pull_measurement = None
+    if pull_phase is not None and best and not ({'Head', 'Torso'} & blockers.keys()):
+        clear_ray = position - target
+        base_distance = clear_ray.length
+        scale = 1 + .45 * pull_phase
+        distance_scale = 1.
+        # Retreat through consecutive clear poses on the same ray. If scenery
+        # limits the dolly, use focal length for the remaining widening.
+        for step in range(1, 9):
+            ratio = 1 + (scale - 1) * step / 8
+            trial = target + clear_ray * ratio
+            if floor and all(floor[i]+.08 <= position[i] <= floor[i+2]-.08 for i in (0, 1)) and not all(
+                    floor[i]+.08 <= trial[i] <= floor[i+2]-.08 for i in (0, 1)):
+                break
+            trial_blockers = {name: blocker for name, point in parts
+                              if (blocker := _previs_visibility_blocker(scene, graph, camera, root, trial, point))}
+            if trial_blockers.keys() - blockers.keys():
+                break
+            distance_scale = ratio
+            blockers = trial_blockers
+        position = target + clear_ray * distance_scale
+        lens = max(8., lens * distance_scale / scale)
+        pull_measurement = {'phase': pull_phase, 'baseDistance': base_distance,
+                            'distance': (position - target).length, 'lens': lens}
+    camera.location = position
+    camera.rotation_euler = (target - camera.location).to_track_quat('-Z', 'Y').to_euler()
+    camera.data.lens = lens
+    bpy.context.view_layer.update()
+    diagnostic = {'visibleFeet': sum(name not in blockers for name in ('L_Foot','R_Foot')) if best else 0,
+                  'foregroundBlockers': blockers, 'originalForegroundBlockers': base[3] if base else {},
+                  'offset': list(offset) if best else list(original)}
+    if pull_measurement:
+        diagnostic['rearPullback'] = pull_measurement
+    return camera.location.copy(), offset if offset != original and best else None, diagnostic
+
+
 def _scene_build_camera(scene, rigs, plan):
     import bpy
     from mathutils import Vector
@@ -1347,6 +1526,11 @@ def _scene_build_camera(scene, rigs, plan):
     scenic = {row['sourceCard']:row for row in geometry.get('camera', ())}
     scenic_areas = {row['id']: row for row in geometry.get('areas', ())}
     scenic_origins = {}
+    gait_offset = None
+    gait_windows = {}
+    for track in plan['tracks']:
+        if track['action'] in ('walk', 'run'):
+            gait_windows.setdefault(track['subject'], []).append((track['start'], track['end']))
     passage_follow = {i: t for i, shot in enumerate(setups) for t in plan['tracks']
                       if has_aperture_route and t.get('passage') and t['subject'] in shot['camera']['focus']
                       and t['start'] < shot['end'] and t['end'] > shot['start']
@@ -1358,6 +1542,8 @@ def _scene_build_camera(scene, rigs, plan):
         index = execution_shot_index(plan, time)
         beat = setups[index]
         scenic_shot = scenic.get(beat.get('sourceCard', index))
+        if (beat['camera'].get('directionPolicy') or {}).get('propDetail'):
+            scenic_shot = None
         if scenic_shot:
             position, destination = Vector(scenic_shot['origin']), Vector(scenic_shot['target'])
             progress = (time-beat['start']) / max(beat['end']-beat['start'], 1/24)
@@ -1443,14 +1629,18 @@ def _scene_build_camera(scene, rigs, plan):
         setup_key=str(camera_lock_intervals(plan,index)[0]) if setup['movement'] in ('locked','pan') else str(index)
         if setup_key in resolved_setups:
             setup=resolved_setups[setup_key]
-        roots = [rigs[key]['root'] for key in setup['focus']]
+        exit_subject = policy.get('exitSubject')
+        exit_start = policy.get('exitStart', beat['end'])
+        opening_roots = [rigs[key]['root'] for key in setup['focus']]
+        roots = ([rigs[key]['root'] for key in setup['focus'] if key != exit_subject]
+                 if exit_subject and time > exit_start else opening_roots)
         focus_core=(len(setup['focus'])==1 and setup['framing']=='medium' and 'Head' in rigs[setup['focus'][0]]['parts']
             and any(t['subject'] in setup['focus'] and t.get('target') in rigs and t['target'] not in setup['focus']
                     and t['action'] in ('point','reach','hold') and t['start']<beat['end'] and t['end']>beat['start'] for t in plan['tracks']))
         points = _scene_bounds(roots, scene, setup['framing'],precise=bool(setup.get('interior')) or focus_core)
         # A prop interaction shot includes the participating hands as framing
         # context without adding their owners to the authored camera focus.
-        if set(setup['focus']) <= prop_ids:
+        if set(setup['focus']) <= prop_ids and not policy.get('propDetail'):
             setup={**setup,'_interactionFraming':any(t.get('target') in setup['focus']
                 and t['action'] in ('reach','hold','point') and t['start']<beat['end'] and t['end']>beat['start'] for t in plan['tracks'])}
             points.extend(hand_bounds(setup['focus'], time))
@@ -1498,8 +1688,11 @@ def _scene_build_camera(scene, rigs, plan):
                 frames = list(camera_lock_frames(plan, interval_indices, scene.frame_start, scene.frame_end))
                 for f in frames:
                     scene.frame_set(f)
-                    envelope.extend(_scene_bounds(roots, scene, setup['framing'],precise=focus_core))
-                    envelope.extend(hand_bounds(setup['focus'], (f-1)/24))
+                    active_roots = ([rig for rig in opening_roots if rig != rigs[exit_subject]['root']]
+                                    if exit_subject and (f-1)/24 > exit_start else opening_roots)
+                    envelope.extend(_scene_bounds(active_roots, scene, setup['framing'],precise=focus_core))
+                    if not policy.get('propDetail'):
+                        envelope.extend(hand_bounds(setup['focus'], (f-1)/24))
                     if setup['movement']=='locked' and not setup.get('interior'):
                         support_heights.append(_scene_focus_support_height(scene, rigs, plan, setup['focus']))
                 scene.frame_set(frame)
@@ -1539,6 +1732,10 @@ def _scene_build_camera(scene, rigs, plan):
                     interval=interval)
                 resolved_setups[setup_key]=setup
                 direction_diagnostics.append({'shot':index,**diagnostic})
+            if policy.get('followHeading'):
+                subject = setup['focus'][0]
+                heading = _scene_math.degrees(rigs[subject]['root'].matrix_world.to_euler().z)
+                setup = {**setup, 'azimuth': (180. - heading) % 360}
             position, target = _scene_camera_pose(camera, scene, points, setup, u)
         # Scenario cards are not cuts. Limit motion throughout the entire path,
         # including changes of framing, not just the first .3 seconds of a card.
@@ -1565,7 +1762,7 @@ def _scene_build_camera(scene, rigs, plan):
             origin,look=transition_origins[index]
             position=origin.lerp(position,blend);target=look.lerp(target,blend)
             position_velocity = target_velocity = [0.,0.,0.]
-        elif previous_position is not None and setup['movement'] != 'locked':
+        elif previous_position is not None and setup['movement'] != 'locked' and not policy.get('followHeading'):
             view_adjustment = 'camera_velocity_and_acceleration_limit'
             speed_limit = max(2., (position - target).length * 2.)
             position, position_velocity = camera_step(previous_position, position, position_velocity,
@@ -1699,6 +1896,15 @@ def _scene_build_camera(scene, rigs, plan):
                             scene, camera, follow, target, connected_fit_points, stage, last_connected_position,
                             keep_angle=True, focus_roots=roots, preferred=follow, previous_ray=previous_ray,
                             rear_track=rear)
+                if fitted is None and fixed and exit_subject:
+                    scene.frame_set(max(frame, min(scene.frame_end, round(beat['end'] * 24))))
+                    bpy.context.view_layer.update()
+                    exit_bounds = _scene_bounds([rigs[exit_subject]['root']], scene, 'full')
+                    scene.frame_set(frame)
+                    bpy.context.view_layer.update()
+                    fitted = _scene_connected_camera_pose(
+                        scene, camera, position, target, connected_fit_points, stage, None,
+                        keep_angle=keep_angle, focus_roots=roots, outside_points=exit_bounds)
                 if fitted is None:
                     fitted = _scene_connected_camera_pose(
                         scene, camera, position, target, connected_fit_points, stage, last_connected_position,
@@ -1803,6 +2009,35 @@ def _scene_build_camera(scene, rigs, plan):
                 camera.location = position
                 camera.rotation_euler = (target - position).to_track_quat('-Z', 'Y').to_euler()
                 bpy.context.view_layer.update()
+        if policy.get('propDetail') and len(roots) == 1 and not interior:
+            macro_target = _scene_fit_prop_macro(scene, camera, roots[0], position)
+            if macro_target is not None:
+                target = macro_target
+        gait_visibility = None
+        if is_cut or (camera_samples and camera_samples[-1]['shot'] != index):
+            gait_offset = None
+        if (policy.get('followHeading') and setup['framing'] in ('full', 'wide')
+                and len(setup['focus']) == 1 and not interior):
+            subject = setup['focus'][0]
+            travel = [(start, end) for start, end in gait_windows.get(subject, ())
+                      if start < beat['end'] and end > beat['start']]
+            if (travel or gait_offset is not None) and not policy.get('allowOcclusion'):
+                pull_phase = None
+                if travel and policy.get('rearPullback'):
+                    pull_start = max(beat['start'], travel[-1][0])
+                    pull_end = beat['end'] - 1 / 24
+                    if pull_end > pull_start and time >= pull_start:
+                        phase = min(1., (time - pull_start) / (pull_end - pull_start))
+                        pull_phase = phase * phase * (3 - 2 * phase)
+                forecast_delta = None
+                if travel:
+                    future = min(beat['end'] - 1 / 24, time + 1.15)
+                    if future > time:
+                        forecast_delta = Vector(sample_track(plan, subject, future)['position']) - Vector(
+                            sample_track(plan, subject, time)['position'])
+                position, gait_offset, gait_visibility = _scene_rear_gait_pose(
+                    scene, camera, rigs[subject], position, target, visible_points,
+                    geometry.get('floorBounds'), gait_offset, pull_phase, forecast_delta)
         actual_views = [world_to_camera_view(scene, camera, point) for point in visible_points]
         sampled_target = target
         if setup['movement'] == 'handheld' and not interior and blend >= 1:
@@ -1823,7 +2058,8 @@ def _scene_build_camera(scene, rigs, plan):
                 actual_views, sampled_target = trial_views, trial_target
         projection_issues = _scene_projection_issues([(p.x, p.y, p.z) for p in actual_views], setup['framing'])
         if projection_issues:
-            projection_warnings.append({'frame': frame, 'issues': projection_issues, 'focus': list(setup['focus']),
+            visible_focus = [key for key in setup['focus'] if not (key == exit_subject and time > exit_start)]
+            projection_warnings.append({'frame': frame, 'issues': projection_issues, 'focus': visible_focus,
                 'framing': setup['framing'], 'phase': 'transition' if blend < 1 else 'target',
                 'measurements': _scene_projection_measurements([(p.x, p.y, p.z) for p in actual_views], setup['framing']),
                 'cameraPosition': [round(v, 5) for v in position],
@@ -1841,6 +2077,8 @@ def _scene_build_camera(scene, rigs, plan):
         camera_samples.append({'frame': frame, 'shot': index, 'movement': setup['movement'],
                                'transitioning': blend < 1, 'focus': setup['focus'], 'framing': setup['framing'],
                                'position': list(position), 'target': list(sampled_target), 'supportTop': support_floor})
+        if gait_visibility is not None:
+            camera_samples[-1].update(gait_visibility)
         if (setup.get('directionPolicy') or {}).get('authoredViewPath'):
             ray = position - sampled_target
             measured = _scene_math.degrees(_scene_math.atan2(ray.x, ray.y))
@@ -2214,7 +2452,10 @@ def _scene_key_scope_visibility(scene,rigs,plan,scopes):
     ranges,known=scopes
     pursuit = {ident: (group['start'], group['end']) for group in plan.get('pursuitGroups', ())
                for ident in group['members']}
-    if len(ranges)<2 and not pursuit:
+    absent = [(shot['start'], shot['end'], shot['camera']['directionPolicy']['absentSubject'])
+              for shot in plan['scenes'] if (shot['camera'].get('directionPolicy') or {}).get('absentSubject')]
+    absent_ids = {actor for _, _, actor in absent}
+    if len(ranges)<2 and not pursuit and not absent:
         return {}
     parents={row['parent'] for row in plan.get('executionLinks',{}).get('attachments',())}
     protected=parents | {row.get(key) for row in plan['tracks']
@@ -2225,7 +2466,7 @@ def _scene_key_scope_visibility(scene,rigs,plan,scopes):
     mesh_owners={}
     for subject in plan['subjects']:
         ident=subject['id']
-        if ident not in pursuit and (ident not in known or all(ident in row[2] for row in ranges)):
+        if ident not in pursuit and ident not in absent_ids and (ident not in known or all(ident in row[2] for row in ranges)):
             continue
         if subject['kind']=='prop' and (ident in protected or 'signalSwitchAt' in subject):
             continue
@@ -2242,6 +2483,7 @@ def _scene_key_scope_visibility(scene,rigs,plan,scopes):
             time=(frame-scene.frame_start)/scene.render.fps
             visible=next((ids for start,end,ids in ranges if start<=time<end),known)
             visible = (visible - pursuit.keys()) | {ident for ident, (start, end) in pursuit.items() if start <= time < end}
+            visible = visible - {actor for start, end, actor in absent if start <= time < end}
             excluded_by_frame[frame]=scoped_ids-visible
             scene.frame_set(frame)
             observed.append((frame,[(mesh,mesh.hide_render or ident not in visible)
@@ -2395,7 +2637,8 @@ def _scene_build_rigs(scene, plan, body_expressions):
         rig['root']['previs_label'] = s['label']
         rig['root'].scale = s['size']
         if s['kind']=='prop' and (s['id'] in component_targets
-                or s.get('doorInitialOpen') and scene_prop_key(s) in ('door','fridge')):
+                or s.get('doorInitialOpen') and scene_prop_key(s) in ('door','fridge')
+                or s.get('bookInitialOpen') and scene_prop_key(s) == 'book'):
             # Rotating nonuniformly scaled children would shear a hinged component.
             rig['componentDimensions']=s['size'][:]
             for part in [*rig['parts'].values(),*rig['anchors'].values()]:
@@ -2449,6 +2692,13 @@ def _scene_animate_fixtures(scene, rigs, plan, component_targets):
             for part in rig['componentStart']:
                 _pv_key(rig['parts'][part],1)
             fixture_timing.append({'id':fixture['id'],'kind':role,'initialAngle':initial})
+        if role == 'book' and fixture.get('bookInitialOpen'):
+            initial = _scene_math.radians(125.)
+            _operation_geometry(rig, role, initial, apply=True)
+            rig['componentValue'] = initial
+            for part in rig['componentStart']:
+                _pv_key(rig['parts'][part], 1)
+            fixture_timing.append({'id': fixture['id'], 'kind': role, 'initialAngle': initial})
         if role in ('traffic_signal','pedestrian_signal') and 'signalSwitchAt' in fixture:
             first='green' if role=='traffic_signal' else 'red'
             change_frame=1+int(_scene_math.ceil(fixture['signalSwitchAt']*24-1e-8))

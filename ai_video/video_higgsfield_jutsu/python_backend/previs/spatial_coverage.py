@@ -11,6 +11,9 @@ from ..scene.scene_response_adapter import extract_scene_object
 
 COVERAGE_REPAIR_STAGE = 'previs_spatial_coverage_repair'
 _WINDOW = re.compile(r'창\s*(?:밖|너머)|(?:through|beyond|out of) (?:the )?window', re.I)
+_WINDOW_SCENERY = re.compile(
+    r'풍경|보인다|보이는|비친|펼쳐진|드러|보여|카메라|(?:팬|전환)(?:한다|하며|하여)|'
+    r'\b(?:camera|shot|scenery|landscape|visible|reveal|show|pan)\b', re.I)
 _MOVEMENT = re.compile(r'통과|지나|건너|이동|걸어|\b(?:cross|through|walk|enter)\w*\b', re.I)
 _CONNECTED = re.compile(r'연결|이어진|복도|옆\s*방|\b(?:adjacent|connected|corridor|hallway|next room)\b', re.I)
 _NEGATED = re.compile(r'(?:제외|없(?:이|는|다)|않|금지)|\b(?:no|not|without|never)\b', re.I)
@@ -38,7 +41,7 @@ def source_coverage(source):
             if not clause or clause.startswith('#') or _NEGATED.search(clause):
                 continue
             kinds = []
-            if _WINDOW.search(clause) and re.search(r'보|풍경|정원|바라|향|팬|view|look|pan|show', clause, re.I):
+            if _WINDOW.search(clause) and _WINDOW_SCENERY.search(clause):
                 kinds.append(('window_view', None))
             if _MOVEMENT.search(clause) and _CONNECTED.search(clause):
                 kinds.append(('connected_travel', None))

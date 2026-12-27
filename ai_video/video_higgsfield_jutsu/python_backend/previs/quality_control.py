@@ -27,8 +27,9 @@ def video_grip_detail(row):
     """A missing grip is a video handoff, never proof of successful contact."""
     if row.get('kind') in ('source_possession_missing', 'hold_contact', 'release_support'):
         return True
-    if row.get('kind') == 'prop_interaction' and row.get('action') in ('hold', 'reach', 'drink', 'turn_page'):
-        return True
+    if row.get('kind') == 'prop_interaction':
+        if row.get('handDetailDeferred') or row.get('action') in ('hold', 'reach', 'drink', 'turn_page'):
+            return True
     if row.get('path') == 'contacts':
         details = row.get('details') or {}
         checks = details.get('issues') or details.get('checks') or [row]

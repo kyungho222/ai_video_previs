@@ -532,7 +532,7 @@ def internal_beat_items(direction, source):
                     and re.search(r'걸어[가간갔갈]|달려[가간갔갈]|\b(?:walk|run)(?:s|ing)?\s+(?:to|towards?)\b', body, re.I)):
                 items.append({'path':f'beats[{index}].actions[{n}].motion','repairable':False,
                     'context':{'source':excerpt,'issue':'movement_destination_unresolved',
-                               'subjectId':action['subject']}})
+                               'subjectId':action['subject'],'sourceCard':beat.get('card'),'travelAction':action['action']}})
             if motion.get('reference')!='absolute':continue
             position=action.get('position')
             if not origin or not position or position[:2]!=origin[:2] or not motion.get('distance') or source_has_coordinates(motion.get('evidence'),position,source):continue
@@ -547,7 +547,7 @@ def internal_beat_items(direction, source):
     return items
 
 
-def semantic_completion_handoff(direction, source, *, sections=None, observed_camera_cards=()):
+def semantic_completion_handoff(direction, source, *, sections=None, observed_camera_cards=(), measured_travel=()):
     """Keep unresolved source intent distinct from measured previs implementation."""
     from .scene_intent import source_scene_sections
     rows=[]
@@ -556,6 +556,11 @@ def semantic_completion_handoff(direction, source, *, sections=None, observed_ca
     for item in semantic_field_items(direction, source, sections=sections,
                                      observed_camera_cards=observed_camera_cards):
         context=item['context']
+        if context.get('travelAction') and any(row.get('trajectoryStatus') == 'verified'
+                and not row.get('target') and row.get('sourceCard') == context.get('sourceCard')
+                and row.get('subject') == context.get('subjectId') and row.get('action') == context['travelAction']
+                for row in measured_travel):
+            continue
         row={'path':item['path'],'reason':context['issue'],
              'completionTarget':'final_video_model','implementation':'not_implemented_in_previs',
              'sourceQuote':context['source']}

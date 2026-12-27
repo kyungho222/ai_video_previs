@@ -180,8 +180,26 @@ def record_execution(job, source, plan):
         candidates = []
         beats = []
         if explicit := spatial_links.get(event['eventId']):
-            candidates = [row['index'] for row in explicit.get('executionTracks', ())
-                          if 0 <= row['index'] < len(tracks)]
+            for link in explicit.get('executionTracks', ()):
+                matches = [i for i, track in enumerate(tracks)
+                           if track.get('sourceCard', 0) == card
+                           and all(track.get(key) == link.get(key) for key in ('subject', 'action', 'target'))]
+                exact = [i for i in matches if all(tracks[i][key] == link[key] for key in ('start', 'end'))]
+                if len(exact) == 1:
+                    candidates.extend(exact)
+                elif len(matches) == 1:
+                    candidates.extend(matches)
+            candidates = sorted(set(candidates))
+            status = 'represented' if candidates else 'missing'
+        elif event['action'] == 'pass_by':
+            # One travel track can satisfy both locomotion and passing the target.
+            # Resolve the specific relation independently of generic track allocation.
+            candidates = [i for i, track in enumerate(tracks)
+                          if track.get('sourceCard', 0) == card
+                          and track.get('subject') == event.get('subject')
+                          and track.get('target') == event.get('target')
+                          and track.get('action') in event.get('acceptableActions', ())
+                          and (track.get('motion') or {}).get('mode') == 'pass_by']
             status = 'represented' if candidates else 'missing'
         elif event['eventId'] in source_events:
             mapped = source_events[event['eventId']]
@@ -232,6 +250,14 @@ def record_measurements(job, validation, *, operation_id=None):
     for event, execution in zip(trace['events'], attempt['events']):
         evidence = []
         travel = locomotion.get(event['eventId'])
+        if travel is None and event['action'] == 'pass_by':
+            related = [row for row in locomotion.values()
+                       if row.get('sourceCard') == event['sourceCard']
+                       and row.get('subject') == event.get('subject') and row.get('target') == event.get('target')
+                       and any(row.get('interval') == [track['start'], track['end']]
+                               for track in execution['tracks'])]
+            if len(related) == 1:
+                travel = related[0]
         if travel:
             result = travel['trajectoryStatus']
             reason = travel.get('reason')

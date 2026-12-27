@@ -551,6 +551,10 @@ def object_reference_candidates(subjects, value, *, kind=None):
         for name in (ident,label,*re.split(r'[_\s/·,():：]+',ident+' '+label)):
             if len(name.strip())>=2:aliases.setdefault(key(name),set()).add(ident)
     matched = aliases.get(key(value), named_candidates)
+    if not matched and kind == 'prop' and (category := scene_prop_key(value)):
+        # Resolve vocabulary aliases consistently before checking uniqueness.
+        return {ident for ident, item in objects.items()
+                if item.get('kind') == 'prop' and scene_prop_key(item) == category}
     if matched or kind not in (None, 'human'):
         return matched
     from ..assets.asset_object_bindings import character_gender
@@ -1358,7 +1362,22 @@ def restore_source_gaze(design, request):
                 continue
             active = [row for row in tracks if row['subject'] == actor
                       and row['start'] < shot['end'] and row['end'] > shot['start']]
-            if any(row.get('target') == target and scene_is_gaze(row) for row in active):
+            matching = [row for row in active if row.get('target') == target and (
+                scene_is_gaze(row) or row['action'] == 'turn' and row.get('bodyPart') is None)]
+            if matching:
+                scans = [row for row in matching if (row['action'] == 'look_around'
+                         or row['action'] == 'turn' and row.get('bodyPart') is None)
+                         and row.get('sourceCard') in (None, card['card'])
+                         and not re.search(r'몸(?:을|통을)|\b(?:turn(?:s|ed|ing)? (?:his|her|their) body|full body turn)\b',
+                                           cue['sourceQuote'], re.I)]
+                if len(matching) == len(scans) == 1:
+                    scan = scans[0]
+                    replacement = {**scan, 'action': 'turn', 'channel': 'gaze',
+                                   'bodyPart': 'head', 'tracking': 'continuous', 'sourceCard': card['card']}
+                    tracks[tracks.index(scan)] = replacement
+                    restored.append({'subject': actor, 'target': target, 'sourceQuote': cue['sourceQuote'],
+                                     'reason': 'source_fixation_replaces_targeted_scan',
+                                     'start': scan['start'], 'end': scan['end']})
                 continue
             travel = [row for row in active if row.get('target') == target and row['action'] in ('walk','run','move')]
             if len(travel) != 1 or any(scene_is_gaze(row) and row['end'] > travel[0]['end'] for row in active):

@@ -392,7 +392,8 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
         if scene.get('sourceBeat') in corrected:scene['sourceCard']=corrected[scene['sourceBeat']]
     represented={s.get('sourceCard') for s in design.get('scenes',[])}
     handoff = semantic_completion_handoff(direction, scene_source,
-        observed_camera_cards=source.get('observedCameraCards', ())) if source.get('sceneDirection') else []
+        observed_camera_cards=source.get('observedCameraCards', ()),
+        measured_travel=(source.get('requiredLocomotion') or {}).get('runtime', ())) if source.get('sceneDirection') else []
     for item in handoff:
         deferred.append({'kind':'unresolved_execution_input','stage':'previs','purpose':'structure',
                          'validationStatus':'unverified',**deepcopy(item)})
@@ -411,10 +412,11 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
     visual_details = ()
     if include_visual_details:
         visual_details = source.get('previsVisualDelegations')
-        if visual_details is None and (reviews := source.get('previsVisualReviews')):
+        if reviews := source.get('previsVisualReviews'):
             from .visual_delegation import classify_visual_details
 
-            _, visual_details = classify_visual_details(source, reviews[-1].get('issues', ()))
+            _, measured_details = classify_visual_details(source, reviews[-1].get('issues', ()))
+            visual_details = [*(visual_details or ()), *(row for row in measured_details if row not in (visual_details or ()))]
     visual_details = visual_details or ()
     deferred.extend(deepcopy(visual_details))
     for issue in (source.get('sceneRenderGate') or {}).get('videoGripDetails', []):
@@ -436,6 +438,12 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
             entry.update(stage='final', time=issue['passageWindow'],
                          implementation='Perform the requested opening and natural hand contact before or during '
                                         'the measured crossing. Preserve the crossing direction and destination.')
+        if (issue.get('handDetailDeferred') is True
+                and all(isinstance(issue.get(key), (int, float)) for key in ('start', 'end'))
+                and issue['start'] < issue['end']):
+            entry.update(stage='final', time=[issue['start'], issue['end']],
+                         implementation='Preserve the measured prop action, timing and final state. '
+                                        'Animate natural finger placement and hand contact with the prop.')
         if issue.get('presentationWindow'):
             entry.update(stage='final', time=issue['presentationWindow'],
                          implementation='Keep the timed pickup and presentation. Animate natural finger contact with the prop.')

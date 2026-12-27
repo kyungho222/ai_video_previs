@@ -30,7 +30,10 @@ greeting performed outside frame fails, as does a group finale that only shows o
 Smooth movement does not excuse focusing on the wrong actor. Check the opening, every action
 interval and the ending. Report missing background objects even if scene JSON omitted them.
 This is a silent simplified 3D blocking previs: do not fail for absent speech, lip sync,
-detailed facial expressions, photorealism, clothing or detailed fingers.
+detailed facial expressions, surface texture, photorealism, clothing or detailed fingers.
+For macro shots assess the requested prop identity, prominence and sustained framing.
+Separate structural mismatches from surface detail or facial expression into distinct findings.
+For a full-body tracking shot showing locomotion, check leg visibility during the moving interval.
 For small controls assess the holding hand, posture, visible result and cut timing.
 Assess the coarse control action itself only in an explicitly requested operation close-up. Judge major body/arm
 action intent; a supported approximation of a hand-heart is acceptable. Do not require constant

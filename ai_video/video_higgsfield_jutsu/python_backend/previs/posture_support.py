@@ -207,7 +207,9 @@ def bind_source_seated_support(direction, issues, *, candidates=()):
     used = {row['id'] for row in subjects}
     reserved = [ident for ident in candidates if ident not in used]
     for index,issue in enumerate(issues):
-        if (issue['kind']!='posture_support_missing' or issue['action'] not in ('sit','sit_up')
+        missing = issue['kind'] == 'posture_support_missing'
+        incompatible_initial = issue['kind'] == 'posture_support_incompatible' and issue['slot'] == -1
+        if (not (missing or incompatible_initial) or issue['action'] not in ('sit','sit_up')
                 or issue['floorSitting']):
             continue
         clauses = [match.strip() for match in re.split(r'[.!?\n]+',issue['source'])
@@ -215,11 +217,16 @@ def bind_source_seated_support(direction, issues, *, candidates=()):
         seats = [(obj['id'],quote) for obj in subjects if obj.get('kind')=='prop'
                  and scene_prop_key(obj) in SEATS
                  for quote in clauses if _mentions_entity(quote,obj)]
+        if incompatible_initial and sum(obj.get('kind') == 'human' for obj in subjects) > 1:
+            from ..scene.scene_execution_links import _is_clause_subject
+
+            actor = next(row for row in subjects if row['id'] == issue['subject'])
+            seats = [(target, quote) for target, quote in seats if _is_clause_subject(quote, actor)]
         ids = {ident for ident, _ in seats}
         if len(ids) == 1:
             target, quote = seats[0]
             patch = {'issue': index, 'target': target, 'sourceQuote': quote}
-        elif not ids and issue['slot'] == -1 and reserved and (
+        elif missing and not ids and issue['slot'] == -1 and reserved and (
                 quote := next((clause for clause in clauses if implicit_chair_evidence(clause)), None)):
             actor = next((row for row in subjects if row['id'] == issue['subject']), None)
             if not actor or not isinstance(actor.get('position'), list):

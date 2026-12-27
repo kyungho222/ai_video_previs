@@ -520,7 +520,7 @@ def _source_camera_movement(text):
         ('locked', r'고정|움직이지\s*않|\blocked\b|\bstatic\b'),
         ('orbit', r'오빗|공전|\borbit\b|주위를?\s*돈'),
         ('pull', r'멀어|뒤로\s*(?:이동|물러)|(?:줌|돌리)\s*아웃|pull[- ]?back|dolly[- ]?out'),
-        ('pan', r'\bpan\b|패닝|팬\s*(?:\(|하|을|으)'),
+        ('pan', r'\bpan\b|패닝|팬\s*(?:\(|하|한|해|했|할|을|으)'),
         ('push', r'접근|다가|(?:줌|돌리)\s*인|push[- ]?in|dolly[- ]?in'),
         ('track', r'추적|트래킹|따라가|따라\s*이동|tracking'),
         ('handheld', r'핸드\s*헬드|\bhand[ -]?held\b|(?:카메라|camera)[^.!?\n]{0,32}(?:흔들|shak\w*)'),
@@ -1546,7 +1546,10 @@ def assess_intent(direction, design, runtime, request, *, corrections=(), measur
                 elif selected:
                     status='matched'
             elif row.get('kind') == 'action':
-                represented = all(any(t['action'] == value and t['subject'] == subject for t in tracks
+                represented = all(any((t['action'] == value or value in ('look', 'gaze')
+                                        and t.get('channel') == 'gaze' and t.get('bodyPart') == 'head'
+                                        and t.get('target') and t['action'] == 'turn')
+                                       and t['subject'] == subject for t in tracks
                                      if any(t['start'] < s['end'] and t['end'] > s['start'] for s in selected)) for subject in subjects)
                 if not represented:
                     status = 'mismatch'

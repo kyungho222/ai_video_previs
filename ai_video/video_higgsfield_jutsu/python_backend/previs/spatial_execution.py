@@ -929,7 +929,9 @@ async def run_spatial(job, client, request, history, emit):
         for row in trace:
             if row["requirementId"] in selection["requirementIds"]:
                 row.setdefault("executionTracks", []).append({"index": index, "actionId": selection["id"],
-                                                              "start": track["start"], "end": track["end"]})
+                                                              "start": track["start"], "end": track["end"],
+                                                              "subject": track["subject"], "action": track["action"],
+                                                              "target": track.get("target")})
     job.update(sceneDesign=plan, plan=legacy_plan(plan), sceneAdapter={
         "status": "execution_ready", "unresolved": [], "executionIntegrity": {"passed": True, "issues": []}},
         sceneDirection=None, serverSceneCorrection={"runtime": {}, "changes": []},

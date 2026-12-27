@@ -537,26 +537,9 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                 job['sceneRenderGate'] = {'status': 'blocked_spatial_preflight', 'issues': missing}
                 emit('checkpoint', None)
                 raise SceneQualityGateError('Blender 실행 전에 필수 공간·촬영 대상 누락을 확인했습니다.')
-    if not resume_prepared:
-        if spatial_auto and scoped_quality and job.get('sceneDirection') and correction_request is not None:
-            design, findings = await repair_preflight(correction_request, job, design, blocking_source, emit)
-            emit('log', f'[previs-validation] 공간 확정 후 행동·카메라 대조 · {len(findings)}건')
-        try:
-            gate_required_locomotion(job, blocking_source, design, emit)
-        except SceneQualityGateError:
-            from .event_trace import record_execution as trace_execution
-            trace_execution(job, blocking_source, design)
-            if spatial_auto:
-                from .spatial_phases import record_execution
-                record_execution(job, design, behavior_issues=job['sceneRenderGate'].get('issues') or
-                                 [{'kind': 'required_locomotion_unconfirmed'}])
-            raise
-        from .hybrid_motion import prepare_motion
-        motion_code = await prepare_motion(review_request, job, design, emit)
-        hybrid = job.get('hybridMotion') or {}
-        if job.get('previsPartialExecution') and hybrid.get('status') == 'skipped':
-            record_previs_validation_skip(job, 'dynamic_motion',
-                                          [{'reason': hybrid.get('reason'), 'tracks': hybrid.get('tracks', [])}], emit)
+    if not resume_prepared and spatial_auto and scoped_quality and job.get('sceneDirection') and correction_request is not None:
+        design, findings = await repair_preflight(correction_request, job, design, blocking_source, emit)
+        emit('log', f'[previs-validation] 공간 확정 후 행동·카메라 대조 · {len(findings)}건')
     if job.get('previsExecution') == 'spatial_v1' and not resume_prepared:
         from .spatial_integration import frame_required_runs, preserve_source_floor_seats, reserve_medium_reframes
         from .interaction_staging import preserve_authored_card_clock
@@ -600,22 +583,60 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
 
         frame_floor_seat_transitions(design)
         job['previsPursuitGroups'] = stage_pursuit_groups(design, job.get('objectRegistry') or {'objects': []})
-    compile_options = {'motion_code': motion_code, 'display_changes': display_changes, 'control_holds': control_holds,
-                       'pursuit_groups': job.get('previsPursuitGroups', ()),
-                       'body_expressions': job.get('previsExecution') == 'spatial_v1'}
     job['previsControlHolds'] = control_holds
     if display_changes:
         job['previsDisplayChanges'] = display_changes
     else:
         job.pop('previsDisplayChanges', None)
-    if not resume_prepared or not (job.get('requiredEventTrace') or {}).get('attempts'):
-        from .event_trace import record_execution as trace_execution
-        trace_execution(job, blocking_source, design)
-    from ..scene.track_timing import validate_execution_timing
-    design, timing_changes = validate_execution_timing(design, job['duration'])
+    from ..scene.track_timing import validate_execution_timing, validate_partial_execution
+    validate_timing = validate_partial_execution if job.get('previsPartialExecution') else validate_execution_timing
+    design, timing_changes = validate_timing(design, job['duration'])
     if timing_changes:
         job.setdefault('executionTimingRepairs', []).extend(timing_changes)
         emit('log', f'[previs-timing] 제출 전 충돌 동작 보정 · {len(timing_changes)}건 · 씬·카메라 유지')
+    if not resume_prepared:
+        from .locomotion_repair import repair_required_travel
+        design, travel_changes = repair_required_travel(job, blocking_source, design)
+        if travel_changes:
+            job.setdefault('executionTimingRepairs', []).extend(travel_changes)
+            emit('log', f'[previs-locomotion] 필수 이동 경로 보정 · {len(travel_changes)}건')
+        from .source_camera_cues import apply_source_camera_cues
+        from ..scene.scene_contract import SceneValidationError, validate_scene as validate_final_timeline
+        candidate = deepcopy(design)
+        if camera_cues := apply_source_camera_cues(candidate, blocking_source, job.get('scenarioDirection')):
+            try:
+                design = validate_final_timeline(candidate, job['duration'])
+            except SceneValidationError as error:
+                record_previs_validation_skip(job, 'source_camera_cues', error.issues, emit)
+            else:
+                job.setdefault('cameraReframePlan', []).extend(camera_cues)
+                emit('log', f'[previs-camera] 원문 매크로·후방 추적·화면 이탈 반영 · {len(camera_cues)}건')
+
+    skipped_tracks = [
+        {**{key: change['before'][key] for key in ('sourceCard', 'subject', 'target', 'action', 'start', 'end')
+            if key in change['before']}, 'reason': change['reason']}
+        for change in job.get('executionTimingRepairs', ())
+        if change['after'] is None
+    ]
+    if skipped_tracks:
+        record_previs_validation_skip(job, 'execution_track', skipped_tracks, emit)
+    if not resume_prepared:
+        from ..scene.scene_ownership import open_initial_books
+
+        if reading := open_initial_books(design, blocking_source):
+            job.setdefault('directionAdjustments', []).extend(reading)
+            emit('log', f'[previs-prop] 원문 기반 초기 펼침 상태 연결 · {len(reading)}건')
+    gate_required_locomotion(job, blocking_source, design, emit)
+    if not resume_prepared:
+        from .hybrid_motion import prepare_motion
+        motion_code = await prepare_motion(review_request, job, design, emit)
+        hybrid = job.get('hybridMotion') or {}
+        if job.get('previsPartialExecution') and hybrid.get('status') == 'skipped':
+            record_previs_validation_skip(job, 'dynamic_motion',
+                                          [{'reason': hybrid.get('reason'), 'tracks': hybrid.get('tracks', [])}], emit)
+    compile_options = {'motion_code': motion_code, 'display_changes': display_changes, 'control_holds': control_holds,
+                       'pursuit_groups': job.get('previsPursuitGroups', ()),
+                       'body_expressions': job.get('previsExecution') == 'spatial_v1'}
     code = compile_scene(design, job['duration'], job['aspect'], job_id=job['id'], **compile_options)
     # Parse/compile locally before any project mutation; model strings are literals only.
     compile(code, '<server-owned-scene>', 'exec')
@@ -639,8 +660,18 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     job['sceneDesign'] = design
     job['preparedExecution'] = {'source': blocking_source, 'measurements': measurement_direction,
                                 'motionCode': motion_code}
-    emit('checkpoint', None)
     check_cloud_python_size(prepared_code)
+    if coverage := job.get('designCoverage'):
+        from ..scene.scene_execution_audit import required_event_coverage
+        final_gaps = source_design_gaps(blocking_source, design)
+        raw_direction = job.get('rawSceneDirection') or job.get('sceneDirection') or {}
+        coverage.update(status='issues_found' if final_gaps else 'no_gaps_detected', issues=final_gaps,
+                        requiredEvents=required_event_coverage(
+                            job.get('sourceRequiredEvents', ()), raw_direction, design, source=blocking_source))
+    if not resume_prepared or timing_changes or not (job.get('requiredEventTrace') or {}).get('attempts'):
+        from .event_trace import record_execution as trace_execution
+        trace_execution(job, blocking_source, design)
+    emit('checkpoint', None)
     # Compare the executed tracks with the spatial plan actually submitted to Blender.
     # Source requirements and evaluated measurements are still audited independently.
     execution_baseline = deepcopy(design) if job.get('previsExecution') == 'spatial_v1' else None
@@ -656,6 +687,10 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         record_execution_states(job, design, control_holds, runtime)
         if coverage := job.get('designCoverage'):
             reconcile_measured_possession(coverage, job['eventStateDesign'], control_holds)
+    from ..scene.scene_passage import classify_frame_departures
+    departures = classify_frame_departures(design, runtime, blocking_source)
+    if departures:
+        runtime['frameDepartures'] = departures
     if shot_design := job.get('spatialShotDesign'):
         samples = runtime.get('cameraSamples') or []
         shot_design['measured'] = []
@@ -668,8 +703,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             })
         shot_design['runtimeAdjustments'] = deepcopy(runtime.get('cameraMotionWarnings') or [])
         shot_design['directionChecks'] = deepcopy(runtime.get('cameraDirection') or [])
-        from ..scene.scene_passage import classify_frame_departures
-        shot_design['frameDepartures'] = classify_frame_departures(design, runtime, blocking_source)
+        shot_design['frameDepartures'] = departures
     from .event_trace import event_rows, record_measurements as trace_measurements
     try:
         gate_required_locomotion(job, blocking_source, design, emit, runtime=runtime)
@@ -766,7 +800,8 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                   if sample['frame'] == row['frame']), None) not in camera_failures})
     job['observedCameraCards'] = observed_camera_cards
     missing_execution = semantic_completion_handoff(job['sceneDirection'], job.get('request',''),
-        observed_camera_cards=observed_camera_cards) if job.get('sceneDirection') else []
+        observed_camera_cards=observed_camera_cards,
+        measured_travel=(job.get('requiredLocomotion') or {}).get('runtime', ())) if job.get('sceneDirection') else []
     if missing_execution:
         quality['status']='mismatch'
         quality['issues'].extend(i for i in missing_execution if i not in quality['issues'])

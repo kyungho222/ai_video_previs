@@ -79,6 +79,30 @@ def _rpc_diagnostic(error):
             for key, expected in (('status', int), ('retryable', bool), ('retryAfterSeconds', int)):
                 if type(detail.get(key)) is expected:
                     diagnostic[key] = detail[key]
+            upstream = detail.get('cause')
+            if isinstance(upstream, dict):
+                code = upstream.get('code')
+                if isinstance(code, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{2,63}', code):
+                    diagnostic['upstreamCode'] = code
+                if type(upstream.get('status')) is int:
+                    diagnostic['upstreamStatus'] = upstream['status']
+            request_id = detail.get('requestId') or data.get('requestId')
+            if isinstance(request_id, str) and re.fullmatch(r'(?:req[_-][a-zA-Z0-9_-]{6,64}|[a-fA-F0-9-]{16,64})', request_id):
+                diagnostic['remoteRequestId'] = request_id
+            # Retain a provider-reported reason without logging arbitrary error
+            # text, which can include credentials and private URLs.
+            message = detail.get('message')
+            if isinstance(message, str):
+                for reason, pattern in (
+                    ('project_limit', r'project (?:quota|limit)|maximum number of projects'),
+                    ('queue_full', r'queue (?:is )?full|queue capacity'),
+                    ('concurrency_limit', r'concurren(?:t|cy) (?:request |job )?limit'),
+                    ('credit_limit', r'insufficient credits|out of credits'),
+                    ('rate_limit', r'rate.limit|too many requests'),
+                ):
+                    if re.search(pattern, message, re.I):
+                        diagnostic['remoteReason'] = reason
+                        break
     return diagnostic
 
 

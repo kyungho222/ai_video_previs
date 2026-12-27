@@ -248,7 +248,7 @@ def _scene_runtime_source(path, plan):
 
     if not any(t.get('passage') for t in tracks):
         unused['_scene_gate_passages'] = 'None'
-    if not any('signalSwitchAt' in s or 'doorOpenAt' in s or s.get('doorInitialOpen') for s in plan['subjects']):
+    if not any('signalSwitchAt' in s or 'doorOpenAt' in s or s.get('doorInitialOpen') or s.get('bookInitialOpen') for s in plan['subjects']):
         unused['_scene_animate_fixtures'] = '[]'
     if not any(track.get('faceCamera') and track['action'] == 'turn' and track.get('bodyPart') != 'head'
                for track in tracks):
@@ -326,7 +326,8 @@ def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, bo
         _scene_prop_source(resources / 'scene_props.py', plan),
         _runtime_source(resources / 'scene_visibility_policy.py'),
         _interaction_source(resources / 'scene_interaction.py', actions, initial_hinge=any(
-            subject.get('doorInitialOpen') and scene_prop_key(subject) in ('door','fridge')
+            (subject.get('doorInitialOpen') and scene_prop_key(subject) in ('door','fridge'))
+            or (subject.get('bookInitialOpen') and scene_prop_key(subject) == 'book')
             for subject in plan['subjects']), has_passage=any(track.get('passage') for track in plan['tracks'])),
     ]
     if not actions.isdisjoint(ENVIRONMENT_PROP_ACTIONS):

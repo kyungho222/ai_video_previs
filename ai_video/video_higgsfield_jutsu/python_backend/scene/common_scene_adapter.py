@@ -465,6 +465,18 @@ def inherit_action_positions(direction, *, source='', recover_invalid=False):
             if name in ('walk', 'run') and registered_target and not motion:
                 action['motion'] = {'reference': 'target', 'mode': 'approach', 'distance': None, 'evidence': None}
             fallback = positions[actor] if channel in ('movement', 'posture') else beat_start[actor]
+            # Keep the authored travel slot for the spatial path solver. An
+            # inherited root is a placeholder and does not prove displacement.
+            if (source_travel and name == source_travel['action'] and name in ('walk', 'run')
+                    and objects[actor]['kind'] == 'human' and not source_travel.get('target')
+                    and target is None and not action.get('interactionTarget')
+                    and not motion and missing
+                    and not re.search(r'좌표|\bcoordinates?\b', source_travel['sourceQuote'], re.I)):
+                action['position'] = fallback[:]
+                changes.append({'path': path + '.position', 'after': action['position'],
+                                'reason': 'source_locomotion_reserved_for_spatial_solver',
+                                'eventId': source_travel['eventId']})
+                continue
             if isinstance(name, str) and name in travel_actions and not can_resolve:
                 original = deepcopy(action)
                 replacement = {key: action[key] for key in ('subject', 'yaw', 'role') if key in action}

@@ -113,15 +113,32 @@ def stays_in_rooms(start, end, rooms):
     return last >= 1 - 1e-6
 
 
-def route(space, start, end, clearance, exempt=()):
+def route(space, start, end, clearance, exempt=(), *, allow_clearance_exit=False):
     obstacles = blockers(space, clearance, exempt)
     rooms = tuple(space.get("roomBounds", {}).values())
+    start_buffers = {}
+    if allow_clearance_exit:
+        # A valid standing root can be within a nearby fixture's buffer.
+        # Permit leaving that buffer on the first edge without crossing its
+        # physical footprint. Every subsequent edge uses the full clearance.
+        start_buffers = {index: raw for index, (expanded, raw) in
+                         enumerate(zip(obstacles, blockers(space, 0, exempt)))
+                         if inside(start, expanded) and not inside(start, raw)}
 
     def allowed(a, b):
-        return (not rooms or stays_in_rooms(a, b, rooms)) and not any(crosses(a, b, rect) for rect in obstacles)
+        if rooms and not stays_in_rooms(a, b, rooms):
+            return False
+        for index, rect in enumerate(obstacles):
+            if not crosses(a, b, rect):
+                continue
+            if a is start and index in start_buffers and (
+                    b is start or not inside(b, rect) and not crosses(a, b, start_buffers[index])):
+                continue
+            return False
+        return True
 
-    if any(not inside(p, space["bounds"], clearance) or not allowed(p, p)
-           for p in (start, end)):
+    if (not inside(start, space["bounds"], clearance) or not allowed(start, start)
+            or not inside(end, space["bounds"], clearance) or not allowed(end, end)):
         raise ValueError("Route endpoint is outside the walkable area.")
     if allowed(start, end):
         return [start, end]

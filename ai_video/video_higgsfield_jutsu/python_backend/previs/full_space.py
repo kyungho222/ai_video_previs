@@ -250,6 +250,27 @@ def _place_static_objects(center, size, bounds, occupied, travel):
     return None
 
 
+def _gaze_only_window_areas(proposal, source):
+    from .spatial_coverage import _WINDOW, _WINDOW_SCENERY, source_coverage
+    import re
+
+    if any(row['kind'] == 'window_view' for row in source_coverage(source)):
+        return set()
+    used = {row['area'] for group in ('environment', 'shots') for row in proposal[group]}
+    unused = set()
+    for area in proposal['areas']:
+        quote = area['sourceQuote']
+        if (area['kind'] != 'exterior' or area['id'] in used or area['imageId']
+                or not quote or quote not in source or not _WINDOW.search(quote)
+                or _WINDOW_SCENERY.search(quote)
+                or not re.search(r'바라|쳐다|시선|\b(?:look|gaze)\w*\b', quote, re.I)):
+            continue
+        links = [row for row in proposal['openings'] if area['id'] in (row['from'], row['to'])]
+        if links and all(row['kind'] == 'window' and row['to'] == area['id'] for row in links):
+            unused.add(area['id'])
+    return unused
+
+
 def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
     from ..resources.scene_props import scene_prop_key
     from .space_prototype.space import physical_set_geometry, identifier
@@ -263,6 +284,12 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
     if not areas:
         raise ValueError('실행 가능한 공간 설계가 없습니다.')
     source = job.get('scenePrompt') or job.get('request', '')
+    gaze_only = _gaze_only_window_areas(proposal, source)
+    if areas.keys() - gaze_only and gaze_only:
+        proposal = {**proposal, 'openings': [row for row in proposal['openings'] if row['to'] not in gaze_only]}
+        for key in gaze_only:
+            del areas[key]
+        report['gazeOnlyAreas'] = sorted(gaze_only)
     images = {row['id'] for row in job.get('spatialBackgroundImages', ()) if row['status'] == 'submitted'}
     primary = next((key for key, row in areas.items() if row['kind'] == 'interior'), next(iter(areas)))
     room_bounds = {}

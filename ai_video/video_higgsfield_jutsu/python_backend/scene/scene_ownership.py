@@ -49,16 +49,37 @@ def normalize_previs_prop_actions(direction, source):
     from .scene_execution_links import _mentions_entity
     from .scene_intent import source_scene_sections
     from .scene_relations import _PLACEMENT_RELEASE
+    from ..scenario.sections import mask_dialogue
 
     cards = source_scene_sections(source)
     objects = {row['id']: row for row in direction.get('subjects', ())}
     initial_grips = direction.get('initialOwnership') or ()
     changes = []
-    for index, beat in enumerate(direction.get('beats', ())):
+    beats = direction.get('beats', ())
+    page_turn = re.compile(r'책장[^.!?。\n]*넘|\bturn(?:s|ed|ing)? (?:a|the|one) page\b', re.I)
+    readable_grips = [(link.get('owner'), link.get('prop')) for link in initial_grips
+                      if isinstance(link, dict) and link.get('prop') in objects
+                      and scene_prop_key(objects[link['prop']]) == 'book']
+    for index, beat in enumerate(beats):
         card = beat.get('card')
         if type(card) is not int or not 0 <= card < len(cards):
             continue
         actions = beat.get('actions', ())
+        if card == 0 and len(readable_grips) == 1 and sum(row.get('card') == card for row in beats) == 1:
+            actor, book = readable_grips[0]
+            lines = re.split(r'[.!?。\n]', mask_dialogue(cards[card]['text']))
+            candidates = [slot for slot, row in enumerate(actions) if row.get('subject') == actor and
+                          (row.get('action') == 'idle' and row.get('target') is None
+                           or row.get('action') == 'read_book' and row.get('target') == book)]
+            other_actors = {row.get('subject') for row in actions if row.get('subject') != actor}
+            if (len(candidates) == 1 and not other_actors
+                    and any(page_turn.search(line) and not re.search(r'넘기지|않는|\b(?:not|never)\b', line, re.I) for line in lines)
+                    and not any(row.get('action') == 'turn_page' and row.get('target') == book for row in actions)):
+                slot = candidates[0]
+                before = actions[slot]['action']
+                actions[slot].update(action='turn_page', target=book, ownership=None)
+                changes.append({'path': f'beats[{index}].actions[{slot}]', 'reason': 'source_initial_page_turn',
+                                'before': before, 'after': 'turn_page', 'target': book})
         absorbed = set()
         for slot, action in enumerate(actions):
             prop = objects.get(action.get('target'))
@@ -108,6 +129,35 @@ def normalize_previs_prop_actions(direction, source):
                     action['interactionTarget'] = None
         if absorbed:
             beat['actions'] = [row for slot, row in enumerate(actions) if slot not in absorbed]
+    return changes
+
+
+def open_initial_books(plan, source):
+    """Carry an already-reading opening state to the articulated cover."""
+    from ..resources.scene_props import scene_prop_key
+    from .scene_execution_links import _mentions_entity
+    from .scene_intent import source_scene_sections
+    from ..scenario.sections import mask_dialogue
+
+    opening = (source_scene_sections(source) or [{'text': source}])[0]['text']
+    clauses = re.split(r'[.!?。\n]', mask_dialogue(opening))
+    books = [row for row in plan['subjects'] if row['kind'] == 'prop' and scene_prop_key(row) == 'book']
+    readable = re.compile(r'읽|책장.*넘|펼쳐져|\b(?:read\w*|turn\w* (?:a|the) page|already open)\b', re.I)
+    conflicts = re.compile(r'읽지|펴지\s*않|닫힌|덮인|펼치|펼친다|\b(?:closed book|unopened|open\w* the book|not read)\b', re.I)
+    holdings = {row['prop'] for row in plan.get('initialOwnership', ())}
+    changes = []
+    for book in books:
+        if book['id'] not in holdings or book.get('bookInitialOpen') is not None:
+            continue
+        evidence = [line.strip() for line in clauses if _mentions_entity(line, book)]
+        if not evidence and len(books) == 1:
+            evidence = [line.strip() for line in clauses if re.search(r'책장.*넘|\bturn\w* (?:a|the) page\b', line, re.I)]
+        quote = next((line for line in evidence if readable.search(line)), None)
+        if not quote or any(conflicts.search(line) and not re.search(r'펼쳐져|already open', line, re.I)
+                            for line in evidence):
+            continue
+        book['bookInitialOpen'] = True
+        changes.append({'subject': book['id'], 'reason': 'source_initial_reading_cover_open', 'sourceQuote': quote})
     return changes
 
 

@@ -394,6 +394,8 @@ def required_locomotion_checks(events, direction, execution, *, source='', runti
     travel = [row for row in events if row['eventId'].startswith('travel_')]
     rows = required_event_coverage(travel, direction, execution, source=source) if travel else []
     frames = ((runtime or {}).get('screenComposition') or {}).get('samples') or []
+    passes = {(event['sourceCard'], event['subject'], event['target'])
+              for event in source_pass_by_requests(source, execution.get('subjects', ()))}
     tracks = execution.get('tracks', ())
     for row in rows:
         interval = row.get('interval')
@@ -411,8 +413,26 @@ def required_locomotion_checks(events, direction, execution, *, source='', runti
                    path=[path[0], *track.get('motionPath', ()), path[-1]], distanceMetres=distance,
                    averageMetresPerSecond=distance / (end - start), minimumSeconds=max(2/24, distance / limit),
                    recommendedSeconds=max(2/24, distance / preferred))
+        motion = track.get('motion') or {}
+        target = row.get('target')
+        passing = (row['sourceCard'], row['subject'], target) in passes
+        approach = (not passing and target is not None and motion.get('reference') == 'target'
+                    and motion.get('mode') in ('approach', 'slow')
+                    and any(obj['id'] == target and obj['kind'] == 'human' for obj in execution['subjects']))
+        if approach or passing:
+            target_start = sample_track(execution, target, start)['position']
+            target_end = sample_track(execution, target, end)['position']
+            before_gap = math.dist(path[0][:2], target_start[:2])
+            after_gap = math.dist(path[-1][:2], target_end[:2])
+            row.update(targetStartPosition=target_start, targetEndPosition=target_end,
+                       startTargetGapMetres=before_gap, endTargetGapMetres=after_gap)
         if distance < .12:
             row['reason'] = 'stationary_root'
+        elif passing and not pass_by_crossed(path[0], target_start, path[-1], target_end):
+            row['reason'] = 'planned_pass_by_not_completed'
+        elif approach and (after_gap >= before_gap - .08 or
+                           after_gap > max(1.4, (motion.get('distance') or 0) + .35)):
+            row['reason'] = 'planned_approach_not_reached'
         elif end - start + 1e-6 < row['minimumSeconds']:
             row['reason'] = 'motion_window_too_short'
         else:
@@ -434,6 +454,31 @@ def required_locomotion_checks(events, direction, execution, *, source='', runti
             row.update(trajectoryStatus='mismatch', reason='measured_travel_shortfall')
         elif math.dist(actual[-1][:2], path[-1][:2]) > max(.25, limit / 24 + .08):
             row.update(trajectoryStatus='mismatch', reason='measured_destination_mismatch')
+        elif math.dist(actual[0][:2], path[0][:2]) > max(.25, limit / 24 + .08):
+            row.update(trajectoryStatus='mismatch', reason='measured_origin_mismatch')
+        elif approach or passing:
+            last_frame = next((frame for frame in frames if frame['time'] == measured[-1][0]), {})
+            target_position = next((obj['worldPosition'] for obj in last_frame.get('subjects', ())
+                                    if obj['id'] == target and 'worldPosition' in obj), None)
+            if target_position is None:
+                row.update(trajectoryStatus='unverified', reason='missing_measured_approach_target')
+            elif passing:
+                first_frame = next((frame for frame in frames if frame['time'] == measured[0][0]), {})
+                target_origin = next((obj['worldPosition'] for obj in first_frame.get('subjects', ())
+                                      if obj['id'] == target and 'worldPosition' in obj), None)
+                if target_origin is None:
+                    row.update(trajectoryStatus='unverified', reason='missing_measured_pass_by_target')
+                elif pass_by_crossed(actual[0], target_origin, actual[-1], target_position):
+                    row['trajectoryStatus'] = 'verified'
+                else:
+                    row.update(trajectoryStatus='mismatch', reason='measured_pass_by_not_completed')
+            else:
+                gap = math.dist(actual[-1][:2], target_position[:2])
+                row['measuredEndTargetGapMetres'] = gap
+                if gap > min(before_gap - .03, after_gap + .25):
+                    row.update(trajectoryStatus='mismatch', reason='measured_approach_not_reached')
+                else:
+                    row['trajectoryStatus'] = 'verified'
         else:
             row['trajectoryStatus'] = 'verified'
     return rows
@@ -493,7 +538,7 @@ def source_pass_by_requests(source, subjects):
         body = _SOURCE_STAGING.split(section['text'], maxsplit=1)[0]
         for match in re.finditer(r'[^.!?。;\n]+', mask_dialogue(body)):
             clause = match[0]
-            action = re.search(r'옆(?:을|으로|에서)?\s+(?:\S+\s+){0,3}지나(?:쳐|가|간|갔)', clause)
+            action = re.search(r'옆(?:을|으로|에서)?\s+(?:\S+\s+){0,3}지나(?:쳐|가|간|갔|(?=\s|$))', clause)
             actor = _SOURCE_ACTOR.search(clause)
             if not action or not actor or actor.end() >= action.start() or _SOURCE_NEGATION.search(clause):
                 continue
@@ -768,13 +813,20 @@ def _audit_interactions(plan, runtime, frames, record):
                       and hand_samples==measured
                       and (not track.get('releaseTarget') or support.get('status') == 'observed')
                       else 'unverified')
+            terminal = result.get('terminalMeasurement') or {}
+            expected, observed = terminal.get('expected'), terminal.get('observed')
+            has_terminal = _measurement_number(expected) and _measurement_number(observed)
+            terminal_matches = has_terminal and abs(expected-observed) <= .02
+            readable_completed = (action in ('read_book', 'turn_page', 'close_book') and result.get('heldReadable')
+                                  and terminal_matches and measured and not result.get('reason')
+                                  and (action == 'read_book' or result.get('changed')))
+            hand_detail = bool(readable_completed and status != 'matched')
             record('prop_interaction', status, **facts, measuredSamples=measured, matchingSamples=matched,
-                   maximumError=result.get('maximumError'), reason=result.get('reason'))
+                   maximumError=result.get('maximumError'), reason=result.get('reason'),
+                   **({'handDetailDeferred': True, 'handSamples': hand_samples} if hand_detail else {}))
             if action in mechanisms:
-                terminal = result.get('terminalMeasurement') or {}
-                expected, observed = terminal.get('expected'), terminal.get('observed')
-                status = ('unverified' if not (_measurement_number(expected) and _measurement_number(observed))
-                          else 'matched' if abs(expected-observed) <= .02 and result.get('status') == 'matched'
+                status = ('unverified' if not has_terminal
+                          else 'matched' if terminal_matches and (result.get('status') == 'matched' or readable_completed)
                           else 'mismatch')
                 record('prop_final_state', status, **facts, expected=expected, observed=observed,
                        measuredFrame=terminal.get('frame'))
@@ -811,6 +863,46 @@ def _audit_interactions(plan, runtime, frames, record):
                    'measuredFrames','blockedFrames','mismatchFrames','maxError')})
 
 
+def measured_rear_pullbacks(plan, runtime):
+    """Measure the final keyed retreat and its change in projected subject size."""
+    from statistics import median
+
+    projection = runtime.get('screenComposition') or {}
+    cameras = runtime.get('cameraSamples') or ()
+    for index, shot in enumerate(plan.get('scenes', ())):
+        policy = shot['camera'].get('directionPolicy') or {}
+        if not policy.get('rearPullback') or len(shot['camera']['focus']) != 1:
+            continue
+        subject, = shot['camera']['focus']
+        report = {'shot':index, 'subject':subject, 'start':shot['start'], 'end':shot['end'], 'status':'unverified'}
+        phases = {row['frame']: row['rearPullback'] for row in cameras
+                  if row.get('shot') == index and 'rearPullback' in row and not row.get('transitioning')
+                  and not ({'Head', 'Torso'} & (row.get('foregroundBlockers') or {}).keys())}
+        sizes = []
+        if projection.get('source') == 'evaluated_blender_geometry':
+            for frame in projection.get('samples', ()):
+                if (phase := phases.get(frame['frame'])) is None:
+                    continue
+                entity = next((row for row in frame['subjects'] if row['id'] == subject), {})
+                box = entity.get('bbox')
+                angle = entity.get('bodyAngle')
+                if box and entity.get('rendered') and entity.get('intersectsFrame') and isinstance(angle, (float, int)):
+                    sizes.append((phase['phase'], box[3] - box[1], angle))
+        opening = [height for phase, height, angle in sizes if phase <= .40]
+        closing = [height for phase, height, angle in sizes if phase >= .85]
+        if opening and closing:
+            angle = min(row[2] for row in sizes)
+            decrease = 1. - median(closing) / max(median(opening), .001)
+            # Compare the final keyed camera with that frame's clear tracking
+            # pose so a last-second occlusion correction cannot fake retreat.
+            tail = [row['distance'] - row['baseDistance'] for row in phases.values() if row['phase'] >= .85]
+            retreat = median(tail) if tail else 0.
+            report.update(projectedHeightDecrease=round(decrease, 4), retreatMetres=round(retreat, 4),
+                          minimumRearAngle=round(angle, 2), openingSamples=len(opening), closingSamples=len(closing),
+                          status='matched' if decrease >= .15 and retreat >= .05 and angle >= 145 else 'mismatch')
+        yield report
+
+
 def audit_execution_measurements(plan, runtime, *, direction=None, source=''):
     frames=(runtime.get('screenComposition') or {}).get('samples') or [];checks=[];issues=[]
     def record(kind,status,**facts):
@@ -820,6 +912,8 @@ def audit_execution_measurements(plan, runtime, *, direction=None, source=''):
     for row in audit_measurement_requirements(plan, frames, direction, source):
         record('source_measurement', **row)
     _audit_interactions(plan, runtime, frames, record)
+    for pullback in measured_rear_pullbacks(plan, runtime):
+        record('rear_pullback', **pullback)
     for subject in plan.get('subjects',[]):
         if not any(s.get('id')==subject['id'] and s.get('worldPosition') is not None for row in frames for s in row['subjects']):
             record('required_measurement_missing','unverified',subject=subject['id'],field='worldPosition')
