@@ -12,6 +12,13 @@ _OPENING = re.compile(r'열(?:고|어|며|었다)|펼(?:쳐|친|친다)|\bopen(?
 _NEGATED = re.compile(r'않|\b(?:not|never)\b', re.I)
 
 
+_GAZE_ACTION = re.compile(
+    r'바라|쳐다|내다보|올려다|내려다|내다\s*본|응시|눈길|시선|고개를\s*돌|눈을\s*맞|응시|주시|힐끗|'
+    r'\b(?:look\w*|gaze\w*|stare\w*|glanc\w*|watch\w*|eye contact|eyes?)\b', re.I)
+def unsupported_gaze_measurement(predicate, quote):
+    return (predicate == 'gaze' and isinstance(quote, str) and not _GAZE_ACTION.search(quote))
+
+
 def _directional_predicate(goal, quote):
     if goal != 'open' or not isinstance(quote, str):
         return goal
@@ -54,7 +61,8 @@ async def extract_measurement_requirements(request, job, plan, source, emit):
                 'instructions': (
                     'Extract all explicit physical outcome checks from the source cards. Inspect the original '
                     'direction even when actions are absent from the animation. Use gaze for looking toward a '
-                    'named target, initial_hold for an item already in hand at the start of the video, '
+                    'named target. Stopping, standing or approaching a target alone does not request gaze. '
+                    'Use initial_hold for an item already in hand at the start of the video, '
                     'acquire for a transition into possession, retain for the same item carried across a cut, '
                     'open for a visible opening transition, close for a visible closing transition, '
                     'and hold_to_chest for cradling an item against the body. '
@@ -185,6 +193,8 @@ def audit_measurement_requirements(plan, frames, direction, source):
         beats = tuple(req.get('beats') or ())
         if not source_quote_match(quote, source):
             yield {'status': 'unverified', 'predicate': goal, 'reason': 'source_evidence_missing'}
+            continue
+        if unsupported_gaze_measurement(goal, quote):
             continue
         original_goal = goal
         goal = _directional_predicate(goal, quote)

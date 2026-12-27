@@ -550,7 +550,19 @@ def object_reference_candidates(subjects, value, *, kind=None):
                 aliases.setdefault(key(letter), set()).add(ident)
         for name in (ident,label,*re.split(r'[_\s/·,():：]+',ident+' '+label)):
             if len(name.strip())>=2:aliases.setdefault(key(name),set()).add(ident)
-    return aliases.get(key(value), named_candidates)
+    matched = aliases.get(key(value), named_candidates)
+    if matched or kind not in (None, 'human'):
+        return matched
+    from ..assets.asset_object_bindings import character_gender
+    role = character_gender(value)
+    if not role:
+        return set()
+    from .object_union import PERSON_TYPES
+    if key(value) not in PERSON_TYPES and key(value) not in ('male', 'female', 'man', 'woman', 'boy', 'girl'):
+        return set()
+    registered = {ident for ident, row in objects.items() if row.get('kind') == 'human'
+                  and re.fullmatch(r'requested_' + role + r'_\d+', ident)}
+    return registered if len(registered) == 1 else set()
 
 
 def normalize_relation_references(design, relations):

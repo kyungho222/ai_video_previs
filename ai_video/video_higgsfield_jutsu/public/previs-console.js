@@ -130,7 +130,7 @@ export function bindUsageDatabaseToggle(toggle, label) {
   return () => toggle.checked;
 }
 
-export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSettings, previsChatModel, refreshChatModels}) {
+export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSettings, previsChatModel, refreshChatModels, localConsole = false}) {
   const $ = id => document.getElementById(id);
   const guideDirectoryButton = $('create-spatial-guide-directory');
   const guideDirectoryStatus = $('spatial-guide-directory-status');
@@ -1306,11 +1306,16 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     autoWardrobe.type = 'checkbox';
     const autoWardrobeField = field('배경에 맞춰 의상 자동 생성', autoWardrobe);
     autoWardrobeField.title = '프리비즈의 배역 중 요청과 에셋에 의상이 지정되지 않은 인물만 적용합니다.';
+    const photoCharacterTest = document.createElement('input');
+    photoCharacterTest.type = 'checkbox';
     const photorealistic = document.createElement('input');
     photorealistic.type = 'checkbox';
     photorealistic.checked = true;
     const photorealisticField = field('실사화 지시', photorealistic);
     settings.append(field('영상모델', providerSelect), field('생성 방식', referenceMode), field('생성 길이(초)', duration), field('해상도', resolution), voiceField, musicField, photorealisticField, autoWardrobeField);
+    if (localConsole) {
+      settings.append(field('사진 기반 실사 캐릭터 2개 이상 허용 (테스트)', photoCharacterTest));
+    }
     const note = document.createElement('p');
     note.className = 'wan-help';
     const guideOverride = document.createElement('input');
@@ -1558,6 +1563,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       photorealisticField.style.display = config.model === DEFAULT_VIDEO_MODEL.model ? '' : 'none';
       photorealistic.disabled = locked;
       autoWardrobe.disabled = locked;
+      photoCharacterTest.disabled = locked;
       if (audioCount > (config.referenceAudioLimit ?? 0)) {
         submit.disabled = true;
         note.textContent += ' 선택한 모델의 배경음악 지원 범위를 확인하세요.';
@@ -1684,6 +1690,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
           spatialInput: spatialInput.value,
           spatialGuideCount: guideCount.value === 'auto' ? 'auto' : Number(guideCount.value)
         };
+        if (localConsole && photoCharacterTest.checked) body.allowMultiplePhotoCharacters = true;
         if (target.model === DEFAULT_VIDEO_MODEL.model) body.photorealistic = photorealistic.checked;
         if ((config.directionProvider ?? config.provider) === 'wan') {
           body.voiceEnabled = voiceEnabled.checked;

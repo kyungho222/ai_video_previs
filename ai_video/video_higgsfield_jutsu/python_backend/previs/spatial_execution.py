@@ -867,10 +867,13 @@ def review_candidate(job, case, selections, schema):
 
 async def run_spatial(job, client, request, history, emit):
     from .execution import run_scene
+    from .event_trace import record_design, record_execution
     from ..scene.scene_contract import legacy_plan
 
     job["sceneRenderGate"] = {"status": "blocked_spatial_validation"}
     case = setup(job)
+    source = case["scenario"]["story"]
+    record_design(job, source)
     packet = selection_request(case["space"], case["scenario"])
     packet["input"]["shots"] = case["scenario"]["shots"]
     space = case["space"]
@@ -890,6 +893,7 @@ async def run_spatial(job, client, request, history, emit):
     job["initialDesignModel"] = (response.get("_model_route") or {}).get("model") or response.get("model")
     selections = extract_scene_object(response)
     trace = review_candidate(job, case, selections, packet["schema"])
+    record_design(job, source)
     try:
         plan, _, motion, review = build({**case, "selections": selections}, Stages())
     except (TypeError, ValueError, KeyError) as error:
@@ -897,6 +901,7 @@ async def run_spatial(job, client, request, history, emit):
             if row["design"] == "present":
                 row["execution"] = "execution_conversion_failed"
         job["spatialExecutionError"] = str(error)
+        record_execution(job, source, {})
         raise
     outcomes = implementation(motion["direction"], motion)
     job["spatialImplementation"] = outcomes

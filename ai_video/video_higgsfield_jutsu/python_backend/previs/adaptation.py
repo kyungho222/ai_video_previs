@@ -109,6 +109,9 @@ def prepare_source_dialogue(design, source, duration, registry=(), *, text_requi
     for cue in vocal['cues']:
         cues_by_card.setdefault(cue.get('sourceScene'), []).append(cue)
     unresolved_cards = {row.get('sourceScene') for row in issues}
+    windows = {}
+    for index, shot in enumerate(design['scenes']):
+        windows.setdefault(card_for(shot, index), []).append(shot)
     changes=[]
     changed=0
     kept=[]
@@ -125,6 +128,17 @@ def prepare_source_dialogue(design, source, duration, registry=(), *, text_requi
                     changed += 1
                     changes.append({'reason':'unassigned_previs_speech', 'before':[track], 'after':[]})
                     continue
+                owned = windows.get(card, ())
+                if owned and all(abs(a['end']-b['start']) <= 1e-6 for a,b in zip(owned, owned[1:])):
+                    # Generic track repair can stretch a duplicate vocal track into the next card.
+                    # Keep each resolved speaker's proxy inside its own confirmed source window.
+                    a = max(track['start'], owned[0]['start'])
+                    b = min(track['end'], owned[-1]['end'])
+                    if (a,b) != (track['start'],track['end']):
+                        pieces = [{**track, 'start':a, 'end':b}] if b-a >= 1/24-1e-9 else []
+                        changed += 1
+                        changes.append({'reason':'source_dialogue_window_ownership', 'before':[track], 'after':pieces})
+            before_silence = pieces
             for shot in silent_shots:
                 parts=[]
                 for piece in pieces:
@@ -137,9 +151,9 @@ def prepare_source_dialogue(design, source, duration, registry=(), *, text_requi
                     if b-shot['end']>=1/24-1e-9:
                         parts.append({**piece,'start':shot['end']})
                 pieces=parts
-            if pieces!=[track]:
+            if pieces!=before_silence:
                 changed+=1
-                changes.append({'reason':'source_dialogue_silence','before':[track],'after':pieces})
+                changes.append({'reason':'source_dialogue_silence','before':before_silence,'after':pieces})
         kept.extend(pieces)
     if changed:
         design=validate_scene({**design,'tracks':sorted(kept,key=lambda track:track['start'])},duration)
@@ -253,7 +267,11 @@ def prepare_execution(design, job, emit):
     context_reports=[]
     if isinstance(design.get('spatialContext'),dict):
         design=retain_spatial_context(design,design['spatialContext'].get('relations') or [],diagnostics=context_reports)
-    design = validate_scene(design, job['duration'], scene_count)
+    from ..scene.track_timing import validate_execution_timing
+    design, timing_changes = validate_execution_timing(design, job['duration'], scene_count)
+    if timing_changes:
+        job.setdefault('executionTimingRepairs', []).extend(timing_changes)
+        emit('log', f'[previs-timing] 충돌 동작 구간 보정 · {len(timing_changes)}건 · 씬·카메라 유지')
     try:
         prepared = prepare_scene_execution(design,
             relations=(job.get('sceneDirection') or {}).get('relations') or [],
@@ -372,7 +390,11 @@ def prepare_execution(design, job, emit):
     job['sceneAdapter']['cameraTargets'] = camera_targets
     if camera_targets:
         emit('log', '[previs-camera-targets] ' + json.dumps(camera_targets,ensure_ascii=False))
-    design = validate_scene(design, job['duration'], scene_count)
+    from ..scene.track_timing import validate_execution_timing
+    design, timing_changes = validate_execution_timing(design, job['duration'], scene_count)
+    if timing_changes:
+        job.setdefault('executionTimingRepairs', []).extend(timing_changes)
+        emit('log', f'[previs-timing] 충돌 동작 구간 보정 · {len(timing_changes)}건 · 씬·카메라 유지')
     from ..scene.scene_direction import direction_candidate
     from ..scene.scene_execution_audit import audit_execution_fields
     expected=direction_candidate(job['sceneDirection'],job['duration'],
@@ -393,6 +415,12 @@ def prepare_execution(design, job, emit):
             if not design.get('executionConstraints'):
                 design['executionConstraints']={'distances':distances}
                 job['sceneState']['validationConditionRecovery']={'reason':'source_confirmed_distance_conditions','distances':distances,'aiCalls':0}
+    if job.get('previsExecution') == 'spatial_v1':
+        from .interaction_staging import preserve_authored_card_clock
+
+        if retimed := preserve_authored_card_clock(design, source):
+            job['sourceCardTimingRecovery'] = retimed
+            preserve_authored_card_clock(expected, source)
     design, dialogue = prepare_source_dialogue(design, source, job['duration'],
         (job.get('objectRegistry') or {}).get('objects', []),
         text_requirements=(job.get('sceneDirection') or {}).get('requirements', ()))
@@ -402,7 +430,9 @@ def prepare_execution(design, job, emit):
                     f"트랙 보정 {dialogue['recoveredTracks']}개 · 무음 위반 제거 {dialogue.get('removedSilentTracks', 0)}개"
                     f" · 미확정 {len(dialogue['issues'])}건")
         job['sceneAdapter']['unresolved'].extend(dialogue['issues'])
-    design=validate_scene(design,job['duration'],scene_count)
+    design, timing_changes = validate_execution_timing(design, job['duration'], scene_count)
+    if timing_changes:
+        job.setdefault('executionTimingRepairs', []).extend(timing_changes)
     from ..scene.scene_execution_audit import apply_dialogue_plan_changes
     expected=apply_dialogue_plan_changes(expected,dialogue.get('changes',[]))
     job['sceneAdapter']['executionIntegrity']=audit_execution_fields(expected,design,

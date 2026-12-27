@@ -1,5 +1,6 @@
 """Existing AI direction call and bounded Python recovery; no remote scene mutations."""
 import json
+import re
 import time
 import hashlib
 from ..policy.creative_policy import FRONT_CAMERA_RULE, KOREAN_ATMOSPHERE_RULE
@@ -324,6 +325,10 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                                                      confirmed_cast=job.get('previsCast', ()),
                                                      fixed_cast=bool((job.get('movieProductionContext') or {}).get('sceneCastConfirmed')))
     registry = job['objectRegistry']
+    if not repairing and not revising and job.get('previsExecution') == 'spatial_v1':
+        from .pursuit_groups import register_pursuit_groups
+
+        register_pursuit_groups(registry, registry_source)
     if context := job.get('movieProductionContext'):
         from ..movie_production import previs_movie_direction
         payload.update(previs_movie_direction(context, registry['objects']))
@@ -397,7 +402,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         # A numbered patch may name only the edited cards. It does not define the output inventory.
         cards = []
     compact_spatial = not repairing and not revising and job.get('previsExecution') == 'spatial_v1' and job.get('spatialLayout') is None
-    group_cards = bool(job.get('regenerateIncomplete') and cards and not repairing and not compact_spatial)
+    group_cards = bool(cards and not repairing and (job.get('regenerateIncomplete') or compact_spatial))
     if job.get('scenarioDirection'):
         payload['directionUse'] = ('Preserve the approved story and explicit timing. A speak action is only a preview '
                                    'marker for an existing utterance. Link dialogue requirements to the exact source '
@@ -430,10 +435,19 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
 
         requirements = source_required_events(registry_source, registry['objects'])
         job['sourceRequiredEvents'] = requirements
-        if requirements:
-            payload['sourceBlockingRequirements'] = requirements
         if cards and gemma_initial and (evidence := initial_direction_evidence(registry_source, cards, registry['objects'])):
             payload['initialDesignEvidence'] = evidence
+    from .event_trace import design_source_events, record_design
+    if not repairing:
+        record_design(job, registry_source)
+    if trace_events := design_source_events(job, registry_source, {}):
+        payload['sourceBlockingRequirements'] = trace_events
+    event_state_design = gemma_initial
+    if event_state_design:
+        from .event_states import INSTRUCTIONS as EVENT_STATE_INSTRUCTIONS, add_wire_schema, assess_states, reconcile_states, source_expectations
+
+        state_requirements = source_expectations(registry_source, registry['objects'], trace_events)
+        payload['sourceEventStates'] = state_requirements
     if repairing:
         payload.pop('pythonExtractedHints')
         payload.pop('history')
@@ -488,6 +502,22 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
     if compact_spatial:
         from .spatial_phases import SEMANTIC_INSTRUCTIONS
         instructions = SEMANTIC_INSTRUCTIONS + '\n' + KOREAN_ATMOSPHERE_RULE + '\n' + FRONT_CAMERA_RULE
+    if group_cards:
+        instructions += (' Fill every beatsByCard outputGroup before returning. Put each beat only in its own '
+                         'source group. Requirements reference zero-based beat indices across groups in source order.')
+    if not repairing or trace_events:
+        instructions += (
+            ' In requirements, reuse sourceBlockingRequirements.eventId for each corresponding action '
+            'and link its beat indices. For other explicit essential actions or state changes, add an action '
+            'requirement with exact sourceQuote, subjects and linked beats. Use the corresponding action enum '
+            'as value when available. If the scene has no implementing beat, leave beats empty.'
+        )
+    if registry.get('pursuitGroups'):
+        instructions += (' For each registry pursuitGroups entry, use every distinct member on the specified source card '
+                         'to chase its subject. Keep the separately registered lead actors and group members distinct. '
+                         'Frame both the runner and pursuing group in a tracking shot. Group members do not speak.')
+    if event_state_design:
+        instructions += EVENT_STATE_INSTRUCTIONS
     if cards and card_references:
         instructions += (' sourceCards.requestTextRange is a zero-based [start,end) character span in request;'
                          ' use that original card text as evidence. Include explicit camera-only cards too.')
@@ -503,6 +533,8 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             'text': {'format': {'type': 'json_schema', 'name': 'previs_scene_design',
                                 'strict': True, 'schema': direction_wire_schema(source=registry_source, object_registry=job['objectRegistry'], sections=cards, assets=candidates if not repairing else (), group_cards=group_cards)}},
         }
+        if event_state_design:
+            add_wire_schema(body['text']['format']['schema'])
         if spatial_design:
             from .full_space import SPATIAL_INSTRUCTIONS, spatial_schema
             from .spatial_execution import connected_stage_schema
@@ -599,12 +631,39 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             asset_proposals = value.get('assetBindings', []) if isinstance(value, dict) and not repairing else []
             if isinstance(value, dict) and 'assetBindings' in value:
                 value = {key: item for key, item in value.items() if key != 'assetBindings'}
+            if compact_spatial and isinstance(value.get('beats'), list):
+                beats = value['beats']
+                value['beats'] = [beat for beat in beats if not (
+                    isinstance(beat, dict) and beat.get('card') is None
+                    and not any(beat.get(key) for key in ('intent', 'actions', 'seconds', 'sourceQuote'))
+                    and not any((beat.get('camera') or {}).get(key) for key in ('focus', 'directionEvidence'))
+                )]
+                if len(value['beats']) != len(beats):
+                    for extra in beats:
+                        if extra in value['beats'] or not isinstance(extra, dict):
+                            continue
+                        for field in ('requirements', 'initialOwnership', 'appearanceDefaults', 'relations', 'eventStates'):
+                            if extra.get(field) and not value.get(field):
+                                value[field] = extra[field]
+                    emit('log', '[previs-validation] 원문 카드와 내용이 없는 빈 비트 제외')
             if compact_spatial:
                 from .spatial_phases import hydrate_direction
                 candidate = hydrate_direction(value, registry_source)
             else:
                 candidate = deepcopy(value)
-            job['rawSceneDirection'] = deepcopy(candidate)
+            if event_state_design:
+                authored_states = candidate.pop('eventStates', None)
+                job['rawSceneDirection'] = deepcopy(candidate)
+                state_audit = assess_states(authored_states, state_requirements, candidate,
+                                            registry_source, registry['objects'])
+                reconcile_states(state_audit, candidate)
+                job['eventStateDesign'] = state_audit
+                emit('log', f"[previs-validation] 필수 사건 상태 · 보정 {len(state_audit['corrections'])}건 "
+                            f"· 미해결 {len(state_audit['remainingIssues'])}건")
+            else:
+                job['rawSceneDirection'] = deepcopy(candidate)
+            if not repairing:
+                record_design(job, registry_source, candidate)
             if job.get('previsExecution') == 'spatial_v1':
                 from .spatial_execution import bind_initial_room_positions, bind_spatial_camera_focus, bind_spatial_passage_references
                 from .spatial_route_chain import bind_environment_ids, prepare_internal_route_references
@@ -635,6 +694,8 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                 gemma_initial or job.get('previsMode') == 'gemma_json'
             ):
                 from .posture_support import bind_source_seated_support, posture_support_issues, repair_posture_support
+                from ..scene.scene_intent import normalize_ground_seats
+                job.setdefault('directionAdjustments', []).extend(normalize_ground_seats(candidate, registry_source))
                 findings = posture_support_issues(candidate, registry_source)
                 job['postureSupportDesign'] = {'issues': findings}
                 if findings:
@@ -658,10 +719,22 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                 from ..scene.scene_ownership import normalize_previs_prop_actions
                 job.setdefault('directionAdjustments', []).extend(normalize_previs_prop_actions(candidate, registry_source))
             registered = _registered_direction(candidate, job, registry_source,stage='raw_registry',emit=emit,warning_only=True)
+            source_roles = {row['id']: row['label'] for row in registry['objects']
+                            if row['kind'] == 'human'
+                            and row.get('source') in ('prompt', 'pursuit_group')
+                            and re.search(r'[가-힣]', row['label'])}
+            for subject in registered.get('subjects', ()):
+                label = subject.get('label', '')
+                if (subject['id'] in source_roles and re.search(r'[A-Za-z]', label)
+                        and not re.search(r'[가-힣]', label) and label not in registry_source):
+                    subject['label'] = source_roles[subject['id']]
             adapter_source = current_request if revising else request_sources(current_request, history)
             adapter_args = {'duration': job['duration'], 'titles': job.get('scenarioTitles') or ()}
             adapter_input = {**response, 'structuredContent': registered}
-            if job.get('regenerateIncomplete'):
+            represented_cards = {beat.get('card') for beat in registered.get('beats', ())
+                                 if isinstance(beat, dict) and beat.get('actions')}
+            missing_cards = set(range(len(cards))) - represented_cards
+            if job.get('regenerateIncomplete') and not missing_cards:
                 from ..scene.common_scene_adapter import adapt_scene_response
                 adapted = adapt_scene_response(adapter_input, request=adapter_source, **adapter_args)
             else:

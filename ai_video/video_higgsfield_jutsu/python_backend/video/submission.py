@@ -481,6 +481,17 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         "promptPolicyVersion": PROMPT_POLICY_VERSION,
         "promptExtend": capabilities.prompt_extend,
     })
+    from ..previs.event_trace import submission_trace
+    if event_trace := submission_trace(source_scene_reference(self.service, job['source']) or {},
+                                       submitted_prompt, model=capabilities.model, before=prepared['prompt'],
+                                       source_job_id=job['source'].get('jobId')):
+        metadata['requiredEventTrace'] = event_trace
+        unresolved = sum(row['submission']['status'] == 'unverified' for row in event_trace['events'])
+        logging.getLogger('uvicorn.error').info(
+            '[video-event-trace] 작업 %s · 프리비즈 %s · 필수 사건 %d건 · 제출문 근거 미확인 %d건',
+            job_id, event_trace['sourceJobId'], len(event_trace['events']), unresolved)
+    else:
+        metadata.pop('requiredEventTrace', None)
     update(metadata=metadata)
     await asyncio.to_thread(bind_source_identity, job["source"], reference, metadata["sourceIdentity"])
     if contract:
@@ -542,6 +553,8 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         final_prompt=submitted_prompt,
         **extra,
     )
+    if event_trace:
+        event_trace.update(status='accepted', providerTaskId=task_id)
     delivery['payloadStatus'] = 'accepted'
     delivery['acceptedTaskId'] = task_id
     if direction:

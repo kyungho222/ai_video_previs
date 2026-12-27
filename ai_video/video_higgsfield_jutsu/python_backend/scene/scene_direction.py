@@ -492,14 +492,22 @@ def prepare_direction(value, adjustments=None):
     beats = result.get('beats')
     if not isinstance(beats, list):
         return result
+    props = {row['id'] for row in result.get('subjects') or ()
+             if isinstance(row, dict) and row.get('kind') == 'prop' and 'id' in row}
     for index, beat in enumerate(beats):
         if not isinstance(beat, dict) or not isinstance(beat.get('actions'), list):
             continue
         if beat.get('purpose') in ('wait','introduction'):
             continue
+        speakers = {action['subject'] for action in beat['actions'] if isinstance(action, dict)
+                    and action.get('action') == 'speak' and isinstance(action.get('subject'), str)}
         for action in beat['actions']:
-            if isinstance(action, dict) and action.get('role') == 'speaker' and action.get('action') == 'idle':
+            if (isinstance(action, dict) and action.get('role') == 'speaker' and action.get('action') == 'idle'
+                    and isinstance(action.get('subject'), str) and action['subject'] not in speakers
+                    and all(not isinstance(action.get(key), str) or action[key] not in props
+                            for key in ('target', 'interactionTarget'))):
                 action['action'] = 'speak'
+                speakers.add(action['subject'])
                 report = {'reason': 'speaker_idle_to_speak', 'beat': index, 'subject': action.get('subject')}
                 if adjustments is not None and report not in adjustments:
                     adjustments.append(report)

@@ -132,7 +132,13 @@ def resolve_scene_flow(design, *, source=None):
     return result,report
 
 
-def validate_scene_flow_measurements(plan, runtime):
+_VISUAL_OUTCOME = re.compile(r'암전|페이드|표정|미소|\b(?:fade\w*|blackout|expression|smil\w*)\b', re.I)
+_SPATIAL_OUTCOME = re.compile(
+    r'이동|도착|향해|다가|들어|나가|멈|앉|눕|서\s*있|일어|걷|달려|뛰어|돌아|내려|올라|위치|좌표|'
+    r'\b(?:move\w*|walk\w*|run\w*|arriv\w*|reach\w*|stop\w*|sit\w*|stand\w*|position|coordinates?)\b', re.I)
+
+
+def validate_scene_flow_measurements(plan, runtime, *, source=None):
     """Use actual near-endpoint samples, never authored goal presence as success."""
     checks=[];issues=[]
     frames=runtime.get('screenComposition',{}).get('samples',[])
@@ -141,6 +147,10 @@ def validate_scene_flow_measurements(plan, runtime):
         if flow.get('mode')=='location_change':
             issues.append({'scene':index,'status':'unverified','reason':'location_activation_not_measured'})
         for goal in flow.get('endStates',[]):
+            quote = goal.get('sourceQuote') or ''
+            if (source and quote and quote in source and not goal.get('target')
+                    and _VISUAL_OUTCOME.search(quote) and not _SPATIAL_OUTCOME.search(quote)):
+                continue
             row={'scene':index,'subject':goal['subject'],'target':goal.get('target'),'status':'unverified'}
             unconfirmed=next((i for i in plan.get('flowResolution',{}).get('issues',[])
                               if i.get('scene')==index and i.get('subject')==goal['subject']

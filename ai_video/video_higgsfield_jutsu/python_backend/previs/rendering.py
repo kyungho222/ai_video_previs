@@ -250,10 +250,14 @@ def completion_outcome(job):
         issues.extend({**row, 'status': row.get('status','unverified'),
                        'completionTarget':row.get('completionTarget','previs_spatial_design')} for row in space_report.get('issues', ()))
     visual_reviews = job.get('previsVisualReviews') or ()
+    visual_details = []
     if visual_reviews:
+        from .visual_delegation import classify_visual_details
+
+        visual_issues, visual_details = classify_visual_details(job, visual_reviews[-1].get('issues', ()))
         issues.extend({**row, 'kind': 'previs_visual_review', 'stage': 'previs_visual_review',
                        'status': 'mismatch' if row['status'] == 'issue' else 'unverified'}
-                      for row in visual_reviews[-1].get('issues', ()))
+                      for row in visual_issues)
         if visual_reviews[-1]['status'] == 'unavailable':
             issues.append({'kind': 'previs_visual_review', 'status': 'unverified',
                            'message': '완성 MP4 프레임 검수를 완료하지 못했습니다.'})
@@ -270,6 +274,9 @@ def completion_outcome(job):
         else:
             issues.append(issue)
     verified_destinations = _measured_spatial_destinations(job)
+    verified_routes = {(row.get('sourceCard'), row.get('subject'), row.get('action'))
+                       for row in (job.get('requiredLocomotion') or {}).get('runtime', ())
+                       if row.get('trajectoryStatus') == 'verified'}
     for warning in job.get('pythonValidationWarnings',[]):
         # A preflight placeholder remains in diagnostics. A measured crossing
         # through the bound opening into the destination settles that warning.
@@ -277,7 +284,7 @@ def completion_outcome(job):
             original = row.get('originalAction') or {}
             cards = row.get('sourceCards') or ()
             if (row.get('reason') == 'unverified_movement_destination' and len(cards) == 1
-                    and (cards[0], original.get('subject'), original.get('action')) in verified_destinations):
+                    and (cards[0], original.get('subject'), original.get('action')) in verified_destinations | verified_routes):
                 continue
             detail = deepcopy(row)
             detail.setdefault('kind', detail.get('reason') or 'python_validation_unmet')
@@ -298,6 +305,12 @@ def completion_outcome(job):
         observed_camera_cards=job.get('observedCameraCards', ())) if job.get('sceneDirection') else []
     for issue in remaining:
         if issue not in issues:issues.append(issue)
+    if job.get('eventStateDesign') and job.get('previsControlHolds'):
+        from .event_states import reconcile_measured_possession
+
+        measured_coverage = {'issues': issues}
+        reconcile_measured_possession(measured_coverage, job['eventStateDesign'], job['previsControlHolds'])
+        issues = measured_coverage['issues']
     from .quality_control import video_grip_detail
     completion_issues = [issue for issue in issues if issue.get('stage') != 'previs_runtime_validation'
                          and not (video_grip_detail(issue) or issue.get('passageDetail'))]
@@ -319,7 +332,8 @@ def completion_outcome(job):
     compliance={'status':'violated' if violated else 'matched_samples' if verified else 'unverified',
                 'issues':issues,'scope':'previs_execution_and_available_measurements'}
     status='incomplete' if incomplete else 'completed' if verified or passage_passed else 'unverified'
-    return {'generationOutcome':'succeeded','completionStatus':status,'requestCompliance':compliance}
+    return {'generationOutcome':'succeeded','completionStatus':status,'requestCompliance':compliance,
+            'previsVisualDelegations':visual_details}
 
 
 def completion_result(job, message="프리비즈 MP4 생성이 완료되었습니다."):
@@ -335,7 +349,7 @@ def completion_result(job, message="프리비즈 MP4 생성이 완료되었습�
     gate = job.get('sceneRenderGate') or {}
     return {"message": message, "media": job["media"], "intentQuality": job.get('intentQuality'),
             "previsValidationSkips": deepcopy(job.get('previsValidationSkips', [])),
-            "previsModelHandoff": bool(job.get('previsValidationSkips') or gate.get('issues') or any(
+            "previsModelHandoff": bool(outcome['previsVisualDelegations'] or job.get('previsValidationSkips') or gate.get('issues') or any(
                 row.get('completionTarget') == 'final_video_model'
                 for row in outcome['requestCompliance']['issues']) or any(
                 row.get('passageDetail') for row in gate.get('videoGripDetails', ()))),

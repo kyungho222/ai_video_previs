@@ -382,7 +382,7 @@ const [{initUsageHistory}, {renderVideoValidation}, {createApiClient}, {initPrev
   import(apiBase + '/usage-history.js?v=development-console'),
   import(apiBase + '/video-validation.js?v=20261214-frame-layout'),
   import(apiBase + '/api-client.js?v=shared-console-api'),
-  import(apiBase + '/previs-console.js?v=console-screenplay')
+  import(apiBase + '/previs-console.js?v=local-photo-character-test')
 ]);
 const {
   apiUrl,
@@ -475,7 +475,7 @@ const getWorkSettings = (modelId = 'sf-model') => ({
   chatbotid: $('sf-chatbotid').value.trim()
 });
 
-const previs = initPrevis({request, apiUrl, renderVideoValidation, previsChatModel, refreshChatModels: loadChatModels,
+const previs = initPrevis({request, apiUrl, renderVideoValidation, localConsole, previsChatModel, refreshChatModels: loadChatModels,
   getWorkSettings: () => getWorkSettings('chat-model')});
 activatePrevis = previs.activateWorkspace;
 if (document.querySelector('[data-console-view="chat"][aria-selected="true"]')) activatePrevis();

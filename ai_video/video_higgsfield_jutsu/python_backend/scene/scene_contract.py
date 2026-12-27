@@ -414,8 +414,8 @@ def validate_scene(value, duration, scene_count=None):
                 fail(path+'.interactionTarget','show_phone requires a distinct registered viewer')
         elif interaction_target is not None and (not isinstance(interaction_target,str)
                 or kinds.get(interaction_target)!='prop' or interaction_target==target
-                or t.get('action') not in DESTINATION_PROP_ACTIONS):
-            fail(path+'.interactionTarget','tool interaction requires a distinct registered destination prop')
+                or (action not in DESTINATION_PROP_ACTIONS and not (action == 'sit' and target is None))):
+            fail(path+'.interactionTarget','interaction requires a distinct registered destination or back support prop')
         if t.get('action') in PROP_ACTIONS and (not isinstance(target,str) or kinds.get(target)!='prop'):
             fail(path+'.target','prop interaction requires a registered prop')
         if t.get('action') in ('sit_up','press_pedal') and kinds.get(target) != 'prop':

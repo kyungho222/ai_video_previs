@@ -341,8 +341,13 @@ def inherit_action_positions(direction, *, source='', recover_invalid=False):
                  and not contract_issues(row.get('position'), VECTOR)}
     objects = {row['id']: row for row in subjects if isinstance(row, dict) and isinstance(row.get('id'), str) and row['id'] in positions}
     travel_actions = {'walk', 'run', 'move', 'fly'}
+    from ..resources.scene_motion import _scene_rotate_xy
     from .scene_execution_audit import source_locomotion_events
+    from .scene_intent import source_scene_sections
+
     travel_events = list(source_locomotion_events(source, subjects))
+    cards = source_scene_sections(source)
+    headings = {ident: row.get('yaw') for ident, row in objects.items()}
     changes = []
     for index, beat in enumerate(beats):
         actions = beat.get('actions') if isinstance(beat, dict) else None
@@ -357,12 +362,16 @@ def inherit_action_positions(direction, *, source='', recover_invalid=False):
             channel = action_channel(name, action.get('bodyPart'))
             motion = action.get('motion') if isinstance(action.get('motion'), dict) else {}
             position = action.get('position')
+            yaw = action.get('yaw')
+            if channel in ('movement', 'posture') and type(yaw) in (int, float) and math.isfinite(yaw):
+                headings[actor] = yaw
             path = f'beats[{index}].actions[{slot}]'
+            source_travel = None
             if name in ('walk', 'run', 'move'):
                 evidence = [row for row in travel_events if row['subject'] == actor
                             and row['sourceCard'] == beat.get('card', 0)]
                 if len(evidence) == 1:
-                    row = evidence[0]
+                    row = source_travel = evidence[0]
                     anchored = row.get('target')
                     can_bind = anchored in beat_start and action.get('target') in (None, anchored)
                     stationary = (isinstance(position, list) and len(position) == 3
@@ -389,7 +398,19 @@ def inherit_action_positions(direction, *, source='', recover_invalid=False):
                     changes.append({'path': path + '.target', 'after': target,
                                     'reason': 'source_movement_target_resolved'})
             missing = position is None or recover_invalid and bool(contract_issues(position, VECTOR))
-            if not missing:
+            stationary = (not contract_issues(position, VECTOR)
+                          and math.dist(position[:2], positions[actor][:2]) < 1e-6)
+            restore_open_travel = (
+                source_travel and name in ('walk', 'run') and objects[actor]['kind'] == 'human'
+                and not source_travel.get('target') and action.get('target') is None
+                and not action.get('interactionTarget') and motion.get('reference') == 'absolute'
+                and motion.get('mode') in (None, 'linear', 'path_follow')
+                and type(motion.get('distance')) in (int, float) and math.isfinite(motion['distance'])
+                and motion['distance'] > 0
+                and not re.search(r'좌표|\bcoordinates?\b', source_travel['sourceQuote'], re.I)
+                and (missing or stationary)
+            )
+            if not missing and not restore_open_travel:
                 if (channel in ('movement', 'posture') and motion.get('reference') != 'target'
                         and not contract_issues(position, VECTOR)):
                     positions[actor] = position
@@ -397,6 +418,34 @@ def inherit_action_positions(direction, *, source='', recover_invalid=False):
             target = action.get('target')
             registered_target = isinstance(target, str) and target in beat_start and target != actor
             distance = motion.get('distance')
+            if restore_open_travel:
+                # A requested traversal can have a heading and extent without a
+                # named endpoint. Preserve that motion before deriving idle.
+                heading = headings[actor]
+                if type(heading) not in (int, float) or not math.isfinite(heading):
+                    heading = 0.
+                card = beat.get('card', 0)
+                interval = cards[card].get('range') if type(card) is int and 0 <= card < len(cards) else None
+                seconds = beat.get('seconds')
+                if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
+                    seconds = interval[1] - interval[0] if interval else None
+                if seconds:
+                    distance = min(distance, seconds * (3.2 if name == 'run' else 1.4))
+                origin = positions[actor]
+                offset = _scene_rotate_xy([0., distance, 0.], heading)
+                destination = [start + delta for start, delta in zip(origin, offset)]
+                if not contract_issues(destination, VECTOR):
+                    action.update(position=destination, yaw=heading,
+                                  motion={**motion, 'mode': 'linear', 'distance': distance,
+                                          'evidence': source_travel['sourceQuote']})
+                    positions[actor] = destination
+                    changes.append({'path': path + '.position', 'after': destination,
+                                    'reason': 'source_locomotion_endpoint_from_heading',
+                                    'eventId': source_travel['eventId']})
+                    continue
+                if not missing:
+                    positions[actor] = position
+                    continue
             directed_motion = (motion.get('mode') in ('backward', 'sideways', 'stairs_up', 'stairs_down', 'ramp')
                                and type(distance) in (int, float) and distance > 0)
             from ..resources.scene_motion import OBJECT_FLIGHT_MODES

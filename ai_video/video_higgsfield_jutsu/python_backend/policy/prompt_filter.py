@@ -128,7 +128,7 @@ def term_pattern(term, *, english=False):
 TERM_PATTERNS = {
     'profanity': [term_pattern(term) for term in (
         '씨발', '시발', '씨팔', '씨벌', '시벌', 'ㅅㅂ', 'ㅆㅂ', '병신', 'ㅂㅅ',
-        '개새끼', '좆', '좃', '지랄', '닥쳐', '꺼져',
+        '개새끼', '좆', '좃', '지랄', '꺼져',
     )] + [term_pattern(term, english=True) for term in (
         'fuck', 'fucking', 'fucker', 'fucked', 'motherfucker', 'shit', 'shitty',
         'bullshit', 'bitch', 'asshole', 'bastard', 'cunt',

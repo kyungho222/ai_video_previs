@@ -54,6 +54,25 @@ SHORTFORM_PHOTO_CHARACTER_LIMIT_ENABLED = True
 
 
 
+def _allow_multiple_photo_characters(request, body, config):
+    enabled = body.get("allowMultiplePhotoCharacters", False)
+    if type(enabled) is not bool:
+        raise HTTPException(400, detail="실사 캐릭터 제한 해제 옵션은 boolean이어야 합니다.")
+    if not enabled:
+        return False
+
+    origin = f"{request.url.scheme}://{request.url.netloc}"
+    if (
+        config.get("PREVIS_LOCAL_PHOTO_CHARACTER_TEST") != "1"
+        or request.client is None
+        or request.client.host not in {"127.0.0.1", "::1"}
+        or request.url.hostname not in {"localhost", "127.0.0.1", "::1"}
+        or request.headers.get("origin") != origin
+    ):
+        raise HTTPException(403, detail="실사 캐릭터 제한 해제는 로컬 콘솔에서만 사용할 수 있습니다.")
+    return True
+
+
 def _default_reference_mode(capabilities):
     return next((mode for mode in ("video", "images", "text", "spatial")
                  if mode in capabilities.reference_modes), "images")
@@ -333,6 +352,7 @@ def create_video_router(service):
             raise HTTPException(400, detail="JSON 요청 형식을 확인하세요.") from None
         if not isinstance(body, dict):
             raise HTTPException(400, detail="영상 생성 설정을 입력하세요.")
+        allow_multiple_photo_characters = _allow_multiple_photo_characters(request, body, service.config)
         body = bind_usage_tenant(request, body)
         from .request_defaults import inherit_video_request
         body, resolved_source, previous_job, request_defaults = inherit_video_request(
@@ -837,9 +857,12 @@ def create_video_router(service):
                 character_id for asset in assets if (character_id := photo_reference_character_id(asset))
             }
             if len(photo_reference_characters) > 1:
-                logger.warning("[실사 캐릭터 제한] 영상 요청 차단 · 요청=%s · 에셋 %d개",
-                               request.state.pipeline_id, len(photo_reference_characters))
-                raise HTTPException(422, detail=PHOTO_REFERENCE_CHARACTER_WARNING)
+                if not allow_multiple_photo_characters:
+                    logger.warning("[실사 캐릭터 제한] 영상 요청 차단 · 요청=%s · 에셋 %d개",
+                                   request.state.pipeline_id, len(photo_reference_characters))
+                    raise HTTPException(422, detail=PHOTO_REFERENCE_CHARACTER_WARNING)
+                logger.info("[실사 캐릭터 제한] 로컬 테스트 허용 · 요청=%s · 에셋 %d개",
+                            request.state.pipeline_id, len(photo_reference_characters))
         if (capabilities.max_sequence_duration and duration > capabilities.max_duration
                 and mode in ("spatial", "spatial_motion")):
             raise HTTPException(

@@ -2212,7 +2212,9 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports, grip_history):
 def _scene_key_scope_visibility(scene,rigs,plan,scopes):
     """Apply visibility after structural geometry and camera use have settled."""
     ranges,known=scopes
-    if len(ranges)<2:
+    pursuit = {ident: (group['start'], group['end']) for group in plan.get('pursuitGroups', ())
+               for ident in group['members']}
+    if len(ranges)<2 and not pursuit:
         return {}
     parents={row['parent'] for row in plan.get('executionLinks',{}).get('attachments',())}
     protected=parents | {row.get(key) for row in plan['tracks']
@@ -2223,7 +2225,7 @@ def _scene_key_scope_visibility(scene,rigs,plan,scopes):
     mesh_owners={}
     for subject in plan['subjects']:
         ident=subject['id']
-        if ident not in known or all(ident in row[2] for row in ranges):
+        if ident not in pursuit and (ident not in known or all(ident in row[2] for row in ranges)):
             continue
         if subject['kind']=='prop' and (ident in protected or 'signalSwitchAt' in subject):
             continue
@@ -2239,6 +2241,7 @@ def _scene_key_scope_visibility(scene,rigs,plan,scopes):
         for frame in range(scene.frame_start,scene.frame_end+1):
             time=(frame-scene.frame_start)/scene.render.fps
             visible=next((ids for start,end,ids in ranges if start<=time<end),known)
+            visible = (visible - pursuit.keys()) | {ident for ident, (start, end) in pursuit.items() if start <= time < end}
             excluded_by_frame[frame]=scoped_ids-visible
             scene.frame_set(frame)
             observed.append((frame,[(mesh,mesh.hide_render or ident not in visible)
@@ -2815,6 +2818,8 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
                     and any(s['id']==t.get('target') and s['kind']=='prop' for s in plan['subjects'])}
     grip_targets.update(link['prop'] for link in plan.get('initialOwnership',[]))
     control_starts = {}
+    presentations = {link['prop']: link for link in plan.get('controlHolds', ())
+                     if link.get('purpose') == 'portable_presentation'}
     for link in plan.get('controlHolds', ()):
         frame = min(scene.frame_end, _scene_math.ceil(link['time'] * scene.render.fps - 1e-9) + 1)
         control_starts.setdefault(frame, []).append(link)
@@ -2968,6 +2973,17 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
                 samples[ident].update(position=list(anchor),yaw=_scene_math.degrees(wearer.rotation_euler.z))
             bpy.context.view_layer.update()
         live = {key:{**samples[key], 'position':list(rig['root'].matrix_world.translation)} for key,rig in rigs.items()}
+        for prop, delivery in presentations.items():
+            if t >= delivery['time']:
+                continue
+            from mathutils import Vector
+            actor_root = rigs[delivery['owner']]['root']
+            side = -.13 if delivery.get('hand') == 'left' else .13
+            origin = actor_root.matrix_world @ Vector((side, 0., .91))
+            rigs[prop]['root'].location = origin
+            samples[prop]['position'] = list(origin)
+        if presentations:
+            bpy.context.view_layer.update()
         grip_starts = list(plan.get('initialOwnership', ())) if frame == 1 else []
         for link in control_starts.get(frame, ()):
             owner, prop = link['owner'], link['prop']
@@ -2990,6 +3006,8 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
                 two_handed = {row['hand'] for row in initial_owners[prop] if row['owner'] == owner} == {'left', 'right'}
                 side = 0 if two_handed else -.32 if hand == 'left' else .32
                 goal=actor.matrix_world @ Vector((side,.34 if two_handed else .18,1.22-human_pose(samples[owner])['crouch']))
+                if link.get('purpose') == 'portable_presentation':
+                    goal = actor.matrix_world @ Vector((side * .65, .07, .91))
                 points=_scene_bounds([root],scene,'full')
                 center=Vector(tuple((min(p[i] for p in points)+max(p[i] for p in points))/2 for i in range(3)))
                 handle = rigs[prop]['anchors'].get('vocal_grip')
@@ -3019,7 +3037,9 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
                 if handle:
                     grips[prop]['contactOffset']=list(center-grip_point)
                 grip_history.append({'frame':frame,'time':t,'prop':prop,'before':[],'after':[owner],
-                                     'hand':hand,'evidence':('previs_control_hold_proxy' if 'time' in link
+                                     'hand':hand,'evidence':('previs_portable_presentation_proxy'
+                                                            if link.get('purpose') == 'portable_presentation'
+                                                            else 'previs_control_hold_proxy' if 'time' in link
                                                             else 'source_initial_ownership')})
             bpy.context.view_layer.update()
         for ident, target_pose in held_prop_targets(plan, live, grips,t).items():
@@ -3147,6 +3167,26 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
                         sample['heldHands'][side] = [
                             (min(p[i] for p in points) + max(p[i] for p in points)) / 2 - offset[i]
                             for i in range(3)]
+                        presentation = presentations.get(prop)
+                        if (presentation and presentation['owner'] == s['id']
+                                and presentation['time'] <= t < presentation['end']):
+                            root = rigs[s['id']]['root']
+                            sign = -1 if side == 'left' else 1
+                            pocket = root.matrix_world @ Vector((sign * .21, .07, .91))
+                            mid = root.matrix_world @ Vector((sign * .26, .26, 1.15))
+                            extended = root.matrix_world @ Vector((sign * .23, .61, 1.22))
+                            if viewer := presentation.get('viewer'):
+                                vector = rigs[viewer]['root'].matrix_world.translation - root.matrix_world.translation
+                                vector.z = 0.
+                                if vector.length > .05:
+                                    front = vector.normalized()
+                                    height = (extended - root.matrix_world.translation).z
+                                    extended = root.matrix_world.translation + .60 * root.scale.z * front
+                                    extended.z += height
+                            progress = (t - presentation['time']) / min(.9, (presentation['end'] - presentation['time']) * .55)
+                            goal = (pocket.lerp(mid, _prop_ease(progress * 2)) if progress < .5 else
+                                    mid.lerp(extended, _prop_ease(progress * 2 - 1)))
+                            sample['heldHands'][side] = list(goal)
                         if (len(link['holders']) == 1 and target_id == prop and sample.get('pickupSupport')
                                 and sample.get('gesture_action') == 'hold' and 'pickupAt' in holder):
                             palm = Vector(sample['heldHands'][side])
@@ -3262,7 +3302,17 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
             # Evaluate acquisition against the current donor hand, not the
             # previous root-relative attachment pose before this frame's gesture.
             for prop,link in grips.items():
-                root=rigs[prop]['root'];points=_scene_bounds([root],scene,'full')
+                root=rigs[prop]['root']
+                presentation=presentations.get(prop)
+                if (presentation and presentation['time'] <= t < presentation['end']
+                        and len(link['holders']) == 1 and presentation['owner'] in link['holders']
+                        and max(next(s['size'] for s in plan['subjects'] if s['id']==prop)) <= .35):
+                    owner=presentation['owner']
+                    phase=_prop_ease((t-presentation['time'])/.8)
+                    yaw=samples[owner]['yaw']+link['holders'][owner]['yawOffset']
+                    root.rotation_euler.z=_scene_math.radians(yaw+35.*phase)
+                    bpy.context.view_layer.update()
+                points=_scene_bounds([root],scene,'full')
                 center=Vector(tuple((min(p[i] for p in points)+max(p[i] for p in points))/2 for i in range(3)))
                 goals=[]
                 for owner,grip in link['holders'].items():

@@ -27,27 +27,33 @@ def semantic_schema(wire, *, explicit_geometry):
     """Keep semantic fields while limiting geometry to source requests that contain measurements."""
     result = deepcopy(wire)
     subjects = result['properties']['subjects']['items']
-    beat = result['properties']['beats']['items']
-    action = beat['properties']['actions']['items']
-    camera = beat['properties']['camera']
+    per_card = result['properties'].get('beatsByCard')
+    beat_arrays = per_card['properties'].values() if per_card else (result['properties']['beats'],)
     if not explicit_geometry:
-        for node, fields in (
-            (subjects, ('shape', 'size', 'sizeMode', 'position', 'yaw')),
-            (action, ('position', 'yaw', 'handPosition')),
-            (camera, ('azimuth', 'end_azimuth', 'elevation', 'end_elevation')),
-        ):
-            for key in fields:
-                node['properties'].pop(key, None)
-                if key in node['required']:
-                    node['required'].remove(key)
-    # Strict structured output requires every property. Null delegates inferred values to Python.
-    for node, keys in ((beat, ('weight', 'seconds', 'purpose')), (action, ('role',)), (camera, ('scope',))):
-        for key in keys:
-            field = node['properties'][key]
-            if isinstance(field['type'], str):
-                field['type'] = [field['type'], 'null']
-            if 'enum' in field:
-                field['enum'].append(None)
+        for key in ('shape', 'size', 'sizeMode', 'position', 'yaw'):
+            subjects['properties'].pop(key, None)
+            if key in subjects['required']:
+                subjects['required'].remove(key)
+    for array in beat_arrays:
+        beat = array['items']
+        action = beat['properties']['actions']['items']
+        camera = beat['properties']['camera']
+        if not explicit_geometry:
+            for node, fields in (
+                (action, ('position', 'yaw', 'handPosition')),
+                (camera, ('azimuth', 'end_azimuth', 'elevation', 'end_elevation')),
+            ):
+                for key in fields:
+                    node['properties'].pop(key, None)
+                    if key in node['required']:
+                        node['required'].remove(key)
+        for node, keys in ((beat, ('weight', 'seconds', 'purpose')), (action, ('role',)), (camera, ('scope',))):
+            for key in keys:
+                field = node['properties'][key]
+                if isinstance(field['type'], str):
+                    field['type'] = [field['type'], 'null']
+                if 'enum' in field:
+                    field['enum'].append(None)
     return result
 
 

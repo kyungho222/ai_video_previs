@@ -346,7 +346,7 @@ def source_required_events(source, subjects):
         source_locomotion_events(source, subjects))
 
 
-def required_event_coverage(events, direction, execution, *, source=""):
+def required_event_coverage(events, direction, execution, *, source="", prefer_event_ids=False):
     """Track proxy coverage from the proposed beat to the compiled timeline."""
     beats = direction.get("beats", ())
     tracks = execution.get("tracks", ())
@@ -362,13 +362,18 @@ def required_event_coverage(events, direction, execution, *, source=""):
             return (action.get("subject") == event["subject"] and action.get("action") in event["acceptableActions"]
                     and ("target" not in event or event["target"] in (action.get("target"), action.get("interactionTarget"))))
 
-        design_hit = next(((index, action) for index, beat in enumerate(beats)
-                           if beat.get("card", 0) == event["sourceCard"]
-                           for action, entry in enumerate(beat.get("actions", ()))
-                           if (index, action) not in represented and matches(entry)), None)
-        track_hit = next((index for index, track in enumerate(tracks)
-                          if index not in compiled and track.get("sourceCard", 0) == event["sourceCard"]
-                          and matches(track)), None)
+        explicit_beats = {index for req in direction.get("requirements", ())
+                          if req.get("id") == event["eventId"] and isinstance(req.get("beats"), list)
+                          for index in req["beats"] if type(index) is int} if prefer_event_ids else set()
+        design_hits = [(index, action) for index, beat in enumerate(beats)
+                       if beat.get("card", 0) == event["sourceCard"]
+                       for action, entry in enumerate(beat.get("actions", ()))
+                       if (index, action) not in represented and matches(entry)]
+        design_hit = min(design_hits, key=lambda hit: hit[0] not in explicit_beats, default=None)
+        track_hits = [index for index, track in enumerate(tracks)
+                      if index not in compiled and track.get("sourceCard", 0) == event["sourceCard"]
+                      and matches(track)]
+        track_hit = min(track_hits, key=lambda index: tracks[index].get("sourceBeat") not in explicit_beats, default=None)
         if design_hit is not None:
             represented.add(design_hit)
         if track_hit is not None:
@@ -379,7 +384,8 @@ def required_event_coverage(events, direction, execution, *, source=""):
                         "execution": "represented" if track_hit is not None else "missing",
                         **({"executionPossession": possession} if possession else {}),
                         **({"sourceBeat": design_hit[0]} if design_hit is not None else {}),
-                        **({"interval": [tracks[track_hit]["start"], tracks[track_hit]["end"]]} if track_hit is not None else {})})
+                        **({"trackIndex": track_hit, "interval": [tracks[track_hit]["start"], tracks[track_hit]["end"]]}
+                           if track_hit is not None else {})})
     return results
 
 
@@ -396,8 +402,7 @@ def required_locomotion_checks(events, direction, execution, *, source='', runti
             row['reason'] = 'locomotion_track_missing'
             continue
         start, end = interval
-        track = next(track for track in tracks if track['subject'] == row['subject']
-                     and track['action'] == row['action'] and [track['start'], track['end']] == interval)
+        track = tracks[row['trackIndex']]
         times = [start + (end - start) * index / 12 for index in range(13)]
         path = [sample_track(execution, row['subject'], time)['position'] for time in times]
         distance = sum(math.dist(a[:2], b[:2]) for a, b in zip(path, path[1:]))
@@ -982,6 +987,8 @@ def audit_execution_measurements(plan, runtime, *, direction=None, source=''):
                     maximumAngle=max(angles,default=None),measuredSamples=len(angles))
         if (track.get('target') is not None and scene_is_gaze(track)
                 and track.get('bodyPart')!='body' and track['action']!='avert_gaze'
+                and (track['action'] not in ('head_up', 'head_down', 'head_tilt')
+                     or track.get('tracking') in ('once', 'continuous'))
                 and (track['target']=='camera' or any(obj.get('gazeMeasurement') for _,obj in values))):
             settle=(min(.35,track['end']-track['start']) if track.get('tracking')=='continuous'
                     else max(0.,track['end']-track['start']-1/24))
@@ -1154,7 +1161,7 @@ def audit_execution_measurements(plan, runtime, *, direction=None, source=''):
             if anchor and camera:errors.append(math.dist(anchor,camera))
         record('interior_camera','unverified' if len(errors)!=tested or not tested else 'matched' if max(errors)<=.03 else 'mismatch',subject=interior['parent'],maximumError=max(errors,default=None))
     from .scene_state import validate_scene_flow_measurements
-    flow=validate_scene_flow_measurements(plan,runtime)
+    flow=validate_scene_flow_measurements(plan,runtime,source=source)
     for check in flow['checks']:
         record('scene_flow_endpoint', check['status'], **{k:v for k,v in check.items() if k!='status'})
     for issue in flow['issues']:

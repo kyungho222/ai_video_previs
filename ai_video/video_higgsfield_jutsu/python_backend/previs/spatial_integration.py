@@ -483,3 +483,112 @@ def reserve_medium_reframes(plan, source):
         changes.append({'shot':index,'card':card,'fromSpread':round(before,3),'toSpread':round(after,3),
                         'reason':'approach_envelope_ended'})
     return changes
+
+
+def frame_required_runs(plan, source, events):
+    """Keep an inferred tracking crop wide enough to see the running gait."""
+    from ..scene.scene_intent import _camera_source_lines, _source_camera_framing, source_scene_sections
+
+    runners = {(row['sourceCard'], row['subject']) for row in events if row['action'] == 'run'}
+    if not runners:
+        return []
+    cards = source_scene_sections(source)
+    changes = []
+    for index, shot in enumerate(plan['scenes']):
+        camera, card = shot['camera'], shot.get('sourceCard')
+        if (type(card) is not int or not 0 <= card < len(cards)
+                or camera['framing'] not in ('close', 'medium')
+                or camera['movement'] not in ('track', 'handheld')):
+            continue
+        lines = _camera_source_lines(cards[card]['text'])
+        if any(_source_camera_framing(line, inferred_two_shot=True)
+               or re.search(r'클로즈\s*업|얼굴|상반신|허리\s*위|바스트|미디엄|와이드|풀\s*샷|'
+                            r'\b(?:close[ -]?up|face|upper body|waist up|medium|wide|full[ -]body)\b',
+                            line, re.I) for line in lines):
+            continue
+        visible_run = any(
+            track['action'] == 'run' and track.get('sourceCard') == card
+            and (card, track['subject']) in runners and track['subject'] in camera['focus']
+            and min(track['end'], shot['end']) - max(track['start'], shot['start'])
+                >= .5 * (shot['end'] - shot['start'])
+            for track in plan['tracks']
+        )
+        if visible_run:
+            changes.append({'shot': index, 'card': card, 'before': camera['framing'], 'after': 'full',
+                            'reason': 'required_running_gait_visible'})
+            camera['framing'] = 'full'
+    return changes
+
+
+def preserve_source_floor_seats(plan, source, event_states=()):
+    """Recover explicit floor seating if upstream geometry removed its proxy."""
+    from ..resources.scene_motion import sample_track
+    from ..scene.scene_intent import source_floor_seat_evidence, source_scene_sections
+
+    changes = []
+    for card, section in enumerate(source_scene_sections(source)):
+        shots = [shot for shot in plan['scenes'] if shot.get('sourceCard') == card]
+        if not shots:
+            continue
+        opening, end = shots[0]['start'], shots[-1]['end']
+        for actor, quote in source_floor_seat_evidence(section['text'], plan['subjects']).items():
+            backrest = next((fact['value'] for row in event_states
+                             if row['sourceCard'] == card and row['actor'] == actor and row['action'] == 'sit'
+                             for fact in row['endState'] if fact['entity'] == actor
+                             and fact['property'] == 'backrest'), None)
+            roots = [track for track in plan['tracks'] if track['subject'] == actor
+                     and track['start'] < end and track['end'] > opening
+                     and track.get('channel') in ('posture', 'movement') and track['action'] != 'idle']
+            sit = next((track for track in roots if track['action'] == 'sit'), None)
+            if sit is not None:
+                _face_away_from_backrest(sit, plan['subjects'], quote, backrest)
+                continue
+            start = max((track['end'] for track in roots), default=opening)
+            if end - start < .75:
+                continue
+            state = sample_track(plan, actor, start)
+            shot = next(shot for shot in shots if shot['start'] <= start < shot['end'])
+            seat = {'subject': actor, 'action': 'sit', 'channel': 'posture',
+                    'start': start, 'end': end, 'position': state['position'][:],
+                    'yaw': state['yaw'], 'target': None, 'sourceCard': card,
+                    'sourceBeat': shot.get('sourceBeat', card)}
+            _face_away_from_backrest(seat, plan['subjects'], quote, backrest)
+            plan['tracks'].append(seat)
+            changes.append({'subject': actor, 'sourceCard': card, 'start': start, 'end': end,
+                            'sourceQuote': quote, 'reason': 'restored_source_floor_seat_track'})
+    if changes:
+        plan['tracks'].sort(key=lambda track: track['start'])
+    return changes
+
+
+def source_backrests(subjects, quote):
+    from ..resources.scene_props import scene_environment_type
+    from ..scene.scene_execution_links import _mentions_entity
+
+    if not re.search(
+            r'등.{0,16}기대|\bback\s+against\b|\blean\w*\s+back\s+against\b', quote, re.I):
+        return []
+    return [wall for wall in subjects if scene_environment_type(wall.get('label')) == 'wall'
+            and _mentions_entity(quote, wall)]
+
+
+def _face_away_from_backrest(seat, subjects, quote, backrest=None):
+    from ..resources.scene_motion import _scene_rotate_xy, face_camera_yaw
+
+    walls = source_backrests(subjects, quote)
+    if backrest is not None:
+        walls = [wall for wall in walls if wall['id'] == backrest] or walls
+    if seat.get('target') is not None or len(walls) != 1:
+        return
+    wall = walls[0]
+    root = seat['position']
+    local = _scene_rotate_xy([a-b for a,b in zip(root, wall['position'])], -wall['yaw'])
+    thin = min(range(2), key=lambda i: wall['size'][i])
+    wide = 1 - thin
+    if abs(local[wide]) > wall['size'][wide] / 2 or not 0 < abs(local[thin]) < 1.25:
+        return
+    back = local[:]
+    back[thin] = 0.
+    world = [a+b for a,b in zip(wall['position'], _scene_rotate_xy(back, wall['yaw']))]
+    seat['yaw'] = face_camera_yaw(world, root, seat['yaw'])
+    seat['interactionTarget'] = wall['id']

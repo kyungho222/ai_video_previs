@@ -437,6 +437,10 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
     registry_by_id = {row['id']:row for row in registry}
     for row in proposal['environment']:
         ident, area = row['id'], row['area']
+        if (exterior_route and area == primary and row.get('objectId') == exterior_route['wall']
+                and exterior_route['area'] in room_bounds):
+            # The terminal segment extends the original exterior area.
+            area = exterior_route['area']
         if identifier(ident) and area in room_bounds:
             canonical = resolve_environment_identity(row, registered, room_bounds[area], source, claimed)
             if canonical:

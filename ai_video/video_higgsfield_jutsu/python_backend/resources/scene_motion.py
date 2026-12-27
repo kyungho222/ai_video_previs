@@ -277,6 +277,9 @@ def _sample_single_track(plan, subject_id, time, release=None):
         delta = endpoint_yaw - yaw
         if abs(track['yaw']) <= 180:
             delta = (delta + 180) % 360 - 180
+        if track['action'] == 'sit' and track.get('interactionTarget') and not track.get('target'):
+            turn = min(1., max(0., (time - track['start']) / .55))
+            smooth = turn * turn * (3 - 2 * turn)
         current_yaw = yaw + delta * smooth
         if 0<u<1 and (mode in ('follow','alongside') or mode in ('detour','pass_by') and track.get('motionPath')):
             ahead=_scene_segment_position(plan,subject,track,position,destination,min(1.,u+.09))
@@ -291,6 +294,8 @@ def _sample_single_track(plan, subject_id, time, release=None):
                     **({'locomotionPosture': locomotion_posture} if locomotion_posture else {}),
                     'postureTarget': posture_target, 'floorSeat': floor_seat,
                     'pedalSide': track.get('hand') or 'right',
+                    **({'seatBackrest': track['interactionTarget']} if track['action'] == 'sit'
+                       and track.get('interactionTarget') and not track.get('target') else {}),
                     'terrainTravel': mode in _TERRAIN_MODES and bool(track.get('motionPath'))}
         position, yaw = current, yaw + delta
         last_action, last_target = track['action'], track['target']
@@ -1332,6 +1337,8 @@ def human_pose(sample):
         current = sample.get('locomotionPosture')
     else:
         current = previous
+    if action == 'sit' and previous != 'sit' and sample.get('seatHeight') == 0:
+        u = max(u, min(1., seconds / .85))
     blend = u * u * (3 - 2 * u) if current != previous else 1.
     rising = action == 'stand_up' and previous in ('sit', 'crouch', 'kneel')
     if rising:
@@ -1369,6 +1376,8 @@ def human_pose(sample):
         crouch += .16 * kneeling * bow_arc
     angles = {'bend': .78, 'crouch': .26, 'lean': sample.get('leanAngle', 0.)}
     bow += before * angles.get(previous, 0.) + after * angles.get(current, 0.) + sample.get('locomotionLean',0.)
+    if sample.get('seatBackrest'):
+        bow -= .16 * floor_sitting
     if current == previous == 'sit' and action in ('lean', 'bend'):
         bow += angles[action] * u * u * (3 - 2 * u)
     if rising:

@@ -140,6 +140,22 @@ def posture_support_issues(direction, source, *, measurements=None, frames=(), s
             and (not focus or ident in focus) and not re.search(
                 r'얼굴|상반신|단독|테이블[^.!?]{0,12}(?:제외|보이지)|\b(?:face|head|chest|waist)[ -]?(?:only|up)\b',
                 str(camera.get('directionEvidence') or ''), re.I) else None
+        if slot != -1 and action == 'sit' and not targets:
+            from ..scene.scene_intent import source_floor_seat_evidence
+            if ident in source_floor_seat_evidence(scope, subjects.values()):
+                if measurements is not None:
+                    intervals = [shot for shot in shots if shot.get('sourceBeat') == index]
+                    values = [row for frame in frames
+                              if any(shot['start'] + .65 <= frame.get('time', -1) < shot['end'] for shot in intervals)
+                              for row in frame.get('subjects', ()) if row.get('id') == ident
+                              and row.get('postureContact') and row.get('worldPosition')]
+                    if not values or not any(
+                            abs(row['postureContact'][2] - row['worldPosition'][2]) <= .12 for row in values):
+                        issues.append({'beat': index, 'sourceCard': beat.get('card', 0), 'slot': slot,
+                                       'subject': ident, 'action': action, 'target': None, 'floorSitting': True,
+                                       'kind': 'posture_floor_contact_unverified' if not values else 'posture_support_contact_mismatch',
+                                       'status': 'unverified' if not values else 'mismatch', 'source': scope})
+                continue
         issue = {'beat': index, 'sourceCard': beat.get('card', 0), 'slot': slot, 'subject': ident,
                  'action': action, 'target': target, 'targets': sorted(targets),
                  'anchor': anchor, 'floorSitting': floor_sitting}

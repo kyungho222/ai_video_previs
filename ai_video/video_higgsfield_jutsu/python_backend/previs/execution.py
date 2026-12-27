@@ -544,6 +544,8 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         try:
             gate_required_locomotion(job, blocking_source, design, emit)
         except SceneQualityGateError:
+            from .event_trace import record_execution as trace_execution
+            trace_execution(job, blocking_source, design)
             if spatial_auto:
                 from .spatial_phases import record_execution
                 record_execution(job, design, behavior_issues=job['sceneRenderGate'].get('issues') or
@@ -556,19 +558,64 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             record_previs_validation_skip(job, 'dynamic_motion',
                                           [{'reason': hybrid.get('reason'), 'tracks': hybrid.get('tracks', [])}], emit)
     if job.get('previsExecution') == 'spatial_v1' and not resume_prepared:
-        from .spatial_integration import reserve_medium_reframes
+        from .spatial_integration import frame_required_runs, preserve_source_floor_seats, reserve_medium_reframes
+        from .interaction_staging import preserve_authored_card_clock
+        if retimed := preserve_authored_card_clock(design, blocking_source):
+            job['sourceCardTimingRecovery'] = retimed
+        authored_states = (job.get('eventStateDesign') or {}).get('resolved', ())
+        if seats := preserve_source_floor_seats(design, blocking_source, authored_states):
+            job['groundSeatRecovery'] = seats
+            if coverage := job.get('designCoverage'):
+                remaining = source_design_gaps(blocking_source, design)
+                coverage.update(status='issues_found' if remaining else 'no_gaps_detected', issues=remaining)
+            if scoped_quality:
+                from .quality_control import execution_findings
+                job.setdefault('scopedPreflight', {})['issues'] = execution_findings(job, design, blocking_source)
+            emit('log', f'[previs-validation] 원문 근거 바닥 착석 트랙 복원 · {len(seats)}건')
         changes = reserve_medium_reframes(design, blocking_source)
+        changes.extend(frame_required_runs(design, blocking_source, job.get('sourceRequiredEvents', ())))
         if changes:
             job['cameraReframePlan'] = changes
+        from .interaction_staging import preserve_authored_head_pitch, preserve_named_camera_shots
+
+        if head_changes := preserve_authored_head_pitch(design, blocking_source):
+            job.setdefault('directionAdjustments', []).extend(head_changes)
+        if camera_shots := preserve_named_camera_shots(design, blocking_source, job.get('rawSceneDirection')):
+            job.setdefault('cameraReframePlan', []).extend(camera_shots)
+            emit('log', f'[previs-validation] 원문 지정 카메라 초점·전환 복원 · {len(camera_shots)}건')
+        from .portable_presentation import portable_presentations
+        if presentations := portable_presentations(design, blocking_source, authored_states, job.get('rawSceneDirection')):
+            props = {row['prop'] for row in presentations}
+            control_holds = [row for row in control_holds if row['prop'] not in props] + presentations
+            emit('log', f'[previs-validation] 소품 꺼내기·내밀기 실행 연결 · {len(presentations)}건')
+            from .interaction_staging import stage_presentation_partners
+
+            if restored := stage_presentation_partners(design, blocking_source, presentations):
+                job['presentationApproaches'] = restored
+                emit('log', f'[previs-validation] 소품 제시 전 접근 복원 · {len(restored)}건')
         from .spatial_phases import record_execution
         record_execution(job, design)
+    if job.get('previsExecution') == 'spatial_v1' and not resume_prepared:
+        from .pursuit_groups import frame_floor_seat_transitions, stage_pursuit_groups
+
+        frame_floor_seat_transitions(design)
+        job['previsPursuitGroups'] = stage_pursuit_groups(design, job.get('objectRegistry') or {'objects': []})
     compile_options = {'motion_code': motion_code, 'display_changes': display_changes, 'control_holds': control_holds,
+                       'pursuit_groups': job.get('previsPursuitGroups', ()),
                        'body_expressions': job.get('previsExecution') == 'spatial_v1'}
     job['previsControlHolds'] = control_holds
     if display_changes:
         job['previsDisplayChanges'] = display_changes
     else:
         job.pop('previsDisplayChanges', None)
+    if not resume_prepared or not (job.get('requiredEventTrace') or {}).get('attempts'):
+        from .event_trace import record_execution as trace_execution
+        trace_execution(job, blocking_source, design)
+    from ..scene.track_timing import validate_execution_timing
+    design, timing_changes = validate_execution_timing(design, job['duration'])
+    if timing_changes:
+        job.setdefault('executionTimingRepairs', []).extend(timing_changes)
+        emit('log', f'[previs-timing] 제출 전 충돌 동작 보정 · {len(timing_changes)}건 · 씬·카메라 유지')
     code = compile_scene(design, job['duration'], job['aspect'], job_id=job['id'], **compile_options)
     # Parse/compile locally before any project mutation; model strings are literals only.
     compile(code, '<server-owned-scene>', 'exec')
@@ -594,6 +641,9 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                                 'motionCode': motion_code}
     emit('checkpoint', None)
     check_cloud_python_size(prepared_code)
+    # Compare the executed tracks with the spatial plan actually submitted to Blender.
+    # Source requirements and evaluated measurements are still audited independently.
+    execution_baseline = deepcopy(design) if job.get('previsExecution') == 'spatial_v1' else None
     project_id, operation_id, operation, execution_result = await _build_remote_scene(
         client, job, code, prepared_code, emit)
     validation = execution_result.get('declarativeValidation') or {}
@@ -601,6 +651,11 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     job['serverSceneCorrection']['runtime'] = execution_result.get('serverCorrection', {})
     from .previs_reference import screen_order_changes
     runtime = job['serverSceneCorrection']['runtime']
+    if job.get('eventStateDesign'):
+        from .event_states import reconcile_measured_possession, record_execution_states
+        record_execution_states(job, design, control_holds, runtime)
+        if coverage := job.get('designCoverage'):
+            reconcile_measured_possession(coverage, job['eventStateDesign'], control_holds)
     if shot_design := job.get('spatialShotDesign'):
         samples = runtime.get('cameraSamples') or []
         shot_design['measured'] = []
@@ -615,7 +670,12 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         shot_design['directionChecks'] = deepcopy(runtime.get('cameraDirection') or [])
         from ..scene.scene_passage import classify_frame_departures
         shot_design['frameDepartures'] = classify_frame_departures(design, runtime, blocking_source)
-    gate_required_locomotion(job, blocking_source, design, emit, runtime=runtime)
+    from .event_trace import event_rows, record_measurements as trace_measurements
+    try:
+        gate_required_locomotion(job, blocking_source, design, emit, runtime=runtime)
+    except SceneQualityGateError:
+        trace_measurements(job, validation, operation_id=operation_id)
+        raise
     job['pipelineTiming']['blender']=runtime.get('phaseTiming',{})
     integrity=job.get('sceneAdapter',{}).get('executionIntegrity') or {'passed':False,'issues':[{'kind':'execution_contract_unverified'}]}
     validation['executionContract']=integrity
@@ -671,11 +731,21 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     job['composition']['state'] = 'executed'
     runtime = job['serverSceneCorrection']['runtime']
     verification_started=time.monotonic()
+    measured_actions = [row for row in (job.get('requiredLocomotion') or {}).get('runtime', ())
+                        if row.get('trajectoryStatus') == 'verified']
+    event_measurements = {row['eventId'] for row in (job.get('eventStateDesign') or {}).get('execution', ())
+                          if row.get('measurement') == 'verified' and row.get('unownedSamples')
+                          and row.get('ownedSamples') and row.get('extendedSamples')}
+    measured_actions.extend({'subject': hold['owner'], 'sourceCard': hold['sourceCard'],
+                             'sourceQuote': hold['sourceQuote'], 'action': 'present'}
+                            for hold in control_holds if hold.get('purpose') == 'portable_presentation'
+                            and hold.get('eventId') in event_measurements)
     quality = assess_intent(job.get('sceneDirection'), design, runtime, request_sources(job.get('request', ''), history),
                             corrections=[job.get('serverSceneCorrection'),job.get('sceneState'),job.get('relationQuality')],
                             measurement_audit=validation['requiredMeasurements'],
                             dialogue_changes=job.get('sceneAdapter',{}).get('dialogue',{}).get('changes',()),
-                            coarse_previs=bool(job.get('regenerateIncomplete')))
+                            coarse_previs=bool(job.get('regenerateIncomplete')), execution_baseline=execution_baseline,
+                            measured_actions=measured_actions)
     recovery_issues = [issue for row in job.get('designValidation', []) for issue in row.get('issues', [])]
     relation_issues = [{'path':'relations', 'message':job['relationQuality']['error']}] if job.get('relationQuality',{}).get('error') else []
     quality['recoveryHistory']=recovery_issues
@@ -746,6 +816,13 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         deferred = [row for row in required['issues'] if row.get('passageDetail')]
         if deferred:
             emit('log', f'[previs-passage] 경계 통과 실측 확인 · 세부 동작 {len(deferred)}건 영상 모델 위임')
+    trace_measurements(job, validation, operation_id=operation_id)
+    if trace := job.get('requiredEventTrace'):
+        rows = list(event_rows(trace))
+        gaps = [f"{row['eventId']}={row['firstConfirmedGap']}" for row in rows if row['firstConfirmedGap']]
+        emit('log', f"[previs-event-trace] 필수 사건 {len(rows)}건 · 최초 누락·불일치 {len(gaps)}건"
+                    + (f" · {', '.join(gaps[:6])}" if gaps else ''))
+        emit('checkpoint', None)
     critical = critical_execution_issues(job, validation, quality, measurement_failed=measurement_failed)
     if details := job.get('spatialQualityWarnings'):
         emit('log', f'[previs-quality] 추론한 시선 대상의 추적 정밀도 경고 · {len(details)}건')
@@ -997,7 +1074,10 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                        and all(row.get(key) == saved.get(key) for key in
                                ('subject', 'target', 'sourceCard', 'start', 'end')) for saved in critical):
                 critical.append(row)
-    grip_details = []
+    grip_details = [{'kind': 'representative_prop_grip', 'subject': row['owner'], 'target': row['prop'],
+                     'sourceCard': row['sourceCard'], 'sourceQuote': row['sourceQuote'],
+                     'presentationWindow': [row['opening'], row['end']]}
+                    for row in control_holds if row.get('purpose') == 'portable_presentation']
     for row in [*source_gaps, *(job.get('scopedPreflight') or {}).get('issues', ()), *quality['issues'], *(validation.get('requiredMeasurements') or {}).get('issues', ())]:
         if (video_grip_detail(row) or row.get('passageDetail')) and row not in grip_details:
             grip_details.append(row)

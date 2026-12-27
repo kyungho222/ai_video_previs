@@ -97,7 +97,9 @@ def verify_execution_contract(contract):
 
 def verify_execution_source(contract, source, source_identity):
     verify_execution_contract(contract)
-    current = build_execution_contract(source, source_identity)
+    current = build_execution_contract(source, source_identity, include_visual_details=any(
+        row.get('reason') in ('measured_presentation_detail', 'measured_closeup_expression_detail')
+        for row in contract['deferred']))
     pan_reasons = {'pan_motion_unobserved', 'pan_target_unreached'}
     if current and not any(row.get('reason') in pan_reasons for row in contract['deferred']):
         # Already-pinned jobs can resume using their original issue ledger.
@@ -234,7 +236,7 @@ def _previs_corrections(source, runtime, design, duration):
     return sorted(corrections, key=lambda row: (row['time'], row['kind'], row['subjects']))
 
 
-def build_execution_contract(source, source_identity, *, cast=(), object_links=None):
+def build_execution_contract(source, source_identity, *, cast=(), object_links=None, include_visual_details=True):
     """Freeze executed data, never replace missing measurements with authored claims."""
     ensure_video_reference(source)
     design = (source or {}).get('sceneDesign')
@@ -406,8 +408,23 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
                          'target':row['target'], 'start':row['time'],
                          'detail':'Rest the released prop naturally on its support without mesh overlap.',
                          'completionTarget':'final_video_model'})
+    visual_details = ()
+    if include_visual_details:
+        visual_details = source.get('previsVisualDelegations')
+        if visual_details is None and (reviews := source.get('previsVisualReviews')):
+            from .visual_delegation import classify_visual_details
+
+            _, visual_details = classify_visual_details(source, reviews[-1].get('issues', ()))
+    visual_details = visual_details or ()
+    deferred.extend(deepcopy(visual_details))
     for issue in (source.get('sceneRenderGate') or {}).get('videoGripDetails', []):
         if not issue.get('subject') or not issue.get('target'):
+            continue
+        if issue.get('presentationWindow') and any(
+            row['reason'] == 'measured_presentation_detail' and row.get('target') == issue['target']
+            and row.get('subjects') == [issue['subject']] and row.get('time') == issue['presentationWindow']
+            for row in visual_details
+        ):
             continue
         entry = {'kind': 'action', 'stage': 'previs', 'purpose': 'structure',
                  'reason': 'passage_detail_delegated' if issue.get('passageDetail') else 'grip_detail_delegated',
@@ -419,6 +436,9 @@ def build_execution_contract(source, source_identity, *, cast=(), object_links=N
             entry.update(stage='final', time=issue['passageWindow'],
                          implementation='Perform the requested opening and natural hand contact before or during '
                                         'the measured crossing. Preserve the crossing direction and destination.')
+        if issue.get('presentationWindow'):
+            entry.update(stage='final', time=issue['presentationWindow'],
+                         implementation='Keep the timed pickup and presentation. Animate natural finger contact with the prop.')
         if type(issue.get('sourceCard')) is int:
             entry['sourceCards'] = [issue['sourceCard']]
         if entry not in deferred:
@@ -1219,7 +1239,8 @@ def select_video_direction(contract, output_duration, *, video_reference=True):
         value={k:deepcopy(row[k]) for k in ('kind','value','subjects','target') if row.get(k) is not None}
         if row.get('subject') and not value.get('subjects'):value['subjects']=[row['subject']]
         interval = row.get('time')
-        if (row.get('reason') in ('previs_runtime_validation_failed', 'passage_detail_delegated') and isinstance(interval, list)
+        if (row.get('reason') in ('previs_runtime_validation_failed', 'passage_detail_delegated', 'grip_detail_delegated',
+                                  'measured_presentation_detail', 'measured_closeup_expression_detail') and isinstance(interval, list)
                 and len(interval) == 2 and all(type(t) in (int,float) for t in interval)
                 and 0 <= interval[0] < interval[1] <= contract['duration']):
             value['time'] = [seconds(t) for t in interval]

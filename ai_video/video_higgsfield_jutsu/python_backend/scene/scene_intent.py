@@ -385,6 +385,8 @@ _CAMERA_FRAMINGS = (
 _CAMERA_PHASE_BOUNDARY = re.compile(
     r'\s*(?:→|->|[,，]?\s*(?:그다음|그\s*후|이어서|이후|다음에|then\b))\s*'
     r'|(?:에서|으로|로)\s*시작(?:하여|해서|한\s*뒤|해|하고)\s*'
+    r'|(?<=클로즈업)(?:한|하는)\s*뒤\s*'
+    r'|(?<=클로즈업)하고\s*(?=[^.!?]+(?:전환|컷))'
     r'|(?<=[샷업])(?:에서|부터)\s*'
     r'|(?<=클로즈업)하(?:며|고)\s*(?=(?:서서히\s*)?(?:뒤로\s*물러|멀어|줌\s*아웃))'
     r'|(?:잡고|담고|비추고|촬영하고|잡은\s*뒤|담은\s*뒤|비춘\s*뒤|촬영한\s*뒤)[,，]\s*', re.I)
@@ -448,10 +450,27 @@ def _source_camera_framing(text, *, inferred_two_shot=False):
 def _source_camera_focus(phase, section, subjects):
     from .scene_execution_links import _mentions_entity
     # Keep intentional exclusions separate from the remaining named targets.
-    matched = [s for s in subjects if _mentions_entity(phase, s)]
+    matched = [s for s in subjects
+               if _mentions_entity(phase, {**s, 'label': s['label'].split('/')[0].strip()})]
     excluded = {s['id'] for s in matched
                 if re.search(re.escape(s['label']) + r'(?:을|를|은|는)?\s*(?:제외|빼고|말고)', phase)}
     targets = [s['id'] for s in matched if s['id'] not in excluded]
+    from ..assets.asset_object_bindings import character_role_terms
+
+    for role in sorted(character_role_terms(phase) & {'male', 'female'}):
+        candidates = [s['id'] for s in subjects if s['kind'] == 'human'
+                      and role in character_role_terms(s['id'] + ' ' + s['label'])]
+        if len(candidates) > 1:
+            authored = [s['id'] for s in subjects if s['id'] in candidates
+                        and role in character_role_terms(s['label'].split('/')[0])]
+            registered_role = [s['id'] for s in subjects if s['id'] in candidates
+                               and role in character_role_terms(s['id'])]
+            if len(authored) == 1:
+                candidates = authored
+            elif not authored and len(registered_role) == 1:
+                candidates = registered_role
+        if len(candidates) == 1 and candidates[0] not in excluded and candidates[0] not in targets:
+            targets.append(candidates[0])
     if _CAMERA_GROUP.search(phase) and not re.search(r'중에서|단독|한\s*사람|\bonly\b', phase, re.I):
         group = [s for s in subjects if s['kind'] == 'human' and s['id'] not in excluded]
         local = [s for s in group if _mentions_entity(section, s)]
@@ -600,7 +619,13 @@ def _apply_source_camera(result, request, changes, *, sections=None):
                     # Fit the moving head, not the union of seated and upright poses.
                     setup['movement'] = 'track'
                 if phase_index:
-                    setup['transition'] = 'cut' if reaction_targets or alternating else _source_transition(phase) or 'continuous'
+                    explicit = _source_transition(phase)
+                    distinct_focus = bool(focus and setups[-1].get('focus')
+                                          and set(focus).isdisjoint(setups[-1]['focus']))
+                    target_switch = distinct_focus and not movement and re.search(
+                        r'전환|\b(?:cut|switch)\s+to', phase, re.I)
+                    setup['transition'] = explicit or ('cut' if reaction_targets or alternating or target_switch
+                                                      else 'continuous')
             elif movement:
                 setup['movement'] = movement
             if (len(phases) > 1 or framing or focus or movement or _CAMERA_VIEW.search(phase)):
@@ -1032,6 +1057,67 @@ def _normalize_simple_toasts(beat, source, index, changes):
                             'reason': 'simple_toast_raises_cup_hand'})
 
 
+def source_floor_seat_evidence(source, subjects):
+    """Recognize a source-backed lowered seat pose without promoting a wall to a seat."""
+    from ..assets.asset_object_bindings import character_role_terms
+    from .scene_execution_audit import source_blocking_requirements
+
+    aliases = {'male': '남성 남자', 'female': '여성 여자'}
+    named = []
+    for subject in subjects:
+        roles = character_role_terms(subject['id']) if subject.get('kind') == 'human' else set()
+        alias = next((aliases[role] for role in aliases if role in roles), None)
+        named.append({**subject, 'label': subject.get('label', '') + ' ' + alias} if alias else subject)
+    # The source reader expects a numbered card for actor-to-action binding.
+    local = source if source_scene_sections(source) else '## 씬 1\n' + source
+    return {row['subject']: row['sourceQuote'] for row in source_blocking_requirements(local, named)
+            if row['action'] == 'sit' and re.search(
+                r'주저\s*앉|바닥(?:에|으로)[^.!?]{0,28}앉|\b(?:sits?|sinks?|slumps?)\s+(?:down\s+)?'
+                r'(?:on|onto|to)\s+(?:the\s+)?(?:floor|ground)\b', row['sourceQuote'], re.I)}
+
+
+def normalize_ground_seats(direction, source):
+    from ..resources.scene_props import scene_environment_type
+
+    subjects = direction.get('subjects') or []
+    objects = {item['id']: item for item in subjects if isinstance(item, dict) and 'id' in item}
+    cards = source_scene_sections(source)
+    changes = []
+    floor_evidence = {}
+    for section in cards:
+        floor_evidence.update(source_floor_seat_evidence(section['text'], subjects))
+    relations = direction.get('relations') or []
+    kept = [row for row in relations if not (
+        row.get('kind') == 'supported_by' and row.get('subject') in floor_evidence
+        and scene_environment_type(objects.get(row.get('target'), {}).get('label')) == 'wall'
+        and (source_quote_match(row.get('evidence'), floor_evidence[row['subject']])
+             or source_quote_match(floor_evidence[row['subject']], row.get('evidence')))
+    )]
+    if kept != relations:
+        direction['relations'] = kept
+        changes.extend({'subject': row['subject'], 'reason': 'wall_removed_from_load_bearing_support'}
+                       for row in relations if row not in kept)
+    for index, beat in enumerate(direction.get('beats') or ()):
+        card = beat.get('card', 0)
+        if type(card) is not int or not 0 <= card < len(cards):
+            continue
+        evidence = source_floor_seat_evidence(cards[card]['text'], subjects)
+        for action in beat.get('actions') or ():
+            actor, target = action.get('subject'), action.get('target')
+            if actor not in evidence or action.get('action') != 'sit':
+                continue
+            if target is not None:
+                if target not in objects or scene_environment_type(objects[target].get('label')) != 'wall':
+                    continue
+                action['target'] = None
+                for state in (beat.get('continuity') or {}).get('endStates') or ():
+                    if state.get('subject') == actor and state.get('target') == target:
+                        state['target'] = None
+                changes.append({'beat': index, 'subject': actor, 'before': target, 'after': None,
+                                'reason': 'wall_is_back_reference_for_floor_seat', 'sourceQuote': evidence[actor]})
+    return changes
+
+
 def prepare_authored_direction(value, request, *, duration=None):
     result, changes = deepcopy(value), []
     if not isinstance(result, dict):
@@ -1089,6 +1175,7 @@ def prepare_authored_direction(value, request, *, duration=None):
                 if resolved!=original:
                     camera['focus'][n]=resolved;changes.append({'path':f'beats[{i}].camera.focus[{n}]',
                         'before':original,'after':resolved,'reason':'unique_registered_reference'})
+    changes.extend(normalize_ground_seats(result, request))
     for index,beat in enumerate(beats):
         if not isinstance(beat,dict):continue
         intent=str(beat.get('intent') or '')
@@ -1333,7 +1420,8 @@ def prepare_authored_direction(value, request, *, duration=None):
 
 
 def assess_intent(direction, design, runtime, request, *, corrections=(), measurement_audit=None,
-                  dialogue_changes=(), coarse_previs=False):
+                  dialogue_changes=(), coarse_previs=False, execution_baseline=None,
+                  measured_actions=()):
     """Coverage checks prove executable representation, never full text/video equivalence."""
     from .scene_direction import direction_candidate
     issues, requirements = [], []
@@ -1349,6 +1437,9 @@ def assess_intent(direction, design, runtime, request, *, corrections=(), measur
         apply_dialogue_plan_changes, audit_action_plan, audit_source_evidence, audit_execution_measurements,
     )
     expected=apply_dialogue_plan_changes(expected,dialogue_changes)
+    authored_expected = expected
+    if execution_baseline is not None:
+        expected = execution_baseline
     def detail_action(action):
         from .scene_contract import action_channel
         return action in PREVIS_HAND_DETAIL_ACTIONS or (
@@ -1393,6 +1484,18 @@ def assess_intent(direction, design, runtime, request, *, corrections=(), measur
             continue
         quote, indices = row.get('sourceQuote'), row.get('beats', [])
         quote_match = source_quote_match(quote, request)
+        value = row.get('value')
+        actors = row.get('subjects') or []
+        linked_cards = {shot.get('sourceCard') for shot in authored_expected['scenes']
+                        if shot.get('sourceBeat') in (indices or ())}
+        proof = [item for item in measured_actions if item['subject'] in actors
+                 and item['action'] == value and source_quote_match(item['sourceQuote'], request)
+                 and (item['sourceCard'] in linked_cards or not indices and
+                      quote_match and source_quote_match(quote, item['sourceQuote']))]
+        if len(proof) == 1 and len(actors) == 1:
+            requirements.append({**row, 'status': 'matched', 'representation': 'measured_execution',
+                                 'verifiedSourceQuote': proof[0]['sourceQuote']})
+            continue
         valid = bool(quote_match)
         valid_links = isinstance(indices, list) and all(type(i) is int and 0 <= i < len(beats) for i in indices)
         subjects = row.get('subjects', [])
@@ -1410,8 +1513,12 @@ def assess_intent(direction, design, runtime, request, *, corrections=(), measur
             issues.append({'kind': 'invalid_source_quote' if not valid else 'invalid_requirement_link', 'id': row.get('id')})
         if status != 'mismatch' and row.get('value') and valid_links and indices:
             value = row['value']
-            windows = [s for s in expected['scenes'] if s.get('sourceBeat') in indices]
-            selected = [s for s in scenes if any(abs(s['start'] - w['start']) < 1e-6 and abs(s['end'] - w['end']) < 1e-6 for w in windows)]
+            windows = [s for s in authored_expected['scenes'] if s.get('sourceBeat') in indices]
+            selected = [s for s in scenes if any(
+                s.get('sourceCard') == w.get('sourceCard') and s.get('sourceBeat') == w.get('sourceBeat')
+                if execution_baseline is not None else
+                abs(s['start'] - w['start']) < 1e-6 and abs(s['end'] - w['end']) < 1e-6
+                for w in windows)]
             key = 'framing' if value in ('close', 'medium', 'full', 'wide') else 'transition' if value in ('cut', 'continuous') else None
             if key:
                 represented = bool(selected) and all(s['camera'].get(key, 'continuous' if key == 'transition' else None) == value for s in selected)

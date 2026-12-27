@@ -308,12 +308,14 @@ def _scene_runtime_source(path, plan):
 
 
 def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, body_expressions=False,
-                  motion_code="", display_changes=(), control_holds=()):
+                  motion_code="", display_changes=(), control_holds=(), pursuit_groups=()):
     plan = validate_scene(plan, duration)
     if display_changes:
         plan['displayChanges'] = display_changes
     if control_holds:
         plan['controlHolds'] = control_holds
+    if pursuit_groups:
+        plan['pursuitGroups'] = [{key: row[key] for key in ('members', 'start', 'end')} for row in pursuit_groups]
     resources = Path(__file__).resolve().parents[1] / 'resources'
     actions = {track['action'] for track in plan['tracks']}
     modes = {(track.get('motion') or {}).get('mode') for track in plan['tracks']}

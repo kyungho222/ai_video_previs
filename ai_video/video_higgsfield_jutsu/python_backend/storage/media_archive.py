@@ -150,7 +150,7 @@ class MediaArchive:
             project = ((item.get("artifactRef") or {}).get("arguments") or {}).get("projectId")
             if isinstance(project, str) and re.fullmatch(UUID, project):
                 media_projects[str(index)] = project
-        data = {"version": 1, "remoteProjects": projects, "mediaProjects": media_projects,
+        data = {"version": 1, "id": job_id, "remoteProjects": projects, "mediaProjects": media_projects,
                 'sceneId':job.get('sceneId'), 'sceneVersion':job.get('version'),
                 'duration':job.get('duration'), 'aspect':job.get('aspect'),
                 "sessionId": job.get("sessionId"),
@@ -186,11 +186,11 @@ class MediaArchive:
             if field in job:
                 data[field] = job[field]
         if job.get('pipelineTiming'):data['pipelineTiming']=job['pipelineTiming']
-        for field in ('initialDesignModel','repairModel','runtimeCorrectionBudget','runtimeCorrectionAttempts','runtimeRepairDesignBudget','pythonValidationWarnings','previsFallback','hybridMotion','executionPreflight','designCoverage','sceneRenderGate','previsRegeneration','previsControlHolds','previsDisplayChanges','scopedPreflight','aiRepairBudget','previsVisualReviews',
+        for field in ('initialDesignModel','repairModel','runtimeCorrectionBudget','runtimeCorrectionAttempts','runtimeRepairDesignBudget','pythonValidationWarnings','previsFallback','hybridMotion','executionPreflight','designCoverage','sceneRenderGate','previsRegeneration','previsControlHolds','previsPursuitGroups','presentationApproaches','previsDisplayChanges','scopedPreflight','aiRepairBudget','previsVisualReviews','previsVisualDelegations','executionTimingRepairs',
                       'previsExecution','executionStructure','requiredActionTrace','requiredLocomotion','modelCallTrace',
                       'spatialQualityWarnings','spatialShotDesign','spatialArrivalMarkers','spatialCapabilityReview',
                       'spatialRawDesign','spatialNormalizedDesign','spatialImplementation','spatialBackgroundImages','observedCameraCards',
-                      'scopedRepairResponses'):
+                      'scopedRepairResponses','sourceRequiredEvents','requiredEventTrace','eventStateDesign'):
             if field in job:data[field]=job[field]
         target = self.safe_path(Path("runtime/archive") / ("scene-" + job_id + ".json"))
         target.parent.mkdir(parents=True, exist_ok=True)

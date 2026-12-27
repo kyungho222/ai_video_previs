@@ -13,6 +13,7 @@ def main():
     origin = "http://127.0.0.1:" + str(arguments.port)
     os.environ["JUTSU_OAUTH_REDIRECT_URL"] = origin + "/api/jutsu/callback"
     os.environ["JUTSU_FRONTEND_URL"] = origin + "/"
+    os.environ["PREVIS_LOCAL_PHOTO_CHARACTER_TEST"] = "1"
     uvicorn.run(create_app(), host="127.0.0.1", port=arguments.port)
 
 

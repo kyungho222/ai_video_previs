@@ -480,6 +480,7 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                     raise VideoError("재시도할 영상 구간의 음악 참조를 복원하지 못했습니다.")
                 else:
                     part["musicReference"] = {"status": "omitted", "reason": "no_prior_audio_track"}
+            before_cleanup = part['prompt']
             if 'promptCleanup' not in part:
                 part['prompt'], part['promptCleanup'] = finalize_submission_prompt(
                     part['prompt'], (metadata.get('deliveryDirection') or {}).get('vocalCueContract', ()),
@@ -497,6 +498,12 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
             if len(segment_images) > len(image_assets):
                 image_assets = [*image_assets, {"role": "continuity"}]
             verify_wardrobe_delivery(metadata.get('deliveryDirection') or {}, part['prompt'], image_assets)
+            from ..previs.event_trace import submission_trace
+            from ..spatial.camera_reference import source_scene_reference
+            if trace := submission_trace(source_scene_reference(self.service, job['source']) or {}, part['prompt'],
+                                         window=[part['start'], part['end']], model=client.capabilities.model,
+                                         before=before_cleanup, source_job_id=job['source'].get('jobId')):
+                part['requiredEventTrace'] = trace
             part["state"] = "submitting"
             checkpoint(provider_id=None, state="submitting", message=f"영상 구간 {index}/{len(parts)} 제출 중")
             if client.capabilities.provider == "wan":
@@ -515,6 +522,8 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
                                        options["resolution"], options["region"],
                                        reference_images=segment_images, reference_audio=segment_audio, reference_mode=mode,
                                        ratio=metadata["outputRatio"], final_prompt=part["prompt"], **audio_args)
+            if trace:
+                trace.update(status='accepted', providerTaskId=task)
             part.update(taskId=task, state="accepted", providerSeconds=provider_seconds)
             current = self.store.get(job_id)["metadata"]
             status = "accepted" if all(row.get("taskId") for row in parts) else "partially_accepted"
