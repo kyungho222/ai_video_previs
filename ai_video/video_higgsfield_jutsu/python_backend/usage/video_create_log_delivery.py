@@ -53,28 +53,31 @@ def insert_video_creation(cursor, item, open_queue):
     route = f'/api/video/jobs/{job_id}/video'
     upload_suffix = f'/previs-video/video-{job_id}.mp4'
     previous_suffix = f'/previs-video/{job_id}.mp4'
+    preview_suffix = f'/previs-video/preview-{job_id}.mp4'
+    upload_suffixes = (preview_suffix, upload_suffix, previous_suffix)
     # Older queued rows may still contain a playback or provider API URL.
     video_url = data.get('create_video') or ''
-    if not video_url.startswith('https://') or not video_url.endswith((upload_suffix, previous_suffix)):
+    if not video_url.startswith('https://') or not video_url.endswith(upload_suffixes):
         data = {**data, 'create_video': ''}
     receipt_id = _video_log_receipt(open_queue, queue_id)
     cursor.execute('SELECT log_id, create_video, mb_id, mb_name, credits, video_model '
                    'FROM chatbot_video_create_log WHERE chatbot_id=%s AND '
                    '((log_id=%s AND create_video=%s) OR RIGHT(create_video, CHAR_LENGTH(%s))=%s '
-                   'OR RIGHT(create_video, CHAR_LENGTH(%s))=%s OR RIGHT(create_video, CHAR_LENGTH(%s))=%s) '
+                   'OR RIGHT(create_video, CHAR_LENGTH(%s))=%s OR RIGHT(create_video, CHAR_LENGTH(%s))=%s '
+                   'OR RIGHT(create_video, CHAR_LENGTH(%s))=%s) '
                    'ORDER BY log_id',
                    (data['chatbot_id'], receipt_id, data['create_video'], route, route,
-                    upload_suffix, upload_suffix, previous_suffix, previous_suffix))
+                    preview_suffix, preview_suffix, upload_suffix, upload_suffix, previous_suffix, previous_suffix))
     existing = cursor.fetchall()
     if existing:
-        primary = next((row for row in existing if (row[1] or '').endswith((upload_suffix, previous_suffix))),
+        primary = next((row for row in existing if (row[1] or '').endswith(upload_suffixes)),
                        existing[0])
         log_id, address, member_id, member_name, credits, stored_model = primary
         expected_model = data.get('video_model')
         if len(existing) > 1 or (stored_model and expected_model and stored_model != expected_model):
             matches = [
                 (row_id, model, '재생 API' if (url or '').endswith(route)
-                 else '업로드 파일' if (url or '').endswith((upload_suffix, previous_suffix)) else '주소 없음')
+                 else '업로드 파일' if (url or '').endswith(upload_suffixes) else '주소 없음')
                 for row_id, url, _, _, _, model in existing
             ]
             logger.warning(

@@ -23,7 +23,7 @@ from .errors import PromptLengthError, VideoError, VideoGenerationRejected
 from .media import inspect_video
 from .policy import (WAN_CAMERA_ACTION_MP4_USE, WAN_CAMERA_ONLY_MP4_USE, WAN_CONTEXTUAL_MP4_USE,
                      WAN_MP4_STAGING_USE, wan_mp4_reference_rule, wan_silent_audio, wan_voice_rules)
-from .results import LostLease, download_provider_result, finish_video_audio
+from .results import LostLease, download_provider_result, finish_output_aspect, finish_video_audio
 from .segment_direction import segment_visual_sections
 from .prompt_sections import compress_hailuo_submission, finalize_submission_prompt
 from ..storage.video_paths import VideoJobPaths
@@ -521,7 +521,8 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
             task = await client.submit(url, "", provider_seconds,
                                        options["resolution"], options["region"],
                                        reference_images=segment_images, reference_audio=segment_audio, reference_mode=mode,
-                                       ratio=metadata["outputRatio"], final_prompt=part["prompt"], **audio_args)
+                                       ratio=metadata.get('providerAspectRatio') or metadata['outputRatio'],
+                                       final_prompt=part["prompt"], **audio_args)
             if trace:
                 trace.update(status='accepted', providerTaskId=task)
             part.update(taskId=task, state="accepted", providerSeconds=provider_seconds)
@@ -617,6 +618,7 @@ async def run_segments(self, job, owner, reference, candidate, folder, update):
     if audio_delivery:
         current = self.store.get(job_id)["metadata"]
         update(metadata={**current, "audioDelivery": audio_delivery})
+    await finish_output_aspect(self, job, candidate, update)
     await self._review_completed_video(job, owner, reference, candidate, folder, update)
     if not self.store.publish_result(job_id, owner, candidate, VideoJobPaths(self.root, job_id).result):
         raise LostLease()

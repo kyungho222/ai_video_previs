@@ -113,15 +113,16 @@ def record_video_creation(database, current, options, context, metering, *, arch
     guide_url = completed_guide_url(
         metadata, database.config, context['db_name'], context.get('chatbotid'), job_id, archive,
     )
-    data['create_video'] = completed_video_url(
+    original_url = completed_video_url(
         archive, database.config, context['db_name'], context.get('chatbotid'), job_id,
     )
+    data['create_video'] = original_url
     try:
         submit_video_creation(database, job_id, data, context)
     except Exception as error:
         logger.warning('[영상 완료 로그] 등록 대기 기록 실패 · job=%s · %s', job_id, type(error).__name__)
     files = {}
-    for kind, url, extension in (('image', guide_url, '.png'), ('video', data['create_video'], '.mp4')):
+    for kind, url, extension in (('image', guide_url, '.png'), ('video', original_url, '.mp4')):
         path = urlsplit(url).path
         filename = path.rsplit('/', 1)[-1]
         if path == f'/api/video/jobs/{job_id}/guides/{filename}' and filename.isascii() and filename.isdecimal():

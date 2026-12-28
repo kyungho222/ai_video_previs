@@ -62,7 +62,7 @@ class Kling45PreviewAdapter(ReplicateVideoAdapter):
         regions=("global",), resolutions=("480P", "1080P"),
         reference_modes=("text", "spatial"), spatial_inputs=("first_frame", "first_last"),
         reference_image_limit=2, image_min_side=300, image_max_aspect=2.5,
-        min_duration=3, max_duration=45, prompt_limit=22000, use_wan_direction=True,
+        min_duration=3, max_duration=45, prompt_limit=22000, use_wan_direction=True, max_landscape_aspect="21:9",
     )
 
     async def submit(self, reference, prompt, duration, resolution, region, *,
@@ -96,7 +96,7 @@ class PixVerseV7Adapter(ReplicateVideoAdapter):
         reference_modes=("text", "images", "video", "spatial", "spatial_motion"),
         spatial_inputs=("references", "first_frame"),
         reference_image_limit=30, reference_audio_limit=5, image_max_side=4096, image_max_aspect=4,
-        min_duration=3, max_duration=60, use_wan_direction=True,
+        min_duration=3, max_duration=60, use_wan_direction=True, max_landscape_aspect="21:9",
         audio_reference_control="general_reference_not_speaker_bound",
     )
 

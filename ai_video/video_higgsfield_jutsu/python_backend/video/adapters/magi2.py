@@ -61,7 +61,7 @@ class Magi2Adapter:
         regions=("global",), resolutions=("1080P",),
         reference_modes=("images", "video", "spatial", "spatial_motion"),
         spatial_inputs=("references",), reference_image_limit=10, reference_audio_limit=5,
-        min_duration=4, max_duration=30, prompt_limit=15000, require_concrete_ratio=True,
+        min_duration=4, max_duration=30, max_landscape_aspect="21:9", prompt_limit=15000, require_concrete_ratio=True,
         audio_reference_control="general_reference_not_speaker_bound",
     )
 

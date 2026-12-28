@@ -3096,6 +3096,10 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
     aw, ah = (int(v) for v in aspect.split(':'))
     scene.render.resolution_x = 640 if aw >= ah else round(640 * aw / ah)
     scene.render.resolution_y = 640 if ah > aw else round(640 * ah / aw)
+    if aspect in ('7:5', '5:7'):
+        scale = (640 // (2 * max(aw, ah))) * 2
+        scene.render.resolution_x = aw * scale
+        scene.render.resolution_y = ah * scale
     scene.render.resolution_percentage = 100
     scene.world = bpy.data.worlds.new('SceneWorld')
     scene.world.color = plan['background']

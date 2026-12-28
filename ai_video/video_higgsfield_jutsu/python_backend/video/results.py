@@ -7,6 +7,8 @@ import time
 
 from fastapi import HTTPException
 from .errors import AssetError, TemporaryVideoDnsError, VideoError, VideoGenerationRejected
+from ..policy.aspect import CUSTOM_OUTPUT_ASPECTS
+from .output_aspect import crop_completed_video
 from ..storage.video_paths import VideoJobPaths
 from .adapters.replicate import HAILUO_MODEL, hailuo_billing_usage
 
@@ -132,6 +134,20 @@ async def finish_video_audio(candidate, assets, options, *, voice_expected=False
         "generatedMusic": "not_assessed" if voice_enabled else "disabled",
         "lipSync": "not_assessed", "issues": issues,
     }
+
+
+async def finish_output_aspect(self, job, candidate, update):
+    aspect = job['options'].get('aspect')
+    if aspect not in CUSTOM_OUTPUT_ASPECTS:
+        return
+    update(message='요청한 화면 비율로 완성 영상을 자릅니다.')
+    crop = await asyncio.to_thread(crop_completed_video, candidate, aspect)
+    metadata = self.store.get(job['id'])['metadata']
+    update(metadata={**metadata, 'outputRatio': aspect, 'outputCrop': crop})
+    logging.getLogger('uvicorn.error').info(
+        '[video-aspect] 작업 %s · 모델 비율 %s · 최종 %s (%d×%d)',
+        job['id'], metadata.get('providerAspectRatio', '-'), aspect, crop['width'], crop['height'],
+    )
 
 
 async def _review_completed_video(self, job, owner, reference, candidate, folder, update):
@@ -360,6 +376,7 @@ async def _wait_for_result(self, job, owner, reference, candidate, folder, updat
                 )
             if audio_delivery:
                 update(metadata={**metadata, "audioDelivery": audio_delivery})
+            await finish_output_aspect(self, job, candidate, update)
             await self._review_completed_video(job, owner, reference, candidate, folder, update)
             if not self.store.publish_result(job_id, owner, candidate, VideoJobPaths(self.root, job_id).result):
                 raise LostLease()

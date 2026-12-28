@@ -295,6 +295,9 @@ export function initUsageHistory({request, apiUrl, openHistoryJob, storageScope 
     const grid = element('div', undefined, 'usage-history-grid');
     const previs = element('section', undefined, 'usage-history-previs');
     previs.append(element('h3', '프리비즈'));
+    const memberId = [item.usageMemberId, item.workSettings?.mb_id]
+      .find(value => typeof value === 'string' && value.trim());
+    if (memberId) previs.append(element('p', 'mb_id ' + memberId.trim()));
     if (item.previs.length) {
       for (const media of item.previs) previs.append(video(media.url, '프리비즈 ' + displayId));
     } else {

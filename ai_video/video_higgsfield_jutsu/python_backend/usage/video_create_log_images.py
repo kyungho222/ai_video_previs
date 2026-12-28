@@ -51,7 +51,8 @@ def published_job_files(config, db_name, chatbot_id, job_id):
     videos = tenant / 'previs-video'
     guides = tenant / 'guide-images'
     guide_pattern = re.compile(r'guide-' + re.escape(job_id) + r'-[0-9]+\.png')
-    candidates = [videos / f'video-{job_id}.mp4', videos / f'{job_id}.mp4']
+    candidates = [videos / f'video-{job_id}.mp4', videos / f'{job_id}.mp4',
+                  videos / video_preview_name(job_id)]
     try:
         candidates.extend(guides / path.name for path in _upload_path(config, guides).iterdir()
                           if guide_pattern.fullmatch(path.name))
@@ -204,6 +205,10 @@ def _publish_guide(archive, config, db_name, chatbot_id, job_id, guide, *, log_e
         return ''
 
 
+def video_preview_name(job_id):
+    return f'preview-{job_id}.mp4'
+
+
 def completed_video_url(archive, config, db_name, chatbot_id, job_id):
     if config.get('PREVIS_STORAGE_MODE') != 'server':
         return ''
@@ -235,13 +240,13 @@ def completed_video_url(archive, config, db_name, chatbot_id, job_id):
                 if file_digest(saved, 'sha256').digest() != file_digest(stream, 'sha256').digest():
                     raise ValueError('저장 파일이 원본 영상과 일치하지 않습니다.')
         _log_upload_saved(job_id, '최종 영상', target, written)
-        return _upload_public_url(relative_dir / target.name)
     except (OSError, ValueError, ArchiveError) as error:
         logger.warning(
             '[FileUpload] 최종 영상 저장 실패 · job=%s · 단계=%s · 폴더=%s · %s · %s',
             job_id, stage, destination, type(error).__name__, getattr(error, 'strerror', None) or str(error),
         )
         return ''
+    return _upload_public_url(relative_dir / target.name)
 
 
 def _log_guide(guide_bundle):

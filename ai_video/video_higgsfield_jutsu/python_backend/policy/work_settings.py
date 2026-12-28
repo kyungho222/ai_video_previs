@@ -2,6 +2,7 @@
 import re
 
 from ai_video.model_gateway import available_models, canonical_model
+from .aspect import CUSTOM_OUTPUT_ASPECTS
 
 # Server-owned model for all shortform text calls. Use a registered API model ID.
 SHORTFORM_TEXT_MODEL = 'google/gemma-4-26B-A4B-it'
@@ -9,9 +10,9 @@ SHORTFORM_TEXT_MODEL = 'google/gemma-4-26B-A4B-it'
 
 def resolve_previs_aspect(body, message):
     """Reject conflicting explicit settings before spending generation requests."""
-    allowed=('1:1','3:4','4:3','9:16','16:9')
+    allowed=('1:1','3:4','4:3','9:16','16:9', *CUSTOM_OUTPUT_ASPECTS)
     declared={m[1] for m in re.finditer(
-        r'(?:화면\s*비율|aspect\s*ratio)\s*[:=]?\s*(1:1|3:4|4:3|9:16|16:9)(?!\d)',message or '',re.I)}
+        r'(?:화면\s*비율|aspect\s*ratio)\s*[:=]?\s*(' + '|'.join(allowed) + r')(?!\d)', message or '', re.I)}
     selected=body.get('aspect')
     if selected not in allowed:selected=None
     if len(declared)>1 or (selected and declared and selected not in declared):

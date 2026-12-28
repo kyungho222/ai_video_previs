@@ -55,7 +55,7 @@ def add_frames(payload, frames, first_key, last_key=None):
 class Kling40Adapter(ReplicateVideoAdapter):
     capabilities = VideoCapabilities(
         provider="replicate_video", model=KLING_40, label="콰이쇼우 클링 4.0", regions=("global",),
-        resolutions=("720P", "1080P"), min_duration=3, max_duration=30, prompt_limit=11000,
+        resolutions=("720P", "1080P"), min_duration=3, max_duration=30, prompt_limit=11000, max_landscape_aspect="21:9",
         reference_modes=("text", "images", "video", "spatial", "spatial_motion"),
         reference_image_limit=10, image_min_side=300, image_max_aspect=2.5,
         strict_selection=True, asset_only_min=1,

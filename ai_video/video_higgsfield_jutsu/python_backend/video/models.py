@@ -47,6 +47,7 @@ class VideoCapabilities:
     asset_only_min: int = 0
     default_reference_mode: str | None = None
     reference_note: str = ""
+    max_landscape_aspect: str = "16:9"
 
     def allowed_durations(self, resolution=None, mode=None, spatial_input=None):
         choices = self.duration_choices

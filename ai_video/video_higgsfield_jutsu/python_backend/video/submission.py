@@ -3,6 +3,8 @@ import asyncio
 import json
 import logging
 from .errors import PromptLengthError
+from ..policy.aspect import CUSTOM_OUTPUT_ASPECTS
+from .output_aspect import prepare_provider_frame, provider_aspect
 from ..audio.reference_audio import upload_reference_audio
 from ..audio.bgm import upload_music_reference
 from .audio_controls import music_drives_lip_sync, wan_audio_control, wan_generates_audio
@@ -280,7 +282,10 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
             )
         except ValueError as error:
             raise VideoError(str(error)) from None
-    ratio = options.get('aspect') or "adaptive"
+    ratio = provider_aspect(options.get('aspect'), capabilities, mode) or "adaptive"
+    crop_output = options.get('aspect') in CUSTOM_OUTPUT_ASPECTS
+    if crop_output:
+        metadata['providerAspectRatio'] = ratio
     if (
         not options.get('aspect')
         and (capabilities.require_concrete_ratio or segmented or comparison
@@ -318,16 +323,20 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     image_assets = asset_files if not spatial or spatial_input == "references" else []
     for current in image_assets:
         path = current["path"]
-        url = await client.upload(
-            path, options["region"], media_type=current.get("mediaType", "image/jpeg")
-        )
+        media_type = current.get("mediaType", "image/jpeg")
+        if crop_output and mode == 'images' and capabilities.spatial_inputs == ('first_frame',):
+            adjusted = await asyncio.to_thread(prepare_provider_frame, path, reference.parent, ratio, capabilities)
+            if adjusted != path:
+                path, media_type = adjusted, 'image/png'
+        url = await client.upload(path, options["region"], media_type=media_type)
         reference_images.append({"url": url, "role": current["role"]})
     guide_frames = []
     if spatial:
         for guide in bundle["guides"]:
-            url = await client.upload(
-                guide_directory / guide["name"], options["region"], media_type="image/png"
-            )
+            path = guide_directory / guide["name"]
+            if crop_output and spatial_input in ('first_frame', 'first_last'):
+                path = await asyncio.to_thread(prepare_provider_frame, path, reference.parent, ratio, capabilities)
+            url = await client.upload(path, options["region"], media_type="image/png")
             guide_frames.append({"url": url, "time": guide["time"]})
     for image in movie_images:
         url = await client.upload(image["path"], options["region"], media_type="image/png")
@@ -416,6 +425,10 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         submitted_prompt, silence = hailuo_prompt
         submitted_prompt += audio_suffix + silence
         metadata['hailuoPromptCompression']['afterCharacters'] = len(submitted_prompt)
+    if crop_output and mode == 'text' and capabilities.model == 'minimax/hailuo-02':
+        framing = f'\nFrame the action centrally for a {options["aspect"]} center crop.'
+        if len(submitted_prompt) + len(framing) <= capabilities.prompt_limit:
+            submitted_prompt += framing
     if capabilities.model == HAPPYWAN_MODEL:
         submitted_prompt = happywan_visual_prompt(
             submitted_prompt, capabilities.prompt_limit, enabled=options.get("photorealistic", True))

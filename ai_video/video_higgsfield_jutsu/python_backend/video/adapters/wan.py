@@ -125,6 +125,7 @@ class WanClient:
         provider="wan",
         label="Wan 3.0",
         model=MODEL,
+        max_landscape_aspect="21:9",
         regions=tuple(REGIONS),
         reference_audio_limit=MAX_AUDIO_CLIPS,
         voice_id_support=False,

@@ -36,7 +36,7 @@ def task_uuid(value):
 class RunwayGen45Adapter:
     capabilities = VideoCapabilities(
         provider="runway_video", model=MODEL, label="런웨이 젠 4.5", regions=("global",),
-        resolutions=("720P",), min_duration=2, max_duration=10, prompt_limit=1000,
+        resolutions=("720P",), min_duration=2, max_duration=10, prompt_limit=1000, max_landscape_aspect="21:9",
         reference_modes=("text", "images", "spatial"), spatial_inputs=("first_frame",),
         reference_image_limit=1, image_min_side=256, image_max_aspect=2,
         strict_selection=True, asset_only_min=1, default_reference_mode="text",

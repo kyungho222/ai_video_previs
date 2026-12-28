@@ -63,7 +63,7 @@ class MuseVideoAdapter:
         regions=("global",), resolutions=("720P",),
         reference_modes=("text", "images", "video", "spatial", "spatial_motion"),
         spatial_inputs=("references",), reference_image_limit=20, reference_audio_limit=5,
-        min_duration=4, max_duration=30, use_wan_direction=True, require_concrete_ratio=True,
+        min_duration=4, max_duration=30, max_landscape_aspect="21:9", use_wan_direction=True, require_concrete_ratio=True,
         audio_reference_control="general_reference_not_speaker_bound",
     )
 

@@ -4,9 +4,10 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 from ..previs.previs_reference import ensure_video_reference
+from ..policy.aspect import CUSTOM_OUTPUT_ASPECTS
 from .errors import UUID
 
-ASPECTS = frozenset(('21:9', '16:9', '4:3', '1:1', '3:4', '9:16'))
+ASPECTS = frozenset(('21:9', '16:9', '4:3', '1:1', '3:4', '9:16', *CUSTOM_OUTPUT_ASPECTS))
 
 
 def inherit_video_request(body, manager, service, *, read_reference):

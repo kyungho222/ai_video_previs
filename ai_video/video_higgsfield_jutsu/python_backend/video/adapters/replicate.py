@@ -345,6 +345,7 @@ class SeedanceAdapter(ReplicateVideoAdapter):
         resolutions=("480P", "720P"),
         min_duration=4,
         max_duration=15,
+        max_landscape_aspect="21:9",
         reference_image_limit=9,
         prompt_limit=4000,
         prompt_target=2000,
@@ -515,7 +516,7 @@ class HappyWanAdapter(ReplicateVideoAdapter):
         catalog_aliases=(("replicate_video", "happywan"),),
         regions=("global",), reference_modes=("text", "images", "video", "spatial", "spatial_motion"),
         reference_image_limit=50, reference_audio_limit=10, prompt_limit=25000,
-        min_duration=2, max_duration=45, use_wan_direction=True,
+        min_duration=2, max_duration=45, use_wan_direction=True, max_landscape_aspect="21:9",
         audio_reference_control="general_reference_not_speaker_bound",
     )
 
