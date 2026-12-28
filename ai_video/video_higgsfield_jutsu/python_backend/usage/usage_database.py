@@ -93,9 +93,12 @@ def compact_usage(row, context, config):
     return compact(row, context, config)
 
 
-def insert_log_row(cursor, table, data):
+def insert_log_row(cursor, table, data, *, use_kst_insert_time=False):
     columns = ','.join('`' + key + '`' for key in data)
     placeholders = ','.join(['%s'] * len(data))
+    if use_kst_insert_time:
+        columns += ',`created_at`'
+        placeholders += ',DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 9 HOUR)'
     cursor.execute(f'INSERT INTO `{table}` ({columns}) VALUES ({placeholders})', tuple(data.values()))
 
 

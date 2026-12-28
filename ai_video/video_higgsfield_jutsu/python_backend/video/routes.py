@@ -74,7 +74,7 @@ def _allow_multiple_photo_characters(request, body, config):
 
 
 def _default_reference_mode(capabilities):
-    return next((mode for mode in ("video", "images", "text", "spatial")
+    return capabilities.default_reference_mode or next((mode for mode in ("video", "images", "text", "spatial")
                  if mode in capabilities.reference_modes), "images")
 
 
@@ -233,6 +233,7 @@ def create_video_router(service):
                     "model": item.capabilities.model,
                     "label": item.capabilities.label,
                     "configured": item.configured,
+                    "strictSelection": item.capabilities.strict_selection,
                 }
                 for (name, _), item in manager.model_adapters.items()
             ],
@@ -243,6 +244,12 @@ def create_video_router(service):
             "region": default_region(capabilities),
             "regions": list(capabilities.regions),
             "resolutions": list(capabilities.resolutions),
+            "durationChoices": list(capabilities.duration_choices),
+            "durationByResolution": dict(capabilities.duration_by_resolution),
+            "durationByReference": dict(capabilities.duration_by_reference),
+            "referenceNote": capabilities.reference_note,
+            "assetOnlyMin": capabilities.asset_only_min,
+            "strictSelection": capabilities.strict_selection,
             "minDuration": capabilities.min_duration,
             "maxDuration": capabilities.request_max_duration,
             "referenceClipSeconds": (REFERENCE_CLIP_SECONDS if capabilities.provider == "wan"
@@ -458,7 +465,8 @@ def create_video_router(service):
             default = (manager.default_for(duration=duration, resolution=resolution_hint)
                        if requested_provider is None and requested_model is None else fallback_adapter)
             adapter, selection = resolve_video_model(model_adapters, default, requested_provider, requested_model)
-            if wan_adapter and wan_adapter.configured and adapter is not wan_adapter:
+            if (wan_adapter and wan_adapter.configured and adapter is not wan_adapter
+                    and not adapter.capabilities.strict_selection):
                 unsupported_output = not supports_video_output(
                     adapter.capabilities, duration=duration, resolution=resolution_hint,
                 )
@@ -483,7 +491,7 @@ def create_video_router(service):
             if provider == "wan":
                 resolution = wan_fallback_resolution(resolution)
         if not adapter.configured:
-            raise HTTPException(503, detail="선택한 영상모델의 API 인증이 필요합니다.")
+            raise HTTPException(503, detail=f"{capabilities.label}의 API 인증이 필요합니다.")
         try:
             resolved_assets = manager.assets.resolve(body.get("assets", []))
             sheet_request = {'category': sheet_selection} if sheet_selection else None
@@ -693,7 +701,7 @@ def create_video_router(service):
             options["identityComparison"] = "A" if requested_mode == "compare_references" else "B"
             if previous_job is None or "referenceVideo" in previous_job["options"]:
                 options["referenceVideo"] = include_video
-        if mode == "images" and not fallback_reason and not {"character", "background"}.issubset(
+        if mode == "images" and not capabilities.asset_only_min and not fallback_reason and not {"character", "background"}.issubset(
             {asset["role"] for asset in assets}
         ):
             raise HTTPException(

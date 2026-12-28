@@ -348,7 +348,9 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     media_types = ([item['type'] for item in client.build_media(
         mode, spatial_input, reference_images, guide_frames, reference_url)]
         if mode in ('spatial', 'spatial_motion') else
-        ['reference_video'] * int(sends_video) + ['reference_image'] * len(reference_images))
+        ['reference_video'] * int(sends_video)
+        + ['first_frame' if mode == 'images' and capabilities.spatial_inputs == ('first_frame',)
+           else 'reference_image'] * len(reference_images))
     media_types += ['reference_audio'] * len(reference_audio)
     if options.get("storyboardFrame") and media_types != ["first_frame"]:
         raise VideoError("콘티에서 선택한 이미지는 첫 프레임 한 장으로 제출해야 합니다.")
@@ -513,7 +515,7 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         extra["reference_audio"] = reference_audio
     if capabilities.provider == "wan":
         extra["generate_audio"] = wan_generates_audio(metadata["wanAudioControl"])
-    elif capabilities.model in (HAPPYWAN_MODEL, SEEDANCE_26_MODEL, PIXVERSE_V7_MODEL):
+    elif capabilities.native_audio_switch or capabilities.model in (HAPPYWAN_MODEL, SEEDANCE_26_MODEL, PIXVERSE_V7_MODEL):
         extra["generate_audio"] = wan_generates_audio(wan_audio_control(options, metadata))
     if user_template:
         logging.getLogger("uvicorn.error").info(

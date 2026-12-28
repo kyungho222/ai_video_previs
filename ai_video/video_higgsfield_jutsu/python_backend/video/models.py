@@ -39,6 +39,21 @@ class VideoCapabilities:
     prompt_profile: str = ""
     use_wan_direction: bool = False
     require_concrete_ratio: bool = False
+    duration_choices: tuple[int, ...] = ()
+    duration_by_resolution: tuple[tuple[str, tuple[int, ...]], ...] = ()
+    duration_by_reference: tuple[tuple[str, tuple[int, ...]], ...] = ()
+    strict_selection: bool = False
+    native_audio_switch: bool = False
+    asset_only_min: int = 0
+    default_reference_mode: str | None = None
+    reference_note: str = ""
+
+    def allowed_durations(self, resolution=None, mode=None, spatial_input=None):
+        choices = self.duration_choices
+        by_resolution = dict(self.duration_by_resolution).get(resolution, choices)
+        reference = spatial_input if mode in ("spatial", "spatial_motion") else mode
+        by_reference = dict(self.duration_by_reference).get(reference, choices)
+        return tuple(value for value in choices if value in by_resolution and value in by_reference)
 
     @property
     def request_max_duration(self):
@@ -125,6 +140,17 @@ def register_builtin_adapters():
         )
 
 
+    if "runway_video" not in _FACTORIES:
+        from .adapters.runway import RunwayGen45Adapter
+
+        register_video_adapter(
+            "runway_video",
+            lambda config, transport: RunwayGen45Adapter(
+                config.get("RUNWAYML_API_KEY") or config.get("RUNWAYML_API_SECRET"), transport=transport,
+            ),
+        )
+
+
 def video_adapters(config, transport=None):
     register_builtin_adapters()
     return {name: factory(config, transport) for name, factory in _FACTORIES.items()}
@@ -133,11 +159,16 @@ def video_adapters(config, transport=None):
 def video_model_adapters(adapters):
     from .adapters.replicate import SEEDANCE_26_MODEL, SEEDANCE_VARIANTS, HailuoAdapter, HappyWanAdapter, SeedanceAdapter
     from .adapters.replicate_models import Kling45PreviewAdapter, PixVerseV7Adapter, Seedance26Adapter
+    from .adapters.catalog_models import (
+        GrokImagine15Adapter, Hailuo02Adapter, Kling30Adapter, Kling40Adapter, Veo31Adapter,
+    )
 
     models = {(provider, adapter.capabilities.model): adapter for provider, adapter in adapters.items()}
     seedance = adapters.get("replicate_video")
     if isinstance(seedance, SeedanceAdapter):
-        for factory in (HailuoAdapter, HappyWanAdapter, Seedance26Adapter, Kling45PreviewAdapter, PixVerseV7Adapter):
+        for factory in (HailuoAdapter, HappyWanAdapter, Seedance26Adapter, Kling45PreviewAdapter,
+                        PixVerseV7Adapter, Kling40Adapter, Kling30Adapter, Hailuo02Adapter,
+                        Veo31Adapter, GrokImagine15Adapter):
             model_adapter = factory(seedance.token, transport=seedance.transport)
             models["replicate_video", model_adapter.capabilities.model] = model_adapter
         for model in SEEDANCE_VARIANTS:
@@ -190,7 +221,7 @@ def resolve_video_model(model_adapters, default_adapter, provider, model):
                 for vendor, name in (key, *adapter.capabilities.catalog_aliases)
             )
         ]
-        if len(matches) == 1 and matches[0].configured:
+        if len(matches) == 1 and (matches[0].configured or matches[0].capabilities.strict_selection):
             return matches[0], {
                 "requestedProvider": requested_provider, "requestedModel": requested_model,
                 "fallbackReason": None,
@@ -237,6 +268,13 @@ def validate_video_input(adapter, mode, spatial_input, duration, resolution, reg
     limit = capabilities.request_max_duration if sequence else capabilities.max_duration
     if limit is not None and duration > limit:
         raise VideoError(f"선택한 영상모델의 영상 길이는 최대 {limit}초입니다.")
+    if capabilities.duration_choices:
+        allowed = capabilities.allowed_durations(resolution, mode, spatial_input)
+        if duration not in allowed:
+            choices = ", ".join(f"{value}초" for value in allowed)
+            raise VideoError(f"{capabilities.label}의 선택한 해상도·참조 방식에서 가능한 길이: {choices}.")
+    if mode == "images" and image_count < capabilities.asset_only_min:
+        raise VideoError(f"{capabilities.label}에는 참조 이미지가 최소 {capabilities.asset_only_min}장 필요합니다.")
     if image_count > capabilities.reference_image_limit:
         raise VideoError(
             f"선택한 영상모델의 참조 이미지 한도는 {capabilities.reference_image_limit}장입니다."

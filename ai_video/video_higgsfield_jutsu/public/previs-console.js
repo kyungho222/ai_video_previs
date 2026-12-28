@@ -53,7 +53,8 @@ const DEFAULT_VIDEO_MODEL = {provider: 'replicate_video', model: 'alibaba/happyw
 
 export function videoModelTarget(choice) {
   const requested = choice ?? DEFAULT_VIDEO_MODEL;
-  const fallback = requested.status === 'adapter_pending' || requested.configured === false;
+  const fallback = requested.status === 'adapter_pending'
+    || (requested.configured === false && !requested.strictSelection);
   return {
     provider: fallback ? requested.fallbackProvider ?? 'wan' : requested.provider,
     model: fallback ? requested.fallbackModel ?? 'wan3.0-video' : requested.model,
@@ -1240,11 +1241,16 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     prompt.placeholder = '예: 이 캐릭터로 더 자연스럽고 사실적으로 만들어줘. 카메라와 행동 흐름은 유지해줘.';
     const duration = document.createElement('input');
     duration.type = 'number';
-    duration.min = String(Math.max(2, config.minDuration ?? 2));
+    duration.min = String(config.minDuration ?? 2);
     duration.max = String(config.maxDuration ?? 30);
     duration.step = '1';
     duration.value = String(initialDuration);
     duration.required = true;
+    const durationChoices = document.createElement('select');
+    durationChoices.setAttribute('aria-label', '모델 지원 길이');
+    durationChoices.hidden = true;
+    const durationControls = document.createElement('div');
+    durationControls.append(duration, durationChoices);
     const resolutions = config.resolutions ?? ['480P', '720P', '1080P'];
     const resolution = select(resolutions.map(value => [value, value.toLowerCase()]));
     resolution.value = resolutions.includes('480P') ? '480P' : resolutions[0];
@@ -1257,7 +1263,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     ]);
     const providerSelect = select([...modelChoices].map(([key, model]) => [
       key,
-      model.label + (model.status === 'adapter_pending' || model.configured === false ? ' · WAN 대체' : '')
+      model.label + (model.configured === false && model.strictSelection ? ' · 인증 필요'
+        : model.status === 'adapter_pending' || model.configured === false ? ' · WAN 대체' : '')
     ]));
     providerSelect.value = modelKey(config.model ? config : DEFAULT_VIDEO_MODEL);
     let loadedModelChoice = providerSelect.value;
@@ -1312,7 +1319,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     photorealistic.type = 'checkbox';
     photorealistic.checked = true;
     const photorealisticField = field('실사화 지시', photorealistic);
-    settings.append(field('영상모델', providerSelect), field('생성 방식', referenceMode), field('생성 길이(초)', duration), field('해상도', resolution), voiceField, musicField, photorealisticField, autoWardrobeField);
+    settings.append(field('영상모델', providerSelect), field('생성 방식', referenceMode), field('생성 길이(초)', durationControls), field('해상도', resolution), voiceField, musicField, photorealisticField, autoWardrobeField);
     if (localConsole) {
       settings.append(field('사진 기반 실사 캐릭터 2개 이상 허용 (테스트)', photoCharacterTest));
     }
@@ -1482,9 +1489,39 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     promptHelp.textContent = '짧은 수정 요청만 입력해도 됩니다. 생략한 카메라·행동·씬 흐름은 프리비즈와 기존 장면 설명에서 이어받습니다. 에셋 전용 방식은 영상의 실제 동작을 참조할 수 없습니다.';
     panel.append(description, field('영상 요청 · 간단한 설명 또는 수정사항', prompt), promptHelp, settings, note, assets, guideOverrideLabel, submit, feedback);
 
+    function updateDurationControl(mode, locked) {
+      const activeMode = mode === 'auto' ? config.defaultReferenceMode : mode;
+      const reference = activeMode === 'text_continuity' || activeMode === 'camera_mp4' ? 'references'
+        : activeMode === 'text_endpoints' || activeMode === 'compare_first_frame' ? 'first_frame'
+        : activeMode === 'spatial' || activeMode === 'spatial_motion' ? spatialInput.value : activeMode;
+      const choices = config.durationChoices ?? [];
+      const byResolution = config.durationByResolution?.[resolution.value] ?? choices;
+      const byReference = config.durationByReference?.[reference] ?? choices;
+      const fixed = choices.filter(value => byResolution.includes(value) && byReference.includes(value));
+      durationChoices.hidden = !choices.length;
+      durationChoices.disabled = locked || !fixed.length;
+      duration.hidden = Boolean(choices.length);
+      duration.disabled = locked || duration.hidden;
+      if (fixed.length) {
+        const seconds = Number(duration.value);
+        const selected = fixed.reduce((best, value) =>
+          Math.abs(value - seconds) < Math.abs(best - seconds) ? value : best);
+        if ([...durationChoices.options].map(option => Number(option.value)).join() !== fixed.join()) {
+          durationChoices.replaceChildren(...fixed.map(value => new Option(value + '초', value)));
+        }
+        durationChoices.value = String(selected);
+        duration.value = String(selected);
+      } else if (!choices.length) {
+        const min = Number(duration.min);
+        if (Number(duration.value) < min) duration.value = String(min);
+      }
+      return !choices.length || Boolean(fixed.length);
+    }
+
     function updatePanel() {
-      const locked = panelLocked(),
-        mode = effectiveMode();
+      const locked = panelLocked();
+      const requestedMode = effectiveMode();
+      const mode = config.strictSelection && requestedMode === 'auto' ? config.defaultReferenceMode : requestedMode;
       const opening = mode === 'compare_first_frame',
         comparing = mode.startsWith('compare_');
       const endpoints = mode === 'text_endpoints';
@@ -1592,7 +1629,20 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       if (spatialInput.value === 'first_frame') guideCount.value = '1';
       if (spatialInput.value === 'first_last') guideCount.value = '2';
       guideCount.disabled = locked || !spatial || spatialInput.value !== 'references' || cameraMp4;
-      duration.disabled = locked;
+      if (!updateDurationControl(mode, locked)) submit.disabled = true;
+      const activeMode = mode === 'auto' ? config.defaultReferenceMode : mode;
+      if (config.assetOnlyMin && activeMode === 'images') {
+        const count = countAssets(false);
+        if (count < config.assetOnlyMin || count > config.referenceImageLimit) {
+          submit.disabled = true;
+          const limit = config.assetOnlyMin === config.referenceImageLimit ? String(config.assetOnlyMin)
+            : config.assetOnlyMin + '~' + config.referenceImageLimit;
+          note.textContent += ' 현재 이미지 ' + count + '장. ' + limit + '장을 선택하세요.';
+        }
+      }
+      if (config.strictSelection && !['text', 'spatial'].includes(activeMode)
+          && countAssets(false) > config.referenceImageLimit) submit.disabled = true;
+      if (config.referenceNote) note.textContent += ' ' + config.referenceNote;
       duration.readOnly = Boolean(fullPrevis && initialVideoDuration === undefined);
       if (spatial && !cameraMp4 && spatialInput.value === 'references') note.textContent += ' AI가 씬·카메라·등장·배치 변화와 최종 구도를 선택합니다. 에셋 ' + countAssets(false) + '장 기준 가이드는 최대 ' + Math.max(0, (config.referenceImageLimit ?? 10) - countAssets(false)) + '장입니다. 이미지 생성 수에 따라 요금과 시간이 늘어납니다.';
       if (spatial && spatialInput.value !== 'references') note.textContent += ' 시작·종료 방식은 별도 에셋 이미지를 보내지 않으므로, 해당 프레임 밖 캐릭터의 외형 유지가 약해질 수 있습니다.';
@@ -1617,7 +1667,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         config = await request('/api/video/config?' + new URLSearchParams(target.request));
         loadedModelChoice = key;
         if (!referenceModeSelectedManually) referenceMode.value = config.defaultReferenceMode ?? 'video';
-        duration.min = String(Math.max(2, config.minDuration ?? 2));
+        duration.min = String(config.minDuration ?? 2);
         duration.max = String(config.maxDuration ?? 30);
         resolution.replaceChildren(...config.resolutions.map(value => new Option(value.toLowerCase(), value)));
         resolution.value = config.resolutions.includes('480P') ? '480P' : config.resolutions[0];
@@ -1639,6 +1689,8 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       if (spatialInput.value === 'references') guideCount.value = 'auto';
       updatePanel();
     };
+    resolution.onchange = updatePanel;
+    durationChoices.onchange = () => { duration.value = durationChoices.value; };
     voiceEnabled.onchange = musicEnabled.onchange = updatePanel;
     prompt.addEventListener('input', updatePanel);
     wanPanels.set(panel, updatePanel);
@@ -1651,7 +1703,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       event.preventDefault();
       const target = videoModelTarget(modelChoices.get(providerSelect.value));
       if (panelLocked() || submit.disabled || loadedModelChoice !== providerSelect.value) return;
-      if ((effectiveMode() === 'images' || effectiveMode().startsWith('compare_')) && !['character', 'background'].every(role => selectedAssets.some(asset => asset.role === role))) {
+      if (((effectiveMode() === 'images' && !config.assetOnlyMin) || effectiveMode().startsWith('compare_')) && !['character', 'background'].every(role => selectedAssets.some(asset => asset.role === role))) {
         feedback.textContent = '에셋 전용 생성에는 캐릭터와 배경 이미지를 각각 추가하세요.';
         return;
       }

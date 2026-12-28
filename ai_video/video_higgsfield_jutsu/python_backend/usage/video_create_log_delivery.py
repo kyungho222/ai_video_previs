@@ -106,7 +106,8 @@ def insert_video_creation(cursor, item, open_queue):
     member_id = data.get('mb_id')
     data['mb_name'] = lookup_member_name(cursor, member_id, data['chatbot_id'])
 
-    insert_log_row(cursor, VIDEO_CREATE_LOG_TABLE, data)
+    data.pop('created_at', None)
+    insert_log_row(cursor, VIDEO_CREATE_LOG_TABLE, data, use_kst_insert_time=True)
     # Keep the generated ID before MariaDB commit so a lost acknowledgment is recoverable.
     _video_log_receipt(open_queue, queue_id, cursor.lastrowid)
     return True

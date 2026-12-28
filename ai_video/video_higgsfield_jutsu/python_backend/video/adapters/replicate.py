@@ -99,7 +99,7 @@ def _image_data_uri(path, min_side):
     raise VideoError('Seedance 참고 이미지를 인라인 전송 크기 256KB 이내로 준비할 수 없습니다.')
 
 
-def _upscale_reference_video(source, target, info, min_pixels, max_duration):
+def _upscale_reference_video(source, target, info, min_pixels, max_duration, *, label='Seedance'):
     width, height = info['width'], info['height']
     scale = math.sqrt(min_pixels / (width * height))
     # H.264 yuv420p needs even dimensions. FFmpeg preserves the display ratio via SAR.
@@ -112,13 +112,13 @@ def _upscale_reference_video(source, target, info, min_pixels, max_duration):
             '-c:a', 'copy', '-movflags', '+faststart', str(target),
         ], check=True, capture_output=True, timeout=120)
     except (OSError, subprocess.SubprocessError):
-        raise VideoError('Seedance 참고 MP4를 공급사 최소 해상도로 변환하지 못했습니다.') from None
+        raise VideoError(f'{label} 참고 MP4를 공급사 최소 해상도로 변환하지 못했습니다.') from None
     prepared = inspect_video(target, max_duration=max_duration)
     if prepared['width'] * prepared['height'] < min_pixels:
-        raise VideoError(f'Seedance 참고 MP4는 {min_pixels:,}픽셀 이상이어야 합니다.')
+        raise VideoError(f'{label} 참고 MP4는 {min_pixels:,}픽셀 이상이어야 합니다.')
     if (abs(prepared['fps'] - info['fps']) > .001
             or abs(prepared['duration'] - info['duration']) > .5 / info['fps']):
-        raise VideoError('Seedance 참고 MP4 변환 후 프레임 속도 또는 재생 길이가 달라졌습니다.')
+        raise VideoError(f'{label} 참고 MP4 변환 후 프레임 속도 또는 재생 길이가 달라졌습니다.')
 
 
 def _privacy_failure(error):

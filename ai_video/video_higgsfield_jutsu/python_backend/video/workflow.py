@@ -40,6 +40,9 @@ def wan_fallback(self, job, error, update):
             or failure.get("kind") == "content_policy_violation"):
         return False
 
+    selected = self.adapter_for(options)
+    if selected.capabilities.strict_selection:
+        return False
     capabilities = wan.capabilities
     region = options["region"]
     if region not in capabilities.regions:

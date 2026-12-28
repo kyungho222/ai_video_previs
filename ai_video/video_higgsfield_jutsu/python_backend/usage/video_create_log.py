@@ -1,6 +1,5 @@
 """Build the completed shortform video log from the final job and usage receipts."""
 
-from datetime import datetime, timezone
 from decimal import Decimal
 import logging
 import re
@@ -110,8 +109,6 @@ def record_video_creation(database, current, options, context, metering, *, arch
         'device': 'p',
         'credits': _provider_credits(metering),
         'token': token_total,
-        'created_at': datetime.fromtimestamp(completed_at, timezone.utc).replace(
-            tzinfo=None).isoformat(sep=' '),
     }
     guide_url = completed_guide_url(
         metadata, database.config, context['db_name'], context.get('chatbotid'), job_id, archive,

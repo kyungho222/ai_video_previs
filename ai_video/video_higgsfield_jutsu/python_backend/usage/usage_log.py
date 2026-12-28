@@ -1,6 +1,5 @@
 """Serialize and persist AIPRO API usage receipts through the shared outbox."""
 
-from datetime import datetime, timezone
 import json
 import logging
 import re
@@ -130,9 +129,6 @@ def submit_usage_log(outbox, row, context):
         for key, limit in limits.items():
             if data.get(key) is not None and len(str(data[key])) > limit:
                 raise ValueError('column length exceeded: ' + key)
-        if row.get('created_at'):
-            data['created_at'] = datetime.fromisoformat(row['created_at']).astimezone(
-                timezone.utc).replace(tzinfo=None).isoformat(sep=' ')
         paired = {'image_creation': context['imageCreation']} if 'imageCreation' in context else {}
         outbox.enqueue(ident, database, table, data, context.get('usageLogOverride') is True, **paired)
     except Exception as error:
@@ -165,5 +161,6 @@ def insert_usage_log(cursor, item):
         data.update(job_id=str(log_id), job_type='image_gen', quantity=image_creation['count'],
                     session_id=image_creation.get('session_id'),
                     raw_usage=json.dumps(raw, ensure_ascii=False, allow_nan=False, separators=(',', ':')))
-    insert_log_row(cursor, table, data)
+    data.pop('created_at', None)
+    insert_log_row(cursor, table, data, use_kst_insert_time=True)
     return True
