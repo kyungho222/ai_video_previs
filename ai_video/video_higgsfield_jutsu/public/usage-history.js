@@ -262,7 +262,7 @@ export function initUsageHistory({request, apiUrl, openHistoryJob, storageScope 
     selection.setAttribute('aria-label', 'Job ' + displayId + ' 선택');
     selection.addEventListener('change', updateSelection);
     heading.append(selection, element('h2', 'Job ' + displayId));
-    const date = new Date(item.createdAt * 1000).toLocaleString('ko-KR');
+    const date = new Date(item.createdAt * 1000).toLocaleString('ko-KR', {timeZone: 'Asia/Seoul'});
     const completion = item.state === 'completed' ?
       ({incomplete:'미완성 · 파일 저장됨',unverified:'파일 저장됨 · 연출 미검증'}[item.completionStatus]) : null;
     heading.append(element('span', date + ' · ' + (completion || stateLabels[item.state] || item.state)));

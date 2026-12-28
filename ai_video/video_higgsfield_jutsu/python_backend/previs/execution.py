@@ -600,6 +600,12 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         if travel_changes:
             job.setdefault('executionTimingRepairs', []).extend(travel_changes)
             emit('log', f'[previs-locomotion] 필수 이동 경로 보정 · {len(travel_changes)}건')
+            if job.get('previsExecution') == 'spatial_v1':
+                from .spatial_execution import retry_spatial_passage_after_travel
+
+                if connected := retry_spatial_passage_after_travel(job, design, blocking_source):
+                    design = connected
+                    emit('log', '[previs-spatial] 이동 보정 후 출입구와 실내외 경로 연결')
         from .source_camera_cues import apply_source_camera_cues
         from ..scene.scene_contract import SceneValidationError, validate_scene as validate_final_timeline
         candidate = deepcopy(design)
@@ -611,6 +617,11 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             else:
                 job.setdefault('cameraReframePlan', []).extend(camera_cues)
                 emit('log', f'[previs-camera] 원문 매크로·후방 추적·화면 이탈 반영 · {len(camera_cues)}건')
+        if job.get('previsExecution') == 'spatial_v1':
+            from .spatial_integration import align_seated_landmark_gaze
+
+            if gaze_adjustments := align_seated_landmark_gaze(design, blocking_source):
+                job.setdefault('spatialImplementation', {})['seatedLandmarkGaze'] = gaze_adjustments
 
     skipped_tracks = [
         {**{key: change['before'][key] for key in ('sourceCard', 'subject', 'target', 'action', 'start', 'end')
@@ -878,6 +889,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             measurements=(validation.get('environment') or {}).get('checks', ()),
             frames=(runtime.get('screenComposition') or {}).get('samples', ()),
             shots=design.get('scenes', ()),
+            grounding=(job.get('spatialImplementation') or {}).get('groundingCorrections', ()),
         )
         support_feedback = [row for row in support_findings if row['status'] == 'mismatch']
         job['postureSupportDesign']['measuredIssues'] = support_findings

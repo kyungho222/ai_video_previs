@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 from fastapi import HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
+from ai_video.korean_time import now_kst
 from .storage.repositories import runtime_base
 
 
@@ -46,23 +47,24 @@ class MovieJobs:
     def start(self, project_id, stage, clip_id):
         operation_id = str(uuid4())
         with self.connect() as db:
+            started = now_kst().isoformat()
             db.execute("""INSERT INTO movie_operations
                 (operation_id, project_id, stage, clip_id, state, started_at, updated_at)
-                SELECT ?, id, ?, ?, 'running', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM projects WHERE id=?""",
-                (operation_id, stage, clip_id, project_id))
+                SELECT ?, id, ?, ?, 'running', ?, ? FROM projects WHERE id=?""",
+                (operation_id, stage, clip_id, started, started, project_id))
             if not db.execute("SELECT changes()").fetchone()[0]:
                 raise HTTPException(404, "영화 프로젝트가 없습니다.")
         return operation_id
 
     def finish(self, operation_id, state, child_id=None, http_status=None):
         with self.connect() as db:
-            db.execute("""UPDATE movie_operations SET state=?, child_id=?, http_status=?, updated_at=CURRENT_TIMESTAMP
-                WHERE operation_id=?""", (state, child_id, http_status, operation_id))
+            db.execute("""UPDATE movie_operations SET state=?, child_id=?, http_status=?, updated_at=?
+                WHERE operation_id=?""", (state, child_id, http_status, now_kst().isoformat(), operation_id))
 
     def sync(self, updates):
         if updates:
             with self.connect() as db:
-                db.executemany("""UPDATE movie_operations SET state=?, updated_at=CURRENT_TIMESTAMP
+                db.executemany("""UPDATE movie_operations SET state=?, updated_at=?
                     WHERE operation_id=? AND state IN ('submitted', 'queued', 'preparing', 'running') AND child_id IS NOT NULL""", updates)
 
     def page(self, project_id, before=None):

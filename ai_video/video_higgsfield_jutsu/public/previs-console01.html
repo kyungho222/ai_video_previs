@@ -379,10 +379,10 @@ tabs.forEach((tab, index) => {
 });
 
 const [{initUsageHistory}, {renderVideoValidation}, {createApiClient}, {initPrevis, bindPrevisChatModel, bindUsageDatabaseToggle}] = await Promise.all([
-  import(apiBase + '/usage-history.js?v=development-console'),
+  import(apiBase + '/usage-history.js?v=korean-time'),
   import(apiBase + '/video-validation.js?v=20261214-frame-layout'),
   import(apiBase + '/api-client.js?v=shared-console-api'),
-  import(apiBase + '/previs-console.js?v=video-model-inputs')
+  import(apiBase + '/previs-console.js?v=korean-time')
 ]);
 const {
   apiUrl,

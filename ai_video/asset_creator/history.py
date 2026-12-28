@@ -1,6 +1,6 @@
 """Filesystem records for successful asset generations."""
 import json
-from datetime import datetime, timezone
+from datetime import datetime
 from math import gcd
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -8,6 +8,7 @@ from uuid import UUID
 
 from PIL import Image
 
+from ai_video.korean_time import KST, now_kst, parse_as_kst
 from ai_video.video_higgsfield_jutsu.python_backend.usage.video_create_log_images import design_asset_upload_path
 from .description import normalize_description
 
@@ -43,7 +44,7 @@ def save_history(
     description: str | None = None, public_url: str = "",
 ) -> dict:
     details = {
-        "createdAt": datetime.now(timezone.utc).isoformat(),
+        "createdAt": now_kst().isoformat(),
         "jobId": job_id_from_path(path),
         "style": style,
         "prompt": prompt,
@@ -93,12 +94,16 @@ def list_history(root: Path, kinds, offset: int, limit: int) -> tuple[list[dict]
             divisor = gcd(width, height)
             aspect_ratio = "16:9" if abs((width / height) / (16 / 9) - 1) < 0.005 else f"{width // divisor}:{height // divisor}"
             details = {
-                "createdAt": datetime.fromtimestamp(modified, timezone.utc).isoformat(),
+                "createdAt": datetime.fromtimestamp(modified, KST).isoformat(),
                 "prompt": None,
                 "model": None,
                 "metadata": {"width": width, "height": height, "aspectRatio": aspect_ratio, "format": "PNG"},
             }
 
+        try:
+            created_at = parse_as_kst(details.get("createdAt")).isoformat()
+        except (TypeError, ValueError):
+            created_at = datetime.fromtimestamp(modified, KST).isoformat()
         records.append({
             "id": job_id,
             "jobId": job_id,
@@ -106,7 +111,7 @@ def list_history(root: Path, kinds, offset: int, limit: int) -> tuple[list[dict]
             "kind": kind,
             "filename": path.name,
             "downloadFilename": asset_filename(job_id),
-            "createdAt": details.get("createdAt"),
+            "createdAt": created_at,
             "prompt": details.get("prompt"),
             "description": normalize_description(details.get("description")),
             "model": details.get("model"),

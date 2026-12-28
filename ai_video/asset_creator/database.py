@@ -2,7 +2,6 @@
 import json
 import logging
 import sqlite3
-from datetime import datetime
 
 from ai_video.video_higgsfield_jutsu.python_backend.usage.ai_usage import SUCCESS
 from ai_video.video_higgsfield_jutsu.python_backend.usage.usage_database import resolve_member_id
@@ -45,7 +44,7 @@ def register_generation(
                 "device": "p",
                 "token": usage.get("total_tokens"),
                 "image_title": saved.get("description"),
-                "created_at": datetime.fromisoformat(saved["createdAt"]).strftime("%Y-%m-%d %H:%M:%S"),
+                "created_at": saved["createdAt"],
                 "create_images": json.dumps([saved["publicUrl"]]) if saved.get("publicUrl") else "",
                 "type": "image",
                 "session_id": None,

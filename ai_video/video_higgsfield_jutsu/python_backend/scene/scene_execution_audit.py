@@ -348,6 +348,8 @@ def source_required_events(source, subjects):
 
 def required_event_coverage(events, direction, execution, *, source="", prefer_event_ids=False):
     """Track proxy coverage from the proposed beat to the compiled timeline."""
+    from .scene_intent import non_owning_hand_action
+
     beats = direction.get("beats", ())
     tracks = execution.get("tracks", ())
     represented = set()
@@ -356,7 +358,8 @@ def required_event_coverage(events, direction, execution, *, source="", prefer_e
     possession_gaps = {(row["sourceCard"], row["subject"], row["target"])
                        for row in _planned_possession_gaps(source, execution)}
     held_goals = {(shot.get("sourceCard", 0), goal["owner"], goal["prop"])
-                  for shot in execution.get("scenes", ()) for goal in (shot.get("continuity") or {}).get("heldAfter", ())}
+                  for shot in execution.get("scenes", ()) for goal in (shot.get("continuity") or {}).get("heldAfter", ())
+                  if not non_owning_hand_action(goal.get("sourceQuote"))}
     for event in events:
         def matches(action):
             return (action.get("subject") == event["subject"] and action.get("action") in event["acceptableActions"]
@@ -563,6 +566,8 @@ def pass_by_crossed(actor_start, target_start, actor_end, target_end):
 
 def _planned_possession_gaps(source, design):
     """Compare sparse authored goals with planned grip events, never measured contact."""
+    from .scene_intent import non_owning_hand_action
+
     shots = design.get('scenes', ())
     if not any((shot.get('continuity') or {}).get('heldAfter') for shot in shots):
         return []
@@ -586,6 +591,8 @@ def _planned_possession_gaps(source, design):
             else:
                 holders.add((actor, prop))
         for goal in (shot.get('continuity') or {}).get('heldAfter', ()):
+            if non_owning_hand_action(goal.get('sourceQuote')):
+                continue
             # A card-level outcome can be copied onto each of its camera beats.
             # Evaluate a repeated outcome at the end of its contiguous run.
             following = ordered[index + 1] if index + 1 < len(ordered) else {}

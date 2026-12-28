@@ -273,7 +273,7 @@ async function refreshLibrary() {
       const versions = await api("/" + voice.id + "/versions");
       const list = node("ul");
       for (const version of versions) {
-        const row = node("li", "v" + version.version + " · " + new Date(version.updatedAt).toLocaleString());
+        const row = node("li", "v" + version.version + " · " + new Date(version.updatedAt).toLocaleString("ko-KR", {timeZone: "Asia/Seoul"}));
         row.append(player(version.sampleId));
         list.append(row);
         if (voice.active) {

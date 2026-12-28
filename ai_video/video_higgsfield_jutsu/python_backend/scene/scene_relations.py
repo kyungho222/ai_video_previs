@@ -1357,21 +1357,25 @@ def restore_source_gaze(design, request):
             if cue['kind'] != 'gaze':
                 continue
             actor, target = cue['actor'], cue['target']
-            shot = next((row for row in design['scenes'] if row.get('sourceCard') == card['card']), None)
-            if not shot:
+            shots = [row for row in design['scenes'] if row.get('sourceCard') == card['card']]
+            if not shots:
                 continue
+            shot = shots[0]
             active = [row for row in tracks if row['subject'] == actor
-                      and row['start'] < shot['end'] and row['end'] > shot['start']]
+                      and row['start'] < shots[-1]['end'] and row['end'] > shot['start']]
             matching = [row for row in active if row.get('target') == target and (
                 scene_is_gaze(row) or row['action'] == 'turn' and row.get('bodyPart') is None)]
             if matching:
-                scans = [row for row in matching if (row['action'] == 'look_around'
+                scans = [row for row in matching if (row['action'] in ('look_around', 'look_forward', 'head_up', 'head_down')
                          or row['action'] == 'turn' and row.get('bodyPart') is None)
                          and row.get('sourceCard') in (None, card['card'])
                          and not re.search(r'몸(?:을|통을)|\b(?:turn(?:s|ed|ing)? (?:his|her|their) body|full body turn)\b',
                                            cue['sourceQuote'], re.I)]
-                if len(matching) == len(scans) == 1:
-                    scan = scans[0]
+                explicit_turns = [row for row in matching if row['action'] == 'turn'
+                                  and not row.get('tracking') and row.get('bodyPart') in (None, 'head')
+                                  and not re.search(r'몸(?:을|통을)|\bfull body turn\b', cue['sourceQuote'], re.I)]
+                fixations = explicit_turns or (scans if len(matching) == 1 else [])
+                for scan in fixations:
                     replacement = {**scan, 'action': 'turn', 'channel': 'gaze',
                                    'bodyPart': 'head', 'tracking': 'continuous', 'sourceCard': card['card']}
                     tracks[tracks.index(scan)] = replacement
@@ -1380,6 +1384,37 @@ def restore_source_gaze(design, request):
                                      'start': scan['start'], 'end': scan['end']})
                 continue
             travel = [row for row in active if row.get('target') == target and row['action'] in ('walk','run','move')]
+            if not travel:
+                timing = re.match(r'^\s*(\d+(?:\.\d+)?)\s*[~–-]\s*(\d+(?:\.\d+)?)\s*초', cue['sourceQuote'])
+                if timing:
+                    start, end = map(float, timing.groups())
+                else:
+                    # A source cue following another action belongs to the tail of its card.
+                    tail = shots[-1]
+                    end = tail['end']
+                    start = max(tail['start'], end - min(1.25, (end-tail['start'])/2))
+                    if not any(row['action'] in ('idle', 'nod', 'look_forward', 'head_up', 'look_around')
+                               and row.get('target') in (None, target) and row['end'] > start for row in active):
+                        continue
+                    if any(row['start'] < end and start < row['end'] and scene_is_gaze(row)
+                           and (row.get('target') not in (None, target) or row['action'] not in ('nod','look_forward','head_up','look_around'))
+                           for row in active):
+                        continue
+                    for row in active:
+                        if row['start'] < start < row['end'] and row['action'] in ('nod','look_forward','head_up','look_around'):
+                            tracks[tracks.index(row)] = {**row, 'end': start}
+                if (not shots[0]['start'] <= start < end <= shots[-1]['end'] + 1e-6
+                        or any(row['subject'] == actor and scene_is_gaze(row)
+                               and row['start'] < end and start < row['end'] for row in tracks)):
+                    continue
+                from ..resources.scene_motion import sample_track
+                pose = sample_track(design, actor, start)
+                tracks.append({'subject':actor, 'target':target, 'action':'turn', 'channel':'gaze',
+                               'bodyPart':'head', 'tracking':'continuous', 'position':pose['position'],
+                               'yaw':pose['yaw'], 'sourceCard':card['card'], 'start':start, 'end':end})
+                restored.append({'subject':actor, 'target':target, 'sourceQuote':cue['sourceQuote'],
+                                 'reason':'source_timed_gaze', 'start':start, 'end':end})
+                continue
             if len(travel) != 1 or any(scene_is_gaze(row) and row['end'] > travel[0]['end'] for row in active):
                 continue
             arrival = travel[0]

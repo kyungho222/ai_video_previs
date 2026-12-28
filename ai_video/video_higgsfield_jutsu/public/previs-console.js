@@ -301,7 +301,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         const rows = events.map(event => {
           const row = document.createElement('div');
           row.className = ['error', 'warning'].includes(event.level) ? 'log error' : 'log';
-          const time = new Date(event.time * 1000).toLocaleTimeString('ko-KR', {hour12: false});
+          const time = new Date(event.time * 1000).toLocaleTimeString('ko-KR', {timeZone: 'Asia/Seoul', hour12: false});
           row.textContent = time + ' · ' + event.message;
           return row;
         });
@@ -811,17 +811,18 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       message('채팅 모델 목록을 확인할 수 없습니다. 서버 연결을 확인해 주세요.', 'error');
       return;
     }
-    const alongsideRunningPrevis = activePrevis?.jobId && previsTasks.watching.has(activePrevis.jobId);
-    const submissionSessionId = (!revisionJob && (alongsideRunningPrevis || revisionSourceJobId)) ? null : sessionId;
+    const submissionSessionId = revisionJob ? sessionId : null;
     const payload = scenarioSessionId ? {
       ...settings, ...executionOption, previsMode,
       contentFilterEnabled: settings.contentFilterEnabled !== false,
       sessionId: scenarioSessionId,
+      newScene: !revisionJob,
       ...(scenarioDraft ? {timingMode:'event'} : {}),
       ...(revisionJob ? {sourceJobId:revisionJob} : {}),
       message:requirements, duration, aspect:$('aspect').value
     } : {
       message:scenarioDraft && !revisionJob ? requirements : text, sessionId:submissionSessionId,
+      newScene: !revisionJob,
       ...(scenarioDraft && !revisionJob ? {
         scenarioScenes:scenarioDraft.scenes, scenarioTitle:scenarioDraft.title,
         timingMode:'event'
@@ -873,7 +874,12 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     } finally {
       chatSubmitting = false;
       if (job) {
-        $('input').value = '';
+        if (revisionJob) {
+          revisionSourceJobId = null;
+          revisionSettings = null;
+          $('input').value = '';
+          $('input').placeholder = '요청사항을 입력하세요. 저장된 시나리오와 함께 전달됩니다.';
+        }
         previsTasks.dismissRetry();
         saveActivePrevis({...job, retryDraft});
         void refreshJobPicker();
@@ -980,7 +986,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
     const expiry = Math.min(...items.map(media => media.expiresAt).filter(value => Number.isFinite(value)));
     if (Number.isFinite(expiry)) {
       const note = document.createElement('small');
-      note.textContent = '보관 기한: ' + new Date(expiry * 1000).toLocaleString();
+      note.textContent = '보관 기한: ' + new Date(expiry * 1000).toLocaleString('ko-KR', {timeZone: 'Asia/Seoul'});
       result.append(note);
     } else if (items.length && items.every(media => media.expiresAt === null)) {
       const note = document.createElement('small');
@@ -1157,14 +1163,14 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
         previsModelHandoff:item.previsModelHandoff});
       else message('작업 ' + shortJobId(item) + ' · ' + (item.state === 'failed' ? '생성 실패 · History의 응답 JSON을 확인하세요.' : '보관된 프리비즈 파일이 없습니다.'));
       if (item.kind === 'job' && media.length) {
-        revisionSourceJobId = item.jobId;
-        revisionSettings = item.duration ? {duration: item.duration, aspect: item.aspect, mode: item.previsMode} : null;
+        revisionSourceJobId = null;
+        revisionSettings = null;
         sessionId = item.sessionId;
         scenarioSessionId = null;
         scenarioDraft = null;
         scenarioNeedsPreparation = false;
         scenarioPrompt = item.scenePrompt || item.request || '';
-        $('input').placeholder = '불러온 프리비즈의 수정 요청사항을 입력하세요.';
+        $('input').placeholder = '불러온 시나리오로 새 프리비즈를 생성합니다.';
       }
       for (const video of item.videos ?? []) {
         void request('/api/video/jobs/' + encodeURIComponent(video.id)).then(job => watchWan(job))
@@ -1922,7 +1928,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
       card.expiry = document.createElement('small');
       card.container.append(card.expiry);
     }
-    if (card.expiry) card.expiry.textContent = job.expiresAt === null ? '영구 보관' : Number.isFinite(job.expiresAt) ? '보관 기한: ' + new Date(job.expiresAt * 1000).toLocaleString() : '';
+    if (card.expiry) card.expiry.textContent = job.expiresAt === null ? '영구 보관' : Number.isFinite(job.expiresAt) ? '보관 기한: ' + new Date(job.expiresAt * 1000).toLocaleString('ko-KR', {timeZone: 'Asia/Seoul'}) : '';
     if (job.expired) {
       for (const media of card.container.querySelectorAll('video,a')) media.remove();
       card.hasVideo = false;

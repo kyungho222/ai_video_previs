@@ -2,10 +2,10 @@
 import math
 import re
 
-from .scene_intent import operation_only_measurement, source_quote_match, source_scene_sections
+from .scene_intent import non_owning_hand_action, operation_only_measurement, source_quote_match, source_scene_sections
 
 
-KINDS = ('gaze', 'initial_hold', 'acquire', 'retain', 'open', 'close', 'hold_to_chest')
+KINDS = ('gaze', 'initial_hold', 'acquire', 'retain', 'reach', 'touch', 'open', 'close', 'hold_to_chest')
 STAGE = 'previs_measurement_extraction'
 _CLOSING = re.compile(r'닫(?:고|는다|은|으며|아)|덮(?:고|는다|은|으며|어)|\b(?:clos(?:e[sd]?|ing)|shut(?:s|ting)?)\b', re.I)
 _OPENING = re.compile(r'열(?:고|어|며|었다)|펼(?:쳐|친|친다)|\bopen(?:s|ed|ing)?\b', re.I)
@@ -66,7 +66,8 @@ async def extract_measurement_requirements(request, job, plan, source, emit):
                     'acquire for a transition into possession, retain for the same item carried across a cut, '
                     'open for a visible opening transition, close for a visible closing transition, '
                     'and hold_to_chest for cradling an item against the body. '
-                    'Never infer possession of a control from pressing it. '
+                    'Use reach for extending a hand toward an object and touch for making contact without ownership. '
+                    'Never infer possession from reaching, touching, or operating a control. '
                     'For retain, include both sides of the cut and any continuing handling cards. '
                     'Copy a short verbatim sourceQuote. Use only the registered actor and target IDs. '
                     'Keep separate predicates for distinct requested outcomes. Return an empty list only '
@@ -106,6 +107,23 @@ def _vector(value):
 
 
 def _measured_state(kind, actor_id, target_id, actor, target):
+    if kind in ('reach', 'touch'):
+        bounds = target.get('meshBounds') or target.get('worldBounds') or {}
+        lower, upper = bounds.get('min'), bounds.get('max')
+        if not all(map(_vector, (lower, upper))):
+            return None
+        joints = actor.get('joints') or {}
+        distances = []
+        for side in ('L', 'R'):
+            hand = joints.get(side+'_Hand')
+            shoulder = joints.get(side+'_Shoulder', joints.get('Torso'))
+            if not all(map(_vector, (hand, shoulder))):
+                continue
+            gap = math.sqrt(sum(max(low-point, point-high, 0)**2
+                                for point, low, high in zip(hand, lower, upper)))
+            if kind == 'touch' or math.dist(hand, shoulder) >= .32:
+                distances.append(gap)
+        return min(distances) if distances else None
     holders = target.get('ownership')
     held = actor_id in holders if isinstance(holders, list) else None
     if kind in ('initial_hold', 'acquire', 'retain'):
@@ -198,6 +216,8 @@ def audit_measurement_requirements(plan, frames, direction, source):
             continue
         original_goal = goal
         goal = _directional_predicate(goal, quote)
+        if goal in ('initial_hold', 'acquire', 'retain'):
+            goal = non_owning_hand_action(quote) or goal
         key = (goal, quote, tuple(ids), beats)
         if key in checked:
             continue
@@ -273,6 +293,9 @@ def audit_measurement_requirements(plan, frames, direction, source):
             matched = values[-1] <= 15 and max(values) - values[-1] >= 30
         elif goal == 'acquire':
             matched = False in values and any(values[values.index(False)+1:]) and bool(values[-1])
+        elif goal in ('reach', 'touch'):
+            result['minimumHandGapMetres'] = round(min(values), 4)
+            matched = min(values) <= (.22 if goal == 'reach' else .09)
         elif goal == 'hold_to_chest':
             matched = any(values)
         else:

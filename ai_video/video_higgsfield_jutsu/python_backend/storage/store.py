@@ -1,8 +1,8 @@
-from datetime import datetime, timezone
 import json
 import re
 import time
 from uuid import uuid4
+from ai_video.korean_time import now_kst
 from .memory_db import MemoryDatabase
 
 
@@ -106,7 +106,7 @@ class JobStore(MemoryDatabase):
             "sequence": sequence,
             "type": kind,
             "value": redact(value, usage=kind == "ai_usage"),
-            "time": datetime.now(timezone.utc).isoformat(),
+            "time": now_kst().isoformat(),
         }
         db.execute(
             "INSERT INTO events VALUES (?,?,?)",

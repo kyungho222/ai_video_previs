@@ -1825,7 +1825,7 @@ const historyActions = {
   scenario: "시나리오 저장", storyboard: "콘티 저장", assets: "에셋 변경", production: "클립 제작 상태 저장",
   editing: "클립 구성·채택·편집 저장", saved: "프로젝트 저장",
 };
-const historyDate = value => value ? new Date(value).toLocaleString("ko-KR") : "저장 시각 미기록";
+const historyDate = value => value ? new Date(value).toLocaleString("ko-KR", {timeZone: "Asia/Seoul"}) : "저장 시각 미기록";
 
 async function loadMovieHistory(before) {
   const page = await request(moviePath() + "/history" + (before == null ? "" : "?before=" + before));

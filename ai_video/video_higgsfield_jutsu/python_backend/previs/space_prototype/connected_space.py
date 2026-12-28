@@ -150,6 +150,8 @@ def connected_space(value):
             claim(wall['id'])
             walls.append({**wall, 'rect': _translate_box(wall['rect'], origin),
                           'height': wall.get('height', room['height'])})
+        if room.get('kind') == 'exterior':
+            continue
         for side, (axis, _) in _SIDES.items():
             cross = 1 - axis
             partitions[axis, _edge(rect, side), room['height']].append((rect[cross], rect[cross + 2]))

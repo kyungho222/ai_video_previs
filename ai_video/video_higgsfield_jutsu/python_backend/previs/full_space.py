@@ -321,7 +321,8 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
                 'message': '복수 실내 공간의 연결과 통행 경로가 확인되지 않았습니다.'}
         issues.append(skip)
         report['topologySkip'] = skip
-    if areas[primary]['kind'] == 'interior' and not walls:
+    if areas[primary]['kind'] == 'interior':
+        has_partitions = bool(walls)
         for link in proposal['openings']:
             if (link['kind'] != 'window' or link['from'] != primary
                     or link['to'] and (link['to'] not in areas or areas[link['to']]['kind'] != 'exterior')):
@@ -357,7 +358,33 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
                 center[axis] = outward * max(extent,outward*center[axis])
             x,y = center
             wall_edge = axis + (2 if outward > 0 else 0)
-            indoor[wall_edge] = center[axis]
+            if has_partitions:
+                exterior = room_bounds.get(link['to'])
+                shared = [(ax, edge) for ax in range(2) for edge in (ax, ax + 2)
+                          if exterior and abs(indoor[edge] - exterior[ax + (0 if edge == ax + 2 else 2)]) < 1e-5]
+                if len(shared) != 1:
+                    continue
+                axis, wall_edge = shared[0]
+                cross = 1 - axis
+                outward = 1 if wall_edge == axis + 2 else -1
+                center[axis] = indoor[wall_edge]
+                width = min(max(width, 1.0), 3.0)
+                lower = max(indoor[cross], exterior[cross]) + width / 2 + .14
+                upper = min(indoor[cross + 2], exterior[cross + 2]) - width / 2 - .14
+                if lower > upper:
+                    continue
+                candidates = [min(upper, max(lower, center[cross])), lower, upper]
+                clear = [value for value in candidates if not any(
+                    abs(opening['from'][axis] - center[axis]) < 1e-5
+                    and min(opening['from'][cross], opening['to'][cross]) - .10 < value + width / 2
+                    and max(opening['from'][cross], opening['to'][cross]) + .10 > value - width / 2
+                    for opening in openings)]
+                if not clear:
+                    continue
+                center[cross] = min(clear, key=lambda value: abs(value - center[cross]))
+                x, y = center
+            else:
+                indoor[wall_edge] = center[axis]
             width = min(max(width, 1.0), 3.0)
             low = min(max(z-.15,.55),1.05)
             high = min(low + max(height,1.1),2.65)
@@ -391,11 +418,13 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
             outdoor = indoor[:]
             outdoor[axis], outdoor[axis+2] = sorted((center[axis], center[axis]+outward*6))
             outdoor[cross], outdoor[cross+2] = center[cross]-3.6, center[cross]+3.6
-            room_bounds[link['to']] = outdoor
+            if not has_partitions:
+                room_bounds[link['to']] = outdoor
             portals[link['to']] = {'center':center,'axis':axis,'outward':outward,'height':(low+high)/2,
                                   'objectId':window['id']}
             break
-        walls.extend(_walls(indoor, 2.9))
+        if not has_partitions:
+            walls.extend(_walls(indoor, 2.9))
     if areas[primary]['kind']=='exterior':
         from ..scene.scene_execution_links import _mentions_entity
         area_anchors = {key: {row.get('objectId') for row in proposal['environment'] if row['area'] == key}
@@ -599,8 +628,12 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
         quote = shot.get('sourceQuote') or ''
         camera_on_people = (quote in source and re.search(
             r'인물(?:들)?을 따라|단체|\b(?:group shot|across the (?:cast|people))\b', quote, re.I))
-        if group_view and (camera_on_people or shot['mode'] == 'environment_only'):
-            # A spatial establishing proposal cannot displace an authored group shot.
+        target_is_actor = registered.get(shot['targetId'], {}).get('kind') == 'human'
+        shared_view = re.search(r'함께\s*(?:보|담)|같이\s*(?:보|담)|한\s*화면|'
+                                r'\b(?:same frame|together|also visible)\b', quote, re.I)
+        if ((group_view or target_is_actor) and (camera_on_people or shot['mode'] == 'environment_only')
+                or shot['mode'] == 'environment_only' and shared_view):
+            # Composition context must not replace the performer or an insert.
             continue
         rect=room_bounds[area]
         authored_target = shot['targetId']
@@ -653,7 +686,8 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
                                    'actorHold':.56 if mode=='pan_to_space' else 0.,
                                    **({'targetId':target_id} if target_id and selected else {})})
     for key in portals:
-        if not any(row['area']==key for row in geometry['camera']):
+        if not any(row['area']==key for row in geometry['camera']) and not any(
+                key in opening.get('spaces', ()) and opening.get('kind') == 'door' for opening in openings):
             issues.append({'kind':'exterior_shot_unspecified','area':key})
         if not any(row['area']==key for row in (*environment,*merged)):
             issues.append({'kind': 'exterior_environment_missing', 'area': key})

@@ -1336,7 +1336,7 @@ def _scene_fit_prop_macro(scene, camera, root, position):
 
 
 def _scene_rear_gait_pose(scene, camera, rig, position, target, points, floor, previous_offset,
-                          pull_phase=None, forecast_delta=None):
+                          pull_phase=None, forecast_delta=None, prior=None, stage=None):
     """Clear foreground obstructions without orbiting away from the rear shot."""
     import bpy
     from bpy_extras.object_utils import world_to_camera_view
@@ -1462,6 +1462,19 @@ def _scene_rear_gait_pose(scene, camera, rig, position, target, points, floor, p
         lens = max(8., lens * distance_scale / scale)
         pull_measurement = {'phase': pull_phase, 'baseDistance': base_distance,
                             'distance': (position - target).length, 'lens': lens}
+    if prior is not None and (position - prior).length > .24:
+        unconstrained = position
+        if stage and stage.get('connections'):
+            position = _scene_connected_camera_step(prior, position, stage, .24)
+        else:
+            position = prior.lerp(position, .24 / (position - prior).length)
+        old_distance = (unconstrained - target).length
+        if old_distance > .01:
+            lens = max(8., lens * (position - target).length / old_distance)
+        blockers = {name: blocker for name, point in parts
+                    if (blocker := _previs_visibility_blocker(scene, graph, camera, root, position, point))}
+        if pull_measurement:
+            pull_measurement.update(distance=(position - target).length, lens=lens)
     camera.location = position
     camera.rotation_euler = (target - camera.location).to_track_quat('-Z', 'Y').to_euler()
     camera.data.lens = lens
@@ -1496,7 +1509,13 @@ def _scene_build_camera(scene, rigs, plan):
     connected_destinations = {}
     connected_destination_attempts = {}
     tilt_origins = {}
-    stage = plan.get('spatialContext', {}).get('connectedStage') or {}
+    context = plan.get('spatialContext') or {}
+    geometry = context.get('setGeometry') or {}
+    stage = context.get('connectedStage') or {}
+    if not stage and geometry.get('walls'):
+        rooms = {area['id']: area['bounds'] for area in geometry.get('areas', ()) if area['kind'] == 'interior'}
+        if rooms:
+            stage = {'rooms': rooms, 'connections': []}
     has_aperture_route = bool(stage.get('connections'))
     last_connected_position = None
     last_connected_lens = 50.
@@ -1507,6 +1526,8 @@ def _scene_build_camera(scene, rigs, plan):
     camera_samples = []
     projection_warnings = []
     prop_ids = {subject['id'] for subject in plan['subjects'] if subject['kind'] == 'prop'}
+    opening_contact_bounds = {}
+    opening_contact_lens = {}
 
     def hand_bounds(focus, time):
         if not set(focus) <= prop_ids:
@@ -1522,7 +1543,29 @@ def _scene_build_camera(scene, rigs, plan):
                 points.extend(center + Vector((x, y, z)) for x in (-.09, .09) for y in (-.09, .09) for z in (-.09, .09))
         return points
 
-    geometry = (plan.get('spatialContext') or {}).get('setGeometry') or {}
+    def contact_close_bounds(focus, time):
+        contacts = [track for track in plan['tracks'] if track['subject'] in focus
+                    and track.get('target') in prop_ids.intersection(focus)
+                    and track['start'] <= time < track['end']
+                    and track['action'] in ('reach', 'hold')]
+        if len(contacts) != 1:
+            return []
+        track = contacts[0]
+        actor, target = rigs[track['subject']], rigs[track['target']]
+        hand = actor['parts'].get('L_Hand' if track.get('hand') == 'left' else 'R_Hand')
+        if hand is None:
+            return []
+        prop = _scene_bounds([target['root']], scene)
+        if not prop:
+            return []
+        hand_center = hand.matrix_world.translation
+        surface = Vector(tuple(max(min(p[i] for p in prop), min(hand_center[i], max(p[i] for p in prop)))
+                               for i in range(3)))
+        points = _scene_bounds([actor['root']], scene, 'close')
+        points.extend(center + Vector((x, y, z)) for center in (hand_center, surface)
+                      for x in (-.12, .12) for y in (-.12, .12) for z in (-.12, .12))
+        return points
+
     scenic = {row['sourceCard']:row for row in geometry.get('camera', ())}
     scenic_areas = {row['id']: row for row in geometry.get('areas', ())}
     scenic_origins = {}
@@ -1638,6 +1681,8 @@ def _scene_build_camera(scene, rigs, plan):
             and any(t['subject'] in setup['focus'] and t.get('target') in rigs and t['target'] not in setup['focus']
                     and t['action'] in ('point','reach','hold') and t['start']<beat['end'] and t['end']>beat['start'] for t in plan['tracks']))
         points = _scene_bounds(roots, scene, setup['framing'],precise=bool(setup.get('interior')) or focus_core)
+        if policy.get('handDetail'):
+            points = contact_close_bounds(setup['focus'], time) or points
         # A prop interaction shot includes the participating hands as framing
         # context without adding their owners to the authored camera focus.
         if set(setup['focus']) <= prop_ids and not policy.get('propDetail'):
@@ -1684,19 +1729,34 @@ def _scene_build_camera(scene, rigs, plan):
                 # Fit the entire interval's moving envelope once; a fixed shot stays fixed.
                 # Identical locked setups across scenario cards are one continuous shot.
                 envelope = []
+                contact_envelope = []
+                opening_envelope = []
+                first_contact = None
                 support_heights = []
                 frames = list(camera_lock_frames(plan, interval_indices, scene.frame_start, scene.frame_end))
                 for f in frames:
                     scene.frame_set(f)
                     active_roots = ([rig for rig in opening_roots if rig != rigs[exit_subject]['root']]
                                     if exit_subject and (f-1)/24 > exit_start else opening_roots)
-                    envelope.extend(_scene_bounds(active_roots, scene, setup['framing'],precise=focus_core))
+                    bounds = _scene_bounds(active_roots, scene, setup['framing'],precise=focus_core)
+                    envelope.extend(bounds)
+                    if policy.get('handDetail'):
+                        contact = contact_close_bounds(setup['focus'], (f-1)/24)
+                        if contact:
+                            if first_contact is None:
+                                first_contact = (f-1)/24
+                            contact_envelope.extend(contact)
+                        elif first_contact is None:
+                            opening_envelope.extend(bounds)
                     if not policy.get('propDetail'):
                         envelope.extend(hand_bounds(setup['focus'], (f-1)/24))
                     if setup['movement']=='locked' and not setup.get('interior'):
                         support_heights.append(_scene_focus_support_height(scene, rigs, plan, setup['focus']))
                 scene.frame_set(frame)
                 bpy.context.view_layer.update()
+                if opening_envelope and first_contact is not None:
+                    opening_contact_bounds[lock_key] = (first_contact, opening_envelope)
+                envelope = contact_envelope or envelope
                 setup,diagnostic=_scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames)
                 resolved_setups[setup_key]=setup
                 direction_diagnostics.append({'shot':index,**diagnostic})
@@ -2037,7 +2097,27 @@ def _scene_build_camera(scene, rigs, plan):
                             sample_track(plan, subject, time)['position'])
                 position, gait_offset, gait_visibility = _scene_rear_gait_pose(
                     scene, camera, rigs[subject], position, target, visible_points,
-                    geometry.get('floorBounds'), gait_offset, pull_phase, forecast_delta)
+                    geometry.get('floorBounds'), gait_offset, pull_phase, forecast_delta,
+                    prior=previous_position if camera_samples and camera_samples[-1]['shot'] == index else None,
+                    stage=stage)
+                if stage:
+                    last_connected_position = position.copy()
+                    last_connected_lens = camera.data.lens
+        optical_transition = False
+        if policy.get('handDetail') and setup['movement'] == 'locked' and lock_key in opening_contact_bounds:
+            contact_start, opening_points = opening_contact_bounds[lock_key]
+            ease = max(0., min(1., (time-contact_start)/.45))
+            if ease < 1.:
+                if lock_key not in opening_contact_lens:
+                    opening_views = [world_to_camera_view(scene,camera,point) for point in opening_points]
+                    if opening_views and all(point.z > camera.data.clip_start for point in opening_views):
+                        extent = max(max(abs(point.x-.5), abs(point.y-.5)) for point in opening_views)
+                        opening_contact_lens[lock_key] = camera.data.lens*min(1., .46/max(extent,.001))
+                if lock_key in opening_contact_lens:
+                    optical_transition = opening_contact_lens[lock_key] < camera.data.lens - .01
+                    blend_lens = ease*ease*(3.-2.*ease)
+                    camera.data.lens = min(camera.data.lens, opening_contact_lens[lock_key])*(1.-blend_lens) + camera.data.lens*blend_lens
+                    bpy.context.view_layer.update()
         actual_views = [world_to_camera_view(scene, camera, point) for point in visible_points]
         sampled_target = target
         if setup['movement'] == 'handheld' and not interior and blend >= 1:
@@ -2060,7 +2140,7 @@ def _scene_build_camera(scene, rigs, plan):
         if projection_issues:
             visible_focus = [key for key in setup['focus'] if not (key == exit_subject and time > exit_start)]
             projection_warnings.append({'frame': frame, 'issues': projection_issues, 'focus': visible_focus,
-                'framing': setup['framing'], 'phase': 'transition' if blend < 1 else 'target',
+                'framing': setup['framing'], 'phase': 'transition' if blend < 1 or optical_transition else 'target',
                 'measurements': _scene_projection_measurements([(p.x, p.y, p.z) for p in actual_views], setup['framing']),
                 'cameraPosition': [round(v, 5) for v in position],
                 'cameraTarget': [round(v, 5) for v in target]})
@@ -2075,8 +2155,9 @@ def _scene_build_camera(scene, rigs, plan):
         previous_rotation = camera.rotation_euler.copy()
         previous_position, previous_target = position.copy(), target.copy()
         camera_samples.append({'frame': frame, 'shot': index, 'movement': setup['movement'],
-                               'transitioning': blend < 1, 'focus': setup['focus'], 'framing': setup['framing'],
-                               'position': list(position), 'target': list(sampled_target), 'supportTop': support_floor})
+                               'transitioning': blend < 1 or optical_transition, 'focus': setup['focus'], 'framing': setup['framing'],
+                               'position': list(position), 'target': list(sampled_target), 'supportTop': support_floor,
+                               'lensMm': float(camera.data.lens)})
         if gait_visibility is not None:
             camera_samples[-1].update(gait_visibility)
         if (setup.get('directionPolicy') or {}).get('authoredViewPath'):

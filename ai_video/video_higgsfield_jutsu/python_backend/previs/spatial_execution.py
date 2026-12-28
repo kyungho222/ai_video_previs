@@ -33,7 +33,7 @@ def connected_stage_schema():
     })
 
 
-def _designed_connected_stage(stage, source, design, duration):
+def _designed_connected_stage(stage, source, design, duration, *, area_kinds=None):
     issues = contract_issues(stage, connected_stage_schema())
     if issues:
         first = issues[0]
@@ -42,7 +42,8 @@ def _designed_connected_stage(stage, source, design, duration):
     if not all(isinstance(row['sourceQuote'], str) and row['sourceQuote'].strip()
                and row['sourceQuote'] in source for row in links):
         raise ValueError('연결 공간의 통행 근거를 원문에서 확인하지 못했습니다.')
-    rooms = [{**row, 'summary': row['label'], 'kind': 'interior', 'zones': {}, 'fixtures': [],
+    rooms = [{**row, 'summary': row['label'], 'kind': (area_kinds or {}).get(row['id'], 'interior'),
+              'zones': {}, 'fixtures': [],
               'walkableAreas': {}} for row in stage['rooms']]
     descriptor = {'version': 1, 'id': 'designed_space', 'summary': design['description'],
                   'rooms': rooms, 'connections': links}
@@ -265,13 +266,16 @@ def _semantic_door_stage(semantic, source, plan, duration):
     from ..scene.scene_passage import passage_path, prepare_passage_tracks
     from ..scene.scene_relations import source_has_coordinates
 
-    areas = {row['id']: row for row in semantic.get('areas', ()) if row['kind'] == 'interior'}
+    areas = {row['id']: row for row in semantic.get('areas', ()) if row['kind'] in ('interior', 'exterior')}
     openings = [row for row in semantic.get('openings', ()) if row['kind'] == 'door'
                 and row['from'] != row['to'] and {row['from'],row['to']} == set(areas)
                 and row['sourceQuote'] and row['sourceQuote'] in source]
     if len(areas) != 2 or len(openings) != 1:
         return None
     link = openings[0]
+    if not any(row['kind'] == 'interior' for row in areas.values()):
+        return None
+    mixed = areas[link['from']]['kind'] != areas[link['to']]['kind']
     candidate = deepcopy(plan)
     props = {row['id']: row for row in candidate['subjects']}
     door = props.get(link['objectId'])
@@ -279,25 +283,30 @@ def _semantic_door_stage(semantic, source, plan, duration):
         return None
     if abs(door['position'][2]) > .10:
         return None
+    from .spatial_phases import source_has_dimensions
+    if mixed and not door.get('geometryLocked') and not source_has_dimensions(source):
+        width, depth, height = door['size']
+        # A generic proxy block has no usable opening geometry. Keep supplied
+        # dimensions when they already describe a traversable aperture.
+        if min(width, depth) > max(width, depth) * .5 or height < 1.6:
+            door['size'] = [max(.90, width, depth), min(.16, depth), max(2.05, height)]
     routes = []
     inferred_routes = []
-    from .spatial_phases import source_has_dimensions
     from ..scene.scene_intent import source_scene_sections
     from ..scene.scene_passage import _passage_clauses
 
     clauses = {}
     for index, section in enumerate(source_scene_sections(source)):
         options = [quote for quote, _ in _passage_clauses(section['text']) if _mentions_entity(quote, door)]
-        # A descriptive scene title can repeat the crossing without naming the
-        # rooms. Prefer the single clause grounding the actual room connection.
+        # The link can quote an approach earlier in the same scene. The
+        # actual crossing of the same boundary supplies the motion evidence.
         linked = [quote for quote in options if link['sourceQuote'] in quote]
         clauses[index] = linked or options
     for track in candidate['tracks']:
         evidence = (track.get('motion') or {}).get('evidence')
-        if not evidence:
-            linked = clauses.get(track.get('sourceCard'), ())
-            if len(linked) == 1:
-                evidence = linked[0]
+        linked = clauses.get(track.get('sourceCard'), ())
+        if len(linked) == 1 and (not evidence or mixed and evidence not in linked):
+            evidence = linked[0]
         inferred_idle = (track['action'] == 'idle' and len(clauses.get(track.get('sourceCard'), ())) == 1
                          and not source_has_dimensions(source) and not track.get('target'))
         if (track['action'] not in ('walk','run','move') and not inferred_idle
@@ -315,9 +324,15 @@ def _semantic_door_stage(semantic, source, plan, duration):
         if (start[axis]-seam)*(end[axis]-seam) < 0:
             routes.append((start, end, axis))
         elif (not door.get('geometryLocked') and not source_has_dimensions(source)
-              and track.get('target') in (None, door['id'])
-              and all(abs(start[n]-end[n]) < .35 for n in (0, 1))):
+              and (track.get('target') in (None, door['id']) or mixed and any(
+                  row['area'] == link['to'] and row['objectId'] == track.get('target')
+                  for row in semantic.get('environment', ())))
+              and (all(abs(start[n]-end[n]) < .35 for n in (0, 1))
+                   or mixed and len(linked) == 1 and not source_has_coordinates(
+                       source, end, evidence))):
             inferred_routes.append((track, start, evidence))
+    if mixed and len(inferred_routes) > 1:
+        inferred_routes = [row for row in inferred_routes if row[0]['action'] != 'idle']
     if not routes and len(inferred_routes) == 1:
         track, start, evidence = inferred_routes[0]
         matching_shots = [shot for shot in candidate['scenes']
@@ -335,12 +350,17 @@ def _semantic_door_stage(semantic, source, plan, duration):
         axis = int(abs(focal[1]-start[1]) >= abs(focal[0]-start[0]))
         forward = 1 if focal[axis] >= start[axis] else -1
         distance = abs(focal[axis]-start[axis])
-        door['position'][axis] = start[axis] + forward * max(.85, distance*.50 if len(following) == 1 else distance)
+        reach = max(.85, distance*.50 if len(following) == 1 else distance)
+        if mixed:
+            reach = min(reach, max(.55, (track['end'] - track['start']) * .60))
+        door['position'][axis] = start[axis] + forward * reach
         door['position'][1-axis] = start[1-axis]
         door['yaw'] = 0 if axis else 90
         end = start[:]
         end[axis] = door['position'][axis] + forward * (max(.50, distance*.50-.40) if len(following) == 1 else 1.25)
         track['position'] = end
+        track['target'] = door['id']
+        track.pop('motionPath', None)
         from ..scene.scene_passage import _source_initial_open
         if _source_initial_open(evidence, door) and not any(
                 row.get('target') == door['id'] and row['action'] in ('open_door','close_door')
@@ -382,6 +402,12 @@ def _semantic_door_stage(semantic, source, plan, duration):
             members[row['area']].append(obj['position'])
     wings = max([width/2+.65, *(abs(point[cross]-mid)+.85 for point in
                                  [*centerline, *members[link['from']], *members[link['to']]])])
+    if mixed:
+        windows = [props[row['objectId']] for row in semantic.get('openings', ())
+                   if row['kind'] == 'window' and {row['from'], row['to']} == set(areas)
+                   and row['objectId'] in props]
+        if windows:
+            wings = max(wings, width / 2 + max(max(1., obj['size'][0]) for obj in windows) + .40)
     seam = door['position'][axis]
     room_rows = []
     for ident, point in ((link['from'],start),(link['to'],end)):
@@ -396,7 +422,8 @@ def _semantic_door_stage(semantic, source, plan, duration):
         'side': (('west','east'),('south','north'))[axis][forward],
         'width': width, 'offset':0., 'vertical':[0.,height], 'sourceQuote':link['sourceQuote']}]}
     try:
-        result = _designed_connected_stage(stage,source,candidate,duration)
+        result = _designed_connected_stage(stage, source, candidate, duration,
+                                           area_kinds={key: row['kind'] for key, row in areas.items()})
     except (ValueError,TypeError,KeyError):
         return None
     return candidate,result,stage
@@ -529,13 +556,19 @@ def automatic_space_plan(job, design):
             context = plan['spatialContext']
             topology_review, topology_reason = 'validated', None
     from .spatial_integration import (
-        ground_unsupported_walks, resolve_camera_cuts, resolve_mutual_gaze, resolve_seat_facing,
+        bind_window_interaction_arrivals, ground_unsupported_seating, ground_unsupported_walks, preserve_non_owning_contact,
+        resolve_camera_cuts, resolve_mutual_gaze, resolve_seat_facing,
         resolve_spatial_tracks, resolve_tracking_direction, restore_tracking_path,
     )
     grounded = ground_unsupported_walks(plan,source)
     support_headings = resolve_seat_facing(plan,source)
+    from .spatial_anchors import place_objects_by_window
+    window_placements = place_objects_by_window(plan, source) if connected is None else []
+    bind_window_interaction_arrivals(plan, window_placements, source)
     restore_tracking_path(plan, source)
-    spatial_movements = resolve_spatial_tracks(plan,source)
+    spatial_movements = resolve_spatial_tracks(plan, source, window_placements=window_placements)
+    preserve_non_owning_contact(plan, source)
+    grounded.extend(ground_unsupported_seating(plan, source))
     from .ensemble_blocking import preserve_group_camera, resolve_group_actions, resolve_shared_seating
     group_changes, group_issues = resolve_group_actions(plan, source, job.get('sceneDirection') or {})
     shared_seats = resolve_shared_seating(plan)
@@ -569,10 +602,25 @@ def automatic_space_plan(job, design):
              'fixtures': fixtures, 'zones': {}, 'walkableAreas': {'stage': bounds}}
     fixture_placements = []
     if connected is not None:
+        # Props held at the start or moved by a contact track remain in the
+        # scene. Their evaluated positions belong to the action, not the
+        # static room footprint validation.
+        from ..resources.scene_motion import PROP_INTERACTION_ACTIONS
+        movable = {row['prop'] for row in plan.get('initialOwnership', ())}
+        movable.update(row.get('target') for row in plan['tracks'] if row['action'] in
+                       PROP_INTERACTION_ACTIONS + ('hold', 'pick', 'pickup', 'carry', 'transfer', 'release', 'put', 'place'))
+        from .space_prototype.space import footprint, inside
+        layout_fixtures = []
+        for fixture in fixtures:
+            rect = footprint(fixture)
+            if (fixture['id'] in movable and not
+                    (inside(rect[:2], connected['bounds']) and inside(rect[2:], connected['bounds']))):
+                continue
+            layout_fixtures.append(fixture)
         fixture_placements = _repair_connected_fixture_bounds(
-            plan, connected, fixtures, semantic, source,
+            plan, connected, layout_fixtures, semantic, source,
             inferred_open_chain=bool((job.get('spatialTopologyInferred') or {}).get('internalRoute')))
-        connected['fixtures'] = fixtures
+        connected['fixtures'] = layout_fixtures
         validate_space(connected)
         space = connected
         context['connectedStage'] = {'rooms': space['roomBounds'], 'connections': [
@@ -600,6 +648,8 @@ def automatic_space_plan(job, design):
                                     'ensembleActions':group_changes,'sharedSeating':shared_seats}
     if seating['changes']:
         job['spatialImplementation']['seatingLayout'] = seating
+    if window_placements:
+        job['spatialImplementation']['windowPlacements'] = window_placements
     if fixture_placements:
         job['spatialImplementation']['fixturePlacements'] = fixture_placements
     if fixture_normalization:
@@ -651,6 +701,39 @@ def automatic_space_plan(job, design):
                      physicalWalls=job['spatialImplementation']['physicalWalls'],
                      environmentCount=len(job['spatialImplementation']['environment']))
     return plan
+
+
+def retry_spatial_passage_after_travel(job, plan, source):
+    """A recovered locomotion track can provide the missing route evidence."""
+    if (job.get('executionStructure') or {}).get('topology') == 'validated':
+        return None
+    semantic = job.get('spatialDesignForExecution') or job.get('spatialRawDesign') or {}
+    kinds = {row['id']: row['kind'] for row in semantic.get('areas', ())}
+    if not any(link['kind'] == 'door' and {kinds.get(link['from']), kinds.get(link['to'])} == {'interior','exterior'}
+               for link in semantic.get('openings', ())):
+        return None
+    if not _semantic_door_stage(semantic, source, plan, job['duration']):
+        return None
+    from ..scene.scene_contract import SceneValidationError, validate_scene
+
+    candidate = deepcopy(plan)
+    context = candidate['spatialContext']
+    context.pop('setGeometry', None)
+    context.pop('connectedStage', None)
+    trial = {**job, 'objectRegistry':deepcopy(job.get('objectRegistry') or {}),
+             'executionStructure':deepcopy(job.get('executionStructure') or {})}
+    try:
+        candidate = automatic_space_plan(trial, candidate)
+        if trial['executionStructure'].get('topology') != 'validated':
+            return None
+        candidate = validate_scene(candidate, job['duration'])
+    except (SceneValidationError, ValueError):
+        return None
+    for key in ('spatialImplementation', 'spatialNormalizedDesign', 'spatialTopologyInferred',
+                'executionStructure', 'objectRegistry', 'spatialDesignForExecution'):
+        if key in trial:
+            job[key] = trial[key]
+    return candidate
 
 
 def inferred_head_tracking(job, measurement):

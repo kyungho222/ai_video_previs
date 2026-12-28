@@ -7,11 +7,12 @@ import re
 import sqlite3
 import subprocess
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import httpx
+from ai_video.korean_time import KST, now_kst, parse_as_kst
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
@@ -96,7 +97,8 @@ class MovieProjects:
         with self.connect() as db:
             payload = json.dumps(document, ensure_ascii=False)
             db.execute("INSERT INTO projects VALUES (?, 0, ?)", (project_id, payload))
-            db.execute("INSERT INTO movie_revisions VALUES (?, 0, ?, 'created', CURRENT_TIMESTAMP)", (project_id, payload))
+            db.execute("INSERT INTO movie_revisions VALUES (?, 0, ?, 'created', ?)",
+                       (project_id, payload, now_kst().isoformat()))
         return {"id": project_id, "jobId": project_id, "revision": 0, "document": document}
 
     def get(self, project_id):
@@ -173,8 +175,8 @@ class MovieProjects:
                 raise HTTPException(409, "다른 탭에서 프로젝트를 수정했습니다. 새로고침 후 다시 작업하세요.")
             db.execute("INSERT OR IGNORE INTO movie_revisions VALUES (?, ?, ?, 'existing', NULL)",
                        (project_id, revision, json.dumps(prior, ensure_ascii=False)))
-            db.execute("INSERT INTO movie_revisions VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)",
-                       (project_id, revision + 1, payload, history_action(prior, document, confirm)))
+            db.execute("INSERT INTO movie_revisions VALUES (?, ?, ?, ?, ?)",
+                       (project_id, revision + 1, payload, history_action(prior, document, confirm), now_kst().isoformat()))
         return {"id": project_id, "jobId": project_id, "revision": revision + 1, "document": document}
 
     def history(self, project_id, before):
@@ -204,7 +206,7 @@ class MovieProjects:
                        key=lambda path: path.stat().st_mtime, reverse=True)
         return [{**export_result(project_id, path.stem), "revision": known_exports.get(path.stem, (None,))[0],
                  "savedAt": history_time(known_exports[path.stem][1]) if path.stem in known_exports
-                 else datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat()} for path in files]
+                 else datetime.fromtimestamp(path.stat().st_mtime, KST).isoformat()} for path in files]
 
     def revision(self, project_id, revision):
         with self.connect() as db:
@@ -216,12 +218,12 @@ class MovieProjects:
 
     def record_export(self, project_id, key, revision):
         with self.connect() as db:
-            db.execute("INSERT OR IGNORE INTO movie_exports VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
-                       (project_id, key, revision))
+            db.execute("INSERT OR IGNORE INTO movie_exports VALUES (?, ?, ?, ?)",
+                       (project_id, key, revision, now_kst().isoformat()))
 
 
 def history_time(timestamp):
-    return timestamp.replace(" ", "T") + "Z" if timestamp else None
+    return parse_as_kst(timestamp).isoformat() if timestamp else None
 
 
 def saved_movie_jobs(document):
@@ -265,8 +267,8 @@ def movie_job_page(project, projects, ledger, service, manager, before):
             resolved = (live or {}).get("state") or snapshot.get("state")
             if resolved and resolved != state:
                 state = resolved
-                updates.append((state, operation))
-                updated = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
+                updated = now_kst().isoformat()
+                updates.append((state, updated, operation))
         jobs.append({"operationId": operation, "stage": stage, "clipId": clip_id or snapshot.get("clipId"),
                      "childJobId": child_id, "state": state, "httpStatus": code,
                      "mediaIndex": snapshot.get("mediaIndex"), "startedAt": history_time(started), "updatedAt": history_time(updated)})

@@ -9,6 +9,7 @@ import unicodedata
 
 import httpx
 from ai_video.model_gateway import routed_post
+from ai_video.model_gateway.routing import FALLBACK_MODEL
 from ..integrations.openai_accounts import AccountRoutingError, openai_routing_options
 from ..usage.ai_usage import model_attempt_meter, report_usage
 from ..compat.scenario_admission import admission_body
@@ -284,7 +285,8 @@ def inspection_connection_diagnostic(error, stage):
 
 
 async def filter_user_prompts(*texts, api_key=None, transport=None, request=None, cached=None,
-                              usage_sink=None, combined=True, content_filter_enabled=True, shortform=True):
+                              usage_sink=None, combined=True, content_filter_enabled=True, shortform=True,
+                              allow_model_fallback=False):
     """Reject prohibited text before generation; inspection errors remain retryable."""
     if type(content_filter_enabled) is not bool:
         raise ValueError("contentFilterEnabled는 boolean이어야 합니다.")
@@ -319,8 +321,15 @@ async def filter_user_prompts(*texts, api_key=None, transport=None, request=None
         routing = openai_routing_options()
         async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=10), transport=transport,
                                      follow_redirects=False, trust_env=False) as client:
-            response = await routed_post(client, api_key, path, body, allow_fallback=False,
-                                         on_attempt=model_attempt_meter(path, body, capture), **routing)
+            fallback_options = {
+                'fallback_model': FALLBACK_MODEL,
+                'gemma_fallback_read_timeout': 12,
+                'retry_primary_read_timeout': False,
+                'fallback_attempt_timeout': 30,
+            } if allow_model_fallback else {}
+            response = await routed_post(client, api_key, path, body, allow_fallback=allow_model_fallback,
+                                         on_attempt=model_attempt_meter(path, body, capture),
+                                         **fallback_options, **routing)
             response.raise_for_status()
             data = response.json()
             route = response.extensions.get('model_route', {'provider':'openai','model':body.get('model')})

@@ -310,9 +310,13 @@ def _compact_python_spacing(source):
     lines = source.split('\n')
     edits = {}
     previous = None
+    bracket_depth = 0
     try:
         for token in tokenize.generate_tokens(io.StringIO(source).readline):
             row, column = token.start
+            if (bracket_depth and column and not lines[row - 1][:column].strip()
+                    and token.type not in (tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT)):
+                edits.setdefault(row - 1, []).append((0, column))
             if (previous and previous.end[0] == row and previous.end[1] < column
                     and tokenize.OP in (previous.type, token.type)
                     and not (token.string == '.' and previous.type == tokenize.NUMBER)
@@ -320,6 +324,11 @@ def _compact_python_spacing(source):
                 start = previous.end[1]
                 if not lines[row - 1][start:column].strip():
                     edits.setdefault(row - 1, []).append((start, column))
+            if token.type == tokenize.OP:
+                if token.string in ('(', '[', '{'):
+                    bracket_depth += 1
+                elif token.string in (')', ']', '}'):
+                    bracket_depth -= 1
             previous = token
         if not edits:
             return source
@@ -451,7 +460,7 @@ def _compact_scene_identifiers(source):
         return source
     aliases = {}
     for index, name in enumerate(sorted(helpers, key=lambda name: (-(len(name) - 4) * names[name], name))):
-        alias = f'_sh{index}'
+        alias = f'_{index:x}'
         while alias in names or alias in literal_words:
             alias += '_'
         if len(alias) < len(name):

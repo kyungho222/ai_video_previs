@@ -8,7 +8,7 @@ from .scene_contract import action_channel
 
 def _mentions_entity(text,subject):
     terms=[subject['id'],subject['label']]
-    key=scene_prop_key(subject.get('label'))
+    key=scene_prop_key(subject) or scene_prop_key(subject.get('label'))
     if key:terms+=list(CATALOG[key][0])
     if subject['kind']=='quadruped':terms+=['반려견','강아지','동물','dog','pet']
     if subject['kind']=='human':
@@ -539,12 +539,14 @@ def prepare_execution_links(design,*,relations,request,duration,authored_directi
         contact_requested=any(_mentions_entity(line,actor) and re.search(r'양손|both hands',line,re.I) and re.search(r'잡|접촉|hold|grip|touch',line,re.I) for line in request.splitlines())
         if contact_requested and not any(c['subject']==actor['id'] for c in links['contacts']) and not any(i.get('subject')==actor['id'] for i in report['issues']):
             report['issues'].append({'kind':'contact_target_unresolved','subject':actor['id']})
+    collision_lines = [line for line in request.splitlines()
+                       if re.search(r'충돌하지|no collision|not collide',line,re.I)]
     for actor in sorted(objects.values(),key=lambda a:a['kind']=='prop'):
         if actor['kind']=='quadruped' and any(_mentions_entity(line,actor) and re.search(r'도로.*진입하지|not enter.*road|stay.*walkway',line,re.I) for line in request.splitlines()):
             report['issues'].append({'kind':'movement_region_unresolved','subject':actor['id']})
         for target in objects.values():
             if target['id']==actor['id']:continue
-            if any(_mentions_entity(line,actor) and _mentions_entity(line,target) and re.search(r'충돌하지|no collision|not collide',line,re.I) for line in request.splitlines()):
+            if any(_mentions_entity(line,actor) and _mentions_entity(line,target) for line in collision_lines):
                 if not any(v['kind']=='collision_free' and {v['subject'],v['target']}=={actor['id'],target['id']} for v in links['requirements']):
                     links['requirements'].append({'kind':'collision_free','subject':actor['id'],'target':target['id'],'start':0,'end':duration})
     for attachment in links['attachments']:

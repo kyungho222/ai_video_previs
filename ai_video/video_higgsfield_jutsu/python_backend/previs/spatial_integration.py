@@ -62,6 +62,11 @@ def roles_for(ident, plan):
 def _motion_intent(track, target, source):
     motion = track.get('motion') or {}
     mode = motion.get('mode')
+    if (mode in ('path_follow', 'approach') and scene_prop_key(target) not in _PATH_TYPES
+            and target.get('geometryRole') != 'region'):
+        if (not _PATH_WORDS.search(motion.get('evidence') or '') and target['kind'] == 'prop'):
+            return 'approach'
+        return None
     if mode in ('path_follow','within_area','around_object'):
         return mode
     evidence = motion.get('evidence') or ''
@@ -76,7 +81,7 @@ def _motion_intent(track, target, source):
     return None
 
 
-def _obstacle_route(points, actor, target, subjects, mode):
+def _obstacle_route(points, actor, target, subjects, mode, boundary=None):
     from ..resources.scene_props import scene_environment_type
     from .space_prototype.space import blockers, crosses, route
 
@@ -95,6 +100,12 @@ def _obstacle_route(points, actor, target, subjects, mode):
                          'size':[width*c+depth*s,width*s+depth*c,height]})
     bounds=[min(point[i] for point in points)-3 for i in (0,1)]
     bounds.extend(max(point[i] for point in points)+3 for i in (0,1))
+    if mode == 'approach':
+        if boundary:
+            axis, inward, coordinate = boundary
+            bounds[axis if inward > 0 else axis+2] = coordinate
+        return route({'bounds': bounds, 'fixtures': fixtures}, points[0], points[-1],
+                     max(.18, min(.36, actor['size'][0]*.28)), allow_clearance_exit=True)
     if mode in ('path_follow','within_area') and target.get('sizeMode')=='dimensions' and abs(target['yaw']%90)<1e-6:
         width,depth=target['size'][:2]
         if round(target['yaw']/90)%2:
@@ -113,12 +124,14 @@ def _obstacle_route(points, actor, target, subjects, mode):
     return path
 
 
-def resolve_spatial_tracks(plan, source):
+def resolve_spatial_tracks(plan, source, *, window_placements=()):
     """Compute target-relative path segments before the room envelope and camera."""
     from ..scene.scene_execution_links import _mentions_entity
     from ..scene.scene_intent import source_scene_sections
 
     subjects = {row['id']:row for row in plan['subjects']}
+    indoor = {row['id']: (row['axis'], row['inward'], row['plane'])
+              for row in window_placements}
     cards = source_scene_sections(source)
     changes = []
     for track in plan['tracks']:
@@ -159,6 +172,41 @@ def resolve_spatial_tracks(plan, source):
             local = _scene_rotate_xy(offset,-angle)
         fallback = _scene_rotate_xy([a-b for a,b in zip(current,origin)],-angle)
         length = motion.get('distance') or math.dist(origin[:2],current[:2]) or (track['end']-track['start'])*1.1
+        if mode == 'approach':
+            from ..resources.scene_props import scene_local_prop_parts, scene_part_bounds
+
+            low, high = scene_part_bounds(scene_local_prop_parts(target))
+            limits = [(low[i]*target['size'][i], high[i]*target['size'][i]) for i in (0, 1)]
+            ends = []
+            for axis in (0, 1):
+                other = 1-axis
+                for edge, sign in ((0, -1), (1, 1)):
+                    point = local[:]
+                    point[axis] = limits[axis][edge] + sign*.35
+                    point[other] = max(limits[other][0], min(limits[other][1], local[other]))
+                    delta = _scene_rotate_xy(point, angle)
+                    end = [target['position'][0]+delta[0], target['position'][1]+delta[1], origin[2]]
+                    if math.dist(origin[:2], end[:2]) < .05:
+                        continue
+                    try:
+                        path = _obstacle_route([origin, end], actor, target, subjects, mode, indoor.get(target['id']))
+                    except ValueError:
+                        continue
+                    ends.append(path)
+            if not ends:
+                changes.append({'subject': actor['id'], 'target': target['id'], 'mode': mode,
+                                'status': 'unresolved', 'reason': 'No reachable approach point.'})
+                continue
+            path = min(ends, key=lambda route: sum(math.dist(a, b) for a, b in zip(route, route[1:])))
+            track.update(position=path[-1], yaw=face_camera_yaw(origin, path[1], track['yaw']),
+                         motion={**motion, 'reference': 'target', 'mode': mode})
+            if len(path)>2:
+                track['motionPath'] = path[1:-1]
+            else:
+                track.pop('motionPath', None)
+            changes.append({'subject': actor['id'], 'target': target['id'], 'mode': mode,
+                            'origin': origin, 'destination': path[-1], 'status': 'resolved'})
+            continue
         if mode=='around_object':
             radius = max(math.hypot(*local[:2]),math.hypot(*scale[:2])/2+.40)
             heading = math.atan2(local[1],local[0])
@@ -203,6 +251,70 @@ def resolve_spatial_tracks(plan, source):
             track.pop('motionPath',None)
         changes.append({'subject':actor['id'],'target':target['id'],'mode':mode,'origin':origin,'destination':world[-1],'status':'resolved'})
     return changes
+
+
+def bind_window_interaction_arrivals(plan, placements, source=''):
+    from ..scene.scene_execution_audit import source_locomotion_events
+    from ..scene.scene_intent import non_owning_hand_action, source_scene_sections
+
+    cards = source_scene_sections(source)
+    by_window = {}
+    for row in placements:
+        by_window.setdefault(row['window'], set()).add(row['id'])
+    for track in plan['tracks']:
+        objects = by_window.get(track.get('target'))
+        if not objects or track['action'] not in _LOCOMOTION or track.get('passage'):
+            continue
+        contacts = {row['target'] for row in plan['tracks'] if row['subject'] == track['subject']
+                    and row.get('sourceCard') == track.get('sourceCard')
+                    and row.get('target') in objects and row['action'] in ('reach','hold','gesture')
+                    and 0 <= row['start']-track['end'] <= .35}
+        card = track.get('sourceCard')
+        if not contacts and type(card) is int and 0 <= card < len(cards) and track['end']-track['start'] >= 1.5:
+            isolated = [row for row in placements if row['id'] in objects
+                        and row.get('sourceQuote') and row['sourceQuote'] in cards[card]['text']
+                        and non_owning_hand_action(row['sourceQuote'])]
+            source_events = [row for row in source_locomotion_events(source, plan['subjects'])
+                             if row['sourceCard'] == card and row['subject'] == track['subject']]
+            end = track['end']
+            contact_start = end - .75
+            if (len(isolated) == len(source_events) == 1 and not any(
+                    row['subject'] == track['subject'] and row.get('channel') == 'gesture'
+                    and row['start'] < end and row['end'] > contact_start for row in plan['tracks'])):
+                prop = isolated[0]['id']
+                plan['tracks'].append({**{key:track[key] for key in ('subject','position','yaw','sourceCard','sourceBeat')
+                                          if key in track}, 'action':'reach','channel':'gesture','target':prop,
+                                       'start':contact_start,'end':end})
+                track['end'] = contact_start
+                contacts.add(prop)
+        if len(contacts) == 1:
+            track['target'] = next(iter(contacts))
+            track['motion'] = {**(track.get('motion') or {}), 'reference': 'target', 'mode':'approach'}
+            track['motion'].setdefault('distance', None)
+            track['motion'].setdefault('evidence', None)
+    if not source or not placements:
+        return
+    nearby = {row['id'] for row in placements}
+    events = list(source_locomotion_events(source, plan['subjects']))
+    for event in events:
+        actor, card = event['subject'], event['sourceCard']
+        if sum(row['subject'] == actor and row['sourceCard'] == card for row in events) != 1:
+            continue
+        scoped = [row for row in plan['tracks'] if row['subject'] == actor and row.get('sourceCard') == card]
+        idle = [row for row in scoped if row['action'] == 'idle' and not row.get('target')]
+        reach = [row for row in scoped if row['action'] == 'reach' and row.get('target') in nearby]
+        if len(idle) != 1 or len(reach) != 1 or any(row['action'] in _LOCOMOTION for row in scoped):
+            continue
+        move, contact = idle[0], reach[0]
+        end = min(move['end'], contact['end']-.6, max(contact['start'], move['end']-.6))
+        if end-move['start'] < .5 or any(
+                row is not move and row.get('channel') in ('movement','posture')
+                and row['start'] < end and row['end'] > move['start'] for row in scoped):
+            continue
+        move.update(action=event['action'], channel='movement', target=contact['target'], end=end,
+                    motion={'mode':'approach','reference':'target','distance':None,'evidence':event['sourceQuote']})
+        contact['start'] = max(contact['start'], end)
+    plan['tracks'].sort(key=lambda row: row['start'])
 
 
 def resolve_seat_facing(plan,source):
@@ -380,6 +492,154 @@ def ground_unsupported_walks(plan, source):
                 if abs(point[2]-height)<=.04:
                     point[2]=base
         changes.append({'subject':ident,'surface':anchor[0]['id'],'beforeZ':height,'afterZ':base})
+    return changes
+
+
+def ground_unsupported_seating(plan, source):
+    from .posture_support import _valid_target
+    from ..scene.scene_execution_links import _mentions_entity
+    from ..scene.scene_intent import source_scene_sections
+    from ..scene.scene_relations import source_has_coordinates
+
+    cards = source_scene_sections(source)
+    objects = {row['id']: row for row in plan['subjects']}
+    actors = {row['id'] for row in plan['subjects'] if row['kind'] == 'human'}
+    changes = []
+    for track in plan['tracks']:
+        if track['subject'] not in actors or track['action'] != 'sit' or track.get('initialPosture'):
+            continue
+        card = track.get('sourceCard')
+        scope = cards[card]['text'] if type(card) is int and 0 <= card < len(cards) else source
+        if (_LEVEL_WALK.search(scope) or source_has_coordinates(source, track['position'], scope)
+                or re.search(r'떠\s*있|높은|위에\s*앉|\b(?:floating|on top|levitat\w*)\b', scope, re.I)):
+            continue
+        target = objects.get(track.get('target'))
+        if target and (target['kind'] != 'prop' or _valid_target(objects, track['subject'], target['id'], 'sit', False)
+                       or any(_mentions_entity(line, target) and re.search(
+                           r'(?:위|위쪽)에\s*앉|\bsit\w*\s+(?:on|upon)\b', line, re.I)
+                           for line in re.split(r'[.!?\n]+', scope))):
+            continue
+        prior = sample_track(plan, track['subject'], max(0, track['start']-1e-5))['position']
+        if abs(prior[2]) > .2:
+            continue
+        before = track['position'][:]
+        previous_move = any(row['subject'] == track['subject'] and row['action'] in _LOCOMOTION
+                            and 0 <= track['start']-row['end'] <= 1.25 for row in plan['tracks'])
+        if (not target and abs(before[2]-prior[2]) <= .2
+                and not (previous_move and math.dist(before[:2], prior[:2]) > .2)):
+            continue
+        track['target'] = None
+        track['position'] = prior[:]
+        track.pop('motionPath', None)
+        contacts = [row for row in plan['tracks'] if row['subject'] == track['subject']
+                    and row.get('sourceCard') == card and row['action'] in ('reach', 'hold')
+                    and abs(row['start']-track['start']) < 1/24 and row['end']-row['start'] >= 1.5]
+        if (len(contacts) == 1 and track['end']-track['start'] >= 1.5
+                and re.search(r'앉아[^.!?\n]{0,55}(?:만지|만진|만져|손|잡)|\b(?:sits? down|sits?)\b[^.!?\n]{0,55}'
+                              r'\b(?:then|and)\s+(?:touch\w*|reach\w*|grasp\w*)\b', scope, re.I)):
+            track['end'] = contacts[0]['start'] = track['start'] + .8
+        for shot in plan['scenes']:
+            for state in (shot.get('continuity') or {}).get('endStates', ()):
+                if (shot.get('sourceCard') == card and state.get('subject') == track['subject']
+                        and state.get('position') == before):
+                    state['position'] = prior[:]
+        changes.append({'subject': track['subject'], 'sourceCard': card, 'before': before,
+                        'after': prior, 'reason': 'unsupported_seated_root'})
+    if changes:
+        plan['tracks'].sort(key=lambda row: row['start'])
+    return changes
+
+
+def preserve_non_owning_contact(plan, source):
+    from ..scene.scene_execution_links import _mentions_entity
+    from ..scene.scene_execution_audit import _SOURCE_STAGING
+    from ..scene.scene_intent import non_owning_hand_action, source_scene_sections
+    from ..scenario.sections import mask_dialogue
+
+    objects = {row['id']: row for row in plan['subjects']}
+    cards = source_scene_sections(source)
+    if 'initialOwnership' in plan:
+        plan['initialOwnership'] = [link for link in plan['initialOwnership']
+                                    if not non_owning_hand_action(link.get('evidence'))]
+    for shot in plan['scenes']:
+        continuity = shot.get('continuity') or {}
+        if 'heldAfter' in continuity:
+            continuity['heldAfter'] = [goal for goal in continuity['heldAfter']
+                                       if not non_owning_hand_action(goal.get('sourceQuote'))]
+    for track in plan['tracks']:
+        target = objects.get(track.get('target'))
+        card = track.get('sourceCard')
+        if (track['action'] not in ('hold', 'gesture', 'touch_head', 'rest_chin', 'cover_face')
+                or not target or target['kind'] != 'prop'
+                or type(card) is not int or not 0 <= card < len(cards)):
+            continue
+        section = cards[card]
+        body = _SOURCE_STAGING.split(section['text'][len(section['heading']):], maxsplit=1)[0]
+        clauses = [line for line in re.split(r'[.!?\n]+', mask_dialogue(body))
+                   if _mentions_entity(line, target)]
+        if not any(non_owning_hand_action(line) for line in clauses) or any(
+                re.search(r'잡(?:고|은|는다|아)|집어|꺼내|움켜쥐|들고|소지|\b(?:held|holds?|grip\w*|pick\w* up|carr\w*)\b', line, re.I)
+                for line in clauses):
+            continue
+        track.update(action='reach', channel='gesture')
+        for key in ('ownership', 'releaseTarget', 'attachment', 'motionPath', 'bodyPart'):
+            track.pop(key, None)
+
+
+def align_seated_landmark_gaze(plan, source):
+    """Aim at a registered landmark without moving the seat or relaxing neck limits."""
+    from ..resources.scene_motion import scene_gaze_angles, scene_neck_limits
+    from ..scene.scene_execution_audit import initial_direction_evidence
+    from ..scene.scene_intent import source_scene_sections
+
+    objects = {row['id']: row for row in plan['subjects']}
+    cards = source_scene_sections(source)
+    evidence = initial_direction_evidence(source, cards, [dict(row, required=True) for row in objects.values()])
+    changes = []
+    for card in evidence.get('sceneCues', ()):
+        index = card['card']
+        scope = cards[index]['text']
+        if re.search(r'몸(?:은|을)[^.!?\n]{0,18}(?:고정|그대로|돌리지)|고개만|정면을\s*유지|'
+                     r'\b(?:head only|without turning (?:the|their) body|keep facing forward)\b', scope, re.I):
+            continue
+        for cue in card['cues']:
+            if cue['kind'] != 'gaze' or objects[cue['target']]['kind'] != 'prop':
+                continue
+            actor, target = cue['actor'], objects[cue['target']]
+            looks = [row for row in plan['tracks'] if row['subject'] == actor
+                     and row.get('sourceCard') == index and row.get('target') == target['id']
+                     and row['action'] == 'turn' and row.get('bodyPart') == 'head']
+            seats = [row for row in plan['tracks'] if row['subject'] == actor
+                     and row.get('sourceCard') == index and row['action'] == 'sit']
+            if len(looks) != 1 or len(seats) != 1:
+                continue
+            look, seat = looks[0], seats[0]
+            if look['end'] <= seat['start'] or any(
+                    row['subject'] == actor and row is not seat and row['start'] < look['end']
+                    and row['end'] > seat['start'] and (row['action'] in _LOCOMOTION
+                         or row['action'] in ('stand_up', 'jump', 'fly', 'fall'))
+                    for row in plan['tracks']):
+                continue
+            if any(actor in shot['camera']['focus'] and shot['start'] < look['end'] and shot['end'] > seat['start']
+                   and (shot['camera'].get('directionPolicy') or {}).get('frontAnchor') == 'body'
+                   for shot in plan['scenes']):
+                continue
+            delta = [b-a for a,b in zip(seat['position'],target['position'])]
+            if math.hypot(*delta[:2]) < .15:
+                continue
+            yaw, _ = scene_gaze_angles(delta)
+            before = seat['yaw']
+            relative = (yaw-before+180)%360-180
+            limit = scene_neck_limits(180,0,0)[0]
+            if abs(relative) <= limit:
+                continue
+            maximum = 25. if seat.get('target') else 65.
+            shift = math.copysign(min(maximum, abs(relative)-limit+17.), relative)
+            seat['yaw'] = (before+shift+180)%360-180
+            if seat.get('initialPosture') and seat['start'] == 0:
+                objects[actor]['yaw'] = seat['yaw']
+            changes.append({'subject':actor, 'target':target['id'], 'sourceCard':index,
+                            'bodyYawBefore':before, 'bodyYawAfter':seat['yaw'], 'requiredHeadYawBefore':relative})
     return changes
 
 

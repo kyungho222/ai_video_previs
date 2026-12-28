@@ -58,8 +58,6 @@ def compact_usage(row, context, config):
     if stages:
         raw['stages'] = stages
     if provider_ids:
-        raw['provider_request_id'] = provider_ids[-1]
-    if len(provider_ids) > 1:
         raw['provider_request_ids'] = provider_ids
     if config.get('OPENAI_ACCOUNT'):
         raw['openai_account'] = config['OPENAI_ACCOUNT']
@@ -67,8 +65,6 @@ def compact_usage(row, context, config):
     pricing = [item for item in pricing if isinstance(item, dict)]
     if pricing:
         raw['pricing'] = pricing[0] if len(pricing) == 1 else pricing
-    if len(calls) != 1:
-        raw['call_count'] = len(calls)
     stage_status = original.get('stage_status') if isinstance(original, dict) else None
     if stage_status and stage_status != row.get('call_status'):
         raw['stage_status'] = stage_status
@@ -144,8 +140,13 @@ def insert_usage_log(cursor, item):
     data = {**item['data'], 'session_id': None}
     if data.get('raw_usage'):
         raw = json.loads(data['raw_usage'])
-        if isinstance(raw, dict) and 'session_id' in raw:
-            raw.pop('session_id')
+        if isinstance(raw, dict) and raw.keys() & {'session_id', 'provider_request_id', 'call_count'}:
+            raw.pop('session_id', None)
+            raw.pop('call_count', None)
+            if provider_id := raw.pop('provider_request_id', None):
+                provider_ids = raw.setdefault('provider_request_ids', [])
+                if provider_id not in provider_ids:
+                    provider_ids.append(provider_id)
             data['raw_usage'] = json.dumps(raw, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
     cursor.execute(f'SELECT id FROM `{table}` WHERE request_id=%s AND '
                    "CASE WHEN JSON_VALID(raw_usage) THEN JSON_UNQUOTE(JSON_EXTRACT(raw_usage, '$._tracking.usage_id')) END=%s LIMIT 1",

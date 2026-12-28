@@ -76,7 +76,9 @@ For explicitly requested physical outcomes, also add requirements with kind=meas
 a verbatim sourceQuote and the implementing beats. Use these machine-readable values and
 ordered subjects: gaze [actor,target]; initial_hold [holder,item] for an item already held at the start;
 acquire [holder,item] for a grip acquired on screen; retain [holder,item]; open [actor,item]; close [actor,item];
-hold_to_chest [holder,item]. For continued handling across a cut, retain must cover the pickup
+hold_to_chest [holder,item]; reach [actor,item] for extending a hand toward an object; touch [actor,item]
+for contact without taking possession. Use reach for both non-owning gestures in the action track.
+For continued handling across a cut, retain must cover the pickup
 beat and the following handling beats. Emit separate checks for different outcomes even when
 they share a quote. Use registered IDs. A check describes the goal independently of whether the
 action was authored correctly. For a readable with a cover, use read_book to open it and close_book to close it.

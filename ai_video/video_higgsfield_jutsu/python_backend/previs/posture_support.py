@@ -43,7 +43,7 @@ def _scene_source(source, cards, beat):
     return cards[card]['text'] if type(card) is int and 0 <= card < len(cards) else source
 
 
-def posture_support_issues(direction, source, *, measurements=None, frames=(), shots=()):
+def posture_support_issues(direction, source, *, measurements=None, frames=(), shots=(), grounding=()):
     subjects = {row['id']: row for row in direction.get('subjects', ())
                 if isinstance(row, dict) and isinstance(row.get('id'), str)}
     beats = direction.get('beats') or []
@@ -140,15 +140,19 @@ def posture_support_issues(direction, source, *, measurements=None, frames=(), s
             and (not focus or ident in focus) and not re.search(
                 r'얼굴|상반신|단독|테이블[^.!?]{0,12}(?:제외|보이지)|\b(?:face|head|chest|waist)[ -]?(?:only|up)\b',
                 str(camera.get('directionEvidence') or ''), re.I) else None
-        if slot != -1 and action == 'sit' and not targets:
+        grounded = any(row.get('reason') == 'unsupported_seated_root'
+                       and row['subject'] == ident and row['sourceCard'] == beat.get('card') for row in grounding)
+        if slot != -1 and action == 'sit' and (grounded or not targets):
             from ..scene.scene_intent import source_floor_seat_evidence
-            if ident in source_floor_seat_evidence(scope, subjects.values()):
+            if grounded or ident in source_floor_seat_evidence(scope, subjects.values()):
                 if measurements is not None:
                     intervals = [shot for shot in shots if shot.get('sourceBeat') == index]
                     values = [row for frame in frames
                               if any(shot['start'] + .65 <= frame.get('time', -1) < shot['end'] for shot in intervals)
                               for row in frame.get('subjects', ()) if row.get('id') == ident
-                              and row.get('postureContact') and row.get('worldPosition')]
+                              and row.get('postureContact') and row.get('worldPosition')
+                              and (not grounded or (row.get('state') or {}).get('posture') == 'sit'
+                                   and abs(row['worldPosition'][2]) <= .2)]
                     if not values or not any(
                             abs(row['postureContact'][2] - row['worldPosition'][2]) <= .12 for row in values):
                         issues.append({'beat': index, 'sourceCard': beat.get('card', 0), 'slot': slot,

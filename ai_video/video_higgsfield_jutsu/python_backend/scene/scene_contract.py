@@ -51,6 +51,7 @@ CAMERA['properties']['directionPolicy']['properties']['panSettleEarly'] = {'type
 CAMERA['properties']['directionPolicy']['properties']['authoredViewPath'] = {'type': 'boolean'}
 CAMERA['properties']['directionPolicy']['properties']['reframeAtStart'] = {'type': 'boolean'}
 CAMERA['properties']['directionPolicy']['properties']['propDetail'] = {'type': 'boolean'}
+CAMERA['properties']['directionPolicy']['properties']['handDetail'] = {'type': 'boolean'}
 CAMERA['properties']['directionPolicy']['properties']['followHeading'] = {'type': 'boolean'}
 CAMERA['properties']['directionPolicy']['properties']['rearPullback'] = {'type': 'boolean'}
 CAMERA['properties']['directionPolicy']['properties']['exitSubject'] = TEXT

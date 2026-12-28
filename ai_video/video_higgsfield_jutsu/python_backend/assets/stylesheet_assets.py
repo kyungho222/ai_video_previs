@@ -147,11 +147,24 @@ class StylesheetCatalog:
         if PurePosixPath(filename).suffix.lower() not in ('.png', '.jpg', '.jpeg', '.webp', '.bmp'):
             raise StylesheetError('지원하지 않는 디자인시트 이미지 형식입니다.')
         url = scope.base_url + quote(filename, safe='')
+        # Only retry failed connections. An HTTP response or a download failure
+        # continues through the existing error handling.
+        for attempt in (1, 2):
+            try:
+                return self._download_once(scope, url)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as error:
+                retrying = attempt == 1
+                logger.warning('[stylesheet] HTTPS 가져오기 실패 · host=%s · stage=connect · HTTP=None · %s · 시도 %s/2 · %s',
+                               scope.host, type(error).__name__, attempt, '재시도 예정' if retrying else '종료')
+                if not retrying:
+                    raise StylesheetError('디자인시트 웹서버에서 이미지를 가져오지 못했습니다.', 502) from None
+
+    def _download_once(self, scope, url):
         stage, status = 'request', None
         try:
             # No FTP fallback, insecure TLS bypass, environment proxy credentials
             # or redirects to a different origin. Only the DB-owned image URL.
-            with httpx.Client(timeout=8, follow_redirects=False, trust_env=False,
+            with httpx.Client(timeout=httpx.Timeout(8, connect=10), follow_redirects=False, trust_env=False,
                               transport=self.http_transport) as client:
                 with client.stream('GET', url, headers={'Accept-Encoding':'identity'}) as response:
                     status = response.status_code
@@ -181,8 +194,9 @@ class StylesheetCatalog:
             logger.warning('[stylesheet] HTTPS 가져오기 실패 · host=%s · stage=%s · HTTP=%s',
                            scope.host, stage, status)
             raise
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            raise
         except (httpx.HTTPError, ValueError) as error:
-            if isinstance(error,(httpx.ConnectError,httpx.ConnectTimeout)):stage='connect'
             logger.warning('[stylesheet] HTTPS 가져오기 실패 · host=%s · stage=%s · HTTP=%s · %s',
                            scope.host, stage, status, type(error).__name__)
             raise StylesheetError('디자인시트 웹서버에서 이미지를 가져오지 못했습니다.', 502) from None

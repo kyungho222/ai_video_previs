@@ -82,7 +82,7 @@ async def generate_scenario(*, title, summary, model, api_key, transport, reques
     cached_review = admission_cache.get(title, review_summary, cache_model) if admission_cache is not None else None
     review = await filter_user_prompts(
         title, review_summary, api_key=api_key, transport=transport, usage_sink=capture,
-        cached=cached_review, content_filter_enabled=content_filter_enabled,
+        cached=cached_review, content_filter_enabled=content_filter_enabled, allow_model_fallback=True,
     )
     if admission_cache is not None and review is not cached_review:
         admission_cache.put(title, review_summary, cache_model, review)
@@ -281,7 +281,8 @@ async def _request_cards(body, api_key, transport, usage_sink, label):
         return await request_openai(
             http, api_key, "responses", body,
             lambda _kind, value: logging.getLogger(__name__).info("%s", value),
-            stage_label=label, usage_sink=usage_sink,
+            stage_label=label, usage_sink=usage_sink, shortform_fallback=True,
+            gemma_fallback_read_timeout=25, fallback_attempt_timeout=60,
         )
 
 
@@ -305,7 +306,8 @@ async def generate_directions(*, scenes, indexes, title, summary, duration, mode
         source["duration"] = duration
     content = json.dumps(source, ensure_ascii=False)
     review = await filter_user_prompts(content, api_key=api_key, transport=transport,
-                                      usage_sink=usage_sink, content_filter_enabled=content_filter_enabled)
+                                      usage_sink=usage_sink, content_filter_enabled=content_filter_enabled,
+                                      allow_model_fallback=True)
     body = {"model": model, "max_output_tokens": min(8192, 1024 + 512 * len(indexes)),
             "instructions": DIRECTION_INSTRUCTIONS + (
         "\nReturn directions for exactly the requested zero-based sceneIndexes. Use adjacent cards "

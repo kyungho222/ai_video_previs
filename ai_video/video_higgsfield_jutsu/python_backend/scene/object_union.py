@@ -337,11 +337,12 @@ _NONOBJECTS = {'마음','생각','기분','감정','용기','희망','시간','�
 def contextual_gaze_targets(text):
     """Contextual place nouns become landmarks only for an explicit visual target."""
     targets = {}
-    for phrase in re.finditer(r'([가-힣]+)(?:을|를)\s*(?:바라(?:보|본|볼|봤)|응시)', text or ''):
+    for phrase in re.finditer(r'([가-힣]+?)(?:을|를)\s*(?:다시\s*)?(?:바라(?:보|본|볼|봤)|응시)|'
+                              r'(창밖|창가)의\s*풍경(?:을|를)\s*(?:다시\s*)?(?:바라(?:보|본|볼|봤)|응시)', text or ''):
         if re.match(r'[^.!?\n]{0,8}(?:않|말고|금지)', text[phrase.end():]):
             continue
         for role, terms in CONTEXT_OBJECT_NOUNS.items():
-            if phrase[1] in terms:
+            if (phrase[1] or phrase[2]) in terms:
                 targets[role] = CATALOG[role][0][0]
     return targets
 
@@ -1247,6 +1248,16 @@ _ENGLISH_QUANTITIES = dict(zip(
 
 
 _NEUTRAL_CAST_NOUN = r'(?:등장인물|친구|일행|인물|사람|캐릭터|참석자|참가자|출연자|손님|직원|학생|동료|선후배|주인공|선수)'
+_CAST_TOTAL = re.compile(
+    rf'(?<![가-힣A-Za-z0-9])(?:총|전체|모두|남녀|인원(?:수)?(?:는|가|이)?)[ \t]*'
+    rf'[:：]?[ \t]*(?P<before>{_PERSON_QUANTITY})[ \t]*{_PERSON_COUNT_UNIT}'
+    rf'|(?<![가-힣A-Za-z0-9])(?P<after>{_PERSON_QUANTITY})[ \t]*{_PERSON_COUNT_UNIT}'
+    r'(?:이|가|은|는|도)?[ \t]+(?:(?:모두|전원)(?:이|가|은|는|도)?|함께|동시에)(?![가-힣])'
+    rf'|(?<![가-힣A-Za-z0-9~～-])(?P<subject>{_PERSON_QUANTITY})[ \t]*(?:명|인)(?:이|가|은|는)[ \t]+'
+    r'(?=[^.!?。\n]{0,55}(?:둘러\s*앉|모여|모인다|서로|나란히|함께|동시에))'
+    r'|\b(?:a total of|all)\s+(?P<english>[0-9]{1,3}|one|two|three|four|five|six|seven|eight|nine|ten)'
+    r'\s+(?:people|persons?|characters?|participants?|guests?|members|adults?)\b', re.I,
+)
 _NUMBERED_CAST_ROLE = re.compile(
     r'(?<![\w-])(대표|직원|손님|학생|강사|진행자|참석자|참가자|출연자|팀원|배역|인물|사람|캐릭터)'
     rf'[ \t]*([1-9]\d?)(?![ \t]*{_PERSON_COUNT_UNIT})'
@@ -1378,6 +1389,16 @@ def _neutral_cast_count(text):
             else:
                 counts.append(count)
             previous = match.end()
+    for clause in re.split(r'[.!?。\n]+', text):
+        if re.match(r'\s*#', clause):
+            continue
+        for match in _CAST_TOTAL.finditer(clause):
+            tail = clause[match.end():]
+            if (NEGATION.match(tail) or re.match(r'\s*(?:중|제외|빼고|없이|말고|for\b)', tail, re.I)
+                    or re.search(r'(?:최대|최소|약|대략|이상|이하|up to|at least)\s*$',clause[:match.start()],re.I)):
+                continue
+            token = next(value.casefold() for value in match.groupdict().values() if value is not None)
+            counts.append(int(token) if token.isdecimal() else (_KOREAN_QUANTITIES.get(token) or _ENGLISH_QUANTITIES[token]))
     return max(counts, default=0)
 
 

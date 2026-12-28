@@ -1,7 +1,7 @@
 """Previs input, job status, revision and media HTTP endpoints."""
 import asyncio
 from hashlib import sha256
-from datetime import datetime, timezone
+from datetime import datetime
 import json
 import logging
 from pathlib import Path
@@ -9,6 +9,7 @@ import re
 import sqlite3
 import time
 from ai_video.model_gateway import available_models, canonical_model, model_options
+from ai_video.korean_time import KST
 from fastapi import APIRouter, HTTPException, Request, Query
 from fastapi.responses import FileResponse, Response
 from ..usage.ai_usage import report_usage
@@ -127,6 +128,12 @@ def create_previs_router(service):
             raise HTTPException(400, detail="장면 내용을 입력하세요.")
         body = bind_usage_tenant(request, body)
         console_generation = request.url.path.endswith("/api/previs/generate")
+        requested_new_scene = body.get("newScene", True if console_generation else False)
+        if type(requested_new_scene) is not bool:
+            raise HTTPException(400, detail="newScene은 boolean이어야 합니다.")
+        if console_generation and (requested_new_scene or not body.get("sourceJobId")):
+            requested_new_scene = True
+            body.pop("sourceJobId", None)
         default_mode = GEMMA_JSON_MODE if console_generation else "declarative"
         mode = body.get("previsMode", default_mode)
         if mode not in ("declarative", DIRECT_BLENDER, GEMMA_JSON_MODE):
@@ -281,10 +288,7 @@ def create_previs_router(service):
             except AssetError as error:
                 raise HTTPException(400, detail=str(error)) from None
         try:
-            new_scene = body.get("newScene", False)
-            if type(new_scene) is not bool:
-                raise HTTPException(400, detail="newScene은 boolean이어야 합니다.")
-            new_scene = new_scene or bool(
+            new_scene = requested_new_scene or bool(
                 re.match(
                     r"^(?:새로운?\s*장면|새\s*장면|new\s+scene)\s*(?:생성|시작|만들|:|$)",
                     message,
@@ -295,6 +299,9 @@ def create_previs_router(service):
                 session_id, new_scene = None, True
             elif direct_script:
                 new_scene = False
+            if new_scene and console_generation:
+                # The saved scenario remains linked through scenarioSessionId.
+                session_id = None
             account_db = request_account_db(request, body, service.config)
             reuse_settings={
                 'message':message,'aspect':aspect,'duration':body.get('duration'),
@@ -594,7 +601,7 @@ def create_previs_router(service):
                     if value['previsFallbackMode'] == 'minimal':
                         value['completionStatus'] = 'incomplete'
                     event={'sequence':0,'type':'complete','value':value,
-                           'time':datetime.fromtimestamp(record['createdAt'],timezone.utc).isoformat()}
+                           'time':datetime.fromtimestamp(record['createdAt'],KST).isoformat()}
                     return {'state':'completed','job_id':archived['job_id'],
                             'events':[event] if complete_only or after<0 else [],
                             'ai_usage':service.usage_history.usage(job_id),'previsDiagnostics':{}}

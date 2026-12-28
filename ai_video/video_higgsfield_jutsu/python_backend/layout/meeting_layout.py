@@ -23,6 +23,83 @@ OPPOSITE_AT_TABLE = re.compile(r'(?:테이블|탁자|책상)\s*(?:에|(?:을|를
                               r'[^.!?。\n]{0,65}마주\s*앉|'
                               r'\b(?:sit(?:s|ting)?|seated)\b[^.!?\n]{0,55}\b(?:opposite|across from)\b'
                               r'[^.!?\n]{0,55}\btable\b', re.I)
+ROUND_TABLE = re.compile(r'원형\s*(?:테이블|식탁|탁자)|둥근\s*(?:테이블|식탁|탁자)|\bround (?:dining )?table\b', re.I)
+
+
+def _round_table_seating(plan, links, actors, table, opening, request, report):
+    from ..scene.scene_intent import _camera_source_lines, source_scene_sections
+    from ..scene.object_union import _neutral_cast_count
+
+    clause = next((line.strip() for line in re.split(r'(?<=[.!?。])\s+|[\r\n]+', opening)
+                   if ROUND_TABLE.search(line) and SEATED_AT_TABLE.search(line)
+                   and _neutral_cast_count(line) == len(actors)), None)
+    if not clause or len(actors) < 3 or any(obj.get('geometryLocked') for obj in (table, *actors)):
+        return None
+    subjects, tracks = plan['subjects'], plan['tracks']
+    chairs = [obj for obj in subjects if obj['kind'] == 'prop' and scene_prop_key(obj) == 'chair']
+    seat_ids = {obj['id'] for obj in chairs}
+    first = plan['scenes'][0]
+    actor_ids = {obj['id'] for obj in actors}
+    if any(chair.get('geometryLocked') for chair in chairs) or (
+            len(subjects) + max(0, len(actors)-len(chairs)) > SCENE_SCHEMA['properties']['subjects']['maxItems']):
+        return None
+    old_sits = [row for row in tracks if row['subject'] in actor_ids and row['action'] == 'sit'
+                and row['start'] < first['end'] and row.get('target') in seat_ids | {table['id'], None}]
+    if len(tracks)-len(old_sits)+len(actors) > SCENE_SCHEMA['properties']['tracks']['maxItems']:
+        return None
+    tx, ty, floor = table['position']
+    table_width, table_depth, height = table['size']
+    spacing = max(.7, max(obj['size'][0]*.65 for obj in actors))
+    radius = max(max(table_width,table_depth)/2+.46, spacing/(2*math.sin(math.pi/len(actors))))
+    diameter = 2*(radius-.46)
+    table.update(shape='cylinder',size=[diameter,diameter,height],sizeMode='dimensions')
+    dimensions, color = default_prop_spec('chair')
+    used = {obj['id'] for obj in subjects}
+    chair_index = 0
+    while len(chairs) < len(actors):
+        chair_index += 1
+        ident = f'round_chair_{chair_index}'
+        if ident not in used:
+            chair = {'id':ident,'kind':'prop','label':f'의자 {chair_index}','shape':'box',
+                     'size':dimensions[:],'sizeMode':'dimensions','color':color[:],'position':[tx,ty,floor],'yaw':0.}
+            subjects.append(chair)
+            chairs.append(chair)
+            used.add(ident)
+    tracks[:] = [row for row in tracks if row not in old_sits]
+    new_links = [row for row in links if not (row.get('subject') in actor_ids
+                 and row.get('kind') == 'supported_by' and row.get('target') in seat_ids | {table['id']}
+                 and row.get('scope') in ('initial','entire'))]
+    ordered = sorted(actors, key=lambda obj: (math.atan2(obj['position'][1]-ty,obj['position'][0]-tx),obj['id']))
+    for index,(actor, chair) in enumerate(zip(ordered,chairs)):
+        theta = math.tau*(index+.5)/len(actors)
+        position = [tx+radius*math.cos(theta),ty+radius*math.sin(theta),floor]
+        yaw = face_camera_yaw(position,table['position'],actor['yaw'])
+        chair.update(position=position[:],yaw=yaw)
+        actor.update(position=position[:],yaw=yaw,initialState={**(actor.get('initialState') or {}),
+                     'posture':'sitting','facingTarget':table['id'],'facingPart':'body'})
+        for row in tracks:
+            if row['subject'] == actor['id'] and row['start'] < first['end'] and row.get('channel') != 'movement':
+                row['position'] = position[:]
+        tracks.append({'subject':actor['id'],'action':'sit','target':chair['id'],'channel':'posture',
+                       'start':first['start'],'end':first['end'],'position':position[:],'yaw':yaw,
+                       'sourceCard':first.get('sourceCard',0),'sourceBeat':first.get('sourceBeat',0),'initialPosture':True})
+        new_links.append({'subject':actor['id'],'target':chair['id'],'kind':'supported_by','scope':'initial',
+                          'referenceFrame':'world','evidence':clause})
+        report['changes'].append({'id':actor['id'],'seat':chair['id'],'position':position,
+                                  'reason':'distinct_round_table_seat','sourceQuote':clause})
+    cards = source_scene_sections(request)
+    for shot in plan['scenes']:
+        card = shot.get('sourceCard',0)
+        if not 0 <= card < len(cards):
+            continue
+        lines = ' '.join(_camera_source_lines(cards[card]['text']))
+        is_group = _neutral_cast_count(cards[card]['text']) == len(actors)
+        if (shot is first or is_group and re.search(r'전체|모임|줌\s*아웃|멀어|\b(?:group|pullback|zoom out)\b',lines,re.I)):
+            camera = shot['camera']
+            if camera['framing'] != 'close' and not EXPLICIT_CAMERA.search(lines):
+                camera.update(focus=[obj['id'] for obj in actors]+[table['id']],framing='wide')
+    tracks.sort(key=lambda row:row['start'])
+    return plan,new_links,report
 
 
 def meeting_seat_count(request):
@@ -98,6 +175,8 @@ def prepare_meeting_layout(design, relations, request, generated=(), *, allow_ca
     if any(source_has_coordinates(request, row['position'], request) for row in subjects):
         return result, links, report
     table = tables[0]
+    if authored_seating_only and (round_seating := _round_table_seating(result,links,actors,table,initial_source,request,report)):
+        return round_seating
     authored_supports = {}
     shared_seat = None
     if authored_seating_only:

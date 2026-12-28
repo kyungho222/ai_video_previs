@@ -1,15 +1,12 @@
 """SQLite metadata and immutable per-record audio files."""
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
 import sqlite3
 from uuid import uuid4
 
-
-def now():
-    return datetime.now(timezone.utc).isoformat()
+from ai_video.korean_time import now_kst
 
 
 class VoiceStore:
@@ -57,7 +54,8 @@ class VoiceStore:
             name = f"ref-{target}.wav"
             files[name] = content
             variants.append({"targetSeconds": target, "duration": duration, "file": name})
-        data = {**record, "id": sample_id, "original": original_name, "derivatives": variants, "createdAt": now()}
+        data = {**record, "id": sample_id, "original": original_name, "derivatives": variants,
+                "createdAt": now_kst().isoformat()}
         try:
             for name, content in files.items():
                 (directory / name).write_bytes(content)
@@ -94,7 +92,7 @@ class VoiceStore:
             voice_id = str(voice_id or uuid4())
             version = (latest or 0) + 1
             data = {"id": voice_id, "version": version, "sampleId": str(sample_id), "profile": profile,
-                    "active": active, "updatedAt": now(), "model": sample["model"],
+                    "active": active, "updatedAt": now_kst().isoformat(), "model": sample["model"],
                     "emotionSamples": []}
             db.execute("INSERT INTO versions VALUES (?,?,?)",
                        (voice_id, version, json.dumps(data, ensure_ascii=False)))

@@ -555,7 +555,7 @@
     date.className = "caption history-date";
     if (record.createdAt) {
       date.dateTime = record.createdAt;
-      date.textContent = new Date(record.createdAt).toLocaleString("ko-KR");
+      date.textContent = new Date(record.createdAt).toLocaleString("ko-KR", {timeZone: "Asia/Seoul"});
     }
     const description = document.createElement("span");
     description.className = "caption history-description";

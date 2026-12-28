@@ -3,6 +3,7 @@ from copy import deepcopy
 import math
 import re
 
+from ..resources.scene_motion import PROP_INTERACTION_ACTIONS, sample_track
 from ..scenario.sections import mask_dialogue
 from ..scene.scene_execution_links import _mentions_entity
 from ..scene.scene_intent import _camera_source_lines, _source_camera_focus, _source_camera_movement, source_scene_sections
@@ -12,9 +13,70 @@ from .space_prototype.space import route
 
 
 _MACRO = re.compile(r"매크로|극근접|접사|\bmacro\b", re.I)
-_REAR_FOLLOW = re.compile(r"뒤(?:쪽|편)?(?:를|에서|로)?\s*(?:따라|좇)|후방\s*(?:추적|트래킹)|"
+_REAR_FOLLOW = re.compile(r"정후방|뒤(?:쪽|편)?(?:를|에서|로)?\s*(?:따라|좇)|후방\s*(?:추적|트래킹)|"
                           r"\b(?:rear tracking|follow\w* from behind)\b", re.I)
 _FULL = re.compile(r"풀\s*(?:샷|숏)|전신|\bfull[ -]shot\b", re.I)
+
+
+def _timed_camera_phases(plan, shots, lines, humans, props, card, text):
+    """Compile explicitly timed inserts and cuts without retiming performance."""
+    from ..scene.scene_intent import _source_camera_framing
+
+    phases = {}
+    for line in lines:
+        for clause in re.split(r'(?<=[.!?。])\s+', line):
+            match = re.match(r'^\s*(\d+(?:\.\d+)?)(?:\s*[~–-]\s*(\d+(?:\.\d+)?))?\s*초', clause)
+            if not match:
+                continue
+            start = float(match[1])
+            if not shots[0]['start'] - .001 <= start < shots[-1]['end'] - .001:
+                continue
+            macro, rear = _MACRO.search(clause), _REAR_FOLLOW.search(clause)
+            side = re.search(r'옆모습|측면|\bprofile\b', clause, re.I)
+            if macro:
+                focus = _source_camera_focus(clause, text, props)
+                if not focus:
+                    prop_ids = {row['id'] for row in props}
+                    finish = float(match[2]) if match[2] else shots[-1]['end']
+                    focus = list(dict.fromkeys(t['target'] for t in plan['tracks']
+                        if t.get('target') in prop_ids and t['action'] in PROP_INTERACTION_ACTIONS + ('hold', 'reach', 'grab', 'open_book')
+                        and t['start'] < finish and t['end'] > start))
+            elif side or rear:
+                focus = _source_camera_focus(clause, text, humans)
+                if not focus and len(humans) == 1:
+                    focus = [humans[0]['id']]
+            else:
+                continue
+            if len(focus) != 1:
+                continue
+            phases[start] = (macro, rear, side, focus, clause)
+    if not phases or (len(phases) == 1 and min(phases) > shots[0]['start'] + .001):
+        return None
+    starts = sorted(phases)
+    adjusted = [shot for shot in shots if shot['end'] <= starts[0] + .001]
+    if starts[0] > shots[0]['start'] + .001 and (not adjusted or adjusted[-1]['end'] < starts[0] - .001):
+        original = next(shot for shot in shots if shot['start'] <= starts[0] < shot['end'])
+        adjusted.append({**original, 'end': starts[0]})
+    for start, end in zip(starts, [*starts[1:], shots[-1]['end']]):
+        if end - start < 1 / 24:
+            return None
+        macro, rear, side, focus, clause = phases[start]
+        original = next(shot for shot in shots if shot['start'] <= start + .001 < shot['end'])
+        camera = deepcopy(original['camera'])
+        camera.update(focus=focus, transition='cut')
+        if macro:
+            camera.update(framing='close', movement='locked', elevation=max(32., camera['elevation']))
+            camera['directionPolicy'] = {'reference':'world', 'view':'any', 'allowOcclusion':False, 'propDetail':True}
+        else:
+            camera['framing'] = 'full' if rear else _source_camera_framing(clause) or 'medium'
+            camera['movement'] = 'track' if rear else 'locked'
+            camera['directionPolicy'] = {'reference':'subject', 'view':'back' if rear else 'side',
+                                         'lockAzimuth':True, 'allowOcclusion':False}
+            if rear:
+                camera['directionPolicy'].update(followHeading=True, rearPullback=bool(
+                    re.search(r'멀어|거리가|pull.?back|dolly.?out', ' '.join(lines), re.I)))
+        adjusted.append({**original, 'start':start, 'end':end, 'camera':camera, 'sourceCard':card})
+    return adjusted
 
 
 def _extend_departure(plan, track):
@@ -63,18 +125,77 @@ def apply_source_camera_cues(plan, source, scenario=None):
         direction = cards[card].get('direction', '') if card < len(cards) else ''
         lines = list(dict.fromkeys([*_camera_source_lines(text), *(
             clause.strip() for clause in re.split(r'[.!?。\n]', mask_dialogue(text + '\n' + direction))
-            if re.search(r'카메라|매크로\s*(?:샷|숏)|\b(?:camera|macro shot)\b', clause, re.I)
+            if re.search(r'카메라|클로즈업|매크로\s*(?:샷|숏)|\b(?:camera|close[ -]?up|macro shot)\b', clause, re.I)
         )]))
+        timed_shots = _timed_camera_phases(plan, shots, lines, humans, props, card, text)
+        if timed_shots is not None and timed_shots != shots:
+            first = plan['scenes'].index(shots[0])
+            plan['scenes'][first:first + len(shots)] = timed_shots
+            changes.append({'sourceCard': card, 'reason': 'authored_timed_camera_phases'})
+        if timed_shots is not None:
+            continue
         for line in lines:
+            if (re.search(r'클로즈업|근접\s*(?:샷|숏)|\bclose[ -]?up\b', line, re.I)
+                    and re.search(r'손|\bhands?\b', line, re.I) and not _NO_EXIT.search(line)):
+                props_by_id = {obj['id'] for obj in props}
+                for shot in shots:
+                    camera = shot['camera']
+                    contacts = {(track['subject'], track['target']) for track in plan['tracks']
+                                if track['action'] in ('reach', 'hold') and track.get('target') in props_by_id
+                                and track['start'] < shot['end'] and track['end'] > shot['start']}
+                    if len(contacts) != 1 or camera['movement'] != 'locked':
+                        continue
+                    actor, prop = next(iter(contacts))
+                    policy = camera.setdefault('directionPolicy', {})
+                    if policy.get('authoredViewPath') or camera['framing'] != 'close':
+                        continue
+                    before = deepcopy(camera)
+                    camera['focus'] = list(dict.fromkeys([actor, prop, *camera['focus']]))
+                    policy['propDetail'] = True
+                    if set(camera['focus']) == {actor, prop}:
+                        policy['handDetail'] = True
+                    if shot is shots[0] and card > 0 and not re.search(
+                            r'끊김 없이|컷 없이|원테이크|\b(?:unbroken|one.take)\b', text, re.I):
+                        camera['transition'] = 'cut'
+                    if camera != before:
+                        changes.append({'sourceCard': card, 'reason': 'authored_hand_closeup',
+                                        'before': before, 'after': deepcopy(camera)})
             if re.search(r'옆모습|측면|\b(?:side view|profile)\b', line, re.I) and not _NO_EXIT.search(line):
                 for shot in shots:
                     camera = shot['camera']
                     policy = camera.get('directionPolicy') or {}
+                    actor_focus = _source_camera_focus(line, text, humans)
+                    if not actor_focus and len(humans) == 1 and re.search(r'인물|주인공|performer', line, re.I):
+                        actor_focus = [humans[0]['id']]
+                    effective_focus = actor_focus or camera['focus']
+                    if (camera['movement'] == 'track' and len(effective_focus) == 1
+                            and effective_focus[0] in {row['id'] for row in humans}
+                            and _source_camera_movement(line) == 'track'
+                            and not any(policy.get(key) for key in ('authoredViewPath','lockAzimuth','lockPosition','stageFront'))
+                            and abs(camera['end_azimuth'] - camera['azimuth']) < .001
+                            and shot['end'] - shot['start'] >= 1.):
+                        actor = effective_focus[0]
+                        poses = [sample_track(plan, actor, shot['start'] + (shot['end'] - shot['start'])*i/8)['position']
+                                 for i in range(8)]
+                        if max(math.dist(poses[0], pose) for pose in poses) < .12 and not any(
+                                track['subject'] == actor and track['action'] in ('walk','run','move','jump','fly','fall')
+                                and track['start'] < shot['end'] and track['end'] > shot['start']
+                                for track in plan['tracks']):
+                            before = deepcopy(camera)
+                            # Keep the authored side and add a small lateral arc for a stationary performer.
+                            half_span = min(8., (shot['end'] - shot['start'])*2)
+                            azimuth = camera['azimuth']
+                            camera.update(focus=effective_focus, azimuth=azimuth-half_span, end_azimuth=azimuth+half_span,
+                                          directionPolicy={**policy,'reference':'world','view':'side',
+                                                           'authoredViewPath':True,'allowOcclusion':False})
+                            changes.append({'sourceCard':card,'reason':'stationary_profile_track',
+                                            'before':before,'after':deepcopy(camera)})
                     if (camera['framing'] not in ('close', 'medium') or camera['movement'] != 'locked'
-                            or len(camera['focus']) != 1 or camera['focus'][0] not in {row['id'] for row in humans}
+                            or len(effective_focus) != 1 or effective_focus[0] not in {row['id'] for row in humans}
                             or policy.get('authoredViewPath') or policy.get('view') not in (None, 'any', 'side')):
                         continue
                     before = deepcopy(camera)
+                    camera['focus'] = effective_focus
                     camera['directionPolicy'] = {**policy, 'reference': 'subject', 'view': 'side',
                                                  'lockAzimuth': True, 'allowOcclusion': False}
                     if before != camera:

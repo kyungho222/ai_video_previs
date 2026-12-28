@@ -522,7 +522,7 @@ def _source_camera_movement(text):
         ('pull', r'멀어|뒤로\s*(?:이동|물러)|(?:줌|돌리)\s*아웃|pull[- ]?back|dolly[- ]?out'),
         ('pan', r'\bpan\b|패닝|팬\s*(?:\(|하|한|해|했|할|을|으)'),
         ('push', r'접근|다가|(?:줌|돌리)\s*인|push[- ]?in|dolly[- ]?in'),
-        ('track', r'추적|트래킹|따라가|따라\s*이동|tracking'),
+        ('track', r'추적|트래킹|따라(?:가|간|갈|갔|오|온)|따라\s*이동|tracking'),
         ('handheld', r'핸드\s*헬드|\bhand[ -]?held\b|(?:카메라|camera)[^.!?\n]{0,32}(?:흔들|shak\w*)'),
     ):
         if re.search(pattern, text, re.I):
@@ -834,6 +834,18 @@ def attached_control_offsets(source):
         if not operation_closeup_requested(local):
             for match in _ATTACHED_CONTROL.finditer(local):
                 yield start + match.start('part' if match['part'] else 'english')
+
+
+def non_owning_hand_action(quote):
+    text = str(quote or '')
+    if re.search(r'꺼내|집어|쥐|소지|들고|든\s*채|들어\s*올|지닌|손에\s*쥐|잡(?:고|은|는다|아)|'
+                 r'\b(?:holds?|held|holding|pick\w* up|take\w* hold|grip\w*|carr\w*|lift\w*|grasp\w*)\b', text, re.I):
+        return None
+    if re.search(r'만지|만져|만진|쓰다듬|어루만|\b(?:touch\w*|stroke\w*|brush\w* against)\b', text, re.I):
+        return 'touch'
+    if re.search(r'손(?:을)?\s*뻗|팔(?:을)?\s*뻗|\breach\w*\s+(?:for|toward|out)\b', text, re.I):
+        return 'reach'
+    return None
 
 
 def operation_only_measurement(value, quote):

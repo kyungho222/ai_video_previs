@@ -1,12 +1,12 @@
 """One database usage receipt per stage, provider, model and metering unit."""
 
-from datetime import datetime, timezone
 from contextvars import ContextVar
 import json
 import logging
 import math
 from uuid import NAMESPACE_URL, uuid5
 
+from ai_video.korean_time import now_kst
 from .ai_usage import COLUMNS, SUCCESS
 from ..storage.store import redact
 from .usage_database import usage_database_allowed
@@ -48,7 +48,7 @@ def aggregate_stage_usage(rows, context, *, state):
                'job_id': context.get('job_id'), 'job_type': stage,
                'provider': provider, 'model': model, 'modality': modality, 'billing_unit': unit,
                'call_status': 'completed',
-               'created_at': datetime.now(timezone.utc).isoformat()}
+               'created_at': now_kst().isoformat()}
         partial = []
         for field in METRICS:
             values = [call.get(field) for call in calls]

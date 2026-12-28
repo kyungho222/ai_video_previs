@@ -283,12 +283,15 @@ def _scene_runtime_source(path, plan):
                 for call in ast.walk(statement))])
     geometry = plan.get('spatialContext', {}).get('setGeometry', {})
     interiors = {row['id'] for row in geometry.get('areas', ()) if row['kind'] == 'interior'}
-    if not any(row['mode'] == 'environment_only' and row['area'] in interiors for row in geometry.get('camera', ())):
+    if not geometry.get('camera'):
+        source = _replace_source_nodes(source, [(node, 'pass') for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.If) and ast.unparse(node.test) in ('scenic_shot', 'visual')])
+    elif not any(row['mode'] == 'environment_only' and row['area'] in interiors for row in geometry['camera']):
         source = _replace_source_nodes(source, [(node, 'pass') for node in ast.walk(ast.parse(source))
             if isinstance(node, ast.If) and isinstance(node.test, ast.BoolOp)
             and ast.unparse(node.test.values[0]) == "scenic_shot['mode'] == 'environment_only'"])
     connected_stage = plan.get('spatialContext', {}).get('connectedStage') or {}
-    if not connected_stage:
+    if not connected_stage and not (geometry.get('walls') and interiors):
         source = _replace_source_nodes(source, [(node, 'pass') for node in ast.walk(ast.parse(source))
             if isinstance(node, ast.If) and ast.unparse(node.test) == 'stage and (not interior)'])
     elif not connected_stage.get('connections'):

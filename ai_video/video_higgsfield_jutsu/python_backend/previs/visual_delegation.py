@@ -4,7 +4,9 @@ import re
 
 from ..scenario.sections import mask_dialogue
 from ..scene.scene_execution_links import _mentions_entity
-from ..scene.scene_intent import _camera_source_lines, _source_camera_framing, source_scene_sections
+from ..scene.scene_intent import (
+    _camera_source_lines, _source_camera_framing, non_owning_hand_action, source_quote_match, source_scene_sections,
+)
 
 _FACE_DETAIL = re.compile(r'표정|미소|눈(?:을|을\s*감)|얼굴.{0,12}감정|\b(?:facial expression|microexpression|facial performance|expression|smile)\b', re.I)
 _MACRO_DETAIL = re.compile(r'매크로|극근접|접사|질감|재질|\b(?:macro|texture|material detail)\b', re.I)
@@ -115,6 +117,36 @@ def _prop_detail(shot, message, job, runtime):
     return None
 
 
+def _measured_touch_detail(job, shot, runtime, section, common):
+    projection = runtime.get('screenComposition') or {}
+    if projection.get('source') != 'evaluated_blender_geometry':
+        return None
+    checks = ((job.get('runtimeValidation') or {}).get('requiredMeasurements') or {}).get('checks', ())
+    for row in checks:
+        quote = row.get('sourceQuote')
+        if (row.get('predicate') != 'touch' or row.get('status') != 'matched'
+                or not row.get('measuredSamples') or not source_quote_match(quote, section)
+                or non_owning_hand_action(quote) != 'touch'
+                or row['start'] >= shot['end'] or row['end'] <= shot['start']):
+            continue
+        actor, target = row['subject'], row['target']
+        if not any(track['subject'] == actor and track.get('target') == target and track['action'] == 'reach'
+                   and track['start'] < shot['end'] and track['end'] > shot['start']
+                   for track in (job['sceneDesign'].get('tracks') or ())):
+            continue
+        for frame in projection.get('samples', ()):
+            if not max(shot['start'], row['start']) <= frame['time'] < min(shot['end'], row['end']):
+                continue
+            objects = {obj['id']: obj for obj in frame['subjects']}
+            if all(objects.get(key, {}).get('rendered') and objects[key].get('intersectsFrame')
+                   for key in (actor, target)) and not objects[target].get('ownership'):
+                return {**common,'kind':'action','reason':'measured_non_owning_touch_detail',
+                        'subjects':[actor],'target':target,'detail':quote,
+                        'implementation':'Preserve actor, target, placement, framing and timing. '
+                                         'Animate the requested finger and hand detail without picking up the prop.'}
+    return None
+
+
 def _measured_prop_macro(shot, runtime, prop):
     projection = runtime.get('screenComposition') or {}
     if projection.get('source') != 'evaluated_blender_geometry':
@@ -196,6 +228,38 @@ def _measured_centered_rear_track(shot, runtime, job):
                                      and obj.get('center') and .30 <= obj['center'][0] <= .70
                                      and .25 <= obj['center'][1] <= .75
                                      and all(0. <= edge <= 1. for edge in obj['bbox']) for obj in subjects)
+
+
+def _reported_front_locked_camera(message):
+    """Recognize a categorical camera claim without absorbing other findings."""
+    observed = re.split(r'요청(?:되었|됐|하였|했)으나|요청과 (?:달리|다르게)|\bbut\b',
+                        message, maxsplit=1, flags=re.I)[-1].strip(" ,.:")
+    observed = re.sub(r'^(?:씬|장면|scene)\s*\d+(?:\s*\([^)]*\))?(?:의|에서는?|은|는)?\s*', '',
+                      observed, flags=re.I)
+    front = r'(?:(?:인물|피사체|캐릭터)의?\s*)?(?:앞모습을?\s*)?정면(?:으로|에서)?'
+    locked = r'고정(?:되어\s*있(?:음|습니다|다)|된\s*(?:샷|구도)(?:입니다|임)?|\s*촬영(?:됨|되었습니다)?|됨|입니다|임)?'
+    return bool(re.fullmatch(
+        rf'(?:(?:실제로(?:는)?|카메라(?:가|는))\s+)*{front}\s*'
+        rf'(?:(?:비추|담|촬영하)며\s+|(?:비추|담|촬영하)고\s+|[·,]\s*|및\s+)?{locked}', observed)
+        or re.fullmatch(
+            r'(?:the camera (?:is |stays )?)?(?:locked|static|fixed)(?: in)? (?:a )?'
+            r'(?:front[- ]facing|frontal) (?:view|shot)(?: of the subject)?', observed, flags=re.I))
+
+
+def _measured_rear_orientation(shot, runtime):
+    """Require actual visible geometry across the shot, including before travel."""
+    projection = runtime.get('screenComposition') or {}
+    if projection.get('source') != 'evaluated_blender_geometry':
+        return False
+    actor, = shot['camera']['focus']
+    samples = [(row['time'], item) for row in projection.get('samples', ())
+               if shot['start'] <= row['time'] < shot['end'] for item in row['subjects']
+               if item['id'] == actor]
+    if len(samples) < 3 or samples[-1][0] - samples[0][0] < (shot['end'] - shot['start']) * .7:
+        return False
+    return all(item.get('rendered') and item.get('intersectsFrame')
+               and isinstance(item.get('bodyAngle'), (int, float))
+               and 145 <= item['bodyAngle'] <= 180 for _, item in samples)
 
 
 def _macro_gaze_detail(job, issue, shot, runtime, section, common):
@@ -285,6 +349,7 @@ def classify_visual_details(job, issues):
     cards = source_scene_sections(source)
     runtime = (job.get('serverSceneCorrection') or {}).get('runtime') or {}
     remaining, delegated = [], []
+    touch_details = {}
     shots = design.get('scenes', ())
     for shot in shots:
         card = shot.get('sourceCard')
@@ -292,6 +357,12 @@ def classify_visual_details(job, issues):
             continue
         policy = shot['camera'].get('directionPolicy') or {}
         section = cards[card]['text']
+        common = {'stage': 'final', 'purpose': 'structure', 'completionTarget': 'final_video_model',
+                  'sourceCards': [card], 'time': [shot['start'], shot['end']], 'validationStatus': 'unverified'}
+        if touch := _measured_touch_detail(job, shot, runtime, section, common):
+            touch_details[(shot['start'], shot['end'])] = touch
+            if touch not in delegated:
+                delegated.append(touch)
         # Retain source-directed finishing details even when a visual reviewer
         # omits them or combines them with a real mismatch in another shot.
         prompt = None
@@ -300,8 +371,6 @@ def classify_visual_details(job, issues):
         elif policy.get('followHeading') and _FACE_DETAIL.search(mask_dialogue(section)):
             prompt = {'path': 'renderedVideo.motion', 'message': 'Facial expression'}
         if prompt:
-            common = {'stage': 'final', 'purpose': 'structure', 'completionTarget': 'final_video_model',
-                      'sourceCards': [card], 'time': [shot['start'], shot['end']], 'validationStatus': 'unverified'}
             detail, _ = _measured_detail(job, prompt, shot, runtime, section, common)
             if detail and detail not in delegated:
                 delegated.append(detail)
@@ -320,11 +389,25 @@ def classify_visual_details(job, issues):
         section = cards[card]['text']
         common = {'stage': 'final', 'purpose': 'structure', 'completionTarget': 'final_video_model',
                   'sourceCards': [card], 'time': [shot['start'], shot['end']], 'validationStatus': 'unverified'}
+        if ((shot['start'], shot['end']) in touch_details
+                and issue.get('path') in ('renderedVideo.camera', 'renderedVideo.motion', 'renderedVideo.props')
+                and re.search(r'손(?:가락|의|동작|짓)|\b(?:hand motion|hand movement|finger)\b', text, re.I)
+                and re.search(r'강조|디테일|세부|선명|명확|\b(?:detail|emphasis|clearly)\b', text, re.I)
+                and not (_OTHER_CAMERA_FAILURE.search(text) or _PROP_FAILURE.search(text)
+                         or _GAIT_FAILURE.search(text) or _FACE_DETAIL.search(text))
+                and not re.search(r'잘리|너무\s*넓|미디엄|카메라.{0,12}(?:고정|흔들)|'
+                                  r'동작.{0,12}(?:누락|없)|\b(?:clipp\w*|medium shot|missing motion)\b', text, re.I)):
+            continue
         if (issue.get('path') in ('renderedVideo.staging', 'renderedVideo.camera')
                 and _MACRO_DETAIL.search(text) and re.search(r'전환|cut|transition', text, re.I)
                 and re.search(r'매끄럽지|맥락.{0,8}부족|abrupt|context', text, re.I)
                 and not re.search(r'누락|가려|잘못|다른|반대|missing|occlu|wrong', text, re.I)
                 and _measured_macro_cut(shot, runtime, section)):
+            continue
+        if (issue.get('path') == 'renderedVideo.camera' and shots.index(shot) in matched_pullbacks
+                and len(shot['camera']['focus']) == 1 and _reported_front_locked_camera(text)
+                and _measured_rear_orientation(shot, runtime)
+                and _measured_centered_rear_track(shot, runtime, job)):
             continue
         if (issue.get('path') == 'renderedVideo.camera' and shots.index(shot) in matched_pullbacks
                 and len(shot['camera']['focus']) == 1

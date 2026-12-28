@@ -1,10 +1,10 @@
 """Best-effort normalization of provider usage for job responses."""
 
-from datetime import datetime, timezone
 import json
 import re
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from ai_video.korean_time import now_kst
 
 COLUMNS = (
     "id", "message_id", "chatbot_id", "session_id", "job_id", "request_id", "mb_id",
@@ -63,7 +63,7 @@ def _usage_row(provider, model, response, job_id, session_id, request_id, status
         "call_status": status, "error_code": error_code, "latency_ms": latency_ms,
         "provider_request_id": request_id or response.get("request_id") or response.get("id"),
         "raw_usage": raw if isinstance(raw, dict) else None,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": now_kst().isoformat(),
     }
     for key in ("input_tokens", "output_tokens", "cached_tokens", "total_tokens", "quantity",
                 "duration_seconds", "credits_charged", "cost_usd", "latency_ms"):

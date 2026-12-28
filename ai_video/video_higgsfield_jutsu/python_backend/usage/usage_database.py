@@ -98,7 +98,7 @@ def insert_log_row(cursor, table, data, *, use_kst_insert_time=False):
     placeholders = ','.join(['%s'] * len(data))
     if use_kst_insert_time:
         columns += ',`created_at`'
-        placeholders += ',DATE_ADD(UTC_TIMESTAMP(3), INTERVAL 9 HOUR)'
+        placeholders += ',CURRENT_TIMESTAMP(3)'
     cursor.execute(f'INSERT INTO `{table}` ({columns}) VALUES ({placeholders})', tuple(data.values()))
 
 
@@ -311,7 +311,8 @@ class UsageDatabase:
         lock = 'usage-' + hashlib.sha256(lock_scope.encode()).hexdigest()[:48]
         try:
             with conn.cursor() as cur:
-                cur.execute("SET time_zone = '+00:00'")
+                # DATETIME stores wall time, while TIMESTAMP uses this session offset.
+                cur.execute("SET time_zone = '+09:00'")
                 cur.execute('SELECT GET_LOCK(%s, 2)', (lock,))
                 if cur.fetchone()[0] != 1:
                     raise RuntimeError('usage lock unavailable')

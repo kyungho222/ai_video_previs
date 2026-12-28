@@ -487,6 +487,9 @@ def scene_environment_type(label):
 
 def scene_prop_parts(label):
     key=scene_prop_key(label)
+    if key == 'table' and isinstance(label, dict) and label.get('shape') == 'cylinder':
+        return [_cyl((0,0,.78),(1,1,.12)), _cyl((0,0,.36),(.15,.15,.72)),
+                _cyl((0,0,.035),(.47,.47,.07))]
     if key is not None:return CATALOG[key][1]
     environment=scene_environment_type(label)
     if environment in ('floor','road','ceiling','terrain'):
@@ -513,7 +516,8 @@ def scene_support_part_indices(subject):
 
 def scene_support_is_planar(subject):
     parts=scene_prop_parts(subject)
-    if scene_prop_key(subject)=='plate':return True
+    if scene_prop_key(subject) == 'plate' or (scene_prop_key(subject) == 'table' and subject.get('shape') == 'cylinder'):
+        return True
     return (all(parts[i][0]=='box' for i in scene_support_part_indices(subject)) if parts else subject.get('shape')=='box')
 
 

@@ -1,8 +1,8 @@
 """Persist voice generation receipts through the existing usage table outbox."""
-from datetime import datetime, timezone
 from uuid import UUID, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field
+from ai_video.korean_time import now_kst
 
 
 DEFAULT_DB = "dev_user"
@@ -56,7 +56,7 @@ def queue_voice_usage(outbox, settings, job_id, stage, provider, model, calls, s
             "duration_seconds": round(duration, 3) if duration is not None else None,
             "credits_charged": call.credits, "latency_ms": call.latency_ms,
             "provider_request_id": call.request_id, "call_status": "completed",
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": now_kst().isoformat(),
             "raw_usage": {"call_stage": stage, "partial_fields": partial,
                           **({"duration_source": duration_source} if duration is not None else {})},
         }, {**context, "request_id": ident, "output_files": [sample["id"] for sample in batch]})

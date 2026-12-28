@@ -248,14 +248,21 @@ def apply_scoped_edits(direction, edits, affected, fields, design):
             old['position'] = destination
             continue
         action_schema = fields['actions']['items']
+        # Direction normalized from the original generation can omit these
+        # execution defaults. An unrelated scoped patch inherits them.
+        defaults = {'faceCamera': False}
         optional = {key: None for key, spec in action_schema['properties'].items()
                     if 'null' in (spec.get('type') or ())
                     and ('enum' not in spec or None in spec['enum'])}
         if 0 <= action_index < len(actions):
-            value = {**optional, **actions[action_index], **value}
+            value = {**optional, **defaults, **actions[action_index], **value}
+            if 'destination' in value and value['action'] in ('walk', 'run', 'move'):
+                if 'position' in patch['value'] and patch['value']['position'] != value['destination']:
+                    raise ValueError('conflicting travel destination and position')
+                value['position'] = value.pop('destination')
         elif action_index == -2:
             role = 'speaker' if value.get('action') in ('speak', 'sing') else 'performer'
-            value = {**optional, 'role': role, **value}
+            value = {**optional, **defaults, 'role': role, **value}
         invalid = contract_issues(value, action_schema, f'beats[{index}].actions[{action_index}]')
         if invalid:
             first = invalid[0]

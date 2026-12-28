@@ -164,7 +164,7 @@ function showSource(resetDuration = false) {
     $('source-preview').src = apiUrl(source.videoUrl);
     $('source-preview').hidden = false;
     const meta = source.metadata;
-    $('source-info').textContent = source.name + ' · ' + formatNumber(meta.duration, 2) + '초 · ' + meta.width + '×' + meta.height + ' · ' + formatNumber(meta.fps, 2) + 'fps' + (source.expiresAt === null ? ' · 영구 보관' : Number.isFinite(source.expiresAt) ? ' · 보관 기한 ' + new Date(source.expiresAt * 1000).toLocaleString() : '');
+    $('source-info').textContent = source.name + ' · ' + formatNumber(meta.duration, 2) + '초 · ' + meta.width + '×' + meta.height + ' · ' + formatNumber(meta.fps, 2) + 'fps' + (source.expiresAt === null ? ' · 영구 보관' : Number.isFinite(source.expiresAt) ? ' · 보관 기한 ' + new Date(source.expiresAt * 1000).toLocaleString('ko-KR', {timeZone: 'Asia/Seoul'}) : '');
     if (resetDuration) $('duration').value = String(Math.max(1, Math.round(meta.duration) || 30));
   } else {
     $('source-preview').pause();
@@ -354,7 +354,7 @@ function renderJob(job) {
   card.sourceInfo.textContent = '참조 프리비즈 · ' + sourceId
     + (source?.mediaIndex !== undefined ? ' · 파일 ' + (source.mediaIndex + 1) : '')
     + (identity?.sha256 ? ' · SHA-256 ' + identity.sha256.slice(0, 12) : ' · 원본 해시 기록 없음');
-  card.expiry.textContent = job.expiresAt === null ? '결과 영구 보관' : Number.isFinite(job.expiresAt) ? '결과 보관 기한: ' + new Date(job.expiresAt * 1000).toLocaleString() : '';
+  card.expiry.textContent = job.expiresAt === null ? '결과 영구 보관' : Number.isFinite(job.expiresAt) ? '결과 보관 기한: ' + new Date(job.expiresAt * 1000).toLocaleString('ko-KR', {timeZone: 'Asia/Seoul'}) : '';
   const guideSignature = JSON.stringify([job.expired, job.state, job.metadata?.spatialGuides, job.metadata?.guideFallback]);
   if (card.guideSignature !== guideSignature) {
     renderGuides(card, job);
