@@ -224,9 +224,11 @@ def _group_paths(plan, actors, scoped, members, start, end, clause):
             tracks.append(track)
         if any(t.get('motionPath') for t in tracks) or len(alternatives)>1:
             # Independent detours can otherwise put two roots on the same corner.
-            trial = {**plan,'tracks':tracks,
-                     'subjects':[{**row,'position':origins[row['id']]} for row in plan['subjects']
-                                 if row['id'] in origins]}
+            # Sampling a member can follow an attachment to a nonmember.
+            trial_tracks = [t for t in plan['tracks'] if t['subject'] not in origins] + tracks
+            trial = {**plan, 'tracks': sorted(trial_tracks, key=lambda t: t['start']),
+                     'subjects': [{**row, 'position': origins[row['id']]} if row['id'] in origins else row
+                                  for row in plan['subjects']]}
             sampled = ([sample_track(trial,key,start+(end-start)*i/20)['position'] for key in members]
                        for i in range(21))
             if any(math.dist(a,b)<.42 for frame in sampled for a,b in combinations(frame,2)):

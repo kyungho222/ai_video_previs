@@ -1347,6 +1347,7 @@ _CAST_GROUP_JOIN = re.compile(r'\s*(?:과|와|및|하고|and|plus)\s*', re.I)
 
 
 _CAST_NAME = r'(?:[가-힣]{2,5}|[A-Z][a-z]{1,20}(?:[ \t]+[A-Z][a-z]{1,20})?)'
+_LABELLED_CAST_NAME = r'(?:[가-힣]+(?:[ \t]+[가-힣]+){0,2})[ \t]+[A-Z]'
 _EXPLICIT_CAST_NAME = re.compile(
     rf'(?m)^[ \t]*(?:[-*][ \t]+)?(?:\d+(?:\.\d+)?\s*초?\s*[~–—-]\s*'
     rf'\d+(?:\.\d+)?\s*초?\s*[,，][ \t]*)?(?:화자[ \t]*[:：][ \t]*)?({_CAST_NAME})'
@@ -1358,6 +1359,11 @@ _NAMED_CAST_PAIR = re.compile(
     r'(?:(?:서로|함께|마주[ \t]*보며)[ \t]+)?(?:대화(?:한다|했다)|이야기를[ \t]+나눈다|'
     r'인사(?:한다|했다)|인사를[ \t]+나눈다|악수(?:한다|했다)|포옹(?:한다|했다))'
     r'(?=\W|$)'
+)
+_LABELLED_CAST_PAIR = re.compile(
+    rf'(?<![\w-])([가-힣]+[ \t]+[A-Z]|{_CAST_NAME})(?:와|과)[ \t]+'
+    rf'([가-힣]+[ \t]+[A-Z]|{_CAST_NAME})(?:이|가|은|는)[ \t]+'
+    r'[^.!?。\n]{0,30}(?:나란히|함께)[ \t]+(?:앉|걷|걸어|인사|이동|들어|들고)'
 )
 _NON_CAST_LABELS = {
     '대사', '발화', '발성', '화자', '나레이션', '내레이션', '자막', '화면', '텍스트', '문구',
@@ -1383,7 +1389,7 @@ def _explicit_cast_identities(source, visual_source):
 
     identities = {}
     declaration = re.compile(
-        rf'(?m)^[ \t]*[-*+][ \t]+({_CAST_NAME})'
+        rf'(?m)^[ \t]*[-*+][ \t]+({_LABELLED_CAST_NAME}|{_CAST_NAME})'
         rf'(?:[ \t]*[（(](?:별칭[ \t]*[:：][ \t]*)?({_CAST_NAME})[）)])?[ \t]*[:：]'
     )
     for title, body in scenario_sections(visual_source):
@@ -1402,6 +1408,10 @@ def _explicit_cast_identities(source, visual_source):
     speakers = [match[1] for match in _EXPLICIT_CAST_NAME.finditer(str(source or ''))]
     pairs = [name for match in _NAMED_CAST_PAIR.finditer(visual_source)
              if all(valid(name) or name in PERSON_TYPES for name in match.groups()) for name in match.groups()]
+    pairs.extend(name for match in _LABELLED_CAST_PAIR.finditer(visual_source)
+                 if any(re.fullmatch(_LABELLED_CAST_NAME, name) for name in match.groups())
+                 and all(valid(name) for name in match.groups())
+                 for name in match.groups())
     for name in (*speakers, *pairs):
         keys = _cast_name_keys(name)
         if valid(name) and not keys & claimed:

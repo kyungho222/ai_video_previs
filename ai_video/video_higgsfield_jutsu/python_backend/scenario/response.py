@@ -21,7 +21,7 @@ from .contract import (
     strip_generated_character_voices,
     use_demographic_cast_labels,
 )
-from .dialogue import QUOTED, authored_dialogue_issues, prose_dialogue, speaker_key
+from .dialogue import QUOTED, authored_dialogue_issues, prose_dialogue, prose_dialogue_spans, speaker_key
 from .sections import GUIDE_HEADING, SCENE_HEADING, mask_dialogue, order_scenario_sections, scenario_sections
 
 
@@ -37,19 +37,40 @@ _TIMED_SPOKEN_LINE = re.compile(
 )
 _NON_SPEAKER_LABELS = {
     '대사', '발성', '자막', '화면 텍스트', '인용문', '나레이션', '내레이션',
-    '제목', '화면 문구', '간판', '화면 자막', 'title', 'dialogue', 'caption',
+    '제목', '화면 문구', '간판', '안내판', '표지판', '화면 자막', 'title', 'dialogue', 'caption', 'sign',
     'subtitle', 'on-screen text', 'narration', '배경', '의상', '카메라', '행동', '시간',
     '개요', '연출', '효과음', 'background', 'wardrobe', 'camera', 'action', 'time',
 }
 
 
-def spoken_lines(text):
+def _spoken_matches(text):
     matches = sorted((*_SPOKEN_LINE.finditer(text), *_TIMED_SPOKEN_LINE.finditer(text)),
                      key=lambda match: match.start())
     for match in matches:
         speaker, quoted = match.groups()
         if quoted[1:-1].strip() and ' '.join(speaker.split()).casefold() not in _NON_SPEAKER_LABELS:
-            yield speaker.strip(), quoted[1:-1]
+            yield match
+
+
+def spoken_lines(text):
+    for match in _spoken_matches(text):
+        speaker, quoted = match.groups()
+        yield speaker.strip(), quoted[1:-1]
+
+
+def _without_generated_dialogue(text):
+    labelled = list(_spoken_matches(text))
+    ranges = []
+    for match in labelled:
+        delivery = re.match(r'[ \t]*(?:\[[^\]\r\n]*\])?', text[match.end():])
+        ranges.append((match.start(), match.end() + delivery.end()))
+    pairs = [(match[1].strip(), match[2][1:-1]) for match in labelled]
+    for _, quote, report in prose_dialogue_spans(text, pairs):
+        suffix = re.match(r'[가-힣]*[.!?。！？]?', text[report.end():])
+        ranges.append((quote.start(), report.end() + suffix.end()))
+    for start, end in sorted(ranges, reverse=True):
+        text = text[:start] + text[end:]
+    return text.strip()
 
 
 def scenario_dialogue_issues(scenes, scope, *, allow_repeated_dialogue=False, require_exchange=False,
@@ -220,7 +241,7 @@ def movie_scene_durations(scenes, duration, authored_text):
 
 
 def normalize_scenario_response(response, *, title, summary, duration, request_id, movie_context=None,
-                                studio_timing=False, dialogue_source=None):
+                                studio_timing=False, dialogue_source=None, silent_output=False):
     try:
         scenes = model_object(response)["scenes"]
     except (AttributeError, KeyError, TypeError, ValueError):
@@ -231,6 +252,11 @@ def normalize_scenario_response(response, *, title, summary, duration, request_i
         logger.warning('[요청 %s] 시나리오 씬 목록 오류 · 반환 %s · 상한 %d', request_id, count, MAX_SCENES)
         raise RuntimeError(f'AI가 반환한 씬 목록이 올바르지 않습니다. 반환 씬 수: {count}, 최대 {MAX_SCENES}개.')
     normalized = [_normalize_card(scene, index, request_id) for index, scene in enumerate(scenes, 1)]
+    if silent_output:
+        for scene in normalized:
+            scene['prompt'] = _without_generated_dialogue(scene['prompt']) or '화면의 움직임으로 장면을 이어간다.'
+            if 'direction' in scene:
+                scene['direction'] = _without_generated_dialogue(scene['direction'])
     if len(normalized) < MIN_SCENES:
         raise RuntimeError(f'AI가 시나리오 씬을 {len(normalized)}개 반환했습니다. 최소 {MIN_SCENES}개가 필요합니다.')
     source = title + '\n' + summary

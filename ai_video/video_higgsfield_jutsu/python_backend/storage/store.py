@@ -42,7 +42,7 @@ def redact(value, *, usage=False):
                 output[key] = item
             elif usage and key in ("raw_usage", "input_tokens_details", "output_tokens_details", "cache_write_tokens_details") and isinstance(item, dict):
                 output[key] = redact(item, usage=True)
-            elif re.search(r"token|authorization|secret|headers", key, re.I):
+            elif isinstance(key, str) and re.search(r"token|authorization|secret|headers", key, re.I):
                 output[key] = "[redacted]"
             elif key == "download":
                 output[key] = (

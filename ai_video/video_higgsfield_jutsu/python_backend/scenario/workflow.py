@@ -21,6 +21,7 @@ async def create_scenario(service, body, *, model, request_id, admission_cache, 
     title, summary = body["title"], body["summary"]
     session_id = str(uuid4())
     scenario_job_id = session_id
+    logger.info('[scenario-voice-link] request=%s job_id=%s · 시나리오 요청 연결', request_id, scenario_job_id)
     usage = await begin_scenario_usage(service, body, job_id=scenario_job_id,
                                        session_id=session_id, request_id=request_id,
                                        job_type=MOVIE_SCENARIO if studio_timing or movie_context else SCENARIO)
@@ -33,6 +34,7 @@ async def create_scenario(service, body, *, model, request_id, admission_cache, 
                     title=title.strip(), summary=summary.strip(), model=model,
                     api_key=service.config.get("OPENAI_API_KEY"), transport=service.transport,
                     request_id=request_id,
+                    job_id=scenario_job_id,
                     usage_sink=usage.capture,
                     admission_cache=admission_cache,
                     **({"movie_context": movie_context} if movie_context is not None else {}),

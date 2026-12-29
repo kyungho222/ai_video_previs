@@ -26,6 +26,11 @@ def speaker_key(label):
 
 
 def prose_dialogue(text, labelled):
+    for speaker, quote, _ in prose_dialogue_spans(text, labelled):
+        yield speaker, quote[0][1:-1]
+
+
+def prose_dialogue_spans(text, labelled):
     labelled_counts = Counter(words for _, words in labelled)
     last_end = 0
     for match in QUOTED.finditer(text):
@@ -35,8 +40,8 @@ def prose_dialogue(text, labelled):
         if labelled_counts[words]:
             labelled_counts[words] -= 1
             continue
-        if _REPORT.match(text, match.end()) and (subjects := _SUBJECT.findall(prefix)):
-            yield subjects[-1], words
+        if (report := _REPORT.match(text, match.end())) and (subjects := list(_SUBJECT.finditer(prefix))):
+            yield subjects[-1][1], match, report
 
 
 def authored_dialogue(source, proposed, read_lines, max_scenes):

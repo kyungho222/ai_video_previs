@@ -158,8 +158,9 @@ async def execute_job(self, job, history):
         message = str(exc).strip() or type(exc).__name__
         logger.error("[작업 %s] 프리비즈 생성 실패 · %s · %s",
                      job["id"], type(exc).__name__, log_message(message))
-        if isinstance(exc, UnboundLocalError):
-            frame = extract_tb(exc.__traceback__, limit=-1)[0]
+        if isinstance(exc, (UnboundLocalError, TypeError, StopIteration)) or isinstance(exc.__cause__, StopIteration):
+            cause = exc.__cause__ if isinstance(exc.__cause__, StopIteration) else exc
+            frame = extract_tb(cause.__traceback__, limit=-1)[0]
             logger.error("[작업 %s] Python 실패 위치 · %s:%d · %s",
                          job["id"], Path(frame.filename).name, frame.lineno, frame.name)
         self.store.finish(job, error=message)
