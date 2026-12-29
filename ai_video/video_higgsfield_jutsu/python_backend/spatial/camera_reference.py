@@ -6,7 +6,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from ..integrations.remote_tools import call_tool, result_data, settle_operation, tool_kind
-from ..integrations.cloud_python import prepare_cloud_python
+from ..integrations.cloud_python import check_cloud_python_size, prepare_cloud_python
 from ..compat.video_errors import VideoError, MAX_REFERENCE_BYTES
 from ..compat.video_media import download_video, inspect_video
 
@@ -112,13 +112,17 @@ async def prepare_camera_reference(client, project_id, target, record, save, pro
         if actor_reference is not None:
             record["actorReference"] = actor_reference
             record["contactObjects"] = contact_objects
+        code = prepare_cloud_python(
+            f"result=render_camera_staging_reference({excluded_object_ids!r}, {hide_actor_markers!r}, "
+            f"oriented_proxy={actor_reference == 'oriented_proxy'!r}, contact_objects={contact_objects!r})",
+            pack_prelude=True,
+        )
+        check_cloud_python_size(code)
         save(dict(record))
         response, _ = await invoke("run_python", {
             "projectId": project_id, "operationId": record["operationId"],
             "revision": revision, "expectedSceneSequence": sequence, "waitSeconds": 8,
-            "code": prepare_cloud_python(
-                f"result=render_camera_staging_reference({excluded_object_ids!r}, {hide_actor_markers!r}, "
-                f"oriented_proxy={actor_reference == 'oriented_proxy'!r}, contact_objects={contact_objects!r})"),
+            "code": code,
         })
     response = await settle_operation(client, response, emit)
     data = result_data(response) or {}

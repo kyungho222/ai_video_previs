@@ -1,9 +1,11 @@
 import ast
+import base64
 import io
 import json
 from pathlib import Path
 import re
 import tokenize
+import zlib
 from ..scene.code_validation import previs_api_contract
 from ..policy.creative_policy import KOREAN_ATMOSPHERE_RULE
 
@@ -18,6 +20,27 @@ def check_cloud_python_size(code):
         raise RuntimeError(f'프리비즈 Python 코드가 Higgsfield 제출 한도를 초과합니다 '
                            f'({size}바이트 / {HIGGSFIELD_PYTHON_BYTES}바이트).')
     return size
+
+
+def pack_cloud_runtime(runtime, entry, *, preserve_entry_lines=False):
+    """Pack only server-owned helpers and append the entry as plain Python."""
+    if not runtime:
+        return entry
+    encoded = base64.b64encode(zlib.compress(runtime.encode('utf-8'), level=9))
+    packed = (
+        'import base64 as _pv_transport_base64, zlib as _pv_transport_zlib\n'
+        'exec(compile(_pv_transport_zlib.decompress('
+        f'_pv_transport_base64.b64decode({encoded!r})), "<previs-runtime>", "exec"))\n'
+    )
+    if preserve_entry_lines:
+        packed += '\n' * max(0, runtime.count('\n') - packed.count('\n'))
+    return (packed if len(packed.encode('utf-8')) < len(runtime.encode('utf-8')) else runtime) + entry
+
+
+def pack_cloud_scene_python(code):
+    """Compress the server runtime while keeping the compiled scene entry visible."""
+    runtime, marker, scene_entry = code.rpartition('\n_scene_plan=')
+    return pack_cloud_runtime(runtime + '\n', marker[1:] + scene_entry) if marker else code
 
 CAMERA_FOUR_ELEMENT_POLICY = """CAMERA FOUR-ELEMENT PLAN
 Always consider all four camera elements when generating or revising a previs:
@@ -345,6 +368,62 @@ def _compact_python_spacing(source):
     return source
 
 
+def _compact_scene_lines(source):
+    """Join generated source lines without changing the parsed scene program."""
+    tree = ast.parse(source, type_comments=True)
+    lines = io.StringIO(source).readlines()
+    joins = {}
+    comment_rows = set()
+    depth = 0
+    previous = None
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if token.type == tokenize.COMMENT:
+            comment_rows.add(token.start[0])
+        elif token.type == tokenize.OP:
+            if token.string in ('(', '[', '{'):
+                depth += 1
+            elif token.string in (')', ']', '}'):
+                depth -= 1
+        if (token.type == tokenize.NL and depth and previous is not None
+                and previous.type not in (tokenize.COMMENT, tokenize.NL)):
+            # Individual tokens on either side of an implicit continuation can
+            # need a separator, for example `x` followed by `for`.
+            joins[token.start[0] - 1] = '' if previous.type == tokenize.OP else ' '
+        previous = token
+
+    # Simple statements in the same suite can share a physical line.
+    compound = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith,
+                ast.Try, ast.TryStar, ast.Match, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Module):
+            continue
+        for _, statements in ast.iter_fields(node):
+            if not isinstance(statements, list):
+                continue
+            for first, second in zip(statements, statements[1:]):
+                if (isinstance(first, ast.stmt) and isinstance(second, ast.stmt)
+                        and not isinstance(first, compound) and not isinstance(second, compound)
+                        and first.end_lineno + 1 == second.lineno and first.col_offset == second.col_offset
+                        and first.end_lineno not in comment_rows):
+                    joins[first.end_lineno - 1] = ';'
+
+    for index, line in enumerate(lines):
+        if index - 1 in joins:
+            line = line.lstrip(' \t')
+        if index in joins:
+            line = line.rstrip() + joins[index]
+        lines[index] = line
+    compact = ''.join(lines)
+    try:
+        if len(compact.encode('utf-8')) < len(source.encode('utf-8')) and (
+            ast.dump(ast.parse(compact, type_comments=True)) == ast.dump(tree)
+        ):
+            return compact
+    except SyntaxError:
+        pass
+    return source
+
+
 def _deduplicate_mapping_keys(source):
     """Share repeated literal keys in the generated transport without dropping scene data."""
     from collections import defaultdict
@@ -487,7 +566,7 @@ def _compact_scene_identifiers(source):
     return source
 
 
-def prepare_cloud_python(code, requirements=None):
+def prepare_cloud_python(code, requirements=None, *, pack_prelude=False):
     if not isinstance(code, str):
         raise ValueError("Python code required")
     if MARKER in code:
@@ -551,15 +630,23 @@ def prepare_cloud_python(code, requirements=None):
         + MARKER
     )
     body = reset + code
+    if pack_prelude:
+        packed = pack_cloud_runtime(prelude, body)
+        if len(packed.encode('utf-8')) <= HIGGSFIELD_PYTHON_BYTES:
+            return packed
     if len((prelude + body).encode('utf-8')) > HIGGSFIELD_PYTHON_BYTES:
         body = _compact_python_spacing(body)
         if len((prelude + body).encode('utf-8')) > HIGGSFIELD_PYTHON_BYTES:
             prelude = _compact_python_spacing(prelude)
     prepared = prelude + body
+    if pack_prelude:
+        return pack_cloud_runtime(prelude, body)
     if "build_declarative_scene" in build_calls and len(prepared.encode('utf-8')) > HIGGSFIELD_PYTHON_BYTES:
         prepared = _deduplicate_mapping_keys(prepared)
         if len(prepared.encode('utf-8')) > HIGGSFIELD_PYTHON_BYTES:
             prepared = _compact_scene_identifiers(prepared)
+        if len(prepared.encode('utf-8')) > HIGGSFIELD_PYTHON_BYTES:
+            prepared = _compact_scene_lines(prepared)
     return prepared
 
 

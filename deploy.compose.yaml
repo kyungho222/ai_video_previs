@@ -3,9 +3,37 @@ services:
     image: ${IMAGE_REPOSITORY:-registry.chatbaram.com/ai-pro-videocreate}:${VERSION:-unversioned}
     environment:
       VIDEO_LOG_IMAGE_WEB_ROOT: /FileUpload
+      PREVIS_HANDOFF_EXPORT: '1'
+      PREVIS_HANDOFF_RUNTIME_BASE: /tmp/previs-handoff
+      PREVIS_HANDOFF_OUTBOX_DIR: /var/lib/previs-handoff-outbox
+      PREVIS_HANDOFF_ACK_GRACE_SECONDS: ${PREVIS_HANDOFF_ACK_GRACE_SECONDS:-3600}
+      JUTSU_AUTH_BROWSER_PROFILE: /app/ai_video/jutsu_auth/data/browser-profile
+    tmpfs:
+      - /tmp/previs-handoff:rw,nosuid,nodev,mode=1777,size=${PREVIS_HANDOFF_TMPFS_BYTES:-4294967296}
     volumes:
+      - type: bind
+        source: ./ai_video/runtime
+        target: /app/ai_video/runtime
+        read_only: true
       - type: bind
         source: ${VIDEO_LOG_IMAGE_HOST_ROOT:-/FileUpload}
         target: /FileUpload
         bind:
           create_host_path: false
+      - type: bind
+        source: ./ai_video/runtime/data/design-assets
+        target: /tmp/previs-handoff/runtime/data/design-assets
+      - type: bind
+        source: ./ai_video/runtime/data/voice-assets
+        target: /tmp/previs-handoff/runtime/data/voice-assets
+      - type: bind
+        source: ./ai_video/runtime/data/scenario-sessions
+        target: /tmp/previs-handoff/runtime/data/scenario-sessions
+      - type: bind
+        source: ./ai_video/runtime/movie
+        target: /tmp/previs-handoff/runtime/movie
+      - type: volume
+        source: previs-handoff-outbox
+        target: /var/lib/previs-handoff-outbox
+volumes:
+  previs-handoff-outbox:

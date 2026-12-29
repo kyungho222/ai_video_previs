@@ -11,6 +11,7 @@ from ..policy.prompt_filter import apply_presentation_rules
 from ..scene.code_validation import validate_generated_code
 from .previs_workers import validate_camera_integration, repair_previs_functions
 from ..integrations.cloud_python import (
+    check_cloud_python_size,
     instructions,
     prepare_cloud_python,
     split_scene_render,
@@ -403,18 +404,9 @@ async def run(self, job, history, emit):
                 count_scene_review(job, kind, arguments.get("code"), emit)
                 submitted_code = arguments.get("code")
                 if kind in ("run_python", "query_python"):
-                    if kind == "run_python":
-                        job.setdefault("codeOperations", []).append(
-                            {
-                                "code": arguments["code"],
-                                "operationId": arguments.get("operationId"),
-                                "projectId": arguments.get("projectId"),
-                                "status": "submitted",
-                            }
-                        )
-                        emit("checkpoint", None)
                     arguments["code"] = prepare_cloud_python(
-                        arguments["code"],
+                        submitted_code,
+                        pack_prelude=kind == "run_python",
                         requirements=motion_requirements(
                             history,
                             detailed_motion=(job.get("plan") or {}).get("motion_detail")
@@ -423,6 +415,17 @@ async def run(self, job, history, emit):
                     )
                     if kind == "run_python" and changes_scene:
                         arguments["code"] += "\n" + CAMERA_QUALITY_REPORT_CODE
+                    if kind == "run_python":
+                        check_cloud_python_size(arguments["code"])
+                        job.setdefault("codeOperations", []).append(
+                            {
+                                "code": submitted_code,
+                                "operationId": arguments.get("operationId"),
+                                "projectId": arguments.get("projectId"),
+                                "status": "submitted",
+                            }
+                        )
+                        emit("checkpoint", None)
                 if changes_scene:
                     # A later mutation must not return the MP4 from the earlier scene.
                     if job.get("media"):

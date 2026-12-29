@@ -21,11 +21,7 @@ usage() {
 EOF
 }
 
-compose() {
-    local files=(-f compose.yaml -f deploy.compose.yaml)
-    if [[ "${PREVIS_LOCAL_HANDOFF:-0}" == 1 ]]; then files+=(-f deploy.handoff.compose.yaml); fi
-    docker compose "${files[@]}" "$@"
-}
+compose() { docker compose -f compose.yaml -f deploy.compose.yaml "$@"; }
 version_valid() { [[ "$1" == dev ]] || { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9][a-zA-Z0-9.-]*)?$ ]] && [ ${#1} -le 100 ]; }; }
 require_version() {
     if ! version_valid "$1"; then echo '태그는 dev, 1.0.0 또는 1.0.0-rc1 형식이어야 합니다.' >&2; exit 1; fi
@@ -40,20 +36,14 @@ require_version() {
 deploy() {
     docker image inspect "$IMAGE" >/dev/null
     compose config --quiet
-    # Bind mounts keep host permissions, so prepare writable directories for video.
-    if [[ "${PREVIS_LOCAL_HANDOFF:-0}" == 1 ]]; then
-        compose run --rm --no-deps --user 0 --entrypoint sh video -ec '
-            test "${#PREVIS_HANDOFF_TOKEN}" -ge 32 || { echo "PREVIS_HANDOFF_TOKEN is required"; exit 1; }
-            chown video:video /var/lib/previs-handoff-outbox
-        '
-    else
-        compose run --rm --no-deps --user 0 --entrypoint sh video -ec '
-        for directory in /app/ai_video/runtime /app/ai_video/runtime/data /app/ai_video/runtime/archive /app/ai_video/runtime/recovered /app/ai_video/runtime/wan /app/ai_video/runtime/wan-inputs; do
-            mkdir -p "$directory"
-            chown video:video "$directory"
+    # Reject an unconfigured exporter before replacing the running service.
+    compose run --rm --no-deps --user 0 --entrypoint sh video -ec '
+        test "${#PREVIS_HANDOFF_TOKEN}" -ge 32 || { echo "PREVIS_HANDOFF_TOKEN is required"; exit 1; }
+        chown video:video /var/lib/previs-handoff-outbox /tmp/previs-handoff/runtime/movie
+        for directory in design-assets voice-assets scenario-sessions; do
+            chown video:video "/tmp/previs-handoff/runtime/data/$directory"
         done
-        '
-    fi
+    '
     compose up -d --no-build
     echo "배포 요청 완료: $IMAGE (status 및 auth-status로 확인하세요.)"
 }

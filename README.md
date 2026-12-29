@@ -136,6 +136,35 @@ Compose는 호스트의 `./ai_video/runtime`을 `/app/ai_video/runtime`에 연�
 
 운영용 `deploy.compose.yaml`은 호스트의 `VIDEO_LOG_IMAGE_HOST_ROOT`를 컨테이너의 `/FileUpload`에 연결합니다. 운영 공개 파일은 테넌트의 업로드 도메인과 chatbotid 하위에 저장합니다. 공간 가이드는 `guide-images/`, 최종 영상은 `previs-video/`를 사용합니다. 쓰기 권한이 필요하며, 영상 공개 저장에 실패하면 기존 작업 영상 조회 경로를 사용합니다. 로컬 기본 Compose에는 이 마운트가 없습니다.
 
+### 운영 완료본을 개발 PC History에 보관하기
+
+운영에서 생성하고 개발 PC에 영구 보관하려면 운영·로컬 양쪽에 동일한 전용
+`PREVIS_HANDOFF_TOKEN`(32자 이상)을 비공개 환경 설정으로 지정합니다. 로컬 PC의
+`.env`에 `PREVIS_HANDOFF_SOURCE=https://api-aipro.chatbaram.com/v1/previs`를 설정하고
+`restart-local.ps1`로 콘솔을 실행합니다. 콘솔 백엔드가 실행되는 동안 30초마다
+운영을 확인하고, 인증된 연결로 MP4와 작업 메타데이터를 수신합니다. 토큰은
+브라우저에 제공되지 않습니다. 운영의 비밀값은 저장소에 커밋하지 않습니다.
+
+운영 배포는 기본적으로 로컬 History 전송을 사용합니다. 운영 환경에 토큰을
+설정하고 `bash deploy.sh reload <이미지 버전>`으로 적용합니다. 토큰이
+없으면 배포 스크립트가 기존 서비스를 교체하기 전에 중단합니다.
+
+운영의 기존 `ai_video/runtime`은 읽기 전용입니다. 콘솔 History용 프리비즈·최종
+MP4와 작업 메타데이터는 `/tmp/previs-handoff`의 메모리 임시 파일시스템에서
+처리하고 개발 PC로 전송합니다. 운영 공개 저장은 기존 방식으로 동작합니다.
+최종 MP4와 공간 가이드는 `/FileUpload`에 저장되고, 영상 생성 로그 등록 조건을
+충족하면 `chatbot_video_create_log.create_video`에는 최종 영상의 공개 URL이 들어갑니다.
+별도 에셋·보이스·영화 스튜디오 데이터와 사용량 DB 전송 대기열도 기존처럼 보존합니다.
+
+로컬 파일의 크기·SHA-256과 History 등록을 확인한 뒤 운영에 수신 완료를 알립니다.
+전송이 확인된 임시 MP4는 기본 1시간 뒤 정리 대상이 됩니다. 운영 공개 사본은 이 정리의 대상에 포함되지 않습니다. 해당 프리비즈를 참조하는
+영상 작업이 진행 중이면 보존합니다. 임시 용량과 정리 유예는
+`PREVIS_HANDOFF_TMPFS_BYTES`(기본 4 GiB)와
+`PREVIS_HANDOFF_ACK_GRACE_SECONDS`(기본 3600초)로 지정합니다.
+수신하기 전에 운영 컨테이너가 중지되면 메모리의 대기 파일이 사라집니다.
+기존 운영 파일은 자동 이전·삭제하지 않습니다.
+
+
 ## 코드 구조
 
 | 경로 | 역할 |

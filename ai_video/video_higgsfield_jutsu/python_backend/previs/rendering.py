@@ -703,6 +703,7 @@ async def finalize_current_previs(client, job, history, emit, *, settled_operati
         "waitSeconds": 8,
         "code": render_source or prepare_cloud_python(
             render_code,
+            pack_prelude=True,
             requirements=motion_requirements(
                 history,
                 detailed_motion=(job.get("plan") or {}).get("motion_detail") == "requested_detail",

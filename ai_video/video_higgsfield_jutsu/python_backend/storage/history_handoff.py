@@ -66,6 +66,12 @@ class HistoryHandoff:
                     or source_url.query or source_url.fragment or source_url.scheme != "https"):
                 raise ValueError("PREVIS_HANDOFF_SOURCE에는 운영 HTTPS API 주소를 입력하세요.")
         if self.enabled:
+            try:
+                self.ack_grace = int(service.config.get("PREVIS_HANDOFF_ACK_GRACE_SECONDS", ACK_GRACE_SECONDS))
+            except (TypeError, ValueError):
+                raise ValueError("PREVIS_HANDOFF_ACK_GRACE_SECONDS에는 초 단위 정수를 입력하세요.") from None
+            if not 600 <= self.ack_grace <= 86400:
+                raise ValueError("PREVIS_HANDOFF_ACK_GRACE_SECONDS 범위는 600~86400초입니다.")
             self.receipts = self.archive.root / "runtime/data/history-handoff.sqlite3"
             self._receipt_query(
                 "CREATE TABLE IF NOT EXISTS receipts(kind TEXT, job TEXT, saved REAL, PRIMARY KEY(kind,job))")
@@ -248,14 +254,17 @@ class HistoryHandoff:
                     await self.pull_once(client)
                 except (httpx.HTTPError, ValueError, TypeError, KeyError) as error:
                     logger.warning("[로컬 History] 운영 연결 재시도 예정 · %s", type(error).__name__)
-                await asyncio.sleep(15)
+                await asyncio.sleep(30)
 
     def cleanup_acknowledged(self, now=None):
         """Only touch this handoff's working copies, once local storage is confirmed."""
-        cutoff = (time.time() if now is None else now) - ACK_GRACE_SECONDS
+        cutoff = (time.time() if now is None else now) - self.ack_grace
         for kind, job_id in self._receipt_query("SELECT kind,job FROM receipts WHERE saved<=?", (cutoff,)):
             # Keep the scene metadata and job records for running work and monitoring.
             job_id = _id(job_id)
+            if kind == "previs" and any(row["state"] not in ("completed","failed","cancelled")
+                                        for row in self.videos.for_source(job_id)):
+                continue
             paths = ([path for path in self.archive.directory.glob(f"{job_id}-*.mp4")
                       if re.fullmatch(re.escape(job_id) + r"-\d+\.mp4", path.name)] if kind == "previs"
                      else [VideoJobPaths(self.archive.root, job_id).result])

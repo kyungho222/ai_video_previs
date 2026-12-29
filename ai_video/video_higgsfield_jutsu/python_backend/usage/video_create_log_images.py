@@ -128,7 +128,7 @@ def design_asset_upload_path(config, db_name, chatbot_id, job_id):
 
 
 def publish_design_asset_png(config, db_name, chatbot_id, job_id, source):
-    if config.get('PREVIS_STORAGE_MODE') != 'server' or config.get('PREVIS_HANDOFF_EXPORT') == '1':
+    if config.get('PREVIS_STORAGE_MODE') != 'server':
         return ''
     try:
         target, url = design_asset_upload_path(config, db_name, chatbot_id, job_id)
@@ -168,7 +168,7 @@ def save_guide_image_sample(config, db_name, chatbot_id):
 
 
 def _publish_guide(archive, config, db_name, chatbot_id, job_id, guide, *, log_existing=True):
-    if config.get('PREVIS_STORAGE_MODE') != 'server' or config.get('PREVIS_HANDOFF_EXPORT') == '1':
+    if config.get('PREVIS_STORAGE_MODE') != 'server':
         return ''
     if archive is None:
         log_upload_skipped(job_id, '공간 가이드', '저장소 미설정')
@@ -210,7 +210,7 @@ def video_preview_name(job_id):
 
 
 def completed_video_url(archive, config, db_name, chatbot_id, job_id):
-    if config.get('PREVIS_STORAGE_MODE') != 'server' or config.get('PREVIS_HANDOFF_EXPORT') == '1':
+    if config.get('PREVIS_STORAGE_MODE') != 'server':
         return ''
     if archive is None:
         log_upload_skipped(job_id, '최종 영상', '저장소 미설정')
@@ -260,7 +260,7 @@ def publish_video_log_guide(job, metadata, *, config, archive):
 
     options = job['options']
     db_name = options.get('usageDbName')
-    if config.get('PREVIS_STORAGE_MODE') != 'server' or config.get('PREVIS_HANDOFF_EXPORT') == '1':
+    if config.get('PREVIS_STORAGE_MODE') != 'server':
         return
     job_id = job['id']
     if not video_create_log_enabled(db_name, options.get('usageLogEnabled'), options.get('usageLogOverride')):

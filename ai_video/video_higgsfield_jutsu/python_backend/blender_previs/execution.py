@@ -4,10 +4,11 @@ from uuid import uuid4
 
 from ..previs.projects import ensure_project, invoke
 from ..previs.rendering import finalize_current_previs
+from ..integrations.cloud_python import check_cloud_python_size
 from ..integrations.remote_tools import operation_recovery_needed
 from .composition import INSPECT, INSPECT_RENDER_STATE, action_inspection_code
 from .generation import (FPS, MAX_REPAIRS, TARGET_REPAIRS, RENDER_MAX_PIXELS, RENDER_MAX_SIDE, CodeRepairExhausted,
-                         claim_code_repair, generate_script)
+                         claim_code_repair, generate_script, prepare_direct_submission)
 from .visual_review import PREVIEW_ENGINE, WORKBENCH_MATERIALS, render_review_frames, review_scene
 
 RENDER_QUALITY_CHECK_ENABLED = False
@@ -40,17 +41,20 @@ async def submit_scene(client, job, project_id, script, emit, *, inspected_versi
     if inspected_version is not None and inspected_version != (revision, sequence):
         raise RuntimeError('검사 이후 Blender 장면이 변경되어 보정 코드 제출을 중단했습니다.')
 
+    code = prepare_direct_submission(job['blenderScript']['code'])
+    python_bytes = check_cloud_python_size(code)
     operation_id = 'direct-' + uuid4().hex[:20]
     arguments = {'projectId': project_id, 'operationId': operation_id}
     record = {**arguments, 'status': 'submitted', 'scriptSha256': script['sha256']}
     job.setdefault('codeOperations', []).append(record)
     job['composition'] = {'state': 'building', 'projectId': project_id}
     emit('checkpoint', None)
-    emit('log', f"[previs-blender-script] Blender 코드 MCP 제출 · {script['bytes']}바이트 · {operation_id}")
+    emit('log', f"[previs-blender-script] Blender 코드 MCP 제출 · {python_bytes}바이트 "
+                f"(원본 {script['bytes']}바이트) · {operation_id}")
     try:
         content = await invoke(client, 'run_python', {
             **arguments, 'revision': revision, 'expectedSceneSequence': sequence,
-            'waitSeconds': 8, 'code': job['blenderScript']['code'],
+            'waitSeconds': 8, 'code': code,
         }, emit)
     except Exception as error:
         record['status'] = 'unknown'

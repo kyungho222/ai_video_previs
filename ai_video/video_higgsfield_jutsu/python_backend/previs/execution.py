@@ -8,7 +8,9 @@ from traceback import extract_tb
 import httpx
 from copy import deepcopy
 from uuid import uuid4
-from ..integrations.cloud_python import HIGGSFIELD_PYTHON_BYTES, check_cloud_python_size, prepare_cloud_python
+from ..integrations.cloud_python import (
+    HIGGSFIELD_PYTHON_BYTES, check_cloud_python_size, pack_cloud_scene_python, prepare_cloud_python,
+)
 from .rendering import completion_outcome, critical_visibility_issues, finalize_current_previs
 from .execution_assets import bind_execution_assets
 from .compiler import compile_scene
@@ -690,17 +692,24 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             code = compact_code
         emit('log', f'[previs-scene] 장면 데이터 압축 · {original_bytes} → '
                     f'{len(prepared_code.encode("utf-8"))}바이트')
+    plain_python_bytes = len(prepared_code.encode('utf-8'))
+    submitted_code = pack_cloud_scene_python(prepared_code)
+    submitted_bytes = len(submitted_code.encode('utf-8'))
+    encoding = 'zlib+base64' if submitted_code != prepared_code else 'plain'
+    if encoding != 'plain':
+        emit('log', f'[previs-scene] 장면 구성 Python 전송 압축 · {plain_python_bytes} → {submitted_bytes}바이트')
     job['sceneAdapter']['submissionSize'] = {
-        'originalBytes': original_bytes, 'preparedBytes': len(prepared_code.encode('utf-8')),
+        'originalBytes': original_bytes, 'preparedBytes': submitted_bytes,
+        'plainPythonBytes': plain_python_bytes, 'encoding': encoding,
         'remoteLimitBytes': HIGGSFIELD_PYTHON_BYTES,
         'compiledPayloadBytes': len(code.encode('utf-8')),
     }
-    job['sceneAdapter']['executionBytes'] = len(prepared_code.encode('utf-8'))
+    job['sceneAdapter']['executionBytes'] = submitted_bytes
     job.setdefault('pipelineTiming',{})['python_execution_preparation']=time.monotonic()-prepared_started
     job['sceneDesign'] = design
     job['preparedExecution'] = {'source': blocking_source, 'measurements': measurement_direction,
                                 'motionCode': motion_code}
-    check_cloud_python_size(prepared_code)
+    check_cloud_python_size(submitted_code)
     if coverage := job.get('designCoverage'):
         from ..scene.scene_execution_audit import required_event_coverage
         final_gaps = source_design_gaps(blocking_source, design)
@@ -716,7 +725,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     # Source requirements and evaluated measurements are still audited independently.
     execution_baseline = deepcopy(design) if job.get('previsExecution') == 'spatial_v1' else None
     project_id, operation_id, operation, execution_result = await _build_remote_scene(
-        client, job, code, prepared_code, emit)
+        client, job, code, submitted_code, emit)
     validation = execution_result.get('declarativeValidation') or {}
     job['runtimeValidation'] = validation
     job['serverSceneCorrection']['runtime'] = execution_result.get('serverCorrection', {})

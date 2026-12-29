@@ -3,10 +3,11 @@ import ast
 import json
 import inspect
 import re
+from functools import lru_cache
 from hashlib import sha256
 from math import gcd, isqrt
 
-from ..integrations.cloud_python import check_cloud_python_size
+from ..integrations.cloud_python import check_cloud_python_size, pack_cloud_runtime
 from ..scene.object_union import build_object_registry
 from ..scenario.sessions import ADDITIONAL_REQUIREMENTS, SCENARIO_INTRO
 from ..scene.scene_intent import source_scene_sections, source_timing_windows
@@ -875,6 +876,18 @@ def locate_blender_writes(source, label):
     return ast.unparse(LocateWrites().visit(ast.parse(source))) + '\n'
 
 
+@lru_cache(maxsize=1)
+def direct_scene_helpers():
+    return locate_blender_writes(DIRECT_SCENE_HELPERS, 'helper')
+
+
+def prepare_direct_submission(code):
+    helpers = direct_scene_helpers()
+    if not code.startswith(helpers):
+        return code
+    return pack_cloud_runtime(helpers, code[len(helpers):], preserve_entry_lines=True)
+
+
 async def generate_script(request, job, emit, *, repair=None, images=(), repair_limit=MAX_REPAIRS):
     images = limit_review_images(images)
     payload = scene_input(job)
@@ -983,7 +996,7 @@ async def generate_script(request, job, emit, *, repair=None, images=(), repair_
     uses_helpers = any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                        and node.func.id in ('previs_aim', 'previs_limb', 'previs_part', 'previs_attach_mesh', 'previs_point_bone')
                        for node in ast.walk(ast.parse(source)))
-    helpers = locate_blender_writes(DIRECT_SCENE_HELPERS, 'helper') if uses_helpers or recover_aim else ''
+    helpers = direct_scene_helpers() if uses_helpers or recover_aim else ''
     code = helpers + locate_blender_writes(source, 'generatedCode') + (
         f"\nbpy.context.scene.render.resolution_x = {width}\n"
         f"bpy.context.scene.render.resolution_y = {height}\n"
@@ -993,7 +1006,7 @@ async def generate_script(request, job, emit, *, repair=None, images=(), repair_
     if recover_aim:
         code += RECOVER_CAMERA_AIM
         emit('log', '[previs-blender-script] 카메라 조준 함수 누락 · 생성된 샷별 대상과 구도 확인 후 복원')
-    check_cloud_python_size(code)
+    check_cloud_python_size(prepare_direct_submission(code))
     encoded = code.encode('utf-8')
     script = {'name': 'previs-' + job['id'] + '.py', 'bytes': len(encoded),
               'sha256': sha256(encoded).hexdigest(), 'status': 'syntax_checked',
