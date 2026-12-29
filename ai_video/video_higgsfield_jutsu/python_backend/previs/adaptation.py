@@ -249,6 +249,7 @@ def prepare_execution(design, job, emit):
     scene_count = None if authored_direction else (len(job.get('scenarioTitles') or []) or None)
     source = deduplicate_scenario_echo(job.get('scenePrompt') or job.get('request', ''))
     source_cards = job.get('scenarioSourceCards') if not job.get('baseSnapshot') else None
+    revision_source = job.get('request', '') if job.get('baseSnapshot') else None
     if direction:
         reserved = reserve_source_scene_windows({'direction': direction, 'execution': design, 'adjustments': []},
                                                 source, job['duration'], sections=source_cards)
@@ -277,7 +278,7 @@ def prepare_execution(design, job, emit):
         prepared = prepare_scene_execution(design,
             relations=(job.get('sceneDirection') or {}).get('relations') or [],
             request=source,
-            revision_request=job.get('request','') if job.get('baseSnapshot') else None,
+            revision_request=revision_source,
             allow_camera_split=scene_count is None, authored_direction=bool(direction),
             object_registry=job.get('objectRegistry'))
     except RelationError as error:
@@ -407,7 +408,8 @@ def prepare_execution(design, job, emit):
         if scene_count is None:
             expected, _ = restore_source_camera_phases(expected, source, sections=source_cards)
     from ..scene.scene_state import resolve_scene_flow
-    expected,_=resolve_scene_flow(expected)
+    # Compare only endpoint ownership supported by the same source as execution.
+    expected,_=resolve_scene_flow(expected, source=source if revision_source is None else revision_source)
     from ..scene.scene_relations import restore_source_gaze
     expected, _ = restore_source_gaze(expected, source)
     if job.get('sceneDirection'):

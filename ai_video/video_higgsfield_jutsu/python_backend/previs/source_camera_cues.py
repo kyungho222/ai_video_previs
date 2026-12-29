@@ -6,7 +6,9 @@ import re
 from ..resources.scene_motion import PROP_INTERACTION_ACTIONS, sample_track
 from ..scenario.sections import mask_dialogue
 from ..scene.scene_execution_links import _mentions_entity
-from ..scene.scene_intent import _camera_source_lines, _source_camera_focus, _source_camera_movement, source_scene_sections
+from ..scene.scene_intent import (
+    _camera_source_lines, _source_camera_focus, _source_camera_framing, _source_camera_movement, source_scene_sections,
+)
 from ..scene.scene_passage import _NO_EXIT, _SCREEN_EXIT
 from .locomotion_repair import _space
 from .space_prototype.space import route
@@ -16,6 +18,30 @@ _MACRO = re.compile(r"매크로|극근접|접사|\bmacro\b", re.I)
 _REAR_FOLLOW = re.compile(r"정후방|뒤(?:쪽|편)?(?:를|에서|로)?\s*(?:따라|좇)|후방\s*(?:추적|트래킹)|"
                           r"\b(?:rear tracking|follow\w* from behind)\b", re.I)
 _FULL = re.compile(r"풀\s*(?:샷|숏)|전신|\bfull[ -]shot\b", re.I)
+
+
+_SIDE_VIEW = re.compile(r'옆모습|측면|옆에서|\b(?:side view|profile|from the side|side tracking)\b', re.I)
+_CAMERA_LINE = re.compile(
+    r'카메라|클로즈업|매크로\s*(?:샷|숏)|(?:측면|옆모습|옆에서)[^.!?]{0,24}(?:샷|숏|구도|추적)|'
+    r'\b(?:camera|close[ -]?up|macro shot|side view|profile shot|side tracking)\b', re.I)
+
+
+def source_camera_clauses(text, direction=''):
+    return list(dict.fromkeys([*_camera_source_lines(text), *(
+        clause.strip() for clause in re.split(r'[.!?。\n]', mask_dialogue(text + '\n' + direction))
+        if _CAMERA_LINE.search(clause)
+    )]))
+
+
+def source_tracks_performer(text, humans):
+    # An authored performer camera owns the shot over a proposed background view.
+    for clause in source_camera_clauses(text):
+        if _source_camera_movement(clause) != 'track' or _NO_EXIT.search(clause):
+            continue
+        if (_source_camera_focus(clause, text, humans) or _SIDE_VIEW.search(clause) or _REAR_FOLLOW.search(clause)
+                or re.search(r'인물|주인공|\b(?:actor|performer|character)\b', clause, re.I)):
+            return True
+    return False
 
 
 def _timed_camera_phases(plan, shots, lines, humans, props, card, text):
@@ -111,6 +137,83 @@ def _extend_departure(plan, track):
             continue
 
 
+def include_full_shot_interaction_partners(plan, source):
+    """Make all source-directed participants part of the full-body fit."""
+    changes = []
+    people = [row for row in plan['subjects'] if row['kind'] in ('human', 'quadruped', 'bird')]
+    subjects = {row['id']: row for row in people}
+    sections = source_scene_sections(source)
+    for shot in plan['scenes']:
+        card = shot.get('sourceCard')
+        camera = shot['camera']
+        policy = camera.get('directionPolicy', {})
+        if (card is None or card < 0 or card >= len(sections) or camera['framing'] != 'full'
+                or len(camera['focus']) != 1 or camera['focus'][0] not in subjects
+                or any(policy.get(key) for key in ('lockPosition','lockAzimuth','authoredViewPath','exitSubject','absentSubject'))):
+            continue
+        text = sections[card]['text']
+        lines = [line for line in source_camera_clauses(text) if _SIDE_VIEW.search(line) and _FULL.search(line)]
+        if not lines:
+            continue
+        explicit = {obj['id'] for line in lines for obj in people if _mentions_entity(line,obj)}
+        if len(explicit) == 1:
+            continue
+        lead = camera['focus'][0]
+        partners = [track['subject'] for track in plan['tracks']
+                    if track.get('target') == lead and track['subject'] in subjects
+                    and track['subject'] != lead and track.get('sourceCard') == card
+                    and track['start'] < shot['end'] and shot['start'] < track['end']
+                    and track['action'] in ('walk','run','move')
+                    and (track.get('motion') or {}).get('mode') in ('approach','follow')]
+        focus = list(dict.fromkeys([lead, *partners]))
+        if len(focus) < 2 or explicit and set(focus) != explicit:
+            continue
+        before = deepcopy(camera)
+        camera['focus'] = focus
+        camera['directionPolicy'] = {**policy, 'reference': 'subject', 'view': 'side'}
+        changes.append({'sourceCard':card,'reason':'full_side_interaction_framing',
+                        'before':before,'after':deepcopy(camera)})
+    return changes
+
+
+def preserve_profile_tracking_gait(plan, source):
+    """Fit the whole performer for a source-directed profile follow with no authored crop."""
+    changes = []
+    sections = source_scene_sections(source)
+    performers = {row['id']:row for row in plan['subjects'] if row['kind'] in ('human','quadruped','bird')}
+    for shot in plan['scenes']:
+        card = shot.get('sourceCard')
+        camera = shot['camera']
+        policy = camera.get('directionPolicy', {})
+        if (card is None or not 0 <= card < len(sections) or len(camera['focus']) != 1
+                or camera['focus'][0] not in performers
+                or camera.get('interior') or policy.get('view') not in (None,'any','side')
+                or any(policy.get(key) for key in ('lockPosition','authoredViewPath','stageFront','propDetail'))
+                or policy.get('lockAzimuth') and policy.get('reference') != 'subject'):
+            continue
+        lines = source_camera_clauses(sections[card]['text'])
+        if any(_source_camera_framing(line) in ('medium','close') for line in lines):
+            continue
+        focus = camera['focus'][0]
+        cues = [line for line in lines if _SIDE_VIEW.search(line) and _source_camera_movement(line)=='track'
+                and not _NO_EXIT.search(line)]
+        if not any(set(_source_camera_focus(line, sections[card]['text'], list(performers.values()))) in (set(),{focus})
+                   for line in cues):
+            continue
+        if not any(track['subject'] == focus and track['action'] in ('walk','run','move')
+                   and track['start'] < shot['end'] and shot['start'] < track['end'] for track in plan['tracks']):
+            continue
+        before = deepcopy(camera)
+        camera.update(movement='track',
+                      framing='wide' if camera['framing']=='wide' or any(_source_camera_framing(line)=='wide' for line in cues) else 'full',
+                      directionPolicy={**policy,'reference':'subject','view':'side',
+                                       'lockAzimuth':True,'allowOcclusion':False})
+        if camera != before:
+            changes.append({'sourceCard':card,'reason':'authored_profile_gait_envelope',
+                            'before':before,'after':deepcopy(camera)})
+    return changes
+
+
 def apply_source_camera_cues(plan, source, scenario=None):
     changes = []
     cards = (scenario or {}).get('scenes', ())
@@ -123,10 +226,7 @@ def apply_source_camera_cues(plan, source, scenario=None):
             continue
         text = section['text']
         direction = cards[card].get('direction', '') if card < len(cards) else ''
-        lines = list(dict.fromkeys([*_camera_source_lines(text), *(
-            clause.strip() for clause in re.split(r'[.!?。\n]', mask_dialogue(text + '\n' + direction))
-            if re.search(r'카메라|클로즈업|매크로\s*(?:샷|숏)|\b(?:camera|close[ -]?up|macro shot)\b', clause, re.I)
-        )]))
+        lines = source_camera_clauses(text, direction)
         timed_shots = _timed_camera_phases(plan, shots, lines, humans, props, card, text)
         if timed_shots is not None and timed_shots != shots:
             first = plan['scenes'].index(shots[0])
@@ -160,7 +260,7 @@ def apply_source_camera_cues(plan, source, scenario=None):
                     if camera != before:
                         changes.append({'sourceCard': card, 'reason': 'authored_hand_closeup',
                                         'before': before, 'after': deepcopy(camera)})
-            if re.search(r'옆모습|측면|\b(?:side view|profile)\b', line, re.I) and not _NO_EXIT.search(line):
+            if _SIDE_VIEW.search(line) and not _NO_EXIT.search(line):
                 for shot in shots:
                     camera = shot['camera']
                     policy = camera.get('directionPolicy') or {}
@@ -177,11 +277,18 @@ def apply_source_camera_cues(plan, source, scenario=None):
                         actor = effective_focus[0]
                         poses = [sample_track(plan, actor, shot['start'] + (shot['end'] - shot['start'])*i/8)['position']
                                  for i in range(8)]
-                        if max(math.dist(poses[0], pose) for pose in poses) < .12 and not any(
-                                track['subject'] == actor and track['action'] in ('walk','run','move','jump','fly','fall')
-                                and track['start'] < shot['end'] and track['end'] > shot['start']
-                                for track in plan['tracks']):
-                            before = deepcopy(camera)
+                        before = deepcopy(camera)
+                        if max(math.dist(poses[0], pose) for pose in poses) >= .12:
+                            # Bind the moving profile to the performer. The renderer can
+                            # fit either side, but cannot select a frontal angle.
+                            camera.update(focus=effective_focus, directionPolicy={**policy, 'reference':'subject',
+                                          'view':'side','lockAzimuth':True,'allowOcclusion':False})
+                            if camera != before:
+                                changes.append({'sourceCard':card,'reason':'authored_profile_track',
+                                                'before':before,'after':deepcopy(camera)})
+                        elif not any(track['subject'] == actor and track['action'] in ('walk','run','move','jump','fly','fall')
+                                     and track['start'] < shot['end'] and track['end'] > shot['start']
+                                     for track in plan['tracks']):
                             # Keep the authored side and add a small lateral arc for a stationary performer.
                             half_span = min(8., (shot['end'] - shot['start'])*2)
                             azimuth = camera['azimuth']
@@ -190,7 +297,8 @@ def apply_source_camera_cues(plan, source, scenario=None):
                                                            'authoredViewPath':True,'allowOcclusion':False})
                             changes.append({'sourceCard':card,'reason':'stationary_profile_track',
                                             'before':before,'after':deepcopy(camera)})
-                    if (camera['framing'] not in ('close', 'medium') or camera['movement'] != 'locked'
+                    fixed = _source_camera_movement(line) == 'locked'
+                    if ((camera['framing'] not in ('close', 'medium') and not fixed) or camera['movement'] != 'locked'
                             or len(effective_focus) != 1 or effective_focus[0] not in {row['id'] for row in humans}
                             or policy.get('authoredViewPath') or policy.get('view') not in (None, 'any', 'side')):
                         continue
@@ -198,6 +306,11 @@ def apply_source_camera_cues(plan, source, scenario=None):
                     camera['focus'] = effective_focus
                     camera['directionPolicy'] = {**policy, 'reference': 'subject', 'view': 'side',
                                                  'lockAzimuth': True, 'allowOcclusion': False}
+                    if fixed:
+                        camera['directionPolicy']['lockPosition'] = True
+                        if shot is shots[0] and card > 0 and not re.search(
+                                r'끊김 없이|컷 없이|원테이크|\b(?:unbroken|one.take|without (?:a )?cut)\b', text, re.I):
+                            camera['transition'] = 'cut'
                     if before != camera:
                         changes.append({'sourceCard': card, 'reason': 'authored_subject_profile',
                                         'before': before, 'after': deepcopy(camera)})

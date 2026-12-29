@@ -1,5 +1,6 @@
 """Conservatively add explicitly requested catalog props missing from a scene."""
 from copy import deepcopy
+from functools import lru_cache
 import re
 import hashlib
 import json
@@ -109,6 +110,17 @@ def _seat_reference_resolutions(text):
     return resolutions
 
 
+@lru_cache(maxsize=2048)
+def _object_alias_pattern(alias):
+    if alias.isascii():
+        pattern = r'(?<![a-z])' + re.escape(alias) + r's?(?![a-z])'
+    elif len(alias) == 1:
+        pattern = r'(?<![가-힣])' + re.escape(alias) + r'(?=이|가|을|를|은|는|과|와|도|에|으로|의|[\s,.!?]|$)'
+    else:
+        pattern = r'(?<![가-힣A-Za-z])' + re.escape(alias) + r'(?=' + _KOREAN_PROP_PARTICLES + r')'
+    return re.compile(pattern, re.I)
+
+
 def _mentions(text, *, include_unmodeled=False, include_context=False):
     from .scene_intent import attached_control_offsets
 
@@ -123,15 +135,7 @@ def _mentions(text, *, include_unmodeled=False, include_context=False):
         for alias in aliases:
             if alias in EXCLUDED_ALIASES:
                 continue
-            if alias.isascii():
-                pattern = r'(?<![a-z])' + re.escape(alias) + r's?(?![a-z])'
-            elif len(alias) == 1:
-                pattern = r'(?<![가-힣])' + re.escape(alias) + r'(?=이|가|을|를|은|는|과|와|도|에|으로|의|[\s,.!?]|$)'
-            else:
-                # A catalog noun embedded in another Korean word is not literal
-                # evidence of a separate object. Retain normal case particles.
-                pattern = r'(?<![가-힣A-Za-z])' + re.escape(alias) + r'(?=' + _KOREAN_PROP_PARTICLES + r')'
-            for match in re.finditer(pattern, text, re.I):
+            for match in _object_alias_pattern(alias).finditer(text):
                 if alias == '노' and text[match.end():].startswith('을'):
                     continue  # 노을 is sunset. The object-marker form for the oar is 노를.
                 # Korean 책장 is both a bookcase and a page. A page-turning
@@ -493,6 +497,68 @@ def normalize_previs_cast(value):
     return cast
 
 
+def numbered_cast_group_members(text, actors):
+    by_role = {}
+    for actor in actors:
+        key = _numbered_cast_key(actor['label'])
+        if key:
+            by_role.setdefault(key[0], {})[key[1]] = actor['id']
+    found = set()
+    for label, by_number in by_role.items():
+        pattern = (rf'(?<![\w-]){re.escape(label)}\s*([1-9]\d?)'
+                   r'((?:\s*(?:,|과|와|및|[~～–-])\s*[1-9]\d?)+)'
+                   r'(?=(?:이|가|은|는|도|이랑|과|와)?(?:\W|$))')
+        for match in re.finditer(pattern, text):
+            numbers = [int(match[1])]
+            for connector, token in re.findall(r'([,과와~～–-]|및)\s*([1-9]\d?)', match[2]):
+                number = int(token)
+                numbers.extend(range(numbers[-1] + 1, number + 1) if connector in '~～–-' else (number,))
+            if len(numbers) > 1 and all(number in by_number for number in numbers):
+                found.update(by_number[number] for number in numbers)
+    return found
+
+
+def _distributed_prop_quantities(text, actors):
+    from .scene_execution_links import _is_clause_subject
+
+    quantities = {}
+    role_labels = {key[0] for actor in actors if (key := _numbered_cast_key(actor['label']))}
+    role_labels.update(('사람', '인물', '캐릭터', '참가자'))
+    kind_pattern = '|'.join(map(re.escape, sorted(role_labels, key=len, reverse=True)))
+
+    def remember(role, prefix):
+        members = numbered_cast_group_members(prefix, actors)
+        members.update(actor['id'] for actor in actors if _is_clause_subject(prefix, actor))
+        count = len(members)
+        if not count:
+            group = re.match(rf'\s*({_PERSON_QUANTITY})\s*(?:명의\s+)?(?:{kind_pattern})(?:이|가|은|는)(?=\s)', prefix)
+            if group:
+                word = group[1]
+                count = int(word) if word.isdecimal() else _KOREAN_QUANTITIES[word]
+        if 1 < count <= len(actors):
+            quantities[role] = max(quantities.get(role, 0), count)
+
+    for clause in re.split(r'[.!?;\n]', text):
+        for target in re.finditer(
+                r'(?:각자|각각|서로)\s+다른\s+([가-힣]{2,16}?)(?:에\s|까지\s|(?:\s+쪽|\s+옆))', clause):
+            props = _mentions(target[1], include_unmodeled=True)
+            if len(props) == 1:
+                remember(props[0][0], clause[:target.start()])
+        if not re.search(r'각자|각각', clause):
+            continue
+        for mention in re.finditer(
+                r'(?<![가-힣])(?:각자\s+|각각\s+)?(?:자기\s+|빈\s+|작은\s+|큰\s+)?'
+                r'([가-힣]{2,16})(?:을|를)\s*(?:각자\s+|각각\s+)?'
+                r'(?:집어\s*들|들(?:어|고|며|었다)|쥐(?:고|며)|잡(?:아|고|으며))', clause):
+            if not re.search(r'각자|각각', mention[0]) or NEGATION.match(clause[mention.end():]):
+                continue
+            prop = _mentions(mention[1], include_unmodeled=True)
+            if len(prop) != 1:
+                continue
+            remember(prop[0][0], clause[:mention.start()])
+    return quantities
+
+
 def build_object_registry(source, *, baseline=None, assets=(), confirmed_cast=(), fixed_cast=False):
     """Freeze supported identity facts, never fabricate execution geometry."""
     from .scene_contract import KINDS, SceneValidationError, cast_capacity_issues
@@ -555,6 +621,15 @@ def build_object_registry(source, *, baseline=None, assets=(), confirmed_cast=()
         _numbered_cast_key(match[0]) for match in _NUMBERED_CAST_ROLE.finditer(text)
         if not NEGATION.match(text[match.end():])
     ))
+    # Group labels are open-ended. A human count plus numbered references
+    # establishes the role without needing an occupation dictionary.
+    for cast_label, count in _declared_numbered_cast_groups(text).items():
+        if not fixed_cast and (issues := cast_capacity_issues(count, path='objectRegistry')):
+            raise SceneValidationError(issues)
+        if fixed_cast:
+            continue
+        explicit_roles.extend((cast_label, index) for index in range(1, count + 1)
+                              if (cast_label, index) not in explicit_roles)
     for cast_label, number in explicit_roles:
         matching = next((row for row in rows if row['kind'] == 'human'
                          and _numbered_cast_key(row['label']) == (cast_label, number)), None)
@@ -638,6 +713,7 @@ def build_object_registry(source, *, baseline=None, assets=(), confirmed_cast=()
         authored_labels = {}
     facts += [('prop', role, label) for role, label in _mentions(text, include_unmodeled=True)]
     facts.extend(('prop', role, label) for role, label in contextual_gaze_targets(text).items())
+    facts.extend(_declared_animals(text))
     handheld = _source_handheld_props(text, source=source)
     facts += [('prop',role,evidence['label']) for role,evidence in handheld.items()]
     ids = {row['id'] for row in rows}
@@ -691,12 +767,13 @@ def build_object_registry(source, *, baseline=None, assets=(), confirmed_cast=()
     if issues := cast_capacity_issues(len(actors), path='objectRegistry'):
         raise SceneValidationError(issues)
     personal = scoped_personal_props(text, actors)
+    distributed = _distributed_prop_quantities(text, actors)
     prop_roles = {row['role']: row['label'] for row in rows
                   if row['kind'] == 'prop' and row['role'] and row['required']}
     for role, label in prop_roles.items():
         evidence = personal.get(role)
         owners = evidence['owners'] if evidence else []
-        quantity = _registry_instance_limit(label, 'prop', text)
+        quantity = max(_registry_instance_limit(label, 'prop', text), distributed.get(role, 0))
         if role == 'cup':
             quantity = max(quantity, _registry_instance_limit('커피', 'prop', text))
         instances = [row for row in rows if row['kind'] == 'prop' and row['role'] == role and row['required']]
@@ -1333,8 +1410,61 @@ def _explicit_cast_identities(source, visual_source):
     return identities
 
 
+_ROLE_COUNT_DECLARATION = re.compile(
+    rf'(?<![\w-])(?P<label>[가-힣]{{2,12}})[ \t]+(?P<count>{_PERSON_QUANTITY})[ \t]*명'
+    r'(?=(?:이|가|은|는|과|와|을|를|씩|만)?(?:\W|$))'
+)
+_NUMBERED_ROLE_LABEL = re.compile(r'([가-힣]{2,12})[ \t]+([1-9]\d?)')
+
+
+def _declared_numbered_cast_groups(text):
+    groups = {}
+    for match in _ROLE_COUNT_DECLARATION.finditer(text):
+        label, token = match['label'], match['count']
+        count = int(token) if token.isdecimal() else _KOREAN_QUANTITIES[token]
+        prefix = text[max(0, match.start() - 18):match.start()]
+        if (label in PERSON_TYPES or re.search(r'(?:약|최대|최소|대략)[ \t]*$', prefix)
+                or re.match(r'(?:[이가은는]?\s*)?(?:중|이상|이하|제외|정원)', text[match.end():])):
+            continue
+        references = re.compile(
+            rf'(?<![\w-]){re.escape(label)}[ \t]+([1-9]\d?)(?![\d~～-])'
+            r'(?=(?:에게|께서|의|은|는|이|가|을|를|과|와|도)?(?:\W|$))'
+        )
+        if any(1 <= int(ref[1]) <= count and not NEGATION.match(text[ref.end():])
+               for ref in references.finditer(text)):
+            groups[label] = max(groups.get(label, 0), count)
+    return groups
+
+
+def _declared_animals(text):
+    from ..resources.scene_animals import _QUADRUPED_PROFILES
+
+    species = [('quadruped', aliases) for aliases, _ in _QUADRUPED_PROFILES]
+    species.extend(('bird', aliases) for aliases in (
+        '오리|duck', '닭|병아리|chicken|hen|rooster', '독수리|eagle', '새|bird',
+    ))
+    for index, (kind, aliases) in enumerate(species, 1):
+        matches = []
+        for pattern in (
+            rf'(?<![\w-])(?P<label>{aliases})[ \t]*(?P<count>{_PERSON_QUANTITY})[ \t]*마리',
+            rf'(?<![\w-])(?P<count>{_PERSON_QUANTITY})[ \t]*마리(?:의)?[ \t]*(?P<label>{aliases})(?![A-Za-z])',
+        ):
+            for match in re.finditer(pattern, text, re.I):
+                if NEGATION.match(text[match.end():]):
+                    continue
+                token = match['count']
+                count = int(token) if token.isdecimal() else _KOREAN_QUANTITIES[token]
+                matches.append((min(count, 24), match['label']))
+        if not matches:
+            continue
+        count, label = max(matches, key=lambda pair: pair[0])
+        for ordinal in range(1, count + 1):
+            yield kind, f'{kind}_{index}_{ordinal}', label if count == 1 else f'{label} {ordinal}'
+
+
 def _numbered_cast_key(label):
-    match = _NUMBERED_CAST_ROLE.fullmatch(str(label or '').strip())
+    value = str(label or '').strip()
+    match = _NUMBERED_CAST_ROLE.fullmatch(value) or _NUMBERED_ROLE_LABEL.fullmatch(value)
     if not match:
         return None
     noun = match[1].casefold()

@@ -2,6 +2,7 @@
 import math
 import math
 import re
+from functools import lru_cache
 
 
 def scene_seat_xy(support, desired, shared=False):
@@ -54,7 +55,7 @@ CATALOG = {
     'blackboard': (('칠판','화이트보드','blackboard','whiteboard','chalkboard'), [
         _box((0,0,.5),(1,.12,1)), _box((0,.08,.5),(.94,.04,.9),.8),
         _box((0,.13,.04),(1,.22,.06),1.2)]),
-    'table': (('테이블','식탁','책상','탁자','table','desk'), [_box((0,0,.78),(1,1,.12))]+_legs(.72)),
+    'table': (('테이블','식탁','책상','탁자','작업대','분류대','table','desk','workbench','sorting table'), [_box((0,0,.78),(1,1,.12))]+_legs(.72)),
     'chair': (('의자','안락의자','안락 의자','chair','armchair'), [_box((0,0,.48),(.9,.85,.12)), _box((0,-.38,.74),(.9,.1,.52))]+_legs(.42)),
     'sofa': (('소파','쇼파','sofa','couch'), [_box((0,0,.31),(1,.9,.5)),_box((0,-.4,.72),(1,.18,.55),.85),_box((-.45,0,.55),(.1,.9,.4),.85),_box((.45,0,.55),(.1,.9,.4),.85)]),
     'bed': (('침대','bed'), [_box((0,0,.3),(1,1,.35)),_box((0,-.43,.65),(1,.14,.65),.8),_box((0,-.24,.52),(.6,.25,.12),1.15)]),
@@ -64,7 +65,7 @@ CATALOG = {
         _box((0,-.35,.39),(1,.06,.78),.72)]),
     'retail_product': (('상품','포장 상품','packaged product'), [
         _box((0,0,.5),(1,1,1)),_box((0,.51,.55),(.78,.02,.55),1.27)]),
-    'basket': (('장바구니','쇼핑 바구니','shopping basket'), [
+    'basket': (('장바구니','쇼핑 바구니','바구니','shopping basket','basket'), [
         _box((0,0,.12),(.88,.88,.24)),_box((0,.46,.36),(.98,.08,.55)),
         _box((0,-.46,.36),(.98,.08,.55)),_box((-.46,0,.36),(.08,.90,.55)),
         _box((.46,0,.36),(.08,.90,.55)),_box((0,0,.91),(.94,.065,.08),.70),
@@ -433,6 +434,35 @@ CATALOG.update({
         _cyl((0,0,.51),(.59,.59,1)), _sphere((.30,0,.18),(.56,.58,.10),.55)]),
 })
 
+CATALOG.update({
+    'toolbox': (('toolbox','tool case','공구통','공구 상자'), [
+        _box((0, 0, .43), (1., 1., .86)), _box((0, 0, .88), (1., 1., .1), .70),
+        _box((0, 0, .97), (.40, .16, .06), .6)]),
+    'rolling_cart': (('카트', '운반대', '손수레', 'luggage cart', 'pushcart', 'trolley', 'cart'), [
+        _box((0, 0, .30), (.94, .90, .12)),
+        *[_sphere((x, y, .13), (.18, .22, .26), .55) for x in (-.37, .37) for y in (-.33, .33)],
+        *[_box((x, -.42, .64), (.08, .08, .64)) for x in (-.36, .36)],
+        _box((0, -.42, .95), (.79, .11, .1)),
+    ]),
+    'pedestal': (('받침대', '전시 받침', 'display plinth', 'pedestal', 'plinth'), [
+        _box((0, 0, .95), (1, 1, .1)), _box((0, 0, .48), (.76, .76, .86)),
+        _box((0, 0, .035), (1, 1, .07))]),
+    'microphone_stand': (('마이크 스탠드', '마이크 받침대', 'microphone stand', 'mic stand'), [
+        _cyl((0, 0, .045), (.92, .92, .09), .63),
+        _cyl((0, 0, .47), (.07, .07, .87)),
+        _sphere((0, .05, .93), (.14, .26, .14), 1.2),
+    ]),
+    'headphones': (('헤드폰', '헤드셋', 'headphones', 'headset'), [
+        _box((0, 0, .89), (.82, .32, .16)),
+        *[_box((x, 0, .64), (.16, .32, .48)) for x in (-.38, .38)],
+        *[_sphere((x, 0, .27), (.31, .86, .54), .68) for x in (-.33, .33)],
+    ]),
+    'traffic_cone': (('원뿔 표지', '안전 콘', '라바콘', 'traffic cone', 'training cone'), [
+        _box((0, 0, .05), (1., 1., .1), .65),
+        *[_cyl((0, 0, z), (width, width, .18), shade) for z, width, shade in (
+            (.18, .69, 1.), (.36, .56, 1.), (.54, .43, 1.3), (.72, .30, 1.), (.90, .18, 1.))],
+    ]),
+})
 CATALOG['subway_seat'] = (('지하철 좌석','subway seat'), CATALOG['bench'][1])
 
 def scene_prop_key(label):
@@ -443,7 +473,11 @@ def scene_prop_key(label):
             key = label['propType']
             return key if isinstance(key, str) and key in CATALOG else None
         label = label.get('label')
-    text = str(label or '').casefold()
+    return _catalog_key_for_label(str(label or '').casefold())
+
+
+@lru_cache(maxsize=1024)
+def _catalog_key_for_label(text):
     matches = []
     for key,(aliases, parts) in CATALOG.items():
         if key == 'book':
@@ -505,6 +539,7 @@ def scene_support_part_indices(subject):
     if scene_prop_key(subject) in ('chair','bench','subway_seat','sofa','bed','table','swivel_chair','treadmill','exercise_bench','driver_seat','nightstand') or scene_environment_type(subject)=='room':
         return [0]
     key=scene_prop_key(subject)
+    if key == 'rolling_cart':return [0]
     if key=='fridge':return [6]
     if key=='sink':return [2,3]
     if key=='retail_shelf':return [2]

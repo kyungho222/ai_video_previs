@@ -373,6 +373,12 @@ def inherit_action_positions(direction, *, source='', recover_invalid=False):
                 if len(evidence) == 1:
                     row = source_travel = evidence[0]
                     anchored = row.get('target')
+                    if action.get('target') == actor:
+                        # An actor cannot be the spatial reference of its own travel.
+                        action['target'] = None
+                        changes.append({'path': path + '.target', 'after': None,
+                                        'reason': 'source_locomotion_self_target_removed',
+                                        'eventId': row['eventId']})
                     can_bind = anchored in beat_start and action.get('target') in (None, anchored)
                     stationary = (isinstance(position, list) and len(position) == 3
                                   and position[:2] == beat_start[actor][:2])

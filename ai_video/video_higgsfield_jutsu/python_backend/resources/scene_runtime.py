@@ -66,8 +66,20 @@ def _scene_pose_animal(rig, kind, sample, frame):
                 part.location.z = position[2] + half * (1 - _scene_math.cos(angle))
                 part.rotation_euler.x = angle
         else:
-            continue
+            # Oral reaches add offsets to these parts after posing. Rebuild
+            # their rest transforms before solving the next frame.
+            part.location = position
+            part.rotation_euler = (0., 0., 0.)
         _pv_key(part, frame)
+
+
+def _scene_ground_animal(rig, floor):
+    from mathutils import Vector
+    # A nose, neck, or wing moving below its rest height is not a foothold.
+    feet = [part for name, part in rig['parts'].items() if name.endswith('_leg')]
+    if feet:
+        bottom = min((part.matrix_world @ Vector(corner)).z for part in feet for corner in part.bound_box)
+        rig['root'].location.z += max(0., floor - bottom)
 
 
 def _scene_apply_head(parts, sample, crouch, frame, *, center=None, bend=0., root=None):
@@ -336,6 +348,28 @@ def _scene_apply_human(rig, sample, frame, target=None, *, preserve_root=False):
     arm_action=sample.get('gesture_action') or sample['action']
     lowering=arm_action=='lower_arms' and sample.get('gesture_start') is not None
     pose=human_pose({**sample,'gesture_from':None} if lowering else sample)
+    reach_goal = None
+    hand_side = sample.get('gesture_hand') or 'right'
+    resolution = sample.get('targetResolution')
+    if resolution == 'supported_placement_goal':
+        reach_goal = sample.get('heldHands', {}).get(hand_side)
+    elif resolution == 'supported_pickup_goal':
+        reach_goal = target
+    lowering_now = 0.
+    if reach_goal is not None:
+        joint = pose['joints'][hand_side[0].upper() + '_Shoulder']
+        local_goal = rig['root'].matrix_world.inverted() @ Vector(reach_goal)
+        reach_progress = 1. if resolution == 'supported_placement_goal' else min(1., sample['gesture_phase'] * 3)
+        lowering_now = supported_reach_lowering(joint, local_goal) * reach_progress
+    if lowering_now or 'supportedLowering' in rig:
+        previous_frame, previous_lowering = rig.get('supportedLowering', (frame-1, 0.))
+        if previous_frame < frame:
+            # Release the temporary knee bend smoothly when the hand clears the surface.
+            lowering_now = max(lowering_now, previous_lowering - (frame - previous_frame) * .8 / 24)
+        rig['supportedLowering'] = (frame, lowering_now)
+        if lowering_now:
+            lowered = {**sample, 'locomotionLowering': sample.get('locomotionLowering', 0.) + lowering_now}
+            pose = human_pose({**lowered, 'gesture_from': None} if lowering else lowered)
     if rig.get('bodyExpressions'):
         bend, lift, head_pitch = _scene_expression_values(sample)
         _scene_expression_body(sample, pose, bend, lift)
@@ -796,6 +830,8 @@ def _scene_view_angles(setup, actors):
         return [(setup['azimuth']+a)%360 for a in (0,30,-30,60,-60,90,-90,120,-120,150,-150,180)]
     if policy['reference']=='world' or not actors:return [setup['azimuth']]
     heading=actors[0]['yaw']
+    if policy.get('view') == 'side' and setup['movement'] == 'track':
+        heading = actors[0].get('travelBodyYaw', heading)
     if (policy['reference'] == 'subject' and policy.get('frontAnchor') != 'body'
             and (policy.get('view') == 'front' or policy.get('view') == 'side' and setup['framing'] == 'close')):
         heading=actors[0].get('representativeYaw',heading)
@@ -832,16 +868,27 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames,interval=
     else:
         measured_frames = sorted(set([frames[0], frames[len(frames)//2], frames[-1]]))
     headings={k:[] for k in setup['focus']}
+    body_during_travel = {k: [] for k in setup['focus']}
+    prior_positions = {}
     for frame in measured_frames:
         scene.frame_set(frame);bpy.context.view_layer.update()
         for k in setup['focus']:
-            head=rigs[k]['parts'].get('Head')
-            if head:headings[k].append(_scene_math.degrees(head.matrix_world.to_euler().z))
+            head=rigs[k]['parts'].get('Head') or rigs[k]['parts'].get('head')
+            if head:
+                headings[k].append(_scene_math.degrees(head.matrix_world.to_euler().z))
+                if setup['movement'] == 'track' and (setup.get('directionPolicy') or {}).get('view') == 'side':
+                    root = rigs[k]['root'].matrix_world
+                    position = list(root.translation)[:2]
+                    if k in prior_positions and _scene_math.dist(position, prior_positions[k]) >= .025:
+                        body_during_travel[k].append(_scene_math.degrees(root.to_euler().z))
+                    prior_positions[k] = position
     scene.frame_set(old_frame);bpy.context.view_layer.update()
-    actors=[{'yaw':_scene_math.degrees(rigs[k]['root'].matrix_world.to_euler().z)}
-            for k in setup['focus'] if 'Head' in rigs[k]['parts']]
-    for actor,key in zip(actors,[k for k in setup['focus'] if 'Head' in rigs[k]['parts']]):
-        actor['representativeYaw']=_scene_representative_yaw(headings[key],actor['yaw'])
+    actors=[]
+    for key in setup['focus']:
+        if headings[key]:
+            yaw = _scene_math.degrees(rigs[key]['root'].matrix_world.to_euler().z)
+            actors.append({'yaw':yaw,'representativeYaw':_scene_representative_yaw(headings[key],yaw),
+                           'travelBodyYaw':_scene_representative_yaw(body_during_travel[key],yaw)})
     angles=_scene_view_angles(setup,actors)
     front_subject=(setup.get('directionPolicy') or {}).get('reference')=='subject' and (setup.get('directionPolicy') or {}).get('view')=='front'
     body_front=(setup.get('directionPolicy') or {}).get('frontAnchor')=='body'
@@ -1106,6 +1153,28 @@ def _scene_connected_camera_step(prior, destination, stage, distance):
         distance -= length
         point = goal
     return point
+
+
+def _inside_single_room_camera(position, target, rooms, *, margin=.20):
+    # Keep the authored view ray and enter the visible room before exposing a
+    # best-effort fit. A clamped coordinate could flip a side/rear shot.
+    if len(rooms) != 1:
+        return None
+    left, bottom, right, top = next(iter(rooms.values()))
+    usable = ((left + margin, right - margin), (bottom + margin, top - margin))
+    if not all(low < target[axis] < high for axis, (low, high) in enumerate(usable)):
+        return None
+    fractions = [1.]
+    for axis, (low, high) in enumerate(usable):
+        delta = position[axis] - target[axis]
+        if delta:
+            bound = high if delta > 0 else low
+            fractions.append((bound - target[axis]) / delta)
+    fraction = min(fractions)
+    if fraction >= 1. or fraction <= 0.:
+        return None
+    fixed = [end + (start - end) * fraction for start, end in zip(position, target)]
+    return fixed if sum((fixed[i] - target[i]) ** 2 for i in range(2)) >= .35 ** 2 else None
 
 
 def _scene_connected_camera_pose(scene, camera, position, target, points, stage, prior, *, keep_angle,
@@ -1788,6 +1857,25 @@ def _scene_build_camera(scene, rigs, plan):
                 last = min(scene.frame_end, round(beat['end'] * 24))
                 review_frames = sorted({round(frame + i * (last - frame) / 12) for i in range(13)})
                 interval = (beat['start'], beat['end'])
+                if (stage and not has_aperture_route and index and previous_position is not None
+                        and setup['movement'] == 'track' and setup.get('transition') != 'cut'
+                        and policy.get('reference') == 'subject' and policy.get('view') == 'side'
+                        and 'offset' not in policy and len(roots) == 1
+                        and setup['framing'] == preceding.get('framing')
+                        and setup['focus'] == preceding.get('focus')):
+                    # A reversal changes which body side faces the camera; it need
+                    # not send the camera across the performer or through a wall.
+                    heading = _scene_math.degrees(roots[0].matrix_world.to_euler().z)
+                    relative = previous_position - roots[0].matrix_world.translation
+                    prior_azimuth = _scene_math.degrees(_scene_math.atan2(relative.x, relative.y))
+                    sides = _scene_view_angles(setup, [{'yaw': heading}])
+                    nearest = min(sides, key=lambda angle: abs((angle - prior_azimuth + 180) % 360 - 180))
+                    preferred = {**setup, 'azimuth': nearest, 'end_azimuth': nearest}
+                    desired, aim = _scene_camera_pose(camera, scene, points, preferred, 0)
+                    if _scene_connected_camera_pose(scene, camera, desired, aim, points, stage, None,
+                                                    keep_angle=True, focus_roots=roots):
+                        setup = {**setup, '_continuousAzimuth': nearest}
+                    camera.data.lens = 50
                 setup,diagnostic=_scene_choose_camera_setup(camera,scene,rigs,setup,points,review_frames,
                     interval=interval)
                 resolved_setups[setup_key]=setup
@@ -1971,6 +2059,16 @@ def _scene_build_camera(scene, rigs, plan):
                         keep_angle=keep_angle, focus_roots=roots,
                         preferred=last_connected_position if fixed and lock_key not in connected_destinations else None,
                         previous_ray=previous_ray, rear_track=rear)
+                if (fitted is None and not has_aperture_route and setup['movement'] == 'track'
+                        and policy.get('reference') == 'subject' and policy.get('view') == 'side'
+                        and policy.get('lockAzimuth')):
+                    # Refit the current profile if the smoothed pose carried a wall
+                    # or the previous shot's target into this shot.
+                    camera.data.lens = 50
+                    desired, aim = _scene_camera_pose(camera, scene, visible_points, setup, u)
+                    fitted = _scene_connected_camera_pose(
+                        scene, camera, desired, aim, visible_points, stage, None,
+                        keep_angle=True, focus_roots=roots)
                 if fitted is None and connected_fit_points is not visible_points:
                     camera.data.lens = 50
                     fitted = _scene_connected_camera_pose(
@@ -1996,6 +2094,18 @@ def _scene_build_camera(scene, rigs, plan):
                     scene, camera, last_connected_position, previous_target, visible_points, stage,
                     last_connected_position, keep_angle=True, focus_roots=roots, preferred=last_connected_position,
                     previous_ray=previous_ray, rear_track=rear)
+            if (fitted is None and not has_aperture_route and len(roots)>1 and keep_angle
+                    and not exit_subject and setup['framing'] in ('wide', 'full', 'medium')):
+                # Preserve the authored side/rear angle. If a foreground object
+                # masks a torso, first fit all subjects inside the real room
+                # using head-level sightlines; full visibility is still audited.
+                camera.data.lens = 32
+                desired, aim = _scene_camera_pose(camera, scene, visible_points, setup, u)
+                fitted = _scene_connected_camera_pose(
+                    scene, camera, desired, aim, visible_points, stage, last_connected_position,
+                    keep_angle=True, focus_roots=roots, heads_only=True, rear_track=rear)
+                if fitted:
+                    motion_warnings.append({'frame':frame,'shot':index,'reason':'group_camera_in_room_fallback'})
             if fitted is None and not has_aperture_route and len(roots)>1 and not keep_angle:
                 # A fixture can mask a torso during group travel. Retain a real
                 # in-room camera and all projected bodies before relaxing the
@@ -2033,6 +2143,12 @@ def _scene_build_camera(scene, rigs, plan):
                     camera.data.lens = last_connected_lens
                 else:
                     camera.data.lens = 50
+                    if (not has_aperture_route and not scenic_shot and not exit_subject
+                            and not policy.get('allowOcclusion') and not policy.get('lockPosition')):
+                        in_room = _inside_single_room_camera(position, target, stage['rooms'])
+                        if in_room is not None:
+                            position = Vector(in_room)
+                            camera.data.lens = 18
                 motion_warnings.append({'frame': frame, 'shot': index, 'reason': 'connected_camera_path_blocked'})
             last_connected_position = position.copy()
             last_connected_lens = camera.data.lens
@@ -2992,6 +3108,45 @@ def _scene_apply_camera_gestures(scene, rigs, plan, posture_subjects):
             _pv_linear([rigs[ident]['root'], *rigs[ident]['parts'].values()])
 
 
+def _scene_oral_contact(scene, animal, prop, phase, frame, acquired=None):
+    import bpy
+    from mathutils import Vector
+
+    nose = animal['parts'].get('nose')
+    if nose is None:
+        return None
+    if acquired is None:
+        points = _scene_bounds([prop['root']], scene, 'full')
+        if not points:
+            return None
+        center = Vector([(min(p[i] for p in points) + max(p[i] for p in points)) / 2 for i in range(3)])
+        inv = animal['root'].matrix_world.inverted()
+        start = inv @ nose.matrix_world.translation
+        delta = (inv @ center) - start
+        if (Vector((delta.x, delta.y)).length > .42 or abs(delta.z) > max(.25, start.z * 1.06)):
+            return None
+        shift = delta * _prop_ease(phase)
+    else:
+        frame_at_contact, lowered = acquired
+        shift = Vector(lowered) * (1.-_prop_ease((frame-frame_at_contact)/(.48*24)))
+    for name, part in animal['parts'].items():
+        if name in ('head','nose','comb','mane','trunk') or name.endswith(('_ear','_antler')):
+            part.location += shift
+            _pv_key(part,frame)
+        elif name == 'neck':
+            part.location += shift*.5
+            _pv_key(part,frame)
+    bpy.context.view_layer.update()
+    if acquired is None:
+        gap = (nose.matrix_world.translation-center).length
+        return (gap, list(shift)) if gap <= .055 else None
+    points = _scene_bounds([prop['root']], scene, 'full')
+    center = Vector([(min(p[i] for p in points)+max(p[i] for p in points))/2 for i in range(3)])
+    prop['root'].location += nose.matrix_world.translation-center
+    _pv_key(prop['root'],frame)
+    return (0., list(shift))
+
+
 def _scene_key_ball_roll(rig, subject, sample, tracks, frame, t):
     from mathutils import Vector
     parts = rig['parts']
@@ -3139,6 +3294,9 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
                 rest_dimensions[subject['id']]=[b-a for a,b in zip(bounds['min'],bounds['max'])]
     fixture_timing = _scene_animate_fixtures(scene, rigs, plan, component_targets)
     grips, released_props, grip_history = {}, {}, []
+    oral_requirements = [row for row in plan.get('executionLinks', {}).get('requirements', ())
+                         if row['kind'] == 'oral_pickup']
+    oral_grips = {}
     previous_roots, motion_starts, root_continuity = {}, {}, []
     scene_resets = {_scene_math.ceil(shot['start'] * 24 - 1e-9) + 1 for shot in plan['scenes']
                     if (shot.get('continuity') or {}).get('mode') in ('time_jump', 'location_change')}
@@ -3392,6 +3550,19 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
                        if row['start']<=t<row['end']}
         used_hands={(actor,link.get('hand','right')):prop for prop,grip in grips.items()
                     for actor,link in grip['holders'].items()}
+        reserved_hands = contact_hands | {(actor, hand) for actor, request in requests.items()
+                                          for hand in request.get('hands', {})}
+        for actor, sample in samples.items():
+            prop = action_target(sample)
+            if (sample.get('pickupSupport') and sample.get('gesture_action') == 'hold'
+                    and actor not in grips.get(prop, {}).get('holders', {})):
+                eligible = available_prop_hands(actor, prop, sample.get('gesture_hand_specified'),
+                                                used_hands, reserved_hands)
+                if eligible:
+                    sample['gesture_hand'] = eligible[0]
+                    reserved_hands.add((actor, eligible[0]))
+                else:
+                    sample['pickupHandUnavailable'] = True
         handovers={}
         transfers={}
         for track in plan['tracks']:
@@ -3407,19 +3578,23 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
                     action_target(incoming)==prop and incoming.get('gesture_action')=='reach'
                     and incoming.get('sourceBeat')==track.get('sourceBeat'))):continue
             from mathutils import Vector
-            donor_hand=holders[donor].get('hand','right');receiver_hand=track.get('hand') or 'right'
-            participants=((donor,donor_hand),(receiver,receiver_hand))
-            if any((actor,hand) in contact_hands or (actor,hand) in handovers
-                   or used_hands.get((actor,hand),prop)!=prop
-                   or hand in requests.get(actor,{}).get('hands',{}) for actor,hand in participants):
+            donor_hand = holders[donor]['hand']
+            occupied_now = reserved_hands | handovers.keys()
+            if not available_prop_hands(donor, prop, donor_hand, used_hands, occupied_now):
                 continue
-            shoulders=[human_pose(samples[actor])['joints'][hand[0].upper()+'_Shoulder']
-                       for actor,hand in participants]
-            matrices=[rigs[actor]['root'].matrix_world for actor,_ in participants]
-            a,b=[matrix @ Vector(shoulder) for matrix,shoulder in zip(matrices,shoulders)]
-            goal=(a+b)/2
-            if not all(scene_arm_can_reach(matrix,shoulder,goal) for matrix,shoulder in zip(matrices,shoulders)):
+            matrices = [rigs[actor]['root'].matrix_world for actor in (donor, receiver)]
+            for receiver_hand in available_prop_hands(receiver, prop, track.get('hand'), used_hands, occupied_now):
+                participants = ((donor, donor_hand), (receiver, receiver_hand))
+                shoulders = [human_pose(samples[actor])['joints'][hand[0].upper() + '_Shoulder']
+                             for actor, hand in participants]
+                a, b = [matrix @ Vector(shoulder) for matrix, shoulder in zip(matrices, shoulders)]
+                goal = (a + b) / 2
+                if all(scene_arm_can_reach(matrix, shoulder, goal) for matrix, shoulder in zip(matrices, shoulders)):
+                    break
+            else:
                 continue
+            if incoming.get('ownership') == 'transfer' and action_target(incoming) == prop:
+                incoming['gesture_hand'] = receiver_hand
             transfers[(prop,receiver)]=participants
             preceding=[v['start'] for v in plan['tracks'] if v['subject']==receiver and v['action']=='reach'
                 and v.get('target')==prop and v.get('sourceBeat')==track.get('sourceBeat') and abs(v['end']-track['start'])<1e-6]
@@ -3460,7 +3635,7 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
                     target = Vector(tuple((min(p[i] for p in bounds) + max(p[i] for p in bounds)) / 2 for i in range(3)))
                     sample['targetResolution'] = 'object_center'
                     if ((target_id in supported_pickups or target_id in released_props) and target_id not in grips
-                            and (sample['action'] == 'bend' or
+                            and (sample.get('pickupSupport') or sample['action'] == 'bend' or
                                  (sample.get('posture') == 'sit' or sample['action'] == 'sit')
                                  and (sample.get('gesture_action') or sample['action']) in ('reach', 'hold'))):
                         sample['targetResolution'] = 'supported_pickup_goal'
@@ -3562,14 +3737,21 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
                         if surface and surface.get('horizontal') and surface.get('planar'):
                             prop_bounds=_scene_bounds([rigs[target_id]['root']],scene,'full')
                             radius=[(max(p[i] for p in prop_bounds)-min(p[i] for p in prop_bounds))/2 for i in range(3)]
-                            local=support['root'].matrix_world.inverted() @ Vector(origin)
+                            support_inverse = support['root'].matrix_world.inverted()
+                            offset = prop_link.get('contactOffset', [0, 0, 0])
+                            side = hand[0].upper()
+                            shoulder = human_pose(sample)['joints'][side + '_Shoulder']
+                            # Mount the landing point under the active shoulder, inside the
+                            # surface inset by the prop's evaluated footprint in support space.
+                            local = support_inverse @ (rig['root'].matrix_world @ Vector(shoulder) + Vector(offset))
+                            footprint = [support_inverse @ point for point in prop_bounds]
                             low,high=scene_support_bounds(subject_by_id[sample['releaseTarget']])
                             for i in (0,1):
-                                padding=min((high[i]-low[i])/2,max(radius[:2])/support['root'].scale[i])
-                                local[i]=max(low[i]+padding,min(high[i]-padding,local[i]))
+                                half_extent = (max(p[i] for p in footprint) - min(p[i] for p in footprint)) / 2
+                                padding = min((high[i] - low[i]) / 2, half_extent)
+                                local[i] = max(low[i] + padding, min(high[i] - padding, local[i]))
                             goal=list(support['root'].matrix_world @ local)
                             goal[2]=surface['height']+radius[2]
-                            offset=prop_link.get('contactOffset',[0,0,0])
                             wrist=[a-b for a,b in zip(goal,offset)]
                             weight=_prop_ease(sample.get('gesture_phase',1))
                             sample['heldHands'][hand]=_scene_mix(origin,wrist,weight)
@@ -3626,8 +3808,7 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
                     parts['tail'].rotation_euler.z=.3*_scene_math.sin(t*8) if active else 0;_pv_key(parts['tail'],frame)
                 if s['kind'] in ('quadruped','bird') and sample['action'] not in ('jump','fly','fall'):
                     bpy.context.view_layer.update()
-                    bottom=min((part.matrix_world @ Vector(c)).z for part in parts.values() for c in part.bound_box)
-                    root.location.z+=max(0.,sample['position'][2]-bottom)
+                    _scene_ground_animal(rig, sample['position'][2])
                 _pv_key(root, frame)
         if grip_targets:
             bpy.context.view_layer.update()
@@ -3773,11 +3954,30 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
                 record['maximumError']=max(record['maximumError'],round(error,4))
                 if error>.06:
                     record['reason']='foot_could_not_reach'
+        for cue in oral_requirements:
+            actor, item = cue['subject'], cue['target']
+            if not cue['start'] <= t < cue['end'] or item in grips:
+                continue
+            acquired = oral_grips.get(item)
+            # A reach request only becomes custody after measured muzzle contact.
+            if cue['start'] + .85 < t and acquired is None:
+                continue
+            bpy.context.view_layer.update()
+            contact = _scene_oral_contact(scene, rigs[actor], rigs[item], (t-cue['start'])/.6, frame, acquired)
+            if contact is not None:
+                gap, lowering = contact
+                if acquired is None:
+                    oral_grips[item] = (frame, lowering)
+                    grip_history.append({'frame':frame,'time':t,'prop':item,'before':[],'after':[actor],
+                                         'evidence':'measured_muzzle_contact','contactDistances':{actor:gap}})
+                rigs[item].setdefault('attachmentSamples',{})[frame] = [actor]
+            else:
+                rigs[item].setdefault('attachmentSamples',{})[frame] = []
         for ident,binding in worn.items():
             rigs[ident].setdefault('wornSamples',{})[frame]=binding['actor']
         if grip_targets:
             for s in plan['subjects']:
-                if s['kind']=='prop' and s['id'] in grip_targets:
+                if s['kind']=='prop' and s['id'] in grip_targets and s['id'] not in oral_grips:
                     rigs[s['id']].setdefault('attachmentSamples',{})[frame] = sorted(grips.get(s['id'],{}).get('holders',{}))
                     rigs[s['id']].setdefault('attachmentHands',{})[frame] = {
                         actor:grip.get('hand','right') for actor,grip in grips.get(s['id'],{}).get('holders',{}).items()}

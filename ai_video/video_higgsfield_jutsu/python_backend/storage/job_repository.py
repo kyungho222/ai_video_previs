@@ -194,6 +194,24 @@ class VideoJobs:
                 db.execute("SELECT * FROM wan_jobs WHERE id=?", (job_id,)).fetchone()
             )
 
+    def import_completed(self, job):
+        """Register an already received MP4 without placing it in the generation queue."""
+        job_id, source = job["id"], json.dumps(job["source"], sort_keys=True)
+        options = json.dumps(job["options"], sort_keys=True)
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            previous = db.execute("SELECT state,source FROM wan_jobs WHERE id=?", (job_id,)).fetchone()
+            if previous:
+                if previous["state"] != "completed" or previous["source"] != source:
+                    raise ValueError("로컬 영상 작업 ID가 기존 작업과 충돌합니다.")
+                return
+            db.execute(
+                "INSERT INTO wan_jobs(id,source,options,state,provider_id,message,lease,created,metadata)"
+                " VALUES(?,?,?,'completed',NULL,?,NULL,?,?)",
+                (job_id, source, options, job.get("message") or self.completion_message,
+                 float(job["created"]), self.encode_metadata(job["metadata"])),
+            )
+
     def recent(self):
         with self.db() as db:
             return [

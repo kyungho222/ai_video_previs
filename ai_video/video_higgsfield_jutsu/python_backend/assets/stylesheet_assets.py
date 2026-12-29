@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import logging
 from pathlib import PurePosixPath
 import re
+from time import monotonic
 from urllib.parse import quote
 
 import httpx
@@ -138,7 +139,7 @@ class StylesheetCatalog:
         return {'items': items, 'enabled': True,
                 'nextOffset': offset + limit if len(rows) > limit else None}
 
-    def _download(self, scope, filename):
+    def _download(self, scope, filename, *, sheet_id=None):
         # Never accept directory traversal or a client-selected remote path.
         if (not isinstance(filename, str) or not filename or len(filename) > 255
                 or PurePosixPath(filename).name != filename or filename in ('.', '..')
@@ -147,26 +148,45 @@ class StylesheetCatalog:
         if PurePosixPath(filename).suffix.lower() not in ('.png', '.jpg', '.jpeg', '.webp', '.bmp'):
             raise StylesheetError('지원하지 않는 디자인시트 이미지 형식입니다.')
         url = scope.base_url + quote(filename, safe='')
-        # Only retry failed connections. An HTTP response or a download failure
-        # continues through the existing error handling.
-        for attempt in (1, 2):
+        # A third attempt is reserved for a TLS handshake timeout on the second attempt.
+        attempt_limit = 2
+        for attempt in (1, 2, 3):
+            started = monotonic()
+            connection = {'stage': 'connect', 'tcp_ms': None}
+
+            def trace(event, _info):
+                if event == 'connection.connect_tcp.complete':
+                    connection['tcp_ms'] = round((monotonic() - started) * 1000)
+                elif event == 'connection.start_tls.started':
+                    connection['stage'] = 'tls_handshake'
+
             try:
-                return self._download_once(scope, url)
+                return self._download_once(scope, url, trace=trace)
             except (httpx.ConnectError, httpx.ConnectTimeout) as error:
-                retrying = attempt == 1
-                logger.warning('[stylesheet] HTTPS 가져오기 실패 · host=%s · stage=connect · HTTP=None · %s · 시도 %s/2 · %s',
-                               scope.host, type(error).__name__, attempt, '재시도 예정' if retrying else '종료')
+                if (attempt == 2 and connection['stage'] == 'tls_handshake'
+                        and isinstance(error, httpx.ConnectTimeout)):
+                    attempt_limit = 3
+                retrying = attempt < attempt_limit
+                logger.warning(
+                    '[stylesheet] HTTPS 연결 실패 · host=%s · sheet=%s · stage=%s · HTTP=None · %s'
+                    ' · 경과=%sms · TCP 연결=%s · 연결 제한=10초 · 시도 %s/%s · %s',
+                    scope.host, sheet_id if sheet_id is not None else '-', connection['stage'],
+                    type(error).__name__, round((monotonic() - started) * 1000),
+                    f"{connection['tcp_ms']}ms" if connection['tcp_ms'] is not None else '미확인',
+                    attempt, attempt_limit, '재시도 예정' if retrying else '종료',
+                )
                 if not retrying:
                     raise StylesheetError('디자인시트 웹서버에서 이미지를 가져오지 못했습니다.', 502) from None
 
-    def _download_once(self, scope, url):
+    def _download_once(self, scope, url, *, trace):
         stage, status = 'request', None
         try:
             # No FTP fallback, insecure TLS bypass, environment proxy credentials
             # or redirects to a different origin. Only the DB-owned image URL.
             with httpx.Client(timeout=httpx.Timeout(8, connect=10), follow_redirects=False, trust_env=False,
                               transport=self.http_transport) as client:
-                with client.stream('GET', url, headers={'Accept-Encoding':'identity'}) as response:
+                with client.stream('GET', url, headers={'Accept-Encoding':'identity'},
+                                   extensions={'trace': trace}) as response:
                     status = response.status_code
                     if status != 200:
                         detail = {403:'디자인시트 이미지 접근이 거부되었습니다.',
@@ -224,8 +244,8 @@ class StylesheetCatalog:
                   'updatedAt': str(row['updated_at']) if row['updated_at'] else None}
         # Reuse the same image validation and original-byte storage as local uploads.
         try:
-            asset = self.assets.import_shared(source, lambda: self._download(scope, row['image_path']),
-                TYPE_ROLES[row['type']], row['image_path'],
+            asset = self.assets.import_shared(
+                source, lambda: self._download(scope, row['image_path'], sheet_id=ident), TYPE_ROLES[row['type']], row['image_path'],
                 label=row['category_name'], appearance=(row['intro'] or '')[:1000])
         except AssetError as error:
             raise StylesheetError(str(error)) from None

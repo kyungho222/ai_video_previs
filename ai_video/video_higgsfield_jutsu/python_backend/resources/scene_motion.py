@@ -99,6 +99,13 @@ def upper_body_reach_offset(shoulder, target, limit=.15):
     return [v*amount/max(1e-9,distance) for v in delta]
 
 
+def supported_reach_lowering(shoulder, target, limit=.36):
+    """Lower the torso only as much as needed to reach down with a bent arm."""
+    planar = _scene_math.dist(shoulder[:2], target[:2])
+    vertical_reach = max(0., .54**2 - planar**2)**.5
+    return min(limit, max(0., shoulder[2] - target[2] - vertical_reach))
+
+
 def camera_step(previous, desired, velocity, dt, max_speed, max_acceleration):
     """Continuous camera motion in world units, independent of Blender APIs."""
     def limit(vector, maximum):
@@ -694,7 +701,9 @@ def execution_sample_frames(plan, first, last, fps=24):
     """Include camera/action boundaries, not only a few arbitrary fractions."""
     frames = {first, last}
     for row in [*plan.get('scenes', []), *plan.get('tracks', []),
-                *(plan.get('executionLinks') or {}).get('contacts', [])]:
+                *(plan.get('executionLinks') or {}).get('contacts', []),
+                *(row for row in (plan.get('executionLinks') or {}).get('requirements', ())
+                  if row['kind'] in ('oral_pickup','ground_roll'))]:
         start, end = row['start'], row['end']
         for time in (start, (start + end) / 2, end):
             frame = int(round(time * fps)) + first
@@ -880,6 +889,12 @@ def held_prop_targets(plan, samples, links, time=None):
     return targets
 
 
+def available_prop_hands(actor, prop, preferred, occupied, reserved):
+    """Return eligible sides in preference order, preserving an authored side."""
+    return tuple(side for side in ((preferred,) if preferred else ('right', 'left'))
+                 if (actor, side) not in reserved and occupied.get((actor, side), prop) == prop)
+
+
 def update_prop_grips(plan, samples, links, hands, contact_points, time, *, placement_ready=None,
                       transfer_ready=None):
     """Maintain confirmed ownership until a matching release or handover."""
@@ -907,6 +922,7 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time, *, plac
         target = action_target(sample)
         if ((sample.get('gesture_action') or sample['action']) == 'hold' and sample.get('ownership')!='release' and subjects[actor]['kind']=='human'
                 and target in subjects and subjects[target]['kind']=='prop' and target not in moving
+                and not sample.get('pickupHandUnavailable')
                 and (sample.get('gesture_start') is None
                      or time < sample['gesture_start'] + sample['gesture_duration'] - 1e-8)):
             if actor in links.get(target,{}).get('releasedHolders',[]) and sample.get('ownership')!='transfer':continue
@@ -1042,6 +1058,32 @@ def measured_contact_validation(plan, frames, pair_reports=(), grip_history=()):
         checks.append({'subject':link['subject'],'target':link['target'],'hand':link['hand'],'measuredSamples':len(values),
             'status':'unverified' if not required or len(values)!=len(required) else 'observed' if max(values)<=link['tolerance'] else 'missing'})
     for requirement in plan.get('executionLinks',{}).get('requirements',[]):
+        kind = requirement['kind']
+        first, last = requirement['start'], requirement['end']
+        actor, target = requirement['subject'], requirement['target']
+        if kind == 'oral_pickup':
+            contact = next((event for event in grip_history if event['prop']==target
+                            and event.get('evidence')=='measured_muzzle_contact'
+                            and event.get('after')==[actor] and first <= event['time'] < last
+                            and event.get('contactDistances',{}).get(actor,float('inf')) <= .055),None)
+            samples = [(row['time'], item.get('ownership')) for row in frames
+                       if first <= row['time'] < last for item in row['subjects'] if item['id']==target]
+            after = [owners for t,owners in samples if contact and t>=contact['time']]
+            status = ('observed' if contact and after and all(owners==[actor] for owners in after)
+                      else 'missing' if samples and (not contact or after) else 'unverified')
+            checks.append({'kind':kind,'subject':actor,'target':target,'status':status,
+                           'measuredSamples':len(samples),'contactAt':contact['time'] if contact else None})
+        elif kind == 'ground_roll':
+            samples = [(row['time'], item['worldPosition'], item['worldBounds']['min'][2]-row.get('groundHeight',0.), item.get('ownership'))
+                       for row in frames if first-1e-6 <= row['time'] <= last+1/24+1e-6
+                       for item in row['subjects'] if item['id']==actor and item.get('worldBounds')]
+            covered = len(samples)>=2 and samples[0][0]-first <= .12 and last-samples[-1][0] <= .12
+            distance = _scene_math.dist(samples[0][1][:2],samples[-1][1][:2]) if len(samples)>=2 else 0.
+            ground = bool(samples) and all(not owners and abs(z)<.065 for _,_,z,owners in samples)
+            status = ('observed' if ground and distance>=requirement['expectedDistance']-.12 else 'missing'
+                      ) if covered else 'unverified'
+            checks.append({'kind':kind,'subject':actor,'target':target,'status':status,
+                           'measuredSamples':len(samples),'distance':distance})
         if requirement['kind'].startswith('unsupported_') and any(k in requirement['kind'] for k in ('contact','anchor','seat')):
             checks.append({'subject':requirement['subject'],'target':requirement['target'],'status':'unsupported','reason':requirement['kind']})
     return {'passed':all(c['status']=='observed' for c in checks), 'checks':checks,

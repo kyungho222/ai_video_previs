@@ -227,7 +227,11 @@ def audit_measurement_requirements(plan, frames, direction, source):
         if goal != original_goal:
             facts['originalPredicate'] = original_goal
         if (goal not in KINDS or len(ids) != 2
-                or subjects.get(ids[0]) != 'human' or ids[0] == ids[1]
+                or (subjects.get(ids[0]) != 'human' and not (
+                    goal in ('acquire', 'retain') and any(
+                        cue.get('kind') == 'oral_pickup' and (cue.get('subject'), cue.get('target')) == tuple(ids)
+                        for cue in plan.get('executionLinks', {}).get('requirements', ()))))
+                or ids[0] == ids[1]
                 or (ids[1] not in subjects and (goal, ids[1]) != ('gaze', 'camera'))
                 or (goal != 'gaze' and subjects.get(ids[1]) != 'prop')
                 or not shots or set(beats) != {shot['sourceBeat'] for shot in shots}

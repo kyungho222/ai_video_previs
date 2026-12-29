@@ -69,6 +69,27 @@ class UsageHistory:
             db.execute('INSERT INTO history_jobs VALUES(?,?,?) ON CONFLICT(job_id) DO UPDATE SET data=excluded.data',
                        (identifier,json.dumps(redact(record),ensure_ascii=False),created or time.time()))
 
+    def was_deleted(self, job_id):
+        with self.db() as db:
+            return db.execute('SELECT 1 FROM history_deleted WHERE job_id=?',(job_id,)).fetchone() is not None
+
+    def import_transferred(self, record, usage):
+        """Merge a completed remote snapshot without resurrecting deleted jobs."""
+        job_id = record['jobId']
+        if not re.fullmatch(UUID, job_id) or record.get('state') != 'completed':
+            raise ValueError('완료된 프리비즈 History 레코드가 아닙니다.')
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT 1 FROM history_deleted WHERE job_id=?',(job_id,)).fetchone():
+                return False
+            db.execute('INSERT INTO history_jobs VALUES(?,?,?) ON CONFLICT(job_id) DO UPDATE SET data=excluded.data',
+                       (job_id, json.dumps(redact(record),ensure_ascii=False), float(record['createdAt'])))
+            for row in usage:
+                if isinstance(row, dict) and isinstance(row.get('id'), str):
+                    db.execute('INSERT OR IGNORE INTO history_usage VALUES(?,?,?)',
+                               (row['id'], job_id, json.dumps(redact(row,usage=True),ensure_ascii=False)))
+        return True
+
     def latest_session_submission(self, session_id):
         with self.db() as db:
             row=db.execute("SELECT data,created FROM history_jobs WHERE json_extract(data,'$.sessionId')=? "

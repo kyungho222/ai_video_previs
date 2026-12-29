@@ -1091,11 +1091,15 @@ def _is_clause_subject(line,actor):
 def normalize_object_sizes(design,request,changes):
     """Resolve units against existing assets before support, ownership and camera planning."""
     from .scene_contract import validate_physical_sizes
+    from ..resources.scene_animals import animal_geometry, animal_reference_height
+
     validate_physical_sizes(design['subjects'])
-    reference_heights={'human':1.94,'quadruped':1.17,'bird':1.17}
     for obj in design['subjects']:
-        reference=reference_heights.get(obj['kind'])
-        if reference is None:continue  # Prop dimensions already use metres.
+        kind = obj['kind']
+        if kind == 'prop' or kind != 'human' and obj.get('geometryLocked'):
+            continue
+        reference = 1.94 if kind == 'human' else max(
+            center[2] + size[2] / 2 for center, size in animal_geometry(kind, obj['label']).values())
         lines=[line for line in re.split(r'[\n;]+',request) if _is_clause_subject(line,obj)]
         heights=[];scales=[]
         for line in lines:
@@ -1108,6 +1112,13 @@ def normalize_object_sizes(design,request,changes):
             after=[heights[0]/reference]*3;reason='source_explicit_height_units'
         elif scales and min(scales)==max(scales) and not heights:
             after=[scales[0]]*3;reason='source_explicit_asset_scale'
+        elif (not heights and not scales and kind == 'quadruped'
+                and (natural := animal_reference_height(kind, obj['label']))
+                and not re.search(r'새끼|아기|어린|성체|성장|거대|작은|큰|키|크기|배율|'
+                                  r'\b(?:baby|young|tiny|giant|height|scale)\b',
+                                  ' '.join([obj['label'], *lines]), re.I)):
+            after = [natural / reference] * 3
+            reason = 'unspecified_animals_use_species_proportions'
         elif mode=='dimensions':
             after=[before[2]/reference]*3;reason='authored_height_metres_to_rig_scale'
         elif (mode=='scale' or mode is None and max(before)==min(before)) and not heights and not scales and not any(re.search(r'거인|소인|거대|아주\s*작|큰|작은|\b(?:giant|tiny|large|small|huge|miniature)\b',line,re.I) for line in lines):

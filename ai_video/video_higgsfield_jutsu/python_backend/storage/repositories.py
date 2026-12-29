@@ -17,7 +17,17 @@ FEATURE_ROOT = Path(__file__).resolve().parents[2]
 def runtime_base(root):
     """Keep injected roots isolated and store default runtime data beside the feature."""
     root = Path(root)
-    return FEATURE_ROOT.parent if root.resolve() == FEATURE_ROOT else root
+    if root.resolve() != FEATURE_ROOT:
+        return root
+    handoff_base = os.getenv("PREVIS_HANDOFF_RUNTIME_BASE")
+    if os.getenv("PREVIS_HANDOFF_EXPORT") == "1":
+        if not handoff_base or not Path(handoff_base).is_absolute():
+            raise ValueError("운영 History 전송은 마운트와 분리된 절대 임시 경로가 필요합니다.")
+        base = Path(handoff_base).resolve()
+        if base.is_relative_to(FEATURE_ROOT.parent) or FEATURE_ROOT.parent.is_relative_to(base):
+            raise ValueError("운영 History 임시 경로는 배포 폴더 밖이어야 합니다.")
+        return base
+    return FEATURE_ROOT.parent
 
 
 class PrevisJobRepository(Protocol):

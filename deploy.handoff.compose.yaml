@@ -1,0 +1,18 @@
+# Optional production profile. MP4s and scene metadata use the container's working layer.
+services:
+  video:
+    environment:
+      PREVIS_HANDOFF_EXPORT: '1'
+      PREVIS_HANDOFF_RUNTIME_BASE: /tmp/previs-handoff
+      PREVIS_HANDOFF_OUTBOX_DIR: /var/lib/previs-handoff-outbox
+      JUTSU_AUTH_BROWSER_PROFILE: /tmp/previs-handoff/runtime/data/jutsu-browser-profile
+    volumes:
+      - type: bind
+        source: ./ai_video/runtime
+        target: /app/ai_video/runtime
+        read_only: true
+      - type: volume
+        source: previs-handoff-outbox
+        target: /var/lib/previs-handoff-outbox
+volumes:
+  previs-handoff-outbox:

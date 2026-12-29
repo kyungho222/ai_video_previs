@@ -307,7 +307,10 @@ async def propose_scoped_repair(request, job, design, source, issues, emit, *, r
     if not affected:
         return None
     sections = _sections(source)
-    wire = direction_wire_schema(sections=[], object_registry={'objects': direction['subjects'], 'candidateIds': []})
+    # The scoped response contains partial edits. Validate the merged data
+    # against the execution contract, including its optional nested fields.
+    wire = direction_wire_schema(sections=[], strict=False,
+                                 object_registry={'objects': direction['subjects'], 'candidateIds': []})
     fields = wire['properties']['beats']['items']['properties']
     values = [{**field, 'required': [], 'minProperties': 1}
               for field in (fields['camera'], fields['actions']['items'])]
@@ -360,10 +363,35 @@ async def propose_scoped_repair(request, job, design, source, issues, emit, *, r
     audit['response'] = {key:response[key] for key in ('id','model','status','output_text','output') if key in response}
     try:
         result = extract_scene_object(response)
-        if contract_issues(result, schema):
-            raise ValueError('invalid scoped repair')
+        edit_schema = schema['properties']['edits']
+        envelope = obj({'edits': {**edit_schema, 'items': {}}})
+        if contract_issues(result, envelope):
+            raise ValueError('invalid scoped repair envelope')
         audit['edits'] = result['edits']
-        revised = apply_scoped_edits(direction, result['edits'], affected, fields, design)
+        candidates = []
+        rejected = []
+        for edit_index, edit in enumerate(result['edits']):
+            invalid = contract_issues(edit, edit_schema['items'])
+            if invalid:
+                rejected.append({'index': edit_index, **invalid[0]})
+                continue
+            candidates.append((edit_index, edit))
+        revised = direction
+        for edit_index, edit in candidates:
+            action_index = edit['actionIndex']
+            matching = [other for _, other in candidates if other['beat'] == edit['beat']
+                        and other['actionIndex'] == action_index]
+            if action_index != -2 and len(matching) > 1:
+                rejected.append({'index': edit_index, 'message': 'ambiguous duplicate edit'})
+                continue
+            try:
+                revised = apply_scoped_edits(revised, [edit], affected, fields, design)
+            except (ValueError, TypeError, KeyError) as error:
+                rejected.append({'index': edit_index, 'message': str(error)})
+        if rejected:
+            audit['rejectedEdits'] = rejected
+            if revised == direction:
+                raise ValueError(f'invalid scoped repair: {rejected[0]["message"]}')
     except (ValueError,TypeError,KeyError) as error:
         audit.update(status='rejected',reason=str(error))
         raise

@@ -44,6 +44,43 @@ def spatial_schema(*, strict=False):
     return schema
 
 
+def _implicit_room_wall(row, area, walls, source, referenced):
+    """Existing room boundaries satisfy generic walls inferred from an interior."""
+    return (area['kind'] == 'interior' and bool(walls) and not referenced
+            and row['kind'] == 'architecture' and not row.get('imageId') and not row.get('objectId')
+            and re.search(r'(?:벽면|벽체|벽$|\bwall\b)', row['label'], re.I) is not None
+            and not re.search(r'벽|칸막이|\b(?:wall|partition)\b', source, re.I))
+
+
+def _open_work_zone(area, source):
+    from ..resources.scene_props import scene_prop_key
+
+    label, quote = area['label'].strip(), area['sourceQuote']
+    if not quote or quote not in source:
+        return False
+    # A separated corridor still requires its own traversable topology.
+    anchor = re.fullmatch(r'(.+?)\s+(?:주변|근처|곁|옆|앞|뒤|양옆|구역)', label)
+    if anchor and scene_prop_key(anchor[1]):
+        reference = anchor[1]
+    elif re.fullmatch(r'(?:이동\s*통로|통로|작업\s*구역|대기\s*구역|대기선|이동로|'
+                      r'aisle|lane|work zone|waiting area|queue line)', label, re.I):
+        reference = label
+    else:
+        return False
+    if reference not in quote:
+        return False
+    related = [sentence for sentence in re.split(r'[.!?\n]', source) if reference in sentence]
+    if any(re.search(r'별도|독립|다른\s*(?:방|공간)|벽|출입구|게이트|문을\s*(?:열|통과)|'
+                     r'복도|계단|이어(?:진|지|서)|다른\s*층|'
+                     r'\b(?:separate|door|wall|hallway|stairs|leads?\s+to)\b', line, re.I)
+           for line in related):
+        return False
+    return bool(re.search(re.escape(reference) + r'(?:의|에서|에|을|를)?\s*'
+                          r'(?:양쪽|양편|양옆|한쪽|옆|곁|주변|근처|가운데|바깥|앞|뒤)'
+                          r'|\b(?:side|edge|middle|outside)\s+(?:of\s+)?(?:the\s+)?'
+                          + re.escape(reference) + r'\b', quote, re.I))
+
+
 def normalize_spatial_design(proposal, job):
     """Project model output onto the execution contract and retain discarded evidence."""
     from ..scene.contract_validation import contract_issues
@@ -101,6 +138,22 @@ def normalize_spatial_design(proposal, job):
                 seen.add(ident)
             rows.append(row)
 
+    source_text = job.get('scenePrompt') or job.get('request', '')
+    interior = [row for row in normalized['areas'] if row['kind'] == 'interior']
+    linked = {row[key] for row in normalized['openings'] for key in ('from', 'to')}
+    subareas = [row for row in interior if row['id'] not in linked and not row['imageId']
+                and _open_work_zone(row, source_text)]
+    rooms = [row for row in interior if row not in subareas]
+    if len(rooms) == 1 and subareas:
+        parent = rooms[0]['id']
+        merged = {row['id']: row for row in subareas}
+        for group in ('environment', 'shots'):
+            for row in normalized[group]:
+                if row['area'] in merged:
+                    row['area'] = parent
+        normalized['areas'] = [row for row in normalized['areas'] if row['id'] not in merged]
+        evidence['openWorkZones'] = {key: {**row, 'parentArea': parent} for key, row in merged.items()}
+
     areas = {row['id'] for row in normalized['areas']}
     for group, keys in (('openings', ('from', 'to')), ('environment', ('area',)), ('shots', ('area',))):
         retained = []
@@ -122,6 +175,7 @@ SPATIAL_INSTRUCTIONS = '''
 Before planning action beats, populate spatialDesign with one stable area per distinct space, both interior
 and visible exterior. Include all major background features, including static furnishings and outdoor features
 even if nobody interacts with them. Give trees, shrubs and flowers separate entries when requested.
+An aisle, queue or work zone inside one room is relative staging, not a separate interior area.
 Do not duplicate cast. When a registered prop also forms the environment, include its exact objectId
 to assign both roles to the same entity; use an empty objectId for distinct new items. Put features in environment
 with relative placement only. Do not repeat the same area or object per scene. Reuse registered IDs in opening.objectId for
@@ -306,7 +360,12 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
     registered = {row['id']: row for row in plan['subjects']}
     left, bottom, right, top = space['bounds']
     if primary not in room_bounds:
-        room_bounds[primary] = _box(min(left-1,-3), min(bottom-1,-2.5), max(right+1,3), max(top+1,2.5))
+        wide_focus = max((sum(registered.get(ident, {}).get('kind') == 'human'
+                              for ident in shot['camera']['focus']) for shot in plan['scenes']
+                          if shot['camera'].get('framing') == 'wide'), default=0)
+        margin = 1 + min(.9, .18 * max(0, wide_focus - 3)) if len(areas) == 1 else 1
+        room_bounds[primary] = _box(min(left-margin,-3), min(bottom-margin,-2.5),
+                                    max(right+margin,3), max(top+margin,2.5))
     indoor = room_bounds[primary]
     walls = list(space.get('walls', ()))
     openings = list(space.get('openings', ()))
@@ -526,6 +585,10 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
             issues.append({'kind':'environment_reference','id':ident})
             continue
         used.add(ident)
+        if _implicit_room_wall(row, areas[area], walls, source,
+                               ident in references or any(shot.get('targetId') == ident for shot in proposal['shots'])):
+            environment_recoveries.append({'id': ident, 'area': area, 'reason': 'existing_room_boundary'})
+            continue
         x,y,a,b = room_bounds[area]
         ordinal = sum(obj['area']==area for obj in environment)
         u,v = {'left':(.23,.55), 'right':(.77,.55), 'back':(.5,.76), 'center':(.5,.52), 'edge':(.8,.8)}[row['placement']]
@@ -616,7 +679,17 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
             shot_proposals.append({'sourceCard':card,'area':next(iter(targets)),
                                    'targetId':'','mode':'pan_to_space'})
             existing_pans.add(card)
+    from .source_camera_cues import source_tracks_performer
+
     camera_cards = {row.get('sourceCard', index) for index, row in enumerate(plan['scenes'])}
+    performer_cards = set()
+    for index, row in enumerate(plan['scenes']):
+        card = row.get('sourceCard', index)
+        focused_people = [registered[key] for key in row['camera']['focus']
+                          if registered.get(key, {}).get('kind') == 'human']
+        if (focused_people and 0 <= card < len(cards)
+                and source_tracks_performer(cards[card]['text'], focused_people)):
+            performer_cards.add(card)
     for shot in shot_proposals:
         area, card = shot['area'], shot['sourceCard']
         if area not in room_bounds or card not in camera_cards:
@@ -632,7 +705,7 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
         shared_view = re.search(r'함께\s*(?:보|담)|같이\s*(?:보|담)|한\s*화면|'
                                 r'\b(?:same frame|together|also visible)\b', quote, re.I)
         if ((group_view or target_is_actor) and (camera_on_people or shot['mode'] == 'environment_only')
-                or shot['mode'] == 'environment_only' and shared_view):
+                or shot['mode'] == 'environment_only' and (shared_view or card in performer_cards)):
             # Composition context must not replace the performer or an insert.
             continue
         rect=room_bounds[area]

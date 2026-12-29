@@ -309,3 +309,50 @@ def reconcile_measured_possession(coverage, audit, holds):
     if resolved:
         coverage.update(issues=remaining, status='issues_found' if remaining else 'no_gaps_detected',
                         measuredResolutions=resolved)
+
+def apply_measured_oral_custody(plan, runtime, validation, source):
+    """Keep scene-end custody aligned with the sampled owner of an oral grip."""
+    from math import ceil
+    from ..scene.scene_execution_links import _is_clause_subject
+
+    reports = (validation.get('contacts') or {}).get('checks', ())
+    verified = {(row['subject'], row['target']): row['contactAt']
+                for row in reports if row.get('kind') == 'oral_pickup'
+                and row.get('status') == 'observed' and row.get('contactAt') is not None}
+    if not verified:
+        return []
+    cues = [row for row in plan.get('executionLinks', {}).get('requirements', ())
+            if row['kind'] == 'oral_pickup' and (row['subject'],row['target']) in verified]
+    subjects = {row['id']: row for row in plan['subjects']}
+    samples = (runtime.get('screenComposition') or {}).get('samples', ())
+    by_frame = {row['frame']:row for row in samples}
+    changes = []
+    for index, shot in enumerate(plan['scenes']):
+        # Use the last rendered frame inside this interval, not the first
+        # frame of the next shot, even for non-frame-aligned boundaries.
+        endpoint = ceil(shot['end'] * 24 - 1e-9)
+        sample = by_frame.get(endpoint)
+        if sample is None or sample['time'] < shot['start']:
+            continue
+        observed = {item['id']: item.get('ownership') for item in sample['subjects']}
+        for cue in cues:
+            owner, prop = cue['subject'], cue['target']
+            acquired = verified[(owner, prop)]
+            if not acquired <= sample['time'] < cue['end'] or observed.get(prop) != [owner]:
+                continue
+            goals = shot.setdefault('continuity', {}).setdefault('heldAfter', [])
+            former = [goal for goal in goals if goal['prop'] == prop]
+            authored_conflict = any(goal['owner'] != owner and goal.get('sourceQuote')
+                                    and goal['sourceQuote'] in source and goal['owner'] in subjects
+                                    and _is_clause_subject(goal['sourceQuote'], subjects[goal['owner']])
+                                    for goal in former)
+            changes.append({'shot':index,'sourceCard':shot.get('sourceCard'),'time':sample['time'],
+                            'owner':owner,'prop':prop,'evidence':'measured_muzzle_contact',
+                            'contactAt':acquired,'authoredConflict':authored_conflict,'previous':former})
+            if authored_conflict:
+                continue
+            quote = next((goal['sourceQuote'] for goal in former if goal.get('sourceQuote')
+                          and goal['sourceQuote'] in source and _is_clause_subject(goal['sourceQuote'], subjects[owner])), '')
+            shot['continuity']['heldAfter'] = [goal for goal in goals if goal['prop'] != prop]
+            shot['continuity']['heldAfter'].append({'owner':owner,'prop':prop,'sourceQuote':quote})
+    return changes

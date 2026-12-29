@@ -94,7 +94,7 @@ DIRECTION_SCHEMA['properties']['beats']['items']['properties']['cameraShots'] = 
     'minItems':2,'maxItems':4}
 
 
-def direction_wire_schema(*,source=None,object_registry=None,sections=None,assets=(),group_cards=False):
+def direction_wire_schema(*,source=None,object_registry=None,sections=None,assets=(),group_cards=False,strict=True):
     # Shared Python schema fragments are separate JSON fields on the wire.
     # deepcopy preserves aliases, so field-specific enums could restrict labels.
     def detach(value):
@@ -184,7 +184,8 @@ def direction_wire_schema(*,source=None,object_registry=None,sections=None,asset
                 require_all(child)
         elif 'array' in types:
             require_all(schema['items'])
-    require_all(result)
+    if strict:
+        require_all(result)
     return result
 
 
@@ -536,6 +537,104 @@ def prepare_direction(value, adjustments=None):
     return result
 
 
+def _restore_source_placement(actions, text, subjects, owners, holding_hands):
+    from ..scenario.sections import mask_dialogue
+    from ..resources.scene_props import scene_support_is_planar
+    from .scene_execution_links import _is_clause_subject
+
+    props = [row for row in subjects if row.get('kind') == 'prop']
+    for clause in re.split(r'[.!?;\n]', mask_dialogue(text)):
+        placement = re.search(r'내려\s*놓|내려\s*놓았|(?<![가-힣])놓(?:는|는다|으며|고|은)', clause)
+        if not placement or re.search(r'않|말고|금지|시늉|척|싶', clause):
+            continue
+        items = [row for row in props if re.search(
+            rf'(?<![가-힣]){re.escape(row["label"])}\s*(?:을|를)(?![가-힣])', clause[:placement.start()])]
+        supports = [row for row in props if re.search(
+            rf'(?<![가-힣]){re.escape(row["label"])}\s*(?:의\s*)?(?:위|상판)\s*에',
+            clause[:placement.start()]) and scene_support_is_planar(row)]
+        actors = [row for row in subjects if row.get('kind') == 'human'
+                  and _is_clause_subject(clause[:placement.start()], row)]
+        if len(actors) != 1 or len(items) != 1 or len(supports) != 1:
+            continue
+        actor, item, support = actors[0]['id'], items[0]['id'], supports[0]['id']
+        if item == support or owners.get(item) != actor:
+            continue
+        holds = [row for row in actions if row.get('subject') == actor and row.get('action') == 'hold'
+                 and row.get('target') == item]
+        if len(holds) != 1 or holds[0].get('ownership') not in (None, 'keep') or holds[0].get('releaseTarget'):
+            continue
+        # This authored grip already begins with possession. Resolve its
+        # explicitly requested endpoint before compiling later custody.
+        hold = holds[0]
+        hold.update(ownership='release', releaseTarget=support, hand=holding_hands.get(item) or hold.get('hand'))
+        yield {'reason': 'source_placement_releases_current_holder', 'subject': actor, 'target': item,
+               'support': support, 'sourceQuote': clause.strip()}
+
+
+def _schedule_source_handover(actions, text, subjects, owners, holding_hands, span):
+    from .scene_execution_audit import source_handover_requests
+
+    humans = [row for row in subjects if row.get('kind') == 'human']
+    props = [row for row in subjects if row.get('kind') == 'prop']
+    transfers = {}
+    for quote, giver, receiver, prop in source_handover_requests(text, humans, props):
+        prop_actions = [(i, row) for i, row in enumerate(actions) if row.get('target') == prop]
+        pickups = [i for i, row in prop_actions if row.get('subject') == giver and row.get('action') == 'hold'
+                   and row.get('ownership') in (None, 'keep')]
+        receives = [i for i, row in prop_actions if row.get('subject') == receiver and row.get('action') == 'hold'
+                    and row.get('ownership') in (None, 'keep')]
+        if len(receives) > 1 or owners.get(prop) not in (None, giver):
+            continue
+        receive = receives[0] if receives else len(actions)
+        if any(row.get('ownership') == 'transfer' for _, row in prop_actions):
+            continue
+        if any(row.get('action') == 'hold' and row.get('subject') not in (giver, receiver)
+               for _, row in prop_actions):
+            continue
+        if owners.get(prop) != giver and (len(pickups) != 1 or pickups[0] >= receive):
+            continue
+        if any(i < receive and row.get('subject') == giver and row.get('ownership') == 'release'
+               for i, row in prop_actions):
+            continue
+        following = [i for i, row in prop_actions if row.get('subject') == receiver
+                     and i > receive and row.get('ownership') == 'release']
+        if len(following) > 1 or span < 9 / 24 or set((receive, *following)).intersection(transfers):
+            continue
+        occupied = {holding_hands.get(item, 'right') for item, owner in owners.items()
+                    if owner == receiver and item != prop}
+        occupied.update(row.get('hand') or 'right' for row in actions
+                        if row.get('subject') == receiver and row.get('target') != prop
+                        and action_channel(row.get('action'), row.get('bodyPart')) == 'gesture')
+        if receives:
+            receiving = actions[receive]
+            hand = receiving.get('hand') or 'right'
+        else:
+            # Use the literal receiving actor and an existing, unique donor grip.
+            # The Blender contact test still decides if possession changed.
+            if any(row.get('subject') == receiver and
+                                action_channel(row.get('action'), row.get('bodyPart')) == 'gesture'
+                                for row in actions):
+                continue
+            hand = next((side for side in ('right', 'left') if side not in occupied), None)
+            if hand is None or 'both' in occupied:
+                continue
+            actor = next(row for row in humans if row['id'] == receiver)
+            receiving = {'subject': receiver, 'action': 'hold', 'target': prop, 'hand': hand,
+                         'position': actor['position'][:], 'yaw': actor['yaw'], 'role': 'performer'}
+            actions.append(receiving)
+        if hand in occupied or 'both' in occupied:
+            continue
+        # Contact and holder changes remain subject to the regular runtime
+        # verification. These phases only establish their requested order.
+        receiving['ownership'] = 'transfer'
+        lower = 0.0 if owners.get(prop) == giver else .52
+        upper = .81 if following else 1.0
+        transfers[receive] = (lower, upper)
+        if following:
+            transfers[following[0]] = (upper, 1.0)
+        yield quote, giver, receiver, prop, dict(transfers)
+
+
 def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=None,source_text=None):
     """Project beats before existing bounded completion repair, keeping useful data.
 
@@ -655,6 +754,17 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
                 receiver.update(action='hold',target=prop,ownership='transfer',releaseTarget=None,hand=preferred)
                 if adjustments is not None:adjustments.append({'beat':index,'reason':'transfer_on_receiving_holder',
                     'prop':prop,'receiver':receiver['subject'],'before':before,'after':deepcopy([donor,receiver])})
+        card = beat.get('card')
+        excerpt = source_sections[card]['text'] if type(card) is int and 0 <= card < len(source_sections) else ''
+        placement_changes = list(_restore_source_placement(actions, excerpt, subjects, owners, held_hands))
+        if adjustments is not None:
+            adjustments.extend({**row, 'beat': index} for row in placement_changes)
+        handover_phases = {}
+        for quote, giver, receiver, prop, phases in _schedule_source_handover(actions, excerpt, subjects, owners, held_hands, span):
+            handover_phases.update((id(actions[i]), phase) for i, phase in phases.items())
+            if adjustments is not None:
+                adjustments.append({'beat': index, 'reason': 'source_handover_order', 'sourceQuote': quote,
+                                    'subject': giver, 'receiver': receiver, 'prop': prop})
         expanded=[]
         for action_index, action in enumerate(actions):
             pair=(action.get('subject'),action.get('target'))
@@ -762,6 +872,9 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
                 slot,count=gesture_slots[action_index]
                 start = cursor + span * slot / count
                 finish = end if slot == count - 1 else cursor + span * (slot + 1) / count
+            if id(action) in handover_phases:
+                lower, upper = handover_phases[id(action)]
+                start, finish = cursor + span * lower, cursor + span * upper
             if (action.get('ownership')=='release' and action.get('releaseTarget')
                     and abs(finish-duration)<1e-9 and finish-start>=3/24):
                 # Also covers a standalone release of an initially held prop.

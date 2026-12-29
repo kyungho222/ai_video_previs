@@ -133,34 +133,6 @@ export function bindUsageDatabaseToggle(toggle, label) {
 
 export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSettings, previsChatModel, refreshChatModels, localConsole = false}) {
   const $ = id => document.getElementById(id);
-  const guideDirectoryButton = $('create-spatial-guide-directory');
-  const guideDirectoryStatus = $('spatial-guide-directory-status');
-  const guideDirectoryEndpoint = '/api/console/spatial-guide-directory';
-  if (guideDirectoryButton && guideDirectoryStatus && apiUrl(guideDirectoryEndpoint) !== guideDirectoryEndpoint) {
-    guideDirectoryButton.hidden = false;
-    guideDirectoryButton.addEventListener('click', async () => {
-      const {db_name, chatbotid} = getWorkSettings();
-      if (!db_name || !chatbotid) {
-        guideDirectoryStatus.textContent = 'dbname과 chatbotid를 입력하세요.';
-        return;
-      }
-      guideDirectoryButton.disabled = true;
-      guideDirectoryStatus.textContent = '공간 가이드 샘플 저장 중…';
-      try {
-        const result = await request(guideDirectoryEndpoint, {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({db_name, chatbotid}),
-        });
-        const state = result.created ? '폴더 생성 및 샘플 저장 완료' : '샘플 이미지 확인 완료';
-        guideDirectoryStatus.textContent = state + ' · ' + result.samplePath;
-      } catch (error) {
-        guideDirectoryStatus.textContent = error.message;
-      } finally {
-        guideDirectoryButton.disabled = false;
-      }
-    });
-  }
   const previsTasks = createPrevisTasks(sessionStorage, 'previs.activeJobs.v2:' + location.pathname);
   const jobChoices = new Map();
   const jobPicker = document.createElement('select');

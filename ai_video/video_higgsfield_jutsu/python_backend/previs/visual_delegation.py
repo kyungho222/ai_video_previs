@@ -33,12 +33,12 @@ def _windows(issues, shots):
         yield issue, match
 
 
-def _split_camera_findings(issues, shots):
+def _split_scene_findings(issues, shots):
     """Keep separate, explicitly identified shots independently reviewable."""
     for issue in issues:
         text = issue.get('message') or ''
         markers = list(re.finditer(r'(?:씬|장면|scene)\s*(\d+)', text, re.I))
-        if issue.get('path') != 'renderedVideo.camera' or len(markers) < 2 or markers[0].start() > 3:
+        if issue.get('path') not in ('renderedVideo.camera', 'renderedVideo.motion') or not markers or markers[0].start() > 3:
             yield issue
             continue
         segments = []
@@ -48,10 +48,60 @@ def _split_camera_findings(issues, shots):
             if len(matching) != 1:
                 break
             shot = matching[0]
+            times = issue.get('times') or ()
+            if len(markers) == 1 and times and any(
+                    not isinstance(t, (int, float)) or t < shot['start'] - 1e-6 or t > shot['end'] + 1e-6
+                    for t in times):
+                break
+            if issue.get('path') == 'renderedVideo.motion' and len(markers) > 1 and times and (
+                    any(type(t) not in (int, float) or not math.isfinite(t) for t in times)
+                    or max(times) <= shot['start'] or min(times) >= shot['end']):
+                break
             end = markers[index + 1].start() if index + 1 < len(markers) else len(text)
             segments.append({**issue, 'message':text[marker.start():end].strip(),
                              'times':[shot['start'], shot['end']]})
         yield from segments if len(segments) == len(markers) else [issue]
+
+
+_JUMP = re.compile(r'점프|도약|뛰어\s*오르|\b(?:jump\w*|leap\w*|takeoff)\b', re.I)
+_JUMP_LANDING = re.compile(r'착지|내려[오온]|\b(?:land\w*|touchdown)\b', re.I)
+_JUMP_MISSING = re.compile(r'보이지|않|없|누락|불분명|\b(?:missing|absent|not visible|does not|unclear|no)\b', re.I)
+
+
+def _jump_visually_verified(design, shot, runtime, *, quality=False):
+    projection = runtime.get('screenComposition') or {}
+    if projection.get('source') != 'evaluated_blender_geometry' or len(shot['camera']['focus']) != 1:
+        return False
+    actor, = shot['camera']['focus']
+    jumps = [track for track in design['tracks'] if track['subject'] == actor and track['action'] == 'jump'
+             and shot['start'] <= track['start'] < track['end'] <= shot['end']]
+    if len(jumps) != 1:
+        return False
+    jump = jumps[0]
+    if quality and jump['end'] - jump['start'] > 1.4:
+        return False
+    minimum_rise = .35 if quality else .12
+    feet_samples = []
+    for frame in projection.get('samples', ()):
+        time = frame['time']
+        if not jump['start'] - 1e-6 <= time <= jump['end'] + 1/24 + 1e-6:
+            continue
+        obj = next((row for row in frame['subjects'] if row['id'] == actor), {})
+        joints = obj.get('joints') or {}
+        box = obj.get('bbox')
+        if (not obj.get('rendered') or not obj.get('headVisible') or not box
+                or not (0 <= box[1] < box[3] <= 1)
+                or not {'L_Foot', 'R_Foot'} <= joints.keys()):
+            continue
+        feet_samples.append((time, [joints[side][2] for side in ('L_Foot', 'R_Foot')]))
+    if (len(feet_samples) < 3 or feet_samples[0][0] > jump['start'] + .085
+            or feet_samples[-1][0] < jump['end'] - .085):
+        return False
+    before, after = feet_samples[0][1], feet_samples[-1][1]
+    return (abs(before[0] - before[1]) <= .08 and abs(after[0] - after[1]) <= .08
+            and all(abs(a - b) <= .08 for a, b in zip(before, after))
+            and any(all(peak - max(a, b) >= minimum_rise for peak, a, b in zip(airborne, before, after))
+                    for _, airborne in feet_samples[1:-1]))
 
 
 def _framing_verified(shot, runtime):
@@ -343,6 +393,32 @@ def _measured_detail(job, issue, shot, runtime, section, common):
     return None, issue
 
 
+def _cast_review_evidence(job, design, runtime, issue):
+    if issue.get('path') != 'renderedVideo.cast':
+        return issue
+    compiled = {row['id'] for row in design.get('subjects', ()) if row['kind'] == 'human'}
+    registry = (job.get('objectRegistry') or {}).get('objects', ())
+    required = {row['id'] for row in registry if row['kind'] == 'human' and row['required']}
+    if not required or not compiled:
+        return issue
+    shots = design.get('scenes', ())
+    visible = {}
+    for frame in runtime.get('screenComposition', {}).get('samples', ()):
+        index = frame.get('shot')
+        if type(index) is not int or not 0 <= index < len(shots):
+            continue
+        card = shots[index].get('sourceCard', index)
+        heads = visible.setdefault(card, set())
+        heads.update(row['id'] for row in frame.get('subjects', ())
+                     if row['id'] in required and row.get('intersectsFrame') is True
+                     and row.get('headVisible') is True and row.get('rendered') is True)
+    return {**issue, 'castEvidence': {
+        'registeredRequired': len(required), 'compiledRequired': len(compiled & required),
+        'missingFromExecution': sorted(required - compiled),
+        'visibleHeadIdsBySourceCard': {card: sorted(ids) for card, ids in sorted(visible.items())},
+    }}
+
+
 def classify_visual_details(job, issues):
     design = job.get('sceneDesign') or {}
     source = job.get('request') or job.get('scenePrompt') or ''
@@ -380,7 +456,8 @@ def classify_visual_details(job, issues):
 
     matched_pullbacks = {row['shot'] for row in measured_rear_pullbacks(design, runtime)
                          if row['status'] == 'matched'}
-    for issue, shot in _windows(_split_camera_findings(issues, shots), shots):
+    for issue, shot in _windows(_split_scene_findings(issues, shots), shots):
+        issue = _cast_review_evidence(job, design, runtime, issue)
         text = issue.get('message') or ''
         card = shot.get('sourceCard') if shot else None
         if type(card) is not int or not 0 <= card < len(cards):
@@ -389,6 +466,16 @@ def classify_visual_details(job, issues):
         section = cards[card]['text']
         common = {'stage': 'final', 'purpose': 'structure', 'completionTarget': 'final_video_model',
                   'sourceCards': [card], 'time': [shot['start'], shot['end']], 'validationStatus': 'unverified'}
+        jump_quality = (bool(re.search(r'높이|역동성|\b(?:height|dynamic)\w*\b', text, re.I))
+                        and bool(re.search(r'부족|미흡|\b(?:insufficient|weak|lacks?)\b', text, re.I)))
+        if (issue.get('path') == 'renderedVideo.motion' and _JUMP.search(section)
+                and (_JUMP.search(text) or _JUMP_LANDING.search(text)) and (_JUMP_MISSING.search(text) or jump_quality)
+                and not (_GAIT_FAILURE.search(text) or _OTHER_CAMERA_FAILURE.search(text)
+                         or _PROP_FAILURE.search(text) or _FACE_DETAIL.search(text))
+                and not re.search(r'회전|돌아|구르|손|카메라|타이밍|낮|짧|느리|\b(?:turn\w*|camera|timing|slow|low|short)\b', text, re.I)
+                and not (jump_quality and re.search(r'\d+(?:\.\d+)?\s*(?:cm|센티미터|m|미터)\b', section, re.I))
+                and _jump_visually_verified(design, shot, runtime, quality=jump_quality)):
+            continue
         if ((shot['start'], shot['end']) in touch_details
                 and issue.get('path') in ('renderedVideo.camera', 'renderedVideo.motion', 'renderedVideo.props')
                 and re.search(r'손(?:가락|의|동작|짓)|\b(?:hand motion|hand movement|finger)\b', text, re.I)

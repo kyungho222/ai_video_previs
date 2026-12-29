@@ -606,6 +606,10 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                 if connected := retry_spatial_passage_after_travel(job, design, blocking_source):
                     design = connected
                     emit('log', '[previs-spatial] 이동 보정 후 출입구와 실내외 경로 연결')
+        from .locomotion_repair import fit_natural_jump_timing
+        design, jump_timing = fit_natural_jump_timing(design, blocking_source, job['duration'])
+        if jump_timing:
+            job.setdefault('executionTimingRepairs', []).extend(jump_timing)
         from .source_camera_cues import apply_source_camera_cues
         from ..scene.scene_contract import SceneValidationError, validate_scene as validate_final_timeline
         candidate = deepcopy(design)
@@ -637,6 +641,31 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         if reading := open_initial_books(design, blocking_source):
             job.setdefault('directionAdjustments', []).extend(reading)
             emit('log', f'[previs-prop] 원문 기반 초기 펼침 상태 연결 · {len(reading)}건')
+    if not resume_prepared:
+        from .prop_handover_staging import repair_placed_handover
+        from .roll_acquisition import repair_roll_acquisition
+        from .route_clearance import repair_requested_lane_clearance
+
+        design, placed_handover = repair_placed_handover(design, blocking_source, job['duration'])
+        if placed_handover:
+            job.setdefault('directionAdjustments', []).extend(placed_handover)
+            emit('log', '[previs-prop] 지지면에 놓기와 후속 인계 동작 연결')
+
+        design, roll_acquisition = repair_roll_acquisition(design, blocking_source, job['duration'])
+        if roll_acquisition:
+            job.setdefault('directionAdjustments', []).extend(roll_acquisition)
+            emit('log', '[previs-prop] 바닥 이동과 입으로 획득하는 동작 연결')
+        design, clearance = repair_requested_lane_clearance(design, blocking_source, job['duration'])
+        if clearance:
+            job.setdefault('directionAdjustments', []).extend(clearance)
+            emit('log', f'[previs-motion] 원문 통로 비켜서기 · {len(clearance)}명')
+        from .source_camera_cues import include_full_shot_interaction_partners, preserve_profile_tracking_gait
+
+        full_shot_changes = include_full_shot_interaction_partners(design, blocking_source)
+        full_shot_changes.extend(preserve_profile_tracking_gait(design, blocking_source))
+        if full_shot_changes:
+            job.setdefault('cameraReframePlan', []).extend(full_shot_changes)
+            emit('log', f'[previs-camera] 측면 전신 구도 반영 · {len(full_shot_changes)}개 구간')
     gate_required_locomotion(job, blocking_source, design, emit)
     if not resume_prepared:
         from .hybrid_motion import prepare_motion
@@ -693,6 +722,20 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     job['serverSceneCorrection']['runtime'] = execution_result.get('serverCorrection', {})
     from .previs_reference import screen_order_changes
     runtime = job['serverSceneCorrection']['runtime']
+    from .event_states import apply_measured_oral_custody
+
+    if shot_custody := apply_measured_oral_custody(design, runtime, validation, blocking_source):
+        validation['sceneEndOwnership'] = shot_custody
+        if coverage := job.get('designCoverage'):
+            prior_gaps = coverage.get('issues', ())
+            updated_gaps = source_design_gaps(blocking_source, design)
+            resolved_keys = {(row['sourceCard'], row['prop']) for row in shot_custody if not row['authoredConflict']}
+            remaining = [issue for issue in prior_gaps
+                         if not (issue.get('kind') == 'source_possession_missing'
+                                 and (issue.get('sourceCard'), issue.get('target')) in resolved_keys
+                                 and issue not in updated_gaps)]
+            coverage.update(issues=remaining, status='issues_found' if remaining else 'no_gaps_detected')
+        emit('log', f'[previs-state] 실측 소유권을 씬 종료 상태에 반영 · {len(shot_custody)}건')
     if job.get('eventStateDesign'):
         from .event_states import reconcile_measured_possession, record_execution_states
         record_execution_states(job, design, control_holds, runtime)

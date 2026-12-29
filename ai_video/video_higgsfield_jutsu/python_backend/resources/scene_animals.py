@@ -19,6 +19,20 @@ _QUADRUPED_PROFILES = (
 )
 
 
+_QUADRUPED_REFERENCE_HEIGHTS = (.70, .43, 1.82, 1.43, 1.63, .80, .67, .43, 1.22, 2.88)
+
+
+def _quadruped_species(label):
+    name = label.strip().casefold().replace("_", " ").replace("-", " ")
+    return next((i for i, (pattern, _) in enumerate(_QUADRUPED_PROFILES)
+                 if re.search(r"(?:^|\s)(?:" + pattern + r")(?=$|\s|\d|[이가은는])", name)), None)
+
+
+def animal_reference_height(kind, label):
+    species = _quadruped_species(label) if kind == 'quadruped' else None
+    return _QUADRUPED_REFERENCE_HEIGHTS[species] if species is not None else None
+
+
 def animal_geometry(kind, label):
     """Return named primitives facing local +Y, with legs based at Z=0."""
     name = label.strip().casefold().replace("_", " ").replace("-", " ")
@@ -44,8 +58,7 @@ def animal_geometry(kind, label):
         return parts
 
     # Korean labels may carry a role index or a case particle.
-    species = next((i for i, (pattern, _) in enumerate(_QUADRUPED_PROFILES)
-                    if re.search(r"(?:^|\s)(?:" + pattern + r")(?=$|\s|\d|[이가은는])", name)), 0)
+    species = _quadruped_species(label) or 0
     width, length, depth, shoulder, muzzle, ears, tail = _QUADRUPED_PROFILES[species][1]
     head_y = length * .45
     head_z = shoulder + depth * (.80 if species in (2, 3) else .55)

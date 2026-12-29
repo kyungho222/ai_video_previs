@@ -1558,7 +1558,11 @@ def assess_intent(direction, design, runtime, request, *, corrections=(), measur
                 elif selected:
                     status='matched'
             elif row.get('kind') == 'action':
-                represented = all(any((t['action'] == value or value in ('look', 'gaze')
+                represented = all(any((t['action'] == value
+                                        or value == 'approach' and t.get('target')
+                                        and t['action'] in ('walk', 'run', 'move')
+                                        and (t.get('motion') or {}).get('mode') == 'approach'
+                                        or value in ('look', 'gaze')
                                         and t.get('channel') == 'gaze' and t.get('bodyPart') == 'head'
                                         and t.get('target') and t['action'] == 'turn')
                                        and t['subject'] == subject for t in tracks

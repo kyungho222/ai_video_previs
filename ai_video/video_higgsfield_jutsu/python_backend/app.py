@@ -138,13 +138,17 @@ class Service:
         if isinstance(self.agent, JutsuAgent):
             self.agent.archive = self.archive
         self.usage_history = self.repositories.history
-        self.usage_database = UsageDatabase(config, runtime_base(self.root) / 'runtime/data/usage-db-outbox.sqlite3')
+        outbox_root = config.get("PREVIS_HANDOFF_OUTBOX_DIR") if config.get("PREVIS_HANDOFF_EXPORT") == "1" else None
+        self.outbox_root = Path(outbox_root) if outbox_root else runtime_base(self.root) / "runtime/data"
+        self.usage_database = UsageDatabase(config, self.outbox_root / 'usage-db-outbox.sqlite3')
         self.scenarios = ScenarioSessions(runtime_base(self.root) / "runtime/data/scenario-sessions")
 
     async def maintain_media(self):
         while True:
             try:
                 await asyncio.to_thread(self.archive.cleanup)
+                if (handoff := getattr(self, 'history_handoff', None)) is not None and handoff.enabled:
+                    await asyncio.to_thread(handoff.cleanup_acknowledged)
                 manager = getattr(self, 'video_manager', None)
                 if manager is not None and hasattr(manager.assets, 'cleanup_shared'):
                     from .storage.runtime_cleanup import RuntimeCleanup
@@ -183,6 +187,8 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
         service.tasks.add(usage_delivery)
         voice_usage_delivery = asyncio.create_task(voice_usage_outbox.run())
         service.tasks.add(voice_usage_delivery)
+        if handoff.source:
+            service.tasks.add(asyncio.create_task(handoff.run()))
         for job in video_router.manager.store.unfinished():
             video_router.manager.ensure(job)
         try:
@@ -223,10 +229,15 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
     router.include_router(video_router)
     router.video = video_router.manager
     router.wan = router.video
+    from .storage.history_handoff import HistoryHandoff, handoff_router
+
+    handoff = service.history_handoff = HistoryHandoff(service, router.video)
+    if handoff.enabled:
+        router.include_router(handoff_router(handoff))
     from ai_video.voice_creator.app import create_voice_router
     from .assets.character_profiles import load_character_profiles
 
-    voice_usage_outbox = UsageDatabase(service.config, runtime_base(service.root) / "runtime/data/voice-usage-outbox.sqlite3")
+    voice_usage_outbox = UsageDatabase(service.config, service.outbox_root / "voice-usage-outbox.sqlite3")
     voice_router = create_voice_router(
         runtime_base(service.root) / "runtime/data/voice-assets", video_assets=router.video.assets,
         character_profiles=load_character_profiles, server_mode=service.config.get("PREVIS_STORAGE_MODE") == "server",

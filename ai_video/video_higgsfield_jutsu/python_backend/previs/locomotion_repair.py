@@ -5,7 +5,9 @@ import re
 
 from ..resources.scene_motion import face_camera_yaw, sample_track
 from ..scene.scene_contract import SceneValidationError, validate_scene
-from ..scene.scene_execution_audit import required_locomotion_checks, source_locomotion_events, source_pass_by_requests
+from ..scene.scene_execution_audit import (
+    prior_travel_origin, required_locomotion_checks, source_locomotion_events, source_pass_by_requests, travel_stops_in_card,
+)
 from .space_prototype.space import bounds, route
 
 
@@ -36,13 +38,13 @@ def _space(plan, actor, start, end):
                            if bounds(area.get('bounds'))}}
 
 
-def _movement_window(plan, event, old):
+def _movement_window(plan, event, old, stop_placeholders=()):
     card, actor = event['sourceCard'], event['subject']
     shots = [s for s in plan['scenes'] if s.get('sourceCard', 0) == card]
     if not shots:
         return None
     low, high = shots[0]['start'], shots[-1]['end']
-    blockers = sorted((t for t in plan['tracks'] if t is not old and t['subject'] == actor
+    blockers = sorted((t for t in plan['tracks'] if t is not old and t not in stop_placeholders and t['subject'] == actor
                        and t.get('channel') in (None, 'movement', 'posture') and t['action'] != 'idle'
                        and t['start'] < high and t['end'] > low), key=lambda t: t['start'])
     if old is not None:
@@ -57,7 +59,29 @@ def _movement_window(plan, event, old):
     return start, high
 
 
-def _destinations(plan, event, old, origin, yaw, end, seconds, *, passing=False):
+def _stop_placeholders(plan, actor, card, source):
+    from ..scenario.sections import mask_dialogue
+    from ..scene.scene_intent import source_scene_sections
+
+    cards = source_scene_sections(source)
+    section = mask_dialogue(cards[card]['text'] if 0 <= card < len(cards) else source)
+    if re.search(r'(?:옆|좌|우|왼|오른)쪽으로\s*(?:한\s*발|내딛|디디|딛|비키)|'
+                 r'\b(?:sidesteps?|steps? (?:to the side|sideways))\b', section, re.I):
+        return []
+    # A foot plant after travel often compiles to a targetless lateral step at
+    # its inherited root. It should not translate back to the departure point.
+    return [row for row in plan['tracks'] if row['subject'] == actor and row.get('sourceCard', 0) == card
+            and row['action'] == 'step_side' and not row.get('target') and not row.get('motion')
+            and not row.get('motionPath')
+            and math.dist(sample_track(plan, actor, row['start'])['position'][:2], row['position'][:2]) < .02]
+
+
+def _destinations(plan, event, old, origin, yaw, start, end, *, passing=False):
+    if event.get('returnToOrigin'):
+        departure = prior_travel_origin(plan, event['subject'], start)
+        if departure is not None and math.dist(origin[:2], departure[:2]) >= .12:
+            yield departure
+        return
     target = event.get('target') or (old or {}).get('target')
     motion = (old or {}).get('motion') or {}
     if target:
@@ -88,7 +112,8 @@ def _destinations(plan, event, old, origin, yaw, end, seconds, *, passing=False)
         return
     heading = math.radians(yaw)
     preferred = 3.2 if event['action'] == 'run' else 1.4
-    for distance in (min(4., preferred * seconds), min(2., preferred * seconds / 2)):
+    for cap in (4., 2., 1., .5):
+        distance = min(cap, preferred * (end - start))
         if distance >= .12:
             yield [origin[0] - math.sin(heading) * distance, origin[1] + math.cos(heading) * distance, origin[2]]
 
@@ -170,6 +195,71 @@ def _rebase_reserved_travel(job, plan, checks):
     return plan, changes
 
 
+def _align_return_headings(plan, checks, duration):
+    candidate = deepcopy(plan)
+    changes = []
+    for event in checks:
+        if not event.get('returnToOrigin') or event['trajectoryStatus'] != 'planned':
+            continue
+        track = candidate['tracks'][event['trackIndex']]
+        actor = track['subject']
+        origin = event['startPosition']
+        first_point = next(iter(track.get('motionPath') or (track['position'],)))
+        heading = face_camera_yaw(origin, first_point, track['yaw'])
+        turn = next((row for row in reversed(candidate['tracks']) if row['subject'] == actor
+                     and row.get('sourceCard', 0) == event['sourceCard'] and row['action'] == 'turn'
+                     and 0 <= track['start'] - row['end'] + 1e-6 <= .75
+                     and not row.get('target')), None)
+        if turn is None:
+            if track['yaw'] != heading:
+                track['yaw'] = heading
+                changes.append({'eventId': event['eventId'], 'subject': actor,
+                                'reason': 'face_the_return_path', 'after': {'yaw': heading}})
+            continue
+        if turn['yaw'] != heading or track['yaw'] != heading:
+            turn['yaw'] = track['yaw'] = heading
+            changes.append({'eventId': event['eventId'], 'subject': actor,
+                            'reason': 'face_the_return_path', 'after': {'yaw': heading}})
+    if not changes:
+        return plan, []
+    try:
+        return validate_scene(candidate, duration), changes
+    except SceneValidationError:
+        return plan, []
+
+
+def _preserve_return_turn_anchor(plan, events):
+    returns = {(row['sourceCard'], row['subject']) for row in events if row.get('returnToOrigin')}
+    if not returns:
+        return plan, []
+    result = deepcopy(plan)
+    corrections = []
+    for turn in result['tracks']:
+        actor = turn['subject']
+        if (turn['action'] != 'turn' or turn.get('bodyPart') == 'head' or turn.get('passage')
+                or (turn.get('sourceCard'), actor) not in returns
+                or turn.get('motion') or turn.get('motionPath')):
+            continue
+        without_turn = {**result, 'tracks': [row for row in result['tracks'] if row is not turn]}
+        anchor = sample_track(without_turn, actor, turn['start'])['position']
+        departure = prior_travel_origin(without_turn, actor, turn['start'])
+        # The turn inherited the return endpoint. It must rotate at the
+        # current root before the walking track covers the return distance.
+        if (departure is None or math.dist(turn['position'][:2], departure[:2]) > .12
+                or math.dist(anchor[:2], departure[:2]) < .12):
+            continue
+        before = turn['position']
+        turn['position'] = anchor[:]
+        for idle in result['tracks']:
+            if (idle['subject'] == actor and idle['action'] == 'idle' and idle['position'] == before
+                    and idle.get('sourceCard') == turn.get('sourceCard') and abs(idle['start'] - turn['end']) < 1e-6):
+                idle['position'] = anchor[:]
+        corrections.append({'sourceCard': turn['sourceCard'], 'subject': actor,
+                            'reason': 'return_turn_retains_previous_position',
+                            'before': before, 'after': anchor})
+    return (result, corrections) if corrections else (plan, [])
+
+
 def repair_required_travel(job, source, plan):
     registry = (job.get('objectRegistry') or {}).get('objects') or plan['subjects']
     if job.get('previsExecution') == 'spatial_v1' and 'sourceRequiredEvents' in job:
@@ -180,14 +270,16 @@ def repair_required_travel(job, source, plan):
     direction = job.get('sceneDirection') or {}
     passes = {(row['sourceCard'], row['subject'], row['target']): row
               for row in source_pass_by_requests(source, registry)}
+    plan, changes = _preserve_return_turn_anchor(plan, events)
     checks = required_locomotion_checks(events, direction, plan, source=source)
-    plan, changes = _rebase_reserved_travel(job, plan, checks)
+    plan, rebased = _rebase_reserved_travel(job, plan, checks)
+    changes.extend(rebased)
     if changes:
         checks = required_locomotion_checks(events, direction, plan, source=source)
-    rebased_events = {row['eventId'] for row in changes}
-    for checked in checks:
+    rebased_events = {row['eventId'] for row in rebased}
+    for checked in sorted(checks, key=lambda row: row['sourceCard']):
         if checked.get('reason') not in ('stationary_root', 'motion_window_too_short', 'locomotion_track_missing',
-                                          'planned_approach_not_reached', 'planned_pass_by_not_completed'):
+                                          'planned_approach_not_reached', 'planned_pass_by_not_completed', 'planned_return_not_reached'):
             continue
         before_checks = required_locomotion_checks(events, direction, plan, source=source)
         current = next(row for row in before_checks if row['eventId'] == checked['eventId'])
@@ -204,7 +296,9 @@ def repair_required_travel(job, source, plan):
         if old and (old.get('passage') or (not pass_request and (old.get('motion') or {}).get('mode') in
                     ('pass_by', 'follow', 'alongside', 'backward', 'sideways'))):
             continue
-        window = _movement_window(plan, current, old)
+        stop = travel_stops_in_card(source, current['sourceCard'], actor, plan['subjects'])
+        stop_placeholders = _stop_placeholders(plan, actor, current['sourceCard'], source) if stop else []
+        window = _movement_window(plan, current, old, stop_placeholders)
         if not window or window[1] - window[0] < 2 / 24:
             continue
         start, latest = window
@@ -219,7 +313,10 @@ def repair_required_travel(job, source, plan):
             latest = min(latest, max(old['end'], start + 1.5))
         if latest - start < 2 / 24:
             continue
-        space = _space(plan, actor, start, latest)
+        card_end = max(shot['end'] for shot in plan['scenes'] if shot.get('sourceCard', 0) == current['sourceCard'])
+        if stop:
+            latest = min(latest, card_end - .35)
+        space = _space(plan, actor, start, latest) if latest - start >= 2 / 24 else None
         if not space:
             continue
         state = sample_track(plan, actor, start)
@@ -228,7 +325,7 @@ def repair_required_travel(job, source, plan):
         headings = (_departure_headings(plan, current, old, start, yaw)
                     if current['eventId'] in rebased_events else (yaw,))
         destinations = (point for heading in headings
-                        for point in _destinations(plan, current, old, origin, heading, latest, latest - start,
+                        for point in _destinations(plan, current, old, origin, heading, start, latest,
                                                    passing=bool(pass_request)))
         for destination in destinations:
             try:
@@ -237,7 +334,9 @@ def repair_required_travel(job, source, plan):
             except ValueError:
                 continue
             length = sum(math.dist(a, b) for a, b in zip(path, path[1:]))
-            end = max(min(old['end'], latest) if old else start, start + length / speed)
+            minimum_end = start + length / speed
+            end = (max(start + .45, minimum_end) if stop or current.get('returnToOrigin')
+                   else max(min(old['end'], latest) if old else start, minimum_end))
             if end > latest + 1e-6:
                 continue
             end = min(end, latest)
@@ -250,7 +349,10 @@ def repair_required_travel(job, source, plan):
                 track['motionPath'] = path[1:-1]
             else:
                 track.pop('motionPath', None)
-            if pass_request:
+            if current.get('returnToOrigin'):
+                track['target'] = None
+                track.pop('motion', None)
+            elif pass_request:
                 track['motion'] = {'reference': 'target', 'mode': 'pass_by', 'distance': None,
                                    'evidence': pass_request['sourceQuote']}
             elif track['target'] and not track.get('motion'):
@@ -261,6 +363,8 @@ def repair_required_travel(job, source, plan):
             for i, existing in enumerate(candidate['tracks']):
                 if i == index:
                     continue
+                if existing in stop_placeholders:
+                    existing = {**existing, 'action': 'idle', 'position': destination[:], 'yaw': track['yaw']}
                 if speech_change and existing == speech_change[0]:
                     revised.append(speech_change[1])
                     continue
@@ -269,10 +373,34 @@ def repair_required_travel(job, source, plan):
                     if start - existing['start'] >= 1 / 24 - 1e-9:
                         revised.append({**existing, 'end': start})
                     if existing['end'] - end >= 1 / 24 - 1e-9:
-                        revised.append({**existing, 'start': end})
+                        tail = {**existing, 'start': end}
+                        if current.get('returnToOrigin') and math.dist(existing['position'][:2], origin[:2]) < .12:
+                            tail.update(position=destination[:], yaw=track['yaw'])
+                        revised.append(tail)
+                elif (current.get('returnToOrigin') and existing['subject'] == actor
+                      and existing['action'] == 'idle' and existing.get('sourceCard') == current['sourceCard']
+                      and end <= existing['start'] and math.dist(existing['position'][:2], origin[:2]) < .12):
+                    revised.append({**existing, 'position': destination[:], 'yaw': track['yaw']})
                 else:
                     revised.append(existing)
             candidate['tracks'] = sorted([*revised, track], key=lambda t: t['start'])
+            if stop and not any(other['subject'] == actor and other['action'] != 'idle'
+                                and other.get('channel') in (None, 'movement', 'posture')
+                                and end <= other['start'] < card_end for other in revised):
+                links = candidate.setdefault('executionLinks', {'attachments': [], 'contacts': [], 'requirements': []})
+                links['requirements'].append({'kind': 'stop', 'subject': actor, 'target': None,
+                                               'start': end, 'end': card_end})
+            for other in candidate['tracks']:
+                if other['subject'] != actor:
+                    continue
+                if other['action'] != 'jump' or other['start'] < end or other.get('target') or other.get('motion'):
+                    continue
+                prior = sample_track(plan, actor, other['start'])['position']
+                if math.dist(prior[:2], other['position'][:2]) < .02:
+                    # Re-anchor a stationary jump to the preceding root, preserving any vertical offset.
+                    updated = sample_track(candidate, actor, max(end, other['start'] - 1e-6))
+                    other.update(position=[*updated['position'][:2], updated['position'][2] + other['position'][2] - prior[2]],
+                                 yaw=updated['yaw'])
             try:
                 candidate = validate_scene(candidate, job['duration'])
             except SceneValidationError:
@@ -294,4 +422,46 @@ def repair_required_travel(job, source, plan):
                         cue.update(end=speech_change[1]['end'], implementation='approximate_previs_track')
             plan = candidate
             break
-    return plan, changes
+    final_checks = required_locomotion_checks(events, direction, plan, source=source)
+    plan, turn_changes = _align_return_headings(plan, final_checks, job['duration'])
+    return plan, [*changes, *turn_changes]
+
+
+def fit_natural_jump_timing(plan, source, duration):
+    """Keep a single in-place jump's airtime independent of the shot duration."""
+    from ..scenario.sections import mask_dialogue
+    from ..scene.scene_intent import source_scene_sections
+
+    cards = source_scene_sections(source)
+    candidate = deepcopy(plan)
+    changes = []
+    for track in candidate['tracks']:
+        card = track.get('sourceCard', 0)
+        if (track['action'] != 'jump' or track['end'] - track['start'] <= 1.4
+                or track.get('motionPath') or track.get('target') or track.get('motion')
+                or not 0 <= card < len(cards)):
+            continue
+        body = '\n'.join(line for line in mask_dialogue(cards[card]['text']).splitlines()
+                         if not re.match(r'\s*(?:#+|(?:씬|장면)\s*\d+)', line))
+        clauses = [text for text in re.split(r'(?<!\d)\.|\.(?!\d)|[!?。\n]', body)
+                   if re.search(r'점프|도약|뛰어\s*오르|\b(?:jump\w*|leap\w*)\b', text, re.I)]
+        if len(clauses) != 1 or re.search(
+                r'슬로\s*모션|느리게|천천히|반복|연속\s*(?:점프|도약)|\d\s*초|'
+                r'\b(?:slow(?:ly| motion)?|repeat\w*)\b', clauses[0], re.I):
+            continue
+        origin = sample_track(plan, track['subject'], track['start'])['position']
+        if math.dist(origin, track['position']) >= .02:
+            continue
+        before = deepcopy(track)
+        # The existing 45 cm jump has about 0.6 s of flight, or 1 s
+        # including its anticipation and landing phases.
+        middle = (track['start'] + track['end']) / 2
+        track.update(start=middle - .5, end=middle + .5)
+        changes.append({'reason': 'natural_in_place_jump_timing', 'before': before, 'after': deepcopy(track)})
+    if not changes:
+        return plan, []
+    candidate['tracks'].sort(key=lambda row: row['start'])
+    try:
+        return validate_scene(candidate, duration), changes
+    except SceneValidationError:
+        return plan, []

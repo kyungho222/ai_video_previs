@@ -598,7 +598,13 @@ def normalize_relation_references(design, relations):
                     ident=next(iter(matches));relation[field]=ident
                     if ident!=value:changes.append({'path':f'relations[{index}].{field}',
                         'before':value,'after':ident,'reason':'unique_registered_reference'})
-            if reason is None and relation['subject']==relation['target']:reason='self_reference'
+            if reason is None and relation['subject'] == relation['target']:
+                if (relation.get('kind') == 'unsupported' and not str(relation.get('evidence') or '').strip()
+                        and relation.get('distance') in (None, 0)):
+                    report['changes'].append({'path':f'relations[{index}]', 'before':deepcopy(original),
+                                              'after':None, 'reason':'empty_self_relation_removed'})
+                    continue
+                reason = 'self_reference'
         if reason:
             report['issues'].append({'stage':'relation_reference','relationIndex':index,'reason':reason,
                 'severity':'core','validationStatus':'unverified','original':deepcopy(original),'candidates':candidates})

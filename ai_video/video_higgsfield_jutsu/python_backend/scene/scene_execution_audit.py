@@ -142,7 +142,7 @@ _SOURCE_BLOCKING_ACTIONS = (
 _SOURCE_ACTOR = re.compile(r'(?<![\w-])([가-힣A-Za-z0-9_-]+(?:[ \t]+[A-Za-z0-9]+)?)(?:은|는|이|가)[ \t]+')
 _SOURCE_NEGATION = re.compile(r'않|금지|말라고|하지\s*말|(?:^|\s)안\s+|동작을\s*생략')
 _SOURCE_STAGING = re.compile(r'(?im)^\s*(?:[-*]\s*)?(?:씬|장면)\s*연출\s*[:：]')
-_TRAVEL_ENDINGS = (r'(?:가(?:다|고|며|서|다가|기|는)|간(?:다|다고| 뒤| 후)|갔(?:다|다가|고)|'
+_TRAVEL_ENDINGS = (r'(?:돌아(?:가(?:다|고|며|는)|간다|오(?:다|고|며|는)|온다)|되돌아(?:간다|온다)|가(?:다|고|며|서|다가|기|는)|간(?:다|다고| 뒤| 후)|갔(?:다|다가|고)|'
                    r'오(?:다|고|며|다가|는)|온(?:다|다고| 뒤| 후)|왔(?:다|다가|고)|'
                    r'나가(?:다|고|며|는)|나간다|들어가(?:다|고|며|는)|들어간다|도착(?:한|하|해))')
 _RUN_KOREAN = (
@@ -157,7 +157,35 @@ _SOURCE_TRAVEL = re.compile(
     rf'|(?P<walk>(?<![가-힣])(?:걸어\s*{_TRAVEL_ENDINGS}|걷는다|걸으며)'
     r'|\b(?:walks?|walking)\s+(?:toward|to\b|away|across|along|out|into|down|up))', re.I)
 _RUN_DIRECTION = re.compile(rf'{_RUN_KOREAN}|\b(?:run|runs|running|sprint(?:s|ing)?|dash(?:es|ing)?)\b', re.I)
+_EXPLICIT_ORIGIN_RETURN = re.compile(
+    r'(?:출발\s*(?:지점|위치|장소)|처음\s*(?:위치|자리)|원래\s*(?:위치|자리))'
+    r'(?:으?로|까지)\s*(?:다시\s*)?(?:되?돌아(?:간다|온다|가며|오며)|복귀(?:한|하|해))'
+    r'|\b(?:returns?|retraces?)\s+(?:back\s+)?to\s+(?:the\s+)?(?:starting point|original position)\b', re.I)
 _LOCAL_OR_JUMP = re.compile(r'제자리(?:에서)?|폴짝|깡충|점프|뛰어\s*오르|한쪽\s*발로|\bin place\b', re.I)
+
+
+_RETURN_TRAVEL = re.compile(
+    r'(?:돌아가|돌아간|돌아오|돌아온|되돌아|\b(?:returns?|retraces?|doubles? back)\b)',
+    re.I,
+)
+_TRAVEL_STOP = re.compile(
+    r'멈(?:춘|추|춰)|정지(?:하|한|해)|\b(?:stops?|comes? to a halt)\b', re.I,
+)
+
+
+def travel_stops_in_card(source, card, subject, subjects):
+    from .scene_execution_links import _mentions_entity
+    from ..scenario.sections import mask_dialogue
+    from .scene_intent import source_scene_sections
+
+    cards = source_scene_sections(source)
+    text = cards[card]['text'] if 0 <= card < len(cards) else source
+    body = _SOURCE_STAGING.split(mask_dialogue(text), maxsplit=1)[0]
+    people = [obj for obj in subjects if obj['kind'] == 'human']
+    return any(_TRAVEL_STOP.search(line) and not _SOURCE_NEGATION.search(line)
+               and (len(people) == 1 or any(obj['id'] == subject and _mentions_entity(line, obj)
+                                          for obj in people))
+               for line in re.split(r'[.!?。\n]+', body))
 
 
 def describes_running(text):
@@ -172,8 +200,11 @@ def source_locomotion_events(source, subjects):
     from ..scenario.sections import mask_dialogue
     from .scene_intent import source_scene_sections
     from .scene_relations import object_reference_candidates
+    from .scene_execution_links import _mentions_entity
 
     people = [row for row in subjects if row.get('kind') == 'human' and row.get('required', True)]
+    grounded_actors = [row for row in subjects if row.get('kind') in ('human', 'quadruped')
+                       and row.get('required', True)]
     sections = source_scene_sections(source) or [{'text': str(source or '')}]
     seen = Counter()
     for card, section in enumerate(sections):
@@ -185,6 +216,22 @@ def source_locomotion_events(source, subjects):
                 r'\s*(?:#{1,6}\s*|(?:씬|장면)\s*\d|(?:카메라|음향|효과음|대사|발성)\s*[:：])', body
             ):
                 continue
+            if origin_return := _EXPLICIT_ORIGIN_RETURN.search(body):
+                if not _SOURCE_NEGATION.search(body) and not _LOCAL_OR_JUMP.search(body):
+                    named = [actor['id'] for actor in grounded_actors
+                             if _mentions_entity(body[:origin_return.start()], actor)]
+                    if not named and len(grounded_actors) == 1 and not _SOURCE_ACTOR.search(body[:origin_return.start()]):
+                        named = [grounded_actors[0]['id']]
+                    for actor in named:
+                        action = 'run' if _RUN_DIRECTION.search(body) else 'walk'
+                        event_key = card, actor, action
+                        seen[event_key] += 1
+                        yield {'eventId': f'travel_{card}_{actor}_{action}_{seen[event_key]}',
+                               'sourceCard': card, 'subject': actor, 'action': action,
+                               'acceptableActions': [action, 'move'], 'sourceQuote': body.strip(),
+                               'returnToOrigin': True}
+                    if named:
+                        continue
             for verb in _SOURCE_TRAVEL.finditer(body):
                 left = body[:verb.start()]
                 right = body[verb.end():]
@@ -201,7 +248,7 @@ def source_locomotion_events(source, subjects):
                     # An explicit other name is ambiguous. Bare action lines and the
                     # generic lead role can safely refer to the only registered actor.
                     if (not matches and (not left.strip() or directive or re.search(r'[가-힣]', left))
-                            or matches and matches[-1][1] in ('주인공', '인물', '배역', '그녀', '그')):
+                            or matches and matches[-1][1] in ('주인공', '인물', '배역', '그녀', '그', '사람')):
                         actor_ids = {people[0]['id']}
                 if not actor_ids and not matches:
                     label = left.strip().split()[-1:]  # English "Mina runs to the door".
@@ -220,7 +267,8 @@ def source_locomotion_events(source, subjects):
                 yield {'eventId': f'travel_{card}_{actor}_{action}_{seen[key]}',
                        'sourceCard': card, 'subject': actor, 'action': action,
                        'acceptableActions': [action], 'sourceQuote': quote,
-                       **({'target': target} if target else {})}
+                       **({'target': target} if target else {}),
+                       **({'returnToOrigin': True} if not target and _RETURN_TRAVEL.search(quote) else {})}
 
 
 def source_blocking_requirements(source, subjects):
@@ -259,6 +307,57 @@ def source_blocking_requirements(source, subjects):
                            'acceptableActions': list(actions), 'sourceQuote': text[start_at:end_at].strip()}
 
 
+def source_handover_requests(text, actors, props):
+    from ..scenario.sections import mask_dialogue
+    from .scene_execution_links import _mentions_entity
+
+    for sentence in re.split(r'[.!?。;\n]+', mask_dialogue(text)):
+        if not re.search(r'건네|건넨|건낼|전달(?:하|해|한)|\b(?:hands? over|passes? to)\b', sentence, re.I):
+            continue
+        if _SOURCE_NEGATION.search(sentence) or re.search(r'시늉|척|싶', sentence):
+            continue
+        receivers = [actor for actor in actors if re.search(
+            re.escape(actor['label']) + r'\s*(?:에게|한테|께)(?![가-힣])', sentence)]
+        if len(receivers) != 1:
+            continue
+        receiver = receivers[0]
+        donors = [actor for actor in actors if actor['id'] != receiver['id'] and _mentions_entity(sentence, actor)]
+        objects = [obj for obj in props if _mentions_entity(sentence, obj)]
+        direct = [obj for obj in objects if re.search(re.escape(obj['label']) + r'\s*(?:을|를)(?![가-힣])', sentence)]
+        if len(direct) == 1:
+            objects = direct
+        if len(donors) == len(objects) == 1:
+            yield sentence.strip(), donors[0]['id'], receiver['id'], objects[0]['id']
+
+
+def _source_prop_displacement(text, actors, props):
+    from ..scenario.sections import mask_dialogue
+    from .object_union import numbered_cast_group_members
+    from .scene_execution_links import _mentions_entity
+
+    motions = re.compile(r'(?P<roll>굴리|굴려)|(?P<push>밀어|밀고|민다|미는)|'
+                         r'(?P<pull>끌어|끌고|당겨|당긴다)')
+    for sentence in re.split(r'[.!?。;\n]+', mask_dialogue(text)):
+        if _SOURCE_NEGATION.search(sentence):
+            continue
+        for match in motions.finditer(sentence):
+            before = sentence[:match.start()]
+            candidates = [prop for prop in props if re.search(
+                re.escape(prop['label']) + r'\s*(?:을|를)(?![가-힣])', before)]
+            if len(candidates) != 1:
+                continue
+            # The same verb can describe a position adjustment or opening an
+            # attached part. A separate physical move needs positive travel.
+            if match.lastgroup != 'roll' and not re.search(
+                    r'멈추|멈춘|옮기|옮겨|이동|까지|쪽으로|옆에|앞에', sentence[match.end():]):
+                continue
+            actor_ids = numbered_cast_group_members(before, actors)
+            actor_ids.update(actor['id'] for actor in actors if _mentions_entity(before, actor))
+            if actor_ids:
+                yield sentence.strip(), [actor['id'] for actor in actors if actor['id'] in actor_ids], \
+                    candidates[0]['id'], match.lastgroup
+
+
 def initial_direction_evidence(source, cards, registry):
     """Collect concise, source-backed planning cues for the first design request."""
     from ..scenario.sections import mask_dialogue
@@ -292,6 +391,14 @@ def initial_direction_evidence(source, cards, registry):
     for card, text in enumerate(texts):
         for quote in _camera_source_lines(text):
             add(card, "camera", quote)
+        for quote, giver, recipient, item in source_handover_requests(
+                text, actors, [row for row in subjects if row.get('kind') == 'prop']):
+            add(card, "physical_handover", quote, giver=giver, receiver=recipient, object=item,
+                completion="receiver holds the same prop after the giver releases it")
+        for quote, participants, item, motion in _source_prop_displacement(
+                text, actors, [row for row in subjects if row.get('kind') == 'prop']):
+            add(card, "physical_prop_travel", quote, participants=participants, object=item, operation=motion,
+                completion="the prop itself reaches its stated destination or moves in the stated direction")
         if len(actors) == 1:
             for clause in re.split(r"[.!?\n]", mask_dialogue(_SOURCE_STAGING.split(text, maxsplit=1)[0])):
                 labels = set(contextual_gaze_targets(clause).values())
@@ -392,6 +499,17 @@ def required_event_coverage(events, direction, execution, *, source="", prefer_e
     return results
 
 
+def prior_travel_origin(plan, subject, start):
+    for track in reversed(plan['tracks']):
+        if (track['subject'] != subject or track['action'] not in ('walk', 'run', 'move')
+                or track['end'] > start + 1e-6):
+            continue
+        from_point = sample_track(plan, subject, track['start'])['position']
+        if math.dist(from_point[:2], track['position'][:2]) >= .12:
+            return from_point
+    return None
+
+
 def required_locomotion_checks(events, direction, execution, *, source='', runtime=None):
     """Prove source travel from root translation, never from the animation label."""
     travel = [row for row in events if row['eventId'].startswith('travel_')]
@@ -429,8 +547,13 @@ def required_locomotion_checks(events, direction, execution, *, source='', runti
             after_gap = math.dist(path[-1][:2], target_end[:2])
             row.update(targetStartPosition=target_start, targetEndPosition=target_end,
                        startTargetGapMetres=before_gap, endTargetGapMetres=after_gap)
+        return_goal = prior_travel_origin(execution, row['subject'], start) if row.get('returnToOrigin') else None
+        if return_goal is not None:
+            row['returnOrigin'] = return_goal
         if distance < .12:
             row['reason'] = 'stationary_root'
+        elif return_goal is not None and math.dist(path[-1][:2], return_goal[:2]) > .25:
+            row['reason'] = 'planned_return_not_reached'
         elif passing and not pass_by_crossed(path[0], target_start, path[-1], target_end):
             row['reason'] = 'planned_pass_by_not_completed'
         elif approach and (after_gap >= before_gap - .08 or
@@ -603,7 +726,11 @@ def _planned_possession_gaps(source, design):
                             and track['end'] <= following['end'] for track in events[event:])):
                 continue
             quote = goal['sourceQuote']
-            if quote and quote in source and (goal['owner'], goal['prop']) not in holders:
+            planned_oral_hold = any(row['kind'] == 'oral_pickup' and row['subject'] == goal['owner']
+                                    and row['target'] == goal['prop']
+                                    and row['start'] < shot['end'] <= row['end'] + 1e-6
+                                    for row in design.get('executionLinks', {}).get('requirements', ()))
+            if quote and quote in source and (goal['owner'], goal['prop']) not in holders and not planned_oral_hold:
                 gaps.append({'kind': 'source_possession_missing', 'status': 'mismatch',
                              'sourceCard': shot.get('sourceCard', 0), 'sourceQuote': quote,
                              'subject': goal['owner'], 'target': goal['prop'], 'action': 'hold',

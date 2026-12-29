@@ -1,11 +1,12 @@
 """Restore source-backed blocking and camera targets before cloud compilation."""
+from copy import deepcopy
 import math
 import re
 
 from ..resources.scene_motion import face_camera_yaw, sample_track
 from ..scenario.sections import mask_dialogue
 from ..scene.scene_execution_links import _mentions_entity
-from ..scene.scene_intent import (_camera_source_lines, _source_camera_focus, _source_camera_framing,
+from ..scene.scene_intent import (_source_camera_focus, _source_camera_framing,
                                   source_scene_sections)
 from .space_prototype.space import crosses, footprint
 
@@ -76,16 +77,21 @@ def stage_presentation_partners(plan, source, holds):
 
 
 def preserve_named_camera_shots(plan, source, direction):
+    from .source_camera_cues import source_camera_clauses
+
     cards = source_scene_sections(source)
     leads = [s for s in plan['subjects'] if s['kind'] == 'human']
     changes = []
     for card, section in enumerate(cards):
         shots = [s for s in plan['scenes'] if s.get('sourceCard') == card]
-        lines = _camera_source_lines(section['text'])
-        if len(shots) != 1 or not lines:
+        lines = source_camera_clauses(section['text'])
+        if not shots or not lines:
             continue
-        clauses = [clause for line in lines for clause in re.split(r'[.!?。]', line)
-                   if _source_camera_framing(clause, inferred_two_shot=True)]
+        clauses = list(dict.fromkeys(
+            re.sub(r'^(?:씬|장면)\s*연출\s*[:：]\s*', '', clause.strip())
+            for line in lines for clause in re.split(r'[.!?。]', line)
+            if _source_camera_framing(clause, inferred_two_shot=True)
+        ))
         if len(clauses) != 1:
             continue
         clause = clauses[0]
@@ -102,6 +108,35 @@ def preserve_named_camera_shots(plan, source, direction):
             authored = [actor for actor in (design[0].get('focus') or ()) if actor in {s['id'] for s in leads}]
             if len(authored) == count and (not targets or set(targets).issubset(authored)):
                 targets = authored
+        if len(shots) > 1:
+            if count != 2 or re.search(
+                    r'전환|교차|번갈아|이어서|이후|다음|클로즈업|팬|트래킹|추적|줌|컷|프레임 아웃|'
+                    r'\b(?:cut|then|switch|alternate|pan|track|zoom|exit)\b', ' '.join(lines), re.I):
+                continue
+            # A single authored two-shot can span several action beats.
+            # Reuse a stable registered pairing rather than adding reaction cuts.
+            human_ids = {actor['id'] for actor in leads}
+            eligible = [shot for shot in shots if shot['camera']['movement'] == 'locked'
+                        and shot['camera']['framing'] == framing and len(shot['camera']['focus']) == count
+                        and set(shot['camera']['focus']) <= human_ids]
+            pairings = {frozenset(shot['camera']['focus']) for shot in eligible}
+            if len(targets) != count and len(pairings) == 1:
+                candidate = next(iter(pairings))
+                if not set(targets) <= candidate:
+                    continue
+                targets = [actor['id'] for actor in leads if actor['id'] in candidate]
+            matching = [shot for shot in eligible if set(shot['camera']['focus']) == set(targets)]
+            if not matching:
+                continue
+            master = matching[0]['camera']
+            before = [deepcopy(shot['camera']) for shot in shots]
+            for offset, shot in enumerate(shots):
+                shot['camera'] = deepcopy(master)
+                shot['camera']['transition'] = 'continuous' if offset else before[0]['transition']
+            if before != [shot['camera'] for shot in shots]:
+                changes.append({'sourceCard': card, 'focus': list(master['focus']), 'framing': framing,
+                                'sourceQuote': clause.strip(), 'reason': 'single_two_shot_across_action_beats'})
+            continue
         if len(targets) != count:
             continue
         old = (list(camera['focus']), camera['framing'], camera['transition'])

@@ -7,6 +7,15 @@ from ..scene.scene_source_patterns import REAR_WALL_SOURCE as REAR_WALL_SOURCE
 
 # Width, depth, height (metres) for Python-created or recovered proxy geometry.
 PROFILES = {
+    'pedestal': ([.54,.53,.73],[.48,.50,.52]),
+    'box': ([.43,.33,.30],[.60,.46,.31]),
+    'bowl': ([.19,.19,.10],[.67,.69,.72]),
+    'ball': ([.16,.16,.16],[.77,.46,.25]),
+    'toolbox': ([.38,.21,.19],[.42,.44,.48]),
+    'rolling_cart': ([.65,.94,1.03],[.50,.56,.61]),
+    'microphone_stand': ([.39,.39,1.38],[.25,.27,.30]),
+    'headphones': ([.18,.091,.19],[.27,.28,.32]),
+    'traffic_cone': ([.28,.28,.43],[.82,.39,.15]),
     'bed': ([1.48,2.07,.90],[.57,.48,.40]), 'sofa': ([1.92,.72,.83],[.38,.48,.58]),
     'nightstand': ([.46,.46,.56],[.58,.47,.33]), 'pillow': ([.62,.33,.092],[.77,.75,.68]),
     'cushion': ([.32,.25,.18],[.65,.50,.60]), 'tv': ([1.2,.22,1.03],[.17,.22,.30]),

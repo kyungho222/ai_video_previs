@@ -8,7 +8,7 @@ from ..resources.scene_motion import _scene_rotate_xy, face_camera_yaw, sample_t
 from ..resources.scene_props import scene_prop_key, scene_seat_xy, scene_support_bounds
 from ..scenario.sections import mask_dialogue
 from ..scene.object_union import (
-    _ENGLISH_QUANTITIES, _KOREAN_QUANTITIES, _PERSON_QUANTITY, _neutral_cast_count,
+    _ENGLISH_QUANTITIES, _KOREAN_QUANTITIES, _PERSON_QUANTITY, _neutral_cast_count, numbered_cast_group_members,
 )
 from ..scene.scene_contract import SCENE_SCHEMA, action_channel
 from ..scene.scene_execution_links import _mentions_entity
@@ -49,7 +49,8 @@ def _travel_ranks(body, count):
 
 
 def _members(clause, actors, declared_groups, *, fallback=()):
-    named = [ident for ident, actor in actors.items() if _mentions_entity(clause, actor)]
+    shorthand = numbered_cast_group_members(clause, actors.values())
+    named = [ident for ident, actor in actors.items() if ident in shorthand or _mentions_entity(clause, actor)]
     count = _neutral_cast_count(clause)
     if len(named) >= 2 and (not count or count == len(named)):
         return named

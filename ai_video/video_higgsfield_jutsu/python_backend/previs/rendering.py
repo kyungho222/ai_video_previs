@@ -250,6 +250,61 @@ def _operation_key(row):
     return tuple(row.get(field) for field in ('subject', 'target', 'action', 'start', 'end'))
 
 
+def _resolved_design_geometry(job, warning, issue):
+    # Keep draft errors in the design log once the same geometry is resolved.
+    import math
+    import re
+
+    if warning.get('stage') != 'scene_design' or issue.get('message') not in (
+            'expected number', 'required field missing'):
+        return False
+    raw = job.get('rawSceneDirection') or {}
+    final = job.get('sceneDesign') or {}
+    path = issue.get('path', '')
+    match = re.fullmatch(r'subjects\[(\d+)\]\.yaw', path)
+    field = 'yaw'
+    if match:
+        index = int(match[1])
+        source = raw.get('subjects', ())
+        if index >= len(source) or not isinstance(source[index], dict):
+            return False
+        if source[index].get(field) is not None:
+            return False
+        ident = source[index].get('id')
+        rows = [row for row in final.get('subjects', ()) if ident and row.get('id') == ident]
+    else:
+        match = re.fullmatch(r'beats\[(\d+)\]\.actions\[(\d+)\]\.(position|yaw)', path)
+        if not match:
+            return False
+        index, action_index, field = int(match[1]), int(match[2]), match[3]
+        beats = raw.get('beats', ())
+        if index >= len(beats) or not isinstance(beats[index], dict):
+            return False
+        beat = beats[index]
+        actions = beat.get('actions') or ()
+        if action_index >= len(actions) or not isinstance(actions[action_index], dict):
+            return False
+        action = actions[action_index]
+        if action.get(field) is not None:
+            return False
+        # Require a single unambiguous executable instance of the exact draft action.
+        identity = ('subject', 'action', 'target', 'hand', 'ownership')
+        if not action.get('subject') or not action.get('action') or sum(
+                isinstance(other, dict) and all(other.get(key) == action.get(key) for key in identity)
+                for other in actions) != 1:
+            return False
+        rows = [row for row in final.get('tracks', ()) if row.get('sourceBeat') == index
+                and row.get('sourceCard') == beat.get('card', 0)
+                and all(row.get(key) == action.get(key) for key in identity)]
+        if field == 'position' and action['action'] in ('walk', 'run', 'move'):
+            return False  # A valid vector alone does not prove the route or its endpoint.
+    if len(rows) != 1:
+        return False
+    value = rows[0].get(field)
+    numbers = value if field == 'position' and isinstance(value, list) and len(value) == 3 else [value]
+    return all(type(number) in (int, float) and math.isfinite(number) for number in numbers)
+
+
 def completion_outcome(job):
     quality = job.get('intentQuality')
     from copy import deepcopy
@@ -297,6 +352,8 @@ def completion_outcome(job):
         # A preflight placeholder remains in diagnostics. A measured crossing
         # through the bound opening into the destination settles that warning.
         for row in warning.get('issues') or [warning]:
+            if _resolved_design_geometry(job, warning, row):
+                continue
             original = row.get('originalAction') or {}
             cards = row.get('sourceCards') or ()
             if (row.get('reason') == 'unverified_movement_destination' and len(cards) == 1
@@ -309,8 +366,14 @@ def completion_outcome(job):
                     'kind', 'path', 'subject', 'target', 'sourceQuote', 'message'
             )) for existing in issues):
                 issues.append(detail)
+    verified_event_ids = {row['eventId'] for row in (job.get('requiredLocomotion') or {}).get('runtime', ())
+                          if row.get('eventId') and row.get('trajectoryStatus') == 'verified'}
+    issues = [row for row in issues if not (row.get('kind') == 'source_required_locomotion'
+                                            and row.get('eventId') in verified_event_ids)]
     for skip in job.get('previsValidationSkips', ()):
         for row in skip.get('issues', ()):
+            if row.get('kind') == 'source_required_locomotion' and row.get('eventId') in verified_event_ids:
+                continue
             detail = {**deepcopy(row), 'stage': skip['stage'], 'completionTarget': 'final_video_model'}
             detail.setdefault('status', 'unverified')
             if not any(all(existing.get(key) == detail.get(key) for key in (
