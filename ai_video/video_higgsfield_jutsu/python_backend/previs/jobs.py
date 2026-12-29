@@ -6,6 +6,7 @@ import sqlite3
 import time
 from pathlib import Path
 from traceback import extract_tb
+from .result_media import archive_result_media, public_result_media
 from .previs_diagnostics import build_previs_diagnostics, previs_validation_signatures
 from ..usage.usage_registration import record_previs_usage
 from ..service.pipeline_log import log_message
@@ -89,48 +90,10 @@ async def execute_job(self, job, history):
                 output = await self.agent.run(job, history, emit)
             finally:
                 timing("AI 및 원격 씬 작업 전체", time.monotonic() - agent_started)
-            if job["media"]:
-                logger.info("[작업 %s] 프리비즈 결과 저장 중 · 파일 %d개", job["id"], len(job["media"]))
-                safe_event(
-                    "log", "결과 파일을 서버에 저장합니다. 저장된 파일은 영구 보관됩니다."
-                )
-            archived = []
-            for index, item in enumerate(job["media"]):
-                save_started = time.monotonic()
-                try:
-                    archived.append(await self.archive.save(job["id"], index, item))
-                finally:
-                    elapsed=time.monotonic()-save_started
-                    job.setdefault('pipelineTiming',{})['file_storage']=job.setdefault('pipelineTiming',{}).get('file_storage',0)+elapsed
-                    timing(f"결과 파일 {index + 1} 저장", elapsed)
-            job["media"] = archived
-            job["media"] = self.archive.complete(job["id"], job["media"])
-            try:
-                self.archive.save_scene_reference(job)
-            except (OSError, ValueError, sqlite3.Error, ArchiveError):
-                safe_event("log", "3D 장면 연결 정보 보관을 완료하지 못했습니다. 프로젝트 주소를 함께 보관하세요.")
+            await archive_result_media(self.archive, job, safe_event, timing)
             output["media"] = job["media"]
         response_started=time.monotonic()
-        output["media"] = [
-            {
-                "name": item["name"],
-                "mediaType": item["mediaType"],
-                "url": f"/api/jobs/{job['id']}/media/{index}",
-                "expiresAt": item["archive"]["expiresAt"],
-                **(
-                    {
-                        "videoSource": {"jobId": job["id"], "mediaIndex": index},
-                        "wanSource": {"jobId": job["id"], "mediaIndex": index},
-                        "scenePrompt": job.get("scenePrompt", ""),
-                        "sourceDuration": job["duration"],
-                        **({"workSettings": job["workSettings"]} if job.get("workSettings") else {}),
-                    }
-                    if item["mediaType"] == "video/mp4"
-                    else {}
-                ),
-            }
-            for index, item in enumerate(output["media"])
-        ]
+        output["media"] = public_result_media(job, output["media"])
         job.setdefault('pipelineTiming',{})['response_preparation']=time.monotonic()-response_started
         output.update(
             sceneId=job.get("sceneId"),
