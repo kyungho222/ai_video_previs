@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import time
 from urllib.parse import urlparse
 
 from dotenv import dotenv_values
@@ -38,6 +39,9 @@ VOICE_ASSETS = ("voice-creator.html", "voice-creator.css", "voice-creator.js")
 CONSOLE_ASSETS = (
     "workspace-shortcuts.css",
     "workspace-shortcuts.js",
+    "previs-design-inspector.html",
+    "previs-design-inspector.css",
+    "previs-design-inspector.js",
     "api-client.js",
     "video-validation.js",
     "usage-history.js",
@@ -87,6 +91,7 @@ class SpatialGuideDirectoryRequest(BaseModel):
 
 class Service:
     def __init__(self, root, python_client=None, agent=None, transport=None, repositories=None):
+        self.started_at = time.time()
         self.root = Path(root)
         config = {
             **dotenv_values(self.root.parent.parent / ".env"),

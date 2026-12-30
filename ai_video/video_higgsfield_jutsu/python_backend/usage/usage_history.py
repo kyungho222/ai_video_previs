@@ -62,7 +62,7 @@ class UsageHistory:
                 record['previsModelHandoff'] = gate.get('status') == 'ready_with_warnings' or any(
                     row.get('passageDetail') for row in gate.get('videoGripDetails', ()))
             record['state'] = state
-            if state=='completed' and record.get('previsRequestFingerprint'):
+            if state == 'completed':
                 record['previsMediaIndex']=next((i for i,item in enumerate(job.get('media',[]))
                     if item.get('mediaType')=='video/mp4' and item.get('archive')),None)
 

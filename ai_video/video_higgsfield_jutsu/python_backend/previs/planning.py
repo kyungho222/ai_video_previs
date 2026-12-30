@@ -205,6 +205,13 @@ def _record_skipped_spatial_references(job, report, stage, emit):
 
 def _registered_direction(value, job, source, *, stage='registry',emit=None, warning_only=False):
     registry = job['objectRegistry']
+    if stage == 'raw_registry' and warning_only:
+        from ..scene.object_union import restore_source_background_people
+        value = deepcopy(value)
+        if changes := restore_source_background_people(value, registry, source):
+            job.setdefault('directionAdjustments', []).extend(changes)
+            if emit:
+                emit('log', f'[previs-registry] 원문 근거 배경 인물 복원 · {len(changes)}명')
     def record(report):
         previous=job.get('objectRegistryValidation',{})
         encoded=json.dumps(value,ensure_ascii=False,sort_keys=True,default=str).encode('utf-8')
@@ -493,6 +500,26 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         images = await background_parts(job)
         if images:
             content = [{'type': 'input_text', 'text': content}, *images]
+    storyboard = job.get('moviePrevisStoryboardImage')
+    if storyboard:
+        parts = content if isinstance(content, list) else [{'type': 'input_text', 'text': content}]
+        content = [*parts, {'type': 'input_text', 'text':
+                           'This image is the storyboard tile of the current clip at time zero. '
+                           'Use it for the opening composition and placement of the scripted subjects. '
+                           'Follow the written opening state, camera and lighting where they are explicit. '
+                           'Do not treat the drawing style, borders or incidental objects as requirements.'},
+                   {'type': 'input_image', 'image_url': storyboard}]
+    if opening := job.get('moviePrevisOpening'):
+        parts = content if isinstance(content, list) else [{'type': 'input_text', 'text': content}]
+        measured = {ident: {key: row[key] for key in ('label', 'posture', 'support', 'holders')}
+                    for ident, row in opening['subjects'].items()}
+        instruction = ("The attached previous previs frame is a composition reference only. "
+                       "Begin from the measured cast and prop state below; do not replay the previous shot. "
+                       + ("Continue the camera from the previous pose. " if opening['camera'] else
+                          "Keep the actors and props at the boundary, but compose a new camera angle for this cut. ")
+                       + json.dumps(measured, ensure_ascii=False, separators=(',', ':')))
+        content = [*parts, {'type': 'input_text', 'text': instruction},
+                   {'type': 'input_image', 'image_url': job['moviePrevisOpeningImage']}]
     messages = [{'role': 'user', 'content': content}]
     budget_key='runtimeRepairDesignBudget' if feedback else 'designBudget'
     limit = max(RUNTIME_CORRECTION_LIMIT, int(causal_repair)) if repairing else DESIGN_ATTEMPT_LIMIT
@@ -521,11 +548,13 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                          'to chase its subject. Keep the separately registered lead actors and group members distinct. '
                          'Frame both the runner and pursuing group in a tracking shot. Group members do not speak.')
     if event_state_design:
-        instructions += EVENT_STATE_INSTRUCTIONS + (
+        instructions += EVENT_STATE_INSTRUCTIONS
+    if event_state_design and not compact_event_contract:
+        instructions += (
             ' Include each explicit change back to a prior state. For each state transition write a matching '
             'beat action on the affected channel, including return to neutral posture. Gaze and expression '
             'do not reset body posture. Preserve a continuous fixed shot across cards unless directed otherwise.')
-    if not repairing:
+    if not repairing and not compact_event_contract:
         instructions += (
             ' Write eventStates before the beat actions. List every supplied event ID in eventStates, '
             'including each explicit reversal or return. Then cover each essential source action and '
@@ -592,29 +621,23 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             use_event_owned_actions(body['text']['format']['schema'])
             if compact_event_contract:
                 from .spatial_phases import compact_event_response
-                compact_event_response(body['text']['format']['schema'], has_images=bool(images))
+                compact_event_response(body['text']['format']['schema'], has_images=bool(images or storyboard))
                 body['instructions'] += (
-                    '\nReturn one compact JSON object. Close every array and object, and stop at the final brace '
-                    'without trailing whitespace. Emit one event row per actual change and one action per serial step. Keep one beat per '
-                    'distinct camera or required timing interval; use another beat only when a serial action would '
-                    'otherwise run concurrently. Use startState/endState only for facts that change or are '
-                    'necessary to validate the action. An action inherits the event actor and target unless specified '
-                    'otherwise. Explicitly use null when an action has no target but its event has one. '
-                    'Omit inferred fields, empty optional arrays and redundant summaries. '
-                    'Do not repeat an eventStates action in requirements or continuity. '
-                    'Use requirements for independent evidence not already represented by an event. '
-                    'Return subjects and the mandatory spatialDesign before eventStates and beats. '
-                    'Leave spatialDesign.areas or openings empty only if genuinely inapplicable. '
-                    'Use a single action per actor, target and beat for the same continuous operation. '
-                    'At most eight actions per event; keep distinct phases in separate events if needed. '
-                    'For a fixed fixture, encode the mechanism state change, never custody or release. '
-                    'Describe every ordinary actor shot only in beats. '
-                    'Omit spatialDesign.shots unless the source explicitly asks to show the setting alone '
-                    'or distinctly pan away from the actors to a named place or view. '
-                    'Only list environmental objects needed to preserve the source layout.'
+                    '\nReturn compact JSON through the final brace, without trailing whitespace. '
+                    'Write subjects and spatialDesign first. Include applicable areas and openings plus layout-critical objects. '
+                    'Cover every supplied event ID and add IDs for missing explicit actions, with verbatim evidence. '
+                    'Distinguish opening pose, changes and explicit returns. Gaze and expression do not reset posture. '
+                    'Put executable actions in eventStates[].actions with a zero-based beatIndex within that card. '
+                    'Use one action per continuous actor-target operation per beat and at most eight actions per event. '
+                    'Inherit actor and target from the event unless overridden. Set an explicitly absent target to null. '
+                    'Keep only state facts needed to describe or verify the change. Fixed fixtures change mechanism state, not ownership. '
+                    'Use separate beats for sequential actions and preserve authored camera timing, including continuous fixed shots. '
+                    'Use beats for actor shots and spatialDesign.shots only for explicit setting-only views or pans to named views. '
+                    'Omit inferred fields and empty optional arrays. Use requirements and continuity only for independent evidence, '
+                    'without restating event actions.'
                 )
         if compact_spatial:
-            job['spatialDesignInput'] = request_components(payload, body, images)
+            job['spatialDesignInput'] = request_components(payload, body, content if isinstance(content, list) else ())
         if causal_repair:
             body['instructions'] += (
                 ' Repair the causal sequence in the affected source cards. Trace prerequisite actions, '

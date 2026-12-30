@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 BATCH = 12
 MAX_BYTES = 500 * 1024 * 1024
 ACK_GRACE_SECONDS = 24 * 60 * 60
+POLL_INTERVAL_SECONDS = 120
 
 
 def _id(value):
@@ -254,7 +255,7 @@ class HistoryHandoff:
                     await self.pull_once(client)
                 except (httpx.HTTPError, ValueError, TypeError, KeyError) as error:
                     logger.warning("[로컬 History] 운영 연결 재시도 예정 · %s", type(error).__name__)
-                await asyncio.sleep(30)
+                await asyncio.sleep(POLL_INTERVAL_SECONDS)
 
     def cleanup_acknowledged(self, now=None):
         """Only touch this handoff's working copies, once local storage is confirmed."""

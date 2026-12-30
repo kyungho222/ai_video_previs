@@ -92,12 +92,19 @@ def _anchored_entry(boundary, track, tracks, objects, source):
 
 def _passage_clauses(text):
     from ..scenario.sections import mask_dialogue
+    clauses = {}
     for clause in re.split(r"(?<=[.!?。])\s+|\n", mask_dialogue(text)):
         clause = re.sub(r'^\s*(?:#+[^\n]*|(?:Camera|씬 연출|카메라).*?)$', '', clause, flags=re.I).strip()
+        clause = re.sub(r'^(?:(?:이전|이)\s*클립(?:의|에서\s*검수한)?\s*)?(?:시작|종료)\s*상태\s*[:：]\s*',
+                        '', clause)
         inward, outward = _IN.search(clause), _OUT.search(clause)
         if _NEGATED.search(clause) or inward and outward or not (inward or outward or _THROUGH.search(clause)):
             continue
-        yield clause, 'inward' if inward else 'outward' if outward else 'across'
+        clauses[clause] = 'inward' if inward else 'outward' if outward else 'across'
+    for clause, direction in clauses.items():
+        if not any(other != clause and other in clause and direction == other_direction
+                   for other, other_direction in clauses.items()):
+            yield clause, direction
 
 
 def choose_passage(track, tracks, objects, text, start, end, *, mentions):
@@ -319,8 +326,16 @@ def stage_opening_before_crossing(plan, crossing, boundary):
         return False
     opening = gestures[0]
     start = min(cross_start, opening['start'])
+    approaches = [row for row in plan['tracks'] if row['subject'] == crossing['subject']
+                  and row.get('sourceCard') == crossing.get('sourceCard') and row.get('target') == boundary['id']
+                  and row['action'] in ('walk', 'run', 'move') and row['end'] <= opening['start'] + 1/24
+                  and abs(row['end'] - opening['start']) <= 1/24
+                  and (row.get('motion') or {}).get('mode') == 'approach']
+    approach_track = approaches[0] if len(approaches) == 1 else None
+    if approach_track is not None:
+        start = approach_track['start']
     placeholders = [row for row in plan['tracks'] if row['subject'] == crossing['subject']
-                    and row is not crossing and row.get('channel') == 'movement'
+                    and row is not crossing and row is not approach_track and row.get('channel') == 'movement'
                     and row['start'] < cross_start and row['end'] > start]
     if end - start < 2.4 or any(row['action'] != 'idle' or row.get('target') or row.get('eventIds')
                                  for row in placeholders):
@@ -332,8 +347,10 @@ def stage_opening_before_crossing(plan, crossing, boundary):
     # Approach the requested contact side without entering the leaf sweep.
     quote = passage['sourceQuote'].casefold()
     explicit_handle = any(name in quote for name in ('손잡이', '문고리', 'handle', 'knob', 'latch'))
-    lateral = (.20 if explicit_handle else -.17) * width if scene_prop_key(boundary) == 'door' else 0.
-    offset = _scene_rotate_xy([lateral, -side * max(.36, depth * .5 + .22), 0.], boundary['yaw'])
+    hinged = scene_prop_key(boundary) == 'door'
+    lateral = (.20 if explicit_handle else -.17) * width if hinged else 0.
+    clearance = max(.36, depth * .5 + .22) if explicit_handle else max(.28, depth * .5 + .16)
+    offset = _scene_rotate_xy([lateral, -side * clearance, 0.], boundary['yaw'])
     approach = [value + offset[i] if i < 2 else origin[2] for i, value in enumerate(boundary['position'])]
     if passage_path(boundary, [approach, goal]) != side or math.dist(origin,approach) < .06:
         return False
@@ -341,17 +358,40 @@ def stage_opening_before_crossing(plan, crossing, boundary):
     ready = max(cross_start,arrival + 1.05)
     if end - ready < max(.7, math.dist(approach, goal) / 1.45):
         return False
-    yaw = face_camera_yaw(approach, boundary['position'], crossing['yaw'])
-    move = {k: opening[k] for k in ('subject','sourceCard','sourceBeat') if k in opening}
-    move.update(action='walk', channel='movement', target=None, start=start, end=arrival,
-                position=approach, yaw=yaw)
+    contact_offset = _scene_rotate_xy([(-.34 * width if hinged and not explicit_handle else 0.), 0., 0.],
+                                     boundary['yaw'])
+    contact = [value + contact_offset[i] for i, value in enumerate(boundary['position'])]
+    yaw = face_camera_yaw(approach, contact, crossing['yaw'])
+    move = approach_track if approach_track is not None else {
+        **{k: opening[k] for k in ('subject','sourceCard','sourceBeat') if k in opening},
+        'action': 'walk', 'channel': 'movement', 'target': None,
+    }
+    move.update(start=start, end=arrival, position=approach, yaw=yaw)
+    move.pop('motionPath', None)
+    if approach_track is not None:
+        move['motion'] = {'reference': 'absolute', 'distance': None,
+                          'evidence': approach_track['motion']['evidence']}
     opening.update(start=arrival, end=ready, position=approach[:], yaw=yaw)
     crossing.update(start=ready, yaw=face_camera_yaw(approach, goal, yaw))
+    if hinged and not explicit_handle and not crossing.get('motionPath'):
+        # Pass through the open side of the aperture before returning to the
+        # authored destination. The hinge's sweep occupies the other side.
+        shoulder_clearance = .5 * next(row['size'][0] for row in plan['subjects']
+                                       if row['id'] == crossing['subject'])
+        lateral_pass = max(0., (width - shoulder_clearance) * .45)
+        after = _scene_rotate_xy([goal[i] - boundary['position'][i] for i in range(3)], -boundary['yaw'])
+        waypoints = []
+        for signed_depth in (-clearance, min(abs(after[1]), width + .15)):
+            offset = _scene_rotate_xy([lateral_pass, side * signed_depth, 0.], boundary['yaw'])
+            waypoints.append([boundary['position'][0] + offset[0], boundary['position'][1] + offset[1],
+                              goal[2] if signed_depth > 0 else approach[2]])
+        if passage_path(boundary, [approach, *waypoints, goal]) == side:
+            crossing['motionPath'] = waypoints
     final_orientation = passage_path(boundary, [approach, *crossing.get('motionPath', ()), goal])
     if final_orientation != side:
         crossing.pop('motionPath', None)
     passage['startPosition'] = approach[:]
-    plan['tracks'] = [row for row in plan['tracks'] if row not in placeholders] + [move]
+    plan['tracks'] = [row for row in plan['tracks'] if row not in placeholders and row is not move] + [move]
     plan['tracks'].sort(key=lambda row: (row['start'], row['end']))
     return True
 

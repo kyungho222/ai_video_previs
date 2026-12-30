@@ -24,6 +24,12 @@ const shortcuts = [
     icon: "M3 5h18v14H3z M7 9l3 3-3 3 M13 15h4",
   },
   {
+    id: "design",
+    label: "프리비즈 설계 확인",
+    file: "previs-design-inspector.html",
+    icon: "M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7",
+  },
+  {
     id: "upload",
     label: "프리비즈 업로드",
     file: "wan-upload.html",

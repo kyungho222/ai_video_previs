@@ -36,6 +36,10 @@ def source_shot_constraints(scene):
             values = {value: line for line in lines if (value := extract(line)) is not None}
             if len(values) == 1:
                 fields[field] = next(iter(values.items()))
+        focus, quote = fields.get("focus", ((), ""))
+        if len(focus) > 1 and re.search(
+                r"번갈아|교차\s*(?:편집|촬영)|\b(?:alternat\w+|intercut)\b", quote, re.I):
+            fields["alternatingFocus"] = fields.pop("focus")
         constraints[index] = fields
     return constraints
 

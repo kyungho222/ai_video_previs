@@ -21,7 +21,7 @@ def _previs_optional_fields(path):
     return _PREVIS_OPTIONAL_FIELDS.get(legacy_path, ())
 
 
-def _gemma_previs_schema(schema):
+def _gemma_previs_schema(schema, *, share_card_schema=False):
     result = deepcopy(schema)
 
     def visit(node, path):
@@ -34,6 +34,16 @@ def _gemma_previs_schema(schema):
             visit(node['items'], path + '[]')
 
     visit(result, '$')
+    if share_card_schema:
+        cards = result['properties'].get('beatsByCard', {}).get('properties', {})
+        if len(cards) > 1:
+            beat_list = next(iter(cards.values()))
+            shared = [key for key, card in cards.items() if card == beat_list]
+            definitions = result.setdefault('$defs', {})
+            if len(shared) > 1 and 'previsCardBeats' not in definitions:
+                definitions['previsCardBeats'] = beat_list
+                for key in shared:
+                    cards[key] = {'$ref': '#/$defs/previsCardBeats'}
     return result
 
 
@@ -161,7 +171,7 @@ def chat_payload(body, route):
         compact_event_plan = grouped_gemma and 'actions' in event_rows and 'flow' not in fmt['schema'].get('required', ())
         if compact_event_plan and route.options.get('schema_mode') == 'json_object':
             payload['response_format'] = {'type':'json_schema','json_schema':{
-                **schema,'schema':_gemma_previs_schema(fmt['schema']),
+                **schema,'schema':_gemma_previs_schema(fmt['schema'], share_card_schema=True),
             }}
         elif route.options.get('schema_mode') == 'json_object' or route.provider in ('deepseek','moonshot','kimi'):
             contract = ('\nReturn a JSON INSTANCE containing actual result values for the task above. '

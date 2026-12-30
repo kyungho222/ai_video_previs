@@ -141,7 +141,7 @@ Compose는 호스트의 `./ai_video/runtime`을 `/app/ai_video/runtime`에 연�
 운영에서 생성하고 개발 PC에 영구 보관하려면 운영·로컬 양쪽에 동일한 전용
 `PREVIS_HANDOFF_TOKEN`(32자 이상)을 비공개 환경 설정으로 지정합니다. 로컬 PC의
 `.env`에 `PREVIS_HANDOFF_SOURCE=https://api-aipro.chatbaram.com/v1/previs`를 설정하고
-`restart-local.ps1`로 콘솔을 실행합니다. 콘솔 백엔드가 실행되는 동안 30초마다
+`restart-local.ps1`로 콘솔을 실행합니다. 콘솔 백엔드가 실행되는 동안 2분마다
 운영을 확인하고, 인증된 연결로 MP4와 작업 메타데이터를 수신합니다. 토큰은
 브라우저에 제공되지 않습니다. 운영의 비밀값은 저장소에 커밋하지 않습니다.
 

@@ -135,19 +135,24 @@ def extract_compact_event_response(response, schema, job, emit):
             job['duplicatePrevisActionsRemoved'] = removed
         return value
     raw = response.get('output_text') or ''
+    # Strip only JSON whitespace at the end, preserving quoted values verbatim.
+    prefix = raw.rstrip(' \t\r\n')
     diagnostics = {'reason': 'output_limit', 'characters': len(raw),
-                   'trailingWhitespaceCharacters': len(raw) - len(raw.rstrip())}
+                   'trailingWhitespaceCharacters': len(raw) - len(prefix)}
     job['spatialDesignOutputLimit'] = diagnostics
-    try:
+    if not raw:
         parsed = extract_scene_object({**response, 'status': 'completed'})
-    except ValueError:
-        prefix = raw.rstrip()
-        if len(prefix) == len(raw):
-            raise
-        # The provider can spend the remaining budget on whitespace before the
-        # root closing brace. Never repair an incomplete member or action.
-        parsed = json.loads(prefix + '}')
-        diagnostics['closedRoot'] = True
+    else:
+        try:
+            parsed = json.loads(prefix)
+        except json.JSONDecodeError:
+            if len(prefix) == len(raw):
+                raise
+            # A single closing brace is safe only when the resulting contract validates.
+            parsed = json.loads(prefix + '}')
+            diagnostics['closedRoot'] = True
+    if not isinstance(parsed, dict):
+        raise ValueError('모델 장면 응답은 JSON 객체여야 합니다.')
     if removed := remove_duplicate_event_actions(parsed):
         job['duplicatePrevisActionsRemoved'] = removed
     if issues := contract_issues(parsed, schema):

@@ -276,6 +276,19 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
             row['failure']='destination_required'
             continue
         if action in ('open_door','close_door','open_drawer','close_drawer','turn_page','read_book','close_book','press_button'):
+            opening_passage = None
+            if action == 'open_door' and key == 'door':
+                tracks = plan.get('tracks', ())
+                opening = next((track for track in tracks if track['subject'] == ident
+                                and track['action'] == action and track.get('target') == target
+                                and track['start'] == start), None)
+                if opening:
+                    opening_passage = next((track['passage'] for track in tracks
+                                            if track['subject'] == ident and track['start'] >= opening['end']
+                                            and track.get('sourceCard') == opening.get('sourceCard')
+                                            and track.get('passage', {}).get('boundary') == target), None)
+            evidence = ' '.join(((opening_passage or {}).get('sourceQuote') or '',
+                                 (sample.get('gesture_motion') or {}).get('evidence') or '')).casefold()
             if action == 'turn_page' and key == 'book':
                 if prop.get('componentValue',0.) < _scene_math.radians(110):
                     row['failure']='cover_not_open'
@@ -288,7 +301,16 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
                 # Hold the initial opening side for the operation as the actor crosses the fixture.
                 sign = actor.setdefault('operationDirections', {}).setdefault(
                     (start, action, target), 1 if key == 'fridge' or local.y < 0 else -1)
-                final=0. if action=='close_door' else sign*_scene_math.radians(58 if key=='fridge' else 72)
+                angle = 58 if key == 'fridge' else 72
+                if opening_passage and not any(word in evidence for word in ('살짝', '조금만', '틈만', 'slightly', 'partway')):
+                    width, depth = prop.get('componentDimensions', prop['root'].scale)[:2]
+                    clearance = .5 * actor['root'].scale.x + .04
+                    while angle < 90:
+                        radians = _scene_math.radians(angle)
+                        if width * (1 - _scene_math.cos(radians)) - depth * _scene_math.sin(radians) >= clearance:
+                            break
+                        angle += 1
+                final=0. if action=='close_door' else sign*_scene_math.radians(angle)
             elif key=='drawer':
                 final=0. if action=='close_drawer' else .55*prop.get('componentDimensions',prop['root'].scale)[1]
             elif action in ('read_book','turn_page','close_book'):
@@ -319,23 +341,19 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
                     row['failure']='already_closed'
                     continue
                 row['contactTolerance']=min(.06, max(.02, prop.get('componentDimensions',prop['root'].scale)[0]*.20))
-            opening_passage = None
-            if action == 'open_door' and key == 'door':
-                tracks = plan.get('tracks', ())
-                opening = next((track for track in tracks if track['subject'] == ident
-                                and track['action'] == action and track.get('target') == target
-                                and track['start'] == start), None)
-                if opening:
-                    opening_passage = next((track['passage'] for track in tracks
-                                            if track['subject'] == ident and track['start'] >= opening['end']
-                                            and track.get('sourceCard') == opening.get('sourceCard')
-                                            and track.get('passage', {}).get('boundary') == target), None)
-            evidence = ' '.join(((opening_passage or {}).get('sourceQuote') or '',
-                                 (sample.get('gesture_motion') or {}).get('evidence') or '')).casefold()
             if opening_passage and not any(name in evidence for name in ('손잡이', '문고리', 'handle', 'knob', 'latch')):
                 # Push against the leaf closer to the hinge. The contact still follows the
                 # actual moving panel and must pass the same IK and aperture checks.
-                point = _operation_geometry(prop, key, value, hinge_contact=.30)
+                point = _operation_geometry(prop, key, value, hinge_contact=.16)
+                if not sample.get('gesture_hand_specified'):
+                    previous_hand = actor.setdefault('hingeContactHands', {}).get(operation_key)
+                    if previous_hand not in free:
+                        previous_hand = min(free, key=lambda hand: (
+                            actor['parts'].get(('L_' if hand == 'left' else 'R_') + 'Shoulder',
+                                               _interaction_source_hand(actor, hand)).matrix_world.translation
+                            - point).length)
+                    side = actor['hingeContactHands'][operation_key] = previous_hand
+                    actor['operationHands'][operation_key] = side
             else:
                 point = _operation_geometry(prop, key, value)
             if action == 'close_book' and 'part_3' in prop['parts']:

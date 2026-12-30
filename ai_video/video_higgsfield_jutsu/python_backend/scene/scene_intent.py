@@ -553,6 +553,8 @@ def _source_camera_movement(text):
 
 def _apply_source_camera(result, request, changes, *, sections=None):
     """Compile explicit source camera phases without splitting performance tracks."""
+    from .shot_policy import source_shot_constraints
+
     if sections is None:
         sections = source_scene_sections(request)
     beats = _rows(result.get('beats'))
@@ -572,6 +574,49 @@ def _apply_source_camera(result, request, changes, *, sections=None):
     for card, indices in by_card.items():
         section = sections[card]['text']
         lines = _camera_source_lines(section)
+        constraints = source_shot_constraints({'story': section, 'cast': subjects}).get(0, {})
+        observers = list(dict.fromkeys(action['subject'] for index in indices
+                         for action in beats[index].get('actions', ())
+                         if action.get('role') == 'observer' and action.get('action') == 'turn'
+                         and action.get('target') and action.get('subject')))
+        alternation = constraints.get('alternatingFocus')
+        if alternation and len(lines) <= 1:
+            targets, line = alternation
+            existing = [beats[i]['camera'].get('focus') for i in indices]
+            first = next(((position, focus[0]) for position, focus in enumerate(existing)
+                          if focus and len(focus) == 1 and focus[0] in targets), (0, targets[0]))
+            offset = (targets.index(first[1]) - first[0]) % len(targets)
+            framing = _source_camera_framing(line) or 'close'
+            movement = _source_camera_movement(line) or 'locked'
+            setups = []
+            for position in range(max(len(indices), len(targets))):
+                camera = deepcopy(beats[indices[min(position, len(indices) - 1)]]['camera'])
+                camera.update(focus=[targets[(position + offset) % len(targets)]], framing=framing,
+                              movement=movement, directionEvidence=line,
+                              transition='cut' if position else camera.get('transition', 'continuous'))
+                setups.append(camera)
+            if len(indices) == 1:
+                beats[indices[0]].update(camera=setups[0], cameraShots=[
+                    {'camera': setup, 'weight': 1} for setup in setups])
+            else:
+                for index, setup in zip(indices, setups):
+                    beats[index]['camera'] = setup
+            if observers:
+                beat = beats[indices[0]]
+                opening = {**setups[0], 'focus': list(dict.fromkeys([*targets, *observers])),
+                           'framing': 'medium', 'movement': 'locked', 'scope': 'all'}
+                shots = beat.get('cameraShots') or [{'camera': setups[0], 'weight': 1}]
+                first_close = {**shots[0], 'camera': {**shots[0]['camera'], 'transition': 'cut'}}
+                beat.update(camera=opening, cameraShots=[
+                    {'camera': opening, 'weight': .25}, first_close, *shots[1:]])
+            changes.append({'card': card, 'reason': 'source_camera_alternating_focus', 'sourceQuote': line})
+            continue
+        framing = constraints.get('framing', (None,))[0] or _source_camera_framing(section)
+        if observers and framing in ('medium', 'wide'):
+            camera = beats[indices[0]]['camera']
+            focus = camera.get('focus') or ()
+            if len(focus) != 1 and len(constraints.get('focus', ((),))[0]) != 1:
+                camera.update(focus=list(dict.fromkeys([*focus, *observers])), scope='all')
         reaction_targets = []
         alternating = False
         if len(lines) == 1:

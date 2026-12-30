@@ -176,11 +176,15 @@ def preserve_fixture_passage_actions(direction, semantic, source):
                 if removed:
                     changes.append({'path': path, 'reason': 'fixture_operation_custody_fields_removed',
                                     'fields': removed})
+            motion = action.get('motion') or {}
             if (verb not in ('walk', 'run', 'move') or action.get('position') is not None
-                    or action.get('motion') or subjects.get(action.get('subject'), {}).get('kind') != 'human'):
+                    or motion and motion.get('mode') != 'pass_by'
+                    or subjects.get(action.get('subject'), {}).get('kind') != 'human'):
                 continue
             matches = {(link['objectId'], quote) for link in openings for quote, facing in passages
                        if quote in source and target in (None, link['objectId'])
+                       and (not motion or motion.get('evidence') and (
+                           motion['evidence'] in quote or quote in motion['evidence']))
                        and action.get('interactionTarget') in (None, link['objectId'])
                        and _mentions_entity(quote, subjects[link['objectId']])
                        and (facing == 'across' or areas[link['from']] == areas[link['to']]
@@ -364,9 +368,16 @@ def _semantic_door_stage(semantic, source, plan, duration):
         linked = [quote for quote in options if link['sourceQuote'] in quote]
         clauses[index] = linked or options
     for track in candidate['tracks']:
-        evidence = (track.get('motion') or {}).get('evidence')
+        motion = track.get('motion') or {}
+        evidence = motion.get('evidence')
         linked = clauses.get(track.get('sourceCard'), ())
-        if len(linked) == 1 and (not evidence or mixed and evidence not in linked):
+        # A doorward approach and the later signed crossing use the same
+        # boundary but have distinct evidence and timing.
+        if (motion.get('mode') == 'approach' and evidence
+                and not any(evidence in quote or quote in evidence for quote in linked)):
+            continue
+        if len(linked) == 1 and (not evidence or mixed and not any(
+                evidence in quote or quote in evidence for quote in linked)):
             evidence = linked[0]
         inferred_idle = (track['action'] == 'idle' and len(clauses.get(track.get('sourceCard'), ())) == 1
                          and not source_has_dimensions(source) and not track.get('target'))
@@ -393,6 +404,11 @@ def _semantic_door_stage(semantic, source, plan, duration):
                        source, end, evidence))):
             inferred_routes.append((track, start, evidence))
     if mixed and len(inferred_routes) > 1:
+        signed = [row for row in inferred_routes if (motion := row[0].get('motion') or {}).get('evidence')
+                  and any(motion['evidence'] in quote or quote in motion['evidence']
+                          for quote in clauses.get(row[0].get('sourceCard'), ()))]
+        if len(signed) == 1:
+            inferred_routes = signed
         movements = [row for row in inferred_routes if row[0]['action'] != 'idle']
         if movements:
             inferred_routes = movements
@@ -514,6 +530,52 @@ def _semantic_door_stage(semantic, source, plan, duration):
     except (ValueError,TypeError,KeyError):
         return None
     return candidate,result,stage
+
+
+def _frame_crossing_from_approach_side(plan, source):
+    """Keep an inferred camera on the operator's side of the closed aperture."""
+    from ..scene.scene_intent import source_scene_sections
+    from ..scene.shot_policy import source_shot_constraints
+
+    sections = source_scene_sections(source)
+    directions = source_shot_constraints({'story': source, 'cast': plan['subjects']})
+    crossings = [track for track in plan['tracks'] if track.get('passage')]
+    approach_shots = set()
+    for shot in plan['scenes']:
+        camera = shot['camera']
+        card = shot.get('sourceCard')
+        if camera.get('movement') != 'locked' or type(card) is not int or not 0 <= card < len(sections):
+            continue
+        policy = camera.get('directionPolicy') or {}
+        constraints = directions.get(card, {})
+        if (policy.get('view') not in (None, 'any') or 'relativeView' in constraints or 'focus' in constraints
+                or constraints.get('transition', (None,))[0] == 'continuous'
+                or re.search(r'카메라[^.\n]{0,55}(?:방향|각도|바라보|카메라\s*위치)|\bcamera (?:from|facing|angle)\b',
+                             sections[card]['text'], re.I)):
+            continue
+        focus = camera.get('focus') or ()
+        matches = [track for track in crossings if track.get('sourceCard') == card
+                   and track['subject'] in focus and track['passage']['boundary'] in focus]
+        if len(matches) != 1:
+            continue
+        crossing = matches[0]
+        passage = crossing['passage']
+        if shot['start'] >= crossing['start'] - 1/24:
+            if card in approach_shots:
+                camera['transition'] = 'cut'
+                approach_shots.remove(card)
+            continue
+        start, end = passage['startPosition'], passage['endPosition']
+        dx, dy = start[0] - end[0], start[1] - end[1]
+        angle = math.radians(camera.get('azimuth') or 0.)
+        if dx * math.sin(angle) + dy * math.cos(angle) < 0:
+            azimuth = (math.degrees(math.atan2(dx, dy)) + 35 + 180) % 360 - 180
+            camera.update(azimuth=azimuth, end_azimuth=azimuth)
+        if shot['end'] <= crossing['start'] + 1/24:
+            camera['focus'] = [crossing['subject']]
+            approach_shots.add(card)
+        if camera.get('framing') == 'wide' and 'framing' not in constraints:
+            camera['framing'] = 'full'
 
 
 def _repair_connected_fixture_bounds(plan, space, fixtures, semantic, source, *, inferred_open_chain=False):
@@ -642,6 +704,8 @@ def automatic_space_plan(job, design):
             plan, connected, job['spatialTopologyInferred'] = inferred
             context = plan['spatialContext']
             topology_review, topology_reason = 'validated', None
+    if connected is not None:
+        _frame_crossing_from_approach_side(plan, source)
     from .spatial_integration import (
         bind_window_interaction_arrivals, ground_unsupported_seating, ground_unsupported_walks, preserve_non_owning_contact,
         resolve_camera_cuts, resolve_mutual_gaze, resolve_seat_facing,

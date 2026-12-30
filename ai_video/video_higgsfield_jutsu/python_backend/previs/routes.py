@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
+from uuid import uuid4
 from ai_video.model_gateway import available_models, canonical_model, model_options
 from ai_video.korean_time import KST
 from fastapi import APIRouter, HTTPException, Request, Query
@@ -49,17 +50,30 @@ def _submission_response(job, session, *, reused=False):
     return response
 
 
-def _archived_submission(service,record):
-    if (not record or record.get('state') != 'completed' or not record.get('previsRequestFingerprint')
-            or record.get('completionStatus') == 'incomplete'):
+def _archived_submission(service, record, *, reuse_only=True):
+    if not record or record.get('state') != 'completed':
         return None
-    job_id=record['jobId']
-    index=record.get('previsMediaIndex')
+    if reuse_only and (not record.get('previsRequestFingerprint') or record.get('completionStatus') == 'incomplete'):
+        return None
+    job_id = record['jobId']
+    index = record.get('previsMediaIndex')
     if type(index) is not int:
-        return None
-    try:
-        archive=service.archive.previs(job_id,index)
-    except (FileNotFoundError,MediaExpired,ArchiveError):
+        if reuse_only:
+            return None
+        # Older submissions saved media indices only for deduplicated requests.
+        scene = service.archive.scene_reference(job_id)
+        if not scene:
+            return None
+        indices = [int(key) for key in scene.get('mediaProjects', {}) if key.isdecimal()] or [0]
+    else:
+        indices = [index]
+    for index in indices:
+        try:
+            archive = service.archive.previs(job_id, index)
+        except (FileNotFoundError, MediaExpired, ArchiveError):
+            continue
+        break
+    else:
         return None
     source={'jobId':job_id,'mediaIndex':index}
     media={'name':'previs.mp4','mediaType':'video/mp4','url':f'/api/jobs/{job_id}/media/{index}',
@@ -113,6 +127,7 @@ def create_previs_router(service):
                 "options": model_options(service.config, default=model),
                 "directBlenderModel": model, "executionModel": model}
 
+    @router.post("/api/previs/design-inspector", status_code=202)
     @router.post("/api/previs/generate", status_code=202)
     @router.post("/api/chat", status_code=202, include_in_schema=False)
     @log_request("프리비즈 생성")
@@ -126,8 +141,15 @@ def create_previs_router(service):
             raise HTTPException(400, detail="JSON 요청 형식이 올바르지 않습니다.") from None
         if not isinstance(body, dict):
             raise HTTPException(400, detail="장면 내용을 입력하세요.")
-        body = bind_usage_tenant(request, body)
-        console_generation = request.url.path.endswith("/api/previs/generate")
+        inspection = request.url.path.endswith("/api/previs/design-inspector")
+        console_generation = inspection or request.url.path.endswith("/api/previs/generate")
+        if inspection:
+            allowed = ("message", "duration", "aspect", "contentFilterEnabled", "usageLogEnabled")
+            body = {key: body[key] for key in allowed if key in body}
+            body.update(newScene=True, previsMode=GEMMA_JSON_MODE, previsExecution="spatial_v1",
+                        contentFilterEnabled=True, usageLogEnabled=False)
+        else:
+            body = bind_usage_tenant(request, body)
         requested_new_scene = body.get("newScene", True if console_generation else False)
         if type(requested_new_scene) is not bool:
             raise HTTPException(400, detail="newScene은 boolean이어야 합니다.")
@@ -146,7 +168,7 @@ def create_previs_router(service):
                 or execution_path == "spatial_v1" and mode != GEMMA_JSON_MODE
                 or execution_path == "legacy" and spatial_layout is not None):
             raise HTTPException(400, detail="공통 공간 실행에는 Gemma JSON 설계가 필요합니다.")
-        header_session_id = request.headers.get("sessionId")
+        header_session_id = None if inspection else request.headers.get("sessionId")
         body_session_id = body.get("sessionId")
         lowercase_session_id = body.get("sessionid")
         if body_session_id is not None and lowercase_session_id is not None and body_session_id != lowercase_session_id:
@@ -231,10 +253,20 @@ def create_previs_router(service):
                 )
             raise HTTPException(400, detail=detail)
         model = shortform_text_model()
-        from ..movie_production import movie_clip_context
+        from ..movie_production import movie_clip_context, movie_previs_storyboard
         from ..scene.object_union import normalize_previs_cast
-        movie_context = (await asyncio.to_thread(movie_clip_context, request, runtime_base(service.root))
-                         if request.headers.get(CLIP_HEADER) else None)
+        planned_start = body.get('moviePrevisStart') == 'planned'
+        movie_context = (await asyncio.to_thread(movie_clip_context, request, runtime_base(service.root),
+                                                 previs=True, planned_start=planned_start)
+                         if not inspection and request.headers.get(CLIP_HEADER) else None)
+        movie_opening = movie_opening_image = movie_storyboard_image = None
+        if movie_context and 'previousPrevis' in movie_context:
+            from .movie_continuity import load_movie_opening
+            from ..video.errors import VideoError
+            try:
+                movie_opening, movie_opening_image = await asyncio.to_thread(load_movie_opening, service.archive, movie_context)
+            except VideoError as error:
+                raise HTTPException(error.status_code or 409, detail=str(error)) from None
         try:
             declared_cast = movie_context['cast'] if movie_context is not None else body.get('previsCast')
             previs_cast = normalize_previs_cast(declared_cast) if declared_cast is not None else None
@@ -258,6 +290,14 @@ def create_previs_router(service):
             aspect = resolve_previs_aspect(body,message)
         except ValueError as error:
             raise HTTPException(400,detail=str(error)) from None
+        if planned_start and movie_context and movie_context.get('storyboardLayout'):
+            try:
+                movie_storyboard_image, frame_hash = await asyncio.to_thread(
+                    movie_previs_storyboard, service.video_manager.root, movie_context, aspect)
+                movie_context['storyboardLayout'] = {**movie_context['storyboardLayout'], 'sha256': frame_hash}
+            except (OSError, ValueError, TypeError) as error:
+                pipeline_logger.info('[요청 %s] 프리비즈 콘티 참조 생략 · clip=%s · %s',
+                                     request.state.pipeline_id, movie_context['clipId'], type(error).__name__)
         inspection_usage = []
         admission_context = {**work_metadata, **registration_options(body)}
         admission_state = 'failed'
@@ -432,6 +472,8 @@ def create_previs_router(service):
             job["scenarioSourceCards"] = scenario_source_cards(scenario)
         job["chatModel"] = model
         job["executionAgentEnabled"] = True
+        if inspection:
+            job["designInspection"] = True
         if mode != "declarative":
             job["previsMode"] = mode
         if execution_path != "legacy":
@@ -465,6 +507,11 @@ def create_previs_router(service):
             job['previsCast'] = previous_snapshot['previsCast']
         if movie_context:
             job['movieProductionContext'] = movie_context
+            if movie_storyboard_image:
+                job['moviePrevisStoryboardImage'] = movie_storyboard_image
+            if movie_opening:
+                job['moviePrevisOpening'] = movie_opening
+                job['moviePrevisOpeningImage'] = movie_opening_image
         elif (previous_snapshot or {}).get('movieProductionContext'):
             job['movieProductionContext'] = previous_snapshot['movieProductionContext']
         await prepare_previs_usage(service, job, body, scenario=saved_scenario,
@@ -486,6 +533,70 @@ def create_previs_router(service):
                          {**row, "job_id": job["id"], "session_id": session})
         pipeline_logger.info("[요청 %s] [작업 %s] 프리비즈 실행 대기 · 제작 작업 %s · 모델 %s",
                              request.state.pipeline_id, job["id"], _production_job_id(job, job["id"]), model)
+        task = asyncio.create_task(service.execute(job, history))
+        tracker = getattr(service.store, "track_execution", None)
+        if tracker is not None:
+            tracker(job["id"], task)
+        service.tasks.add(task)
+        task.add_done_callback(service.tasks.discard)
+        return _submission_response(job, session)
+
+    @router.get("/api/previs/design-inspector/{job_id}")
+    def inspect_design(job_id: str):
+        if not re.fullmatch(UUID, job_id):
+            raise HTTPException(404, "설계 작업을 찾을 수 없습니다.")
+        snapshot = service.store.get(job_id)
+        if not snapshot or not snapshot["data"].get("designInspection"):
+            raise HTTPException(404, "설계 작업을 찾을 수 없습니다.")
+        data = snapshot["data"]
+        events = snapshot["events"]
+        return {
+            "jobId": job_id, "state": snapshot["state"],
+            "logs": [event["value"] for event in events if event["type"] == "log"][-50:],
+            "error": next((event["value"] for event in reversed(events) if event["type"] == "error"), None),
+            "designInput": data.get("inspectionModelInput"),
+            "initialResponse": data.get("inspectionInitialResponse"),
+            "resolvedResponse": data.get("rawSceneModelResponse"),
+            "pythonPlan": data.get("sceneDesign") if data.get("inspectionExecutionPrepared") else None,
+            "checks": {key: data[key] for key in (
+                "designValidation", "designCoverage", "designExecutionValidation", "eventStateDesign", "requiredEventTrace",
+                "directionAdjustments", "spatialImplementation", "previsValidationSkips", "modelCallTrace", "previsFallback",
+            ) if key in data},
+        }
+
+    @router.post("/api/previs/design-inspector/{job_id}/render", status_code=202)
+    async def render_inspected_design(job_id: str):
+        if not re.fullmatch(UUID, job_id):
+            raise HTTPException(404, "설계 작업을 찾을 수 없습니다.")
+        snapshot = service.store.get(job_id, after=2**63 - 1)
+        if not snapshot or not snapshot["data"].get("designInspection"):
+            raise HTTPException(404, "설계 작업을 찾을 수 없습니다.")
+        design = snapshot["data"]
+        if snapshot["state"] != "completed" or not design.get("inspectionExecutionPrepared") or not design.get("preparedExecution"):
+            raise HTTPException(409, "설계가 완료된 뒤 렌더링하세요.")
+        try:
+            job, session, history = service.store.create(
+                design["request"], design.get("sessionId"), design["duration"], design["aspect"], new_scene=True,
+                work_settings=design.get("workSettings"), scenario_titles=design.get("scenarioTitles"),
+            )
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from None
+        inherited_fields = (
+            "scenarioDirection", "scenarioSourceCards", "sceneDesign", "sceneDirection", "rawSceneDirection",
+            "preparedExecution", "previsMode", "previsExecution", "sceneAdapter", "sceneState", "serverSceneCorrection",
+            "previsCharacterAssets", "previsAssetBindings", "executionStructure", "executionAgentEnabled",
+            "spatialImplementation", "spatialNormalizedDesign", "spatialExecutionPlan", "spatialDesignForExecution",
+            "designCoverage", "eventStateDesign", "requiredEventTrace", "requiredActionTrace", "sourceRequiredEvents",
+            "chatModel", "initialDesignModel", "repairModel", "previsPartialExecution", "scopedExecutionQuality",
+            "validationWarningsOnly", "objectRegistry", "previsPursuitGroups", "previsControlHolds", "previsDisplayChanges",
+            "previsValidationSkips", "previsFallback", "sceneVersion", "timingMode", ACCOUNT_DB_FIELD,
+        )
+        job.update({key: design[key] for key in inherited_fields if key in design})
+        job.update(sessionId=session, scenePrompt=design["scenePrompt"], inspectionRenderSource=job_id,
+                   requestId=uuid4().hex, usageLogEnabled=False)
+        pipeline_logger.info("[요청 %s] [작업 %s] 확인한 프리비즈 설계 렌더링 접수 · 설계 작업 %s",
+                             job['requestId'], job["id"], job_id)
+        service.store.checkpoint(job)
         task = asyncio.create_task(service.execute(job, history))
         tracker = getattr(service.store, "track_execution", None)
         if tracker is not None:
@@ -589,7 +700,7 @@ def create_previs_router(service):
             data = service.store.get(job_id, cursor)
             if data is None:
                 record=service.usage_history.get(job_id)
-                archived=_archived_submission(service,record)
+                archived = _archived_submission(service, record, reuse_only=False)
                 if archived:
                     value={'message':'보관된 프리비즈 MP4를 불러왔습니다.',
                            'media':archived['media'],'sceneId':archived['sceneId'],'version':archived['version'],
@@ -605,6 +716,23 @@ def create_previs_router(service):
                     return {'state':'completed','job_id':archived['job_id'],
                             'events':[event] if complete_only or after<0 else [],
                             'ai_usage':service.usage_history.usage(job_id),'previsDiagnostics':{}}
+                if record:
+                    state = record.get('state')
+                    if state == 'running' and record['createdAt'] < getattr(service, 'started_at', 0):
+                        message = '서버가 재시작되어 프리비즈 작업이 중단됐습니다. 이 클립의 프리비즈를 다시 생성하세요.'
+                    elif state == 'failed':
+                        message = '프리비즈 작업이 실패했습니다. 저장된 작업 이력을 확인하세요.'
+                    elif state == 'completed':
+                        message = '저장된 프리비즈 파일을 찾을 수 없거나 보관 기간이 지났습니다.'
+                    else:
+                        message = None
+                    if message:
+                        event = {'sequence': 0, 'type': 'error', 'value': {'message': message},
+                                 'time': datetime.fromtimestamp(record['createdAt'], KST).isoformat()}
+                        return {'state': 'expired' if state == 'completed' else 'failed',
+                                'job_id': _production_job_id(record, job_id),
+                                'events': [event] if complete_only or after < 0 else [],
+                                'ai_usage': service.usage_history.usage(job_id), 'previsDiagnostics': {}}
                 raise HTTPException(404, detail="작업을 찾을 수 없습니다.")
             if complete_only and include_preview and data['state'] == 'running':
                 previews = [event for event in data['events'] if event['type'] == 'previs_preview']
@@ -771,5 +899,22 @@ def create_previs_router(service):
             content_disposition_type="attachment" if download else "inline",
             headers={"cache-control": "no-store"},
         )
+
+    def inspector_render_job(job_id):
+        snapshot = service.store.get(job_id) if re.fullmatch(UUID, job_id) else None
+        if not snapshot or not snapshot["data"].get("inspectionRenderSource"):
+            raise HTTPException(404, "Inspector 렌더링 작업을 찾을 수 없습니다.")
+        return snapshot
+
+    @router.get("/api/previs/design-inspector/rendered/{job_id}")
+    def inspected_render_status(job_id: str):
+        snapshot = inspector_render_job(job_id)
+        return {"job_id": job_id, "state": snapshot["state"],
+                "events": [event for event in snapshot["events"] if event['type'] in ('complete', 'error')]}
+
+    @router.get("/api/previs/design-inspector/rendered/{job_id}/media/{index}")
+    async def inspected_render_media(job_id: str, index: int, request: Request):
+        inspector_render_job(job_id)
+        return await media(job_id, index, request)
 
     return router

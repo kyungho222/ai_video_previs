@@ -449,6 +449,19 @@ class JobStore(MemoryDatabase):
                 "SELECT job,value FROM events WHERE json_extract(value,'$.type')='ai_usage'")]
         return jobs, events
 
+    def delete_completed_jobs(self, job_ids):
+        with self.db() as db:
+            for job_id in job_ids:
+                row = db.execute("SELECT session FROM jobs WHERE id=? AND state IN ('completed','failed','archived')",
+                                 (job_id,)).fetchone()
+                if row is None:
+                    continue
+                db.execute("DELETE FROM events WHERE job=?", (job_id,))
+                db.execute("DELETE FROM scene_versions WHERE job=?", (job_id,))
+                db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+                db.execute("DELETE FROM sessions WHERE id=? AND NOT EXISTS (SELECT 1 FROM jobs WHERE session=?)",
+                           (row[0], row[0]))
+
     def completed_sources(self, limit=20):
         with self.db() as db:
             return [(identifier,json.loads(data)) for identifier,data in db.execute(

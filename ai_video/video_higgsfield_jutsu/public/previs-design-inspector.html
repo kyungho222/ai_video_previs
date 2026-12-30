@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>프리비즈 설계 확인</title>
+  <link rel="stylesheet" href="./previs-design-inspector.css">
+  <link rel="stylesheet" href="./workspace-shortcuts.css?v=workspace-nav">
+  <script type="module" src="./workspace-shortcuts.js?v=workspace-nav"></script>
+  <script type="module" src="./previs-design-inspector.js?v=local-open"></script>
+</head>
+<body>
+  <main>
+    <header class="heading">
+      <h1>프리비즈 설계 확인</h1>
+      <nav class="workspace-shortcuts" aria-label="제작 도구 바로가기" data-current="design"></nav>
+    </header>
+    <form id="design-form" class="panel">
+      <label for="scenario">시나리오</label>
+      <textarea id="scenario" required maxlength="8000" rows="8" placeholder="인물, 공간, 행동 순서, 대사와 카메라 지시를 입력하세요."></textarea>
+      <div class="controls">
+        <label>길이 (초)
+          <select id="duration">
+            <option>5</option><option>10</option><option selected>15</option>
+            <option>30</option><option>45</option><option>60</option>
+          </select>
+        </label>
+        <label>화면 비율
+          <select id="aspect">
+            <option>16:9</option><option>9:16</option><option>1:1</option><option>3:4</option><option>4:3</option>
+          </select>
+        </label>
+        <button type="submit" id="start">설계 시작</button>
+      </div>
+      <p id="status" role="status">먼저 설계를 확인하고, 필요한 경우 같은 계획으로 렌더링할 수 있습니다.</p>
+      <p id="job-id" class="job"></p>
+    </form>
+    <section id="results" class="panel" aria-labelledby="results-heading">
+      <h2 id="results-heading">설계 단계</h2>
+      <p id="plan-summary" class="job" aria-live="polite"></p>
+      <div id="plan-overview" class="overview" hidden></div>
+      <details>
+        <summary>최초 설계 입력</summary>
+        <pre id="model-input">설계를 시작하면 표시됩니다.</pre>
+      </details>
+      <details>
+        <summary>모델 원본 응답</summary>
+        <pre id="model-result">모델 응답을 기다리는 중입니다.</pre>
+      </details>
+      <details>
+        <summary>Python 실행 계획</summary>
+        <pre id="python-plan">인물 배치, 행동 트랙, 카메라 계획이 표시됩니다.</pre>
+      </details>
+      <details>
+        <summary>검증·보정 결과</summary>
+        <pre id="checks">누락, 보정 내역, 모델 호출 기록이 표시됩니다.</pre>
+      </details>
+      <details>
+        <summary>작업 로그</summary>
+        <pre id="logs">작업이 시작되면 표시됩니다.</pre>
+      </details>
+    </section>
+    <section class="panel" aria-labelledby="preview-heading">
+      <h2 id="preview-heading">프리비즈 결과</h2>
+      <button type="button" id="render" disabled>이 설계로 프리비즈 렌더링</button>
+      <p class="job" id="render-job-id"></p>
+      <video id="preview" controls playsinline preload="metadata" hidden></video>
+    </section>
+    <section class="panel" aria-labelledby="trace-heading">
+      <div class="heading">
+        <h2 id="trace-heading">요청 및 응답</h2>
+        <select id="trace-kind" aria-label="요청 종류">
+          <option value="design">설계 요청</option>
+          <option value="render">렌더링 요청</option>
+        </select>
+      </div>
+      <div class="trace">
+        <section><h3>Payload</h3><pre id="payload">보낸 요청이 없습니다.</pre></section>
+        <section><h3>Response</h3><pre id="response">받은 응답이 없습니다.</pre></section>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

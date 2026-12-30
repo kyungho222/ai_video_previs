@@ -162,4 +162,17 @@ def create_app(*, video_router=None, python_client=None, agent=None, previs_root
             dependencies=dependencies,
         )
 
+    if os.getenv('PREVIS_LOCAL_CONSOLE_LOGIN') == '1' and os.getenv('PREVIS_HANDOFF_EXPORT') != '1':
+        from ai_video.video_higgsfield_jutsu.python_backend.local_console_access import (
+            install_local_console_access, local_console_password,
+        )
+
+        password_file = ROOT / 'ai_video' / 'runtime' / 'local-state' / 'console-password.txt'
+        username_file = password_file.with_name('console-username.txt')
+        local_console_password(password_file)
+        install_local_console_access(
+            app, read_password=lambda: local_console_password(password_file),
+            read_username=lambda: username_file.read_text(encoding='utf-8') if username_file.is_file() else 'admin',
+        )
+
     return app

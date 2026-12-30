@@ -2,7 +2,6 @@ const $ = id => document.getElementById(id);
 const screen = $("screen");
 const fps = 24;
 const target = 60 * fps;
-const productionRequestLimits = {previs: 10, video: 1};
 const statusReadLimit = 3;
 const apiRoot = new URL("./api/", location.href);
 const stages = ["planning", "story", "production", "editing", "jobs", "history"];
@@ -112,18 +111,29 @@ function field(label, value, commit, options = {}) {
     input.maxLength = options.limit ?? 4000;
   }
   input.value = value ?? "";
+  let savedValue = input.value;
   input.addEventListener("change", () => {
     if (input.validity.valid && input.value !== "") {
-      commit(options.number ? Number(input.value) : input.value);
+      const next = options.number ? Number(input.value) : input.value;
+      const error = options.validate?.(next);
+      if (error) {
+        input.setCustomValidity(error);
+        input.reportValidity();
+        input.setCustomValidity("");
+        input.value = savedValue;
+        return;
+      }
+      commit(next);
     } else if (options.number && options.optional && input.value === "") {
       commit(undefined);
     } else if (!options.number) {
       commit(input.value);
     } else {
       input.reportValidity();
-      input.value = value;
+      input.value = savedValue;
       return;
     }
+    savedValue = input.value;
     save().catch(showError);
     if (!busy) refreshSummary();
   });
@@ -272,6 +282,47 @@ $("projects").addEventListener("change", event => {
   const id = event.target.value;
   if (id) execute(() => load(id));
 });
+async function deleteProjectRequest(path) {
+  try {
+    await request(path, undefined, "DELETE");
+  } catch (error) {
+    if (error.status !== 408) throw error;
+    notice("삭제 결과를 확인하고 있습니다.");
+    try {
+      await request(path, undefined, "GET", undefined, undefined, 8000);
+    } catch (checkError) {
+      if (checkError.status === 404) return;
+    }
+    throw new Error("삭제 완료 여부를 확인하지 못했습니다. 잠시 후 프로젝트를 새로고침해 확인하세요.");
+  }
+}
+
+$("delete-project").addEventListener("click", async () => {
+  if (!project || busy) return;
+  const {id, document: {title}} = project;
+  if (!confirm("‘" + title + "’ 프로젝트 이력과 전용 MP4를 삭제할까요? 에셋은 보관합니다. 삭제 후 복구할 수 없습니다.")) return;
+  const control = $("delete-project");
+  control.disabled = true;
+  control.textContent = "프로젝트 삭제 중…";
+  control.setAttribute("aria-busy", "true");
+  try {
+    await execute(async () => {
+      notice("‘" + title + "’ 프로젝트를 삭제하고 있습니다.");
+      await deleteProjectRequest("movies/" + id);
+      const list = remembered();
+      delete list[id];
+      try { localStorage.setItem("movie-creator.projects", JSON.stringify(list)); } catch { /* URL still resets. */ }
+      project = undefined;
+      stage = "planning";
+      history.replaceState(null, "", location.pathname + location.search);
+      notice("프로젝트를 삭제했습니다.");
+    });
+  } finally {
+    control.textContent = "프로젝트 삭제";
+    control.removeAttribute("aria-busy");
+    control.disabled = !project;
+  }
+});
 $("back-to-top").addEventListener("click", () => {
   document.querySelector(".top .brand")?.focus({preventScroll: true});
   const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -296,6 +347,10 @@ function refreshSummary() {
   const adopted = doc().clips.filter(clip => accepted(clip)).length;
   const output = $("movie-output");
   if (output) output.disabled = !canExport();
+  const output60 = $("movie-output-60");
+  if (output60) output60.disabled = !canExport60(editingClips());
+  const timeline = $("movie-edit-timeline");
+  if (timeline) updateEditingTimeline(timeline, editingClips());
   const bulkAdopt = $("movie-bulk-adopt");
   if (bulkAdopt) bulkAdopt.disabled = !doc().clips.some(videoForBulkAdoption);
   $("overview").replaceChildren(el("span", "편집 분량 " + formatTime(frames) + " / 60초"), progress,
@@ -327,12 +382,9 @@ function accepted(clip) {
 function activeAttempt(clip) {
   return clip.attempts.find(item => !stopped.has(item.state) && item.state !== "ready" && !item.superseded);
 }
-function productionRequestCapacity(kind) {
-  const pending = doc().clips.flatMap(clip => clip.attempts).filter(attempt => {
-    if (kind === "previs") return attempt.state === "previs-submitting" || attempt.state === "previs";
-    return attempt.state === "submitting" || (Boolean(attempt.videoId) && !stopped.has(attempt.state));
-  }).length;
-  return Math.max(0, productionRequestLimits[kind] - pending);
+function videoRequestAvailable() {
+  return !doc().clips.some(clip => clip.attempts.some(attempt =>
+    attempt.state === "submitting" || (Boolean(attempt.videoId) && !stopped.has(attempt.state))));
 }
 function readyAttempt(clip) {
   return clip.attempts.findLast(item => item.state === "ready" && !item.superseded && item.planVersion === clip.planVersion);
@@ -342,10 +394,10 @@ function previousClip(clip) {
   const index = clips.findIndex(item => sceneClipKey(item) === sceneClipKey(clip));
   return index > 0 ? clips[index - 1] : undefined;
 }
-function matchingBoundary(clip, attempt, previous = previousClip(clip)) {
+function matchingBoundary(clip, attempt, previous = previousClip(clip), {allowTrim = false} = {}) {
   return clip.transition !== "continuous" || Boolean(previous && accepted(previous)?.videoId === attempt.previousVideo &&
     (attempt.previousState ?? "") === (previous.observedOut?.trim() ?? "") &&
-    attempt.previousEnd === previous.inFrame + previous.frames);
+    (allowTrim || attempt.previousEnd === previous.inFrame + previous.frames));
 }
 function editingClips({includeExcluded = false} = {}) {
   return productionClipGroups(doc().clips).map(group => {
@@ -354,10 +406,16 @@ function editingClips({includeExcluded = false} = {}) {
       (includeExcluded ? group.find(clip => accepted(clip)) ?? group[0] : undefined);
   }).filter(Boolean);
 }
+function canExport60(clips) {
+  return clips.length > 0 && clips.every(clip => accepted(clip));
+}
 function canExport() {
   const clips = editingClips();
-  return clips.reduce((sum, clip) => sum + clip.frames, 0) === target &&
-    clips.every((clip, index) => accepted(clip) && matchingBoundary(clip, accepted(clip), clips[index - 1] ?? null));
+  const totalFrames = clips.reduce((sum, clip) => sum + clip.frames, 0);
+  return clips.length > 0 && totalFrames <= target &&
+    clips.every((clip, index) => Number.isInteger(clip.inFrame) && clip.inFrame >= 0 &&
+      Number.isInteger(clip.frames) && clip.frames > 0 && clip.inFrame + clip.frames <= target &&
+      accepted(clip) && matchingBoundary(clip, accepted(clip), clips[index - 1] ?? null, {allowTrim: true}));
 }
 function changeClip(clip, name, value) {
   if (clip[name] === value) return;
@@ -881,7 +939,7 @@ function planning() {
     optionFields.append(item);
   }
   settings.append(el("summary", "세부 기획 설정"), optionFields,
-    el("small", "기획 러닝타임은 이야기 구간의 기준입니다. 현재 영상 출력은 60초입니다."));
+    el("small", "기획 러닝타임은 이야기 구간의 기준입니다. MP4는 편집한 길이로 최대 60초까지 출력합니다."));
   async function generate(group) {
     const idea = doc().brief?.trim();
     if (!idea) throw new Error("제작 요청을 입력하세요.");
@@ -1031,6 +1089,16 @@ function storyboardImage(path, alt, className) {
   image.loading = "lazy";
   return image;
 }
+function showStoryboardPreview(frame, title) {
+  const dialog = $("storyboard-preview");
+  const image = dialog.querySelector("img");
+  image.alt = title + " 콘티 시작 구도";
+  image.src = endpoint(storyboardPath(frame.boardId, "frames/" + frame.index, frame.projectId));
+  dialog.showModal();
+}
+$("storyboard-preview").addEventListener("close", event => {
+  event.currentTarget.querySelector("img").removeAttribute("src");
+});
 async function generateStoryboardImage() {
   if (doc().scenes.some(scene => !scene.title.trim() || !scene.prompt.trim())) {
     throw new Error("모든 장면의 제목과 본문을 먼저 입력하세요.");
@@ -1065,20 +1133,27 @@ async function generateStoryboardImage() {
     + (linked ? " 기존 클립 " + linked + "개에도 연결했습니다." : ""));
 }
 async function generateScenario() {
-  if (doc().scenes.length && !confirm("현재 시나리오 초안을 새 결과로 교체할까요? 제작에 추가한 클립은 유지됩니다.")) return;
+  if (doc().scenes.length && !confirm("새 시나리오로 교체할까요? 이전 클립은 프로젝트 히스토리에서 확인할 수 있습니다.")) return;
   if (doc().plan && doc().planStatus !== "confirmed") throw new Error("캐릭터와 의상을 확인하고 기획을 확정하세요.");
   await pendingSave;
   const settings = storySettings();
   const originalRequest = doc().scenarioDialogueSource ?? (doc().plan
     ? [doc().brief, doc().planOptions?.requirements].filter(Boolean).join("\n").trim()
     : undefined);
+  const requirements = (doc().scenarioRequirements ?? "").trim();
+  const summary = requirements
+    ? "공통 요청사항:\n" + requirements + "\n\n기획안:\n" + settings.summary
+    : settings.summary;
   const result = await storyRequest("시나리오 생성", "shortform/scenario", {...settings,
     ...(originalRequest === undefined ? {} : {dialogueSource: originalRequest}),
-    summary: settings.summary.slice(0, 4000)});
+    summary: summary.slice(0, 4000)});
   doc().scenes = result.scenes;
   doc().sessionId = result.sessionId;
   doc().scenarioJobId = result.job_id;
   doc().scenarioPlanVersion = result.movieProduction?.planVersion;
+  doc().clips = [];
+  delete doc().storyboard;
+  exportResult = null;
   await save();
 }
 
@@ -1127,6 +1202,13 @@ function story() {
   const showRequest = el("button", "Payload · Response 보기");
   showRequest.type = "button";
   showRequest.addEventListener("click", () => $("story-payload").focus());
+
+  if (!storyboard) {
+    const requirements = field("공통 요청사항 (선택)", doc().scenarioRequirements,
+      value => { doc().scenarioRequirements = value; }, {multiline: true, full: true, limit: 600});
+    requirements.querySelector("textarea").placeholder = "예: 인물 간 자연스러운 대화 포함, 주요 장면에 한두 줄씩";
+    root.append(requirements);
+  }
 
   const controls = storyboard ? [
     button("시나리오로 돌아가기", () => { storyView = "scenario"; }),
@@ -1224,26 +1306,20 @@ function clipMessage(clip, previous) {
     clip.outState && "이 클립의 종료 상태: " + clip.outState.trim()
   ].filter(Boolean).join("\n");
 }
-async function preparePrevis(clip, {replace, correction = ""} = {}) {
+async function preparePrevis(clip, {replace, correction = "", assets: sharedAssets} = {}) {
   if (activeAttempt(clip)) throw new Error("이 클립의 제작이 진행 중입니다.");
   if (!clip.title.trim() || !clip.prompt.trim()) throw new Error("클립 제목과 행동·대사를 입력하세요.");
   if (!Number.isInteger(clip.duration) || clip.duration < 4 || clip.duration > 15) {
     throw new Error("생성 길이는 4~15초 사이의 정수여야 합니다.");
   }
-  const previous = clip.transition === "continuous" ? previousClip(clip) : null;
-  if (clip.transition === "continuous" && (!previous || !accepted(previous))) {
-    throw new Error("연속 클립은 직전 영상을 채택한 뒤 제작할 수 있습니다.");
-  }
   const settings = await videoSettings(clip);
   if (!settings.configured || clip.duration < settings.minDuration || clip.duration > settings.maxDuration) {
     throw new Error("영상 모델의 인증 및 지원 길이를 확인하세요.");
   }
-  const assets = await checkAssets();
-  const attempt = {state: "previs-submitting", planVersion: clip.planVersion,
-    previousVideo: previous ? accepted(previous).videoId : null,
-    previousState: previous?.observedOut?.trim() ?? "", previousEnd: previous && previous.inFrame + previous.frames};
+  const assets = sharedAssets ?? await checkAssets();
+  const attempt = {state: "previs-submitting", planVersion: clip.planVersion, previsStart: "planned"};
   if (correction) attempt.previsCorrection = correction;
-  const message = clipMessage(clip, previous);
+  const message = clipMessage(clip);
   const cast = doc().planStatus === "confirmed" ? doc().plan?.characters ?? [] : [];
   const clipCast = clip.characterIds ? cast.filter(actor => clip.characterIds.includes(actor.id)) : cast;
   attempt.previsRequest = {
@@ -1253,7 +1329,7 @@ async function preparePrevis(clip, {replace, correction = ""} = {}) {
     ...(clipCast.length ? {
       previsCast: clipCast.map(({id, name, role, assetId}) => ({id, name, role, assetId}))
     } : {}),
-    timingMode: "event"
+    timingMode: "event", moviePrevisStart: "planned"
   };
   const superseded = replace?.previsId ? clip.attempts.filter(item => item.previsId === replace.previsId && !item.superseded) : [];
   for (const item of superseded) item.superseded = true;
@@ -1263,7 +1339,7 @@ async function preparePrevis(clip, {replace, correction = ""} = {}) {
   try {
     await save();
   } catch (error) {
-    clip.attempts.pop();
+    clip.attempts = clip.attempts.filter(item => item !== attempt);
     for (const item of superseded) delete item.superseded;
     throw error;
   }
@@ -1294,12 +1370,12 @@ async function submitPrevis(clip, attempt) {
   await save();
 }
 async function submitVideo(clip, source) {
-  if (source.superseded || source.planVersion !== clip.planVersion || !matchingBoundary(clip, source)) {
+  if (source.superseded || source.planVersion !== clip.planVersion || !canSubmitFromPrevis(clip, source)) {
     throw new Error("클립 계획 또는 이전 채택 결과가 바뀌었습니다. 프리비즈를 다시 준비하세요.");
   }
   let attempt = source;
   if (source.state !== "submitting") {
-    if (!productionRequestCapacity("video")) throw new Error("진행 중인 영상 생성이 끝난 뒤 다음 클립을 제출하세요.");
+    if (!videoRequestAvailable()) throw new Error("진행 중인 영상 생성이 끝난 뒤 다음 클립을 제출하세요.");
     const settings = await videoSettings(clip);
     if (doc().model && settings.provider + "/" + settings.model !== doc().model) {
       throw new Error("선택한 영상 모델을 사용할 수 없습니다.");
@@ -1316,12 +1392,19 @@ async function submitVideo(clip, source) {
       characterMotion: "independent", aspect: doc().aspect,
       voiceEnabled: true, musicEnabled: false
     };
+    const previous = clip.transition === "continuous" ? previousClip(clip) : null;
+    const boundary = previous && (source.previsStart === "planned" || source.previousPrevisId) ? {
+      previousVideo: accepted(previous).videoId,
+      previousEnd: previous.inFrame + previous.frames,
+      previousState: previous.observedOut?.trim() ?? "",
+    } : {};
     if (source.state === "ready") {
-      Object.assign(attempt, {state: "submitting", submission: body});
+      Object.assign(attempt, boundary, {state: "submitting", submission: body});
     } else {
       attempt = {state: "submitting", submission: body, previsId: source.previsId, mediaIndex: source.mediaIndex,
         planVersion: source.planVersion, previousVideo: source.previousVideo, previousEnd: source.previousEnd,
-        previousState: source.previousState, previsStatus: source.previsStatus};
+        previousState: source.previousState, previousPrevisId: source.previousPrevisId, previsStart: source.previsStart,
+        previsStatus: source.previsStatus, ...boundary};
       clip.attempts.push(attempt);
     }
     await save();
@@ -1395,8 +1478,8 @@ function refreshAttemptActions(controls, clip, attempt, previews) {
   }
   const generate = controls.querySelector("[data-generate-video]");
   if (generate) {
-    generate.disabled = !productionRequestCapacity("video") || Boolean(activeAttempt(clip)) ||
-      attempt.planVersion !== clip.planVersion || !matchingBoundary(clip, attempt);
+    generate.disabled = !videoRequestAvailable() || Boolean(activeAttempt(clip)) ||
+      attempt.planVersion !== clip.planVersion || !canSubmitFromPrevis(clip, attempt);
   }
 }
 
@@ -1414,11 +1497,37 @@ function refreshProductionAttempts() {
   }
 }
 
-function canPreparePrevisInBatch(clip) {
-  if (clip.excludedFromEdit || clip.attempts.length) return false;
+function previousPrevis(clip) {
+  const previous = previousClip(clip);
+  if (!previous) return null;
+  const chosen = accepted(previous);
+  const candidates = previous.attempts.filter(attempt => !attempt.superseded && attempt.planVersion === previous.planVersion &&
+    attempt.previsId && Number.isInteger(attempt.mediaIndex) && attempt.mediaIndex >= 0);
+  return candidates.find(attempt => attempt.previsId === chosen?.previsId) ?? candidates.at(-1);
+}
+
+function canSubmitFromPrevis(clip, attempt) {
+  if (attempt.previsStart === "planned" && !attempt.videoId && attempt.state !== "submitting") {
+    const previous = previousClip(clip);
+    return clip.transition !== "continuous" || Boolean(previous && accepted(previous));
+  }
+  if (!attempt.previousPrevisId || attempt.videoId || attempt.state === "submitting") return matchingBoundary(clip, attempt);
+  if (previousPrevis(clip)?.previsId !== attempt.previousPrevisId) return false;
   if (clip.transition !== "continuous") return true;
   const previous = previousClip(clip);
-  return Boolean(previous && accepted(previous));
+  return Boolean(previous && accepted(previous)?.previsId === attempt.previousPrevisId);
+}
+
+function hasCurrentPrevis(clip) {
+  return clip.attempts.some(attempt => !attempt.superseded && attempt.planVersion === clip.planVersion &&
+    attempt.previsId && Number.isInteger(attempt.mediaIndex) && attempt.mediaIndex >= 0);
+}
+
+function previsBatchClips() {
+  const sceneOrder = new Map(doc().scenes.map((scene, index) =>
+    [sceneClipKey(scene, index, doc().scenarioJobId), index]));
+  return editingClips().sort((left, right) => (sceneOrder.get(sceneClipKey(left)) ?? Infinity) -
+    (sceneOrder.get(sceneClipKey(right)) ?? Infinity));
 }
 
 function readyVideoInBatch(clip) {
@@ -1428,7 +1537,7 @@ function readyVideoInBatch(clip) {
     last.planVersion === clip.planVersion && last.previsId && Number.isInteger(last.mediaIndex) &&
     last.message === staleStoryboardMessage;
   const attempt = readyAttempt(clip) ?? (rejectedOpening ? last : null);
-  return attempt && matchingBoundary(clip, attempt) ? attempt : null;
+  return attempt && canSubmitFromPrevis(clip, attempt) ? attempt : null;
 }
 
 function nextVideoEntries() {
@@ -1446,23 +1555,23 @@ function uniqueBatchEntries(entries, hasExistingJob) {
   });
 }
 
-async function submitBatch(kind, entries, submit) {
-  const label = kind === "previs" ? "프리비즈" : "영상";
-  let submitted = 0;
-  const errors = [];
-  const capacity = productionRequestCapacity(kind);
-  const selected = entries.slice(0, capacity);
-  for (const {clip, attempt} of selected) {
-    try {
-      await submit(clip, attempt);
-      submitted++;
-    } catch (error) {
-      errors.push(clip.title + " · " + error.message);
-      if (error.status === 408) break;
-    }
-  }
-  const remaining = entries.length - submitted - errors.length;
-  notice([label + " " + submitted + "건 접수", remaining > 0 && remaining + "건 대기", ...errors].filter(Boolean).join(" / "), errors.length > 0);
+async function requestAllPrevis() {
+  const clips = pendingPrevisClips();
+  if (!clips.length) return;
+  const assets = await checkAssets();
+  const results = await Promise.allSettled(clips.map(clip => preparePrevis(clip, {assets})));
+  const errors = results.flatMap((result, index) => result.status === "rejected" ?
+    [clips[index].title + " · " + result.reason.message] : []);
+  notice(["프리비즈 " + (clips.length - errors.length) + "건 접수", ...errors].join(" / "), errors.length > 0);
+}
+
+function pendingPrevisClips() {
+  return previsBatchClips().filter(clip => !activeAttempt(clip) && !hasCurrentPrevis(clip));
+}
+
+function refreshPrevisBatchButton() {
+  const button = $("movie-start-previs-batch");
+  if (button) button.disabled = !pendingPrevisClips().length;
 }
 
 const clipStatusLabels = {
@@ -1488,7 +1597,7 @@ function clipStageStatus(clip, stage) {
       const previous = previousClip(clip);
       if (clip.transition === "continuous" && (!previous || !accepted(previous))) return "waitingForPrevious";
       const ready = readyAttempt(clip);
-      if (ready && !matchingBoundary(clip, ready)) return "staleBoundary";
+      if (ready && !canSubmitFromPrevis(clip, ready)) return "staleBoundary";
     }
     return "empty";
   }
@@ -1601,30 +1710,35 @@ function refreshNextVideoRequest() {
   const control = $("movie-next-video");
   if (!control) return;
   const [next] = nextVideoEntries();
-  const hasCapacity = Boolean(productionRequestCapacity("video"));
+  const hasCapacity = videoRequestAvailable();
   control.disabled = !hasCapacity || !next;
   control.textContent = hasCapacity ? (next ? "다음 영상 요청 · " + next.clip.title : "다음 영상 요청") : "영상 처리 중 · 순서 대기";
 }
 
 function production() {
-  const root = panel("클립 제작", "프리비즈는 최대 10건까지 일괄 접수합니다. 영상은 한 번에 1건씩 생성하며, 연속 클립은 직전 영상을 먼저 채택하세요.");
+  const root = panel("클립 제작", "준비된 클립의 프리비즈를 한꺼번에 요청합니다. 각 클립의 계획된 시작 상태와 콘티 시작 구도를 참고합니다.");
   const included = doc().clips.filter(clip => !clip.excludedFromEdit);
   const groups = productionClipGroups(doc().clips);
-  const previsEntries = uniqueBatchEntries(doc().clips.filter(canPreparePrevisInBatch).map(clip => ({clip})),
-    clip => clip.attempts.some(attempt => !attempt.superseded && attempt.state !== "failed"));
-  const nextVideo = button("다음 영상 요청", () => submitBatch("video", nextVideoEntries(), submitVideo));
+  const startPrevis = button("프리비즈 일괄 생성", requestAllPrevis);
+  startPrevis.id = "movie-start-previs-batch";
+  const nextVideo = button("다음 영상 요청", async () => {
+    const [next] = nextVideoEntries();
+    if (!next || !videoRequestAvailable()) return;
+    await submitVideo(next.clip, next.attempt);
+    notice("영상 1건 접수");
+  });
   nextVideo.id = "movie-next-video";
   const bulkAdopt = button("완료 영상 일괄 채택", adoptCompletedVideos,
     {disabled: !doc().clips.some(videoForBulkAdoption)});
   bulkAdopt.id = "movie-bulk-adopt";
   root.append(actions(
-    button("준비된 프리비즈 일괄 요청", () => submitBatch("previs",
-      previsEntries, preparePrevis), {disabled: !productionRequestCapacity("previs") || !previsEntries.length}),
+    startPrevis,
     nextVideo,
     bulkAdopt));
   if (doc().scenes.length || included.length) root.append(productionStatusTable());
   if (!doc().clips.length) root.append(el("small", "시나리오와 콘티에서 클립을 먼저 추가하세요."));
   screen.append(root);
+  refreshPrevisBatchButton();
   refreshNextVideoRequest();
   for (const [index, clips] of groups.entries()) {
     const primary = primaryProductionClip(clips);
@@ -1665,8 +1779,10 @@ function productionClipCard(clip, title) {
     card.append(resultSlot);
     if (clip.storyboardFrame) {
       const frame = clip.storyboardFrame;
-      card.append(anchor("콘티 시작 구도 보기",
-        endpoint(storyboardPath(frame.boardId, "frames/" + frame.index, frame.projectId))));
+      const preview = el("button", "콘티 시작 구도 보기");
+      preview.type = "button";
+      preview.addEventListener("click", () => showStoryboardPreview(frame, clip.title));
+      card.append(preview);
     }
     const fields = el("div", undefined, "fields");
     fields.append(field("제목", clip.title, value => changeClip(clip, "title", value), {limit: 120}),
@@ -1688,94 +1804,36 @@ function productionClipCard(clip, title) {
     return card;
 }
 
-function readClipFrames(videoId) {
-  return new Promise((resolve, reject) => {
-    const player = el("video");
-    const finish = (frames) => {
-      clearTimeout(timeout);
-      player.onloadedmetadata = null;
-      player.onerror = null;
-      player.removeAttribute("src");
-      player.load();
-      frames > 0 ? resolve(frames) : reject(new Error("원본 영상의 길이를 확인할 수 없습니다."));
-    };
-    const timeout = setTimeout(() => finish(0), 15000);
-    player.preload = "metadata";
-    player.onloadedmetadata = () => finish(Number.isFinite(player.duration) ? Math.floor(player.duration * fps + .01) : 0);
-    player.onerror = () => finish(0);
-    player.src = endpoint("video/jobs/" + videoId + "/video");
-  });
-}
-
-async function autoFitTimeline() {
-  const selected = editingClips().map(clip => ({clip, attempt: accepted(clip)}));
-  if (selected.some(({attempt}) => !attempt)) throw new Error("편집할 장면마다 사용할 영상을 하나씩 채택하세요.");
-  for (const entry of selected) {
-    if (!Number.isInteger(entry.clip.duration) || entry.clip.duration <= 0) {
-      throw new Error(entry.clip.title + " · 제작 클립의 요청 길이를 확인하세요.");
-    }
-    entry.frames = entry.clip.duration * fps;
-  }
-  const plannedFrames = selected.reduce((total, entry) => total + entry.frames, 0);
-  if (plannedFrames !== target) {
-    throw new Error("선택한 씬의 요청 길이 합계가 " + formatTime(plannedFrames) + "초입니다. " +
-      "자동 조정은 씬별 길이가 합계 60초인 경우에 적용됩니다.");
-  }
-  await Promise.all(selected.map(async ({clip, attempt, frames}) => {
-    let available;
-    try {
-      available = (await readClipFrames(attempt.videoId)) - clip.inFrame;
-    } catch (error) {
-      throw new Error(clip.title + " · " + error.message);
-    }
-    if (available < frames) {
-      throw new Error(clip.title + " · 편집 시작점 이후 원본은 " + formatTime(Math.max(0, available)) +
-        "초입니다. 씬의 요청 길이 " + clip.duration + "초를 확보할 수 없습니다.");
-    }
+function updateEditingTimeline(timeline, clips) {
+  let start = 0;
+  timeline.replaceChildren(...clips.map(clip => {
+    const end = start + clip.frames;
+    const block = el("div", formatTime(start) + "–" + formatTime(end) + "초 · " + clip.title +
+      (accepted(clip) ? "" : " · 채택 대기"));
+    block.style.flexGrow = String(clip.frames);
+    start = end;
+    return block;
   }));
-  const adjusted = selected.map(({clip, frames}) => ({...clip, frames}));
-  const invalidBoundary = adjusted.findIndex((clip, index) =>
-    !matchingBoundary(clip, selected[index].attempt, adjusted[index - 1] ?? null));
-  if (invalidBoundary !== -1) {
-    throw new Error(adjusted[invalidBoundary].title + " · 요청 길이로 편집하면 기존 연속 클립의 연결 지점이 달라집니다. " +
-      "앞 영상의 채택 버전과 종료 상태를 확인하세요.");
-  }
-  const adjustedById = new Map(adjusted.map(clip => [clip.id, clip]));
-  const previousClips = doc().clips;
-  const previousExport = exportResult;
-  doc().clips = previousClips.map(clip => adjustedById.get(clip.id) ?? clip);
-  exportResult = null;
-  try {
-    await save();
-  } catch (error) {
-    doc().clips = previousClips;
-    exportResult = previousExport;
-    throw error;
-  }
-  notice("채택한 장면 " + adjusted.length + "개의 요청 길이를 유지해 60초를 구성했습니다.");
 }
 
 function editing() {
   const clips = editingClips({includeExcluded: true});
   const included = editingClips();
-  const root = panel("편집과 출력", "장면마다 채택한 클립 하나의 사용 구간과 순서를 정합니다. 전체 길이가 60초일 때 MP4를 출력할 수 있습니다.");
+  const root = panel("편집과 출력", "원본에서 사용할 시작점과 종료점을 입력하세요. 설정된 기준으로 출력하면 두 지점 사이만 사용합니다.");
   const timeline = el("div", undefined, "timeline actions");
-  let start = 0;
-  included.forEach(clip => {
-    const end = start + clip.frames;
-    const block = el("div", formatTime(start) + "–" + formatTime(end) + "초 · " + clip.title +
-      (accepted(clip) ? "" : " · 채택 대기"));
-    block.style.flexGrow = String(clip.frames);
-    timeline.append(block);
-    start = end;
-  });
-  const output = button("60초 MP4 출력", async () => {
+  timeline.id = "movie-edit-timeline";
+  updateEditingTimeline(timeline, included);
+  async function renderMovie(options = {}) {
     notice("채택된 원본을 편집하고 MP4를 출력하는 중입니다.");
-    exportResult = await request(moviePath() + "/render", usageSettings());
+    exportResult = await request(moviePath() + "/render", {...usageSettings(), ...options});
     notice("영화 출력이 완료되었습니다.");
-  }, {primary: true, disabled: !canExport()});
+  }
+  const output60 = button("60초 MP4 출력", () => renderMovie({outputDuration: 60}),
+    {disabled: !canExport60(included)});
+  output60.id = "movie-output-60";
+  const output = button("설정된 기준으로 MP4 출력", () => renderMovie(), {primary: true, disabled: !canExport()});
   output.id = "movie-output";
-  root.append(timeline, actions(button("60초 자동 조정", autoFitTimeline, {disabled: !included.length}), output));
+  root.append(timeline, actions(output60, output));
   if (exportResult) {
     const url = endpoint(exportResult.url.replace(/^\/api\//, ""));
     root.append(media(url), actions(anchor("MP4 다운로드", url + "?download=true")));
@@ -1788,7 +1846,10 @@ function editing() {
     const excluded = !included.includes(clip);
     card.append(el("h3", (index + 1) + ". " + clip.title),
       el("small", excluded ? "편집에서 제외됨" : !acceptedAttempt ? "클립 제작에서 결과를 채택하세요."
-        : matchingBoundary(clip, acceptedAttempt, previous) ? "채택 완료" : "앞 클립이 변경되었습니다. 연속 클립 재제작이 필요합니다."));
+        : matchingBoundary(clip, acceptedAttempt, previous) ? "채택 완료"
+        : matchingBoundary(clip, acceptedAttempt, previous, {allowTrim: true})
+          ? "앞 클립의 편집 종료점이 바뀌었습니다. 현재 편집 구간으로 출력할 수 있습니다."
+          : "앞 클립의 채택 영상 또는 검수 상태가 바뀌었습니다. 연속 클립을 다시 제작하세요."));
     card.append(actions(button(excluded ? "편집에 포함" : "편집에서 제외", async () => {
       if (excluded) clip.excludedFromEdit = false;
       else {
@@ -1798,11 +1859,18 @@ function editing() {
       await save();
     })));
     const fields = el("div", undefined, "fields");
+    const toFrame = seconds => Math.round(seconds * fps);
+    const endFrame = () => clip.inFrame + clip.frames;
     fields.append(field("원본 사용 시작 (초)", formatTime(clip.inFrame), value => {
-      clip.inFrame = Math.round(value * fps); exportResult = null;
-    }, {number: true, max: 59}), field("편집 길이 (초)", formatTime(clip.frames), value => {
-      clip.frames = Math.round(value * fps); exportResult = null;
-    }, {number: true, min: 1 / fps}));
+      const start = toFrame(value);
+      clip.frames = endFrame() - start;
+      clip.inFrame = start;
+      exportResult = null;
+    }, {number: true, validate: value => toFrame(value) >= endFrame() && "시작점은 종료점보다 앞서야 합니다."}),
+    field("원본 사용 종료 (초)", formatTime(endFrame()), value => {
+      clip.frames = toFrame(value) - clip.inFrame;
+      exportResult = null;
+    }, {number: true, validate: value => toFrame(value) <= clip.inFrame && "종료점은 시작점보다 뒤여야 합니다."}));
     function move(offset) {
       const groups = productionClipGroups(doc().clips);
       [groups[index], groups[index + offset]] = [groups[index + offset], groups[index]];
@@ -1842,7 +1910,7 @@ function movieHistory() {
   if (!historyPage.exports.length) exports.append(el("small", "출력된 MP4가 없습니다."));
   for (const item of historyPage.exports) {
     const line = el("div", undefined, "asset-line");
-    const description = el("div", "60초 MP4");
+    const description = el("div", Number.isFinite(item.duration) ? formatTime(item.duration * fps) + "초 MP4" : "MP4");
     description.append(el("small", historyDate(item.savedAt) + (item.revision == null ? "" : " · 버전 " + item.revision)));
     const url = endpoint(item.url.replace(/^\/api\//, ""));
     line.append(description, actions(anchor("MP4 열기", url), anchor("다운로드", url + "?download=true")),
@@ -1973,6 +2041,7 @@ function render() {
   $("projects").replaceChildren(new Option("프로젝트 선택", ""),
     ...Object.entries(list).map(([id, title]) => new Option(title, id)));
   $("projects").value = project?.id || "";
+  $("delete-project").disabled = !project;
   refreshSummary();
   screen.replaceChildren();
   document.querySelectorAll("[data-stage]").forEach(node => {
@@ -1988,7 +2057,7 @@ function render() {
 }
 
 function canRefreshScreen() {
-  return !busy && !screen.contains(document.activeElement) && !screen.querySelector("details[open]")
+  return !busy && !$("storyboard-preview").open && !screen.contains(document.activeElement) && !screen.querySelector("details[open]")
     && !Array.from(screen.querySelectorAll("video")).some(video => !video.paused && !video.ended);
 }
 
@@ -2046,7 +2115,7 @@ async function poll() {
           attempt.message = matches ? "" : "프리비즈 결과에 사용할 MP4가 없습니다.";
         } else if (stopped.has(job.state)) {
           attempt.state = job.state;
-          attempt.message = event?.value?.message || "";
+          attempt.message = typeof event?.value === "string" ? event.value : event?.value?.message || "";
         }
       } else {
         attempt.state = job.expired ? "expired" : job.state;
@@ -2069,6 +2138,7 @@ async function poll() {
     const productionStatus = $("production-status");
     if (productionStatus) {
       refreshProductionStatus(productionStatus);
+      refreshPrevisBatchButton();
       refreshNextVideoRequest();
     }
     const error = [...results, ...progressErrors].find(result => result.status === "rejected" && result.reason?.status !== 408);
@@ -2079,13 +2149,41 @@ async function poll() {
   } catch (error) { showError(error); }
 }
 
-render();
+async function reconcileRememberedProjects() {
+  const ids = Object.keys(remembered()).filter(id => /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id));
+  for (let offset = 0; offset < ids.length; offset += 100) {
+    const batch = ids.slice(offset, offset + 100);
+    let result;
+    try {
+      result = await request("movies/existing", {ids: batch}, "POST", undefined, undefined, 6000);
+    } catch {
+      return;
+    }
+    if (!Array.isArray(result?.ids)) return;
+    const present = new Set(result.ids);
+    const list = remembered();
+    for (const id of batch) {
+      if (!present.has(id)) delete list[id];
+    }
+    try { localStorage.setItem("movie-creator.projects", JSON.stringify(list)); } catch { return; }
+  }
+}
+
 const initialId = location.hash.slice(1);
-if (initialId) await execute(() => load(initialId));
+const hadInitialProject = Boolean(remembered()[initialId]);
+await reconcileRememberedProjects();
+render();
+if (initialId && (!hadInitialProject || remembered()[initialId])) {
+  await execute(() => load(initialId));
+} else if (hadInitialProject) {
+  history.replaceState(null, "", location.pathname + location.search);
+}
 try {
   catalog = (await request("video/config")).models || [];
   if (stage === "planning" && !screen.contains(document.activeElement)) render();
 } catch { notice("영상 모델 목록을 불러오지 못했습니다."); }
 setInterval(() => {
-  if (!pollTask) pollTask = poll().finally(() => { pollTask = null; });
+  if (!pollTask) {
+    pollTask = poll().catch(showError).finally(() => { pollTask = null; });
+  }
 }, 5000);

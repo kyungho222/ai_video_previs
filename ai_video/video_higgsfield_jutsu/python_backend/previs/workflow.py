@@ -4,7 +4,7 @@ import json
 import time
 import httpx
 from copy import deepcopy
-from ai_video.model_gateway.routing import model_provider
+from ai_video.model_gateway.routing import FALLBACK_MODEL, model_provider
 from ..integrations.model_client import request_openai
 from ..policy.work_settings import shortform_text_model
 from ..service.pipeline_log import log_message
@@ -197,10 +197,58 @@ async def _build_scene_attempt(request, client, job, history, emit):
 
 INITIAL_DESIGN_TIMEOUT = 110
 INITIAL_GEMMA_ATTEMPT_TIMEOUT = 180
+INITIAL_DESIGN_FALLBACK_MODEL = 'gpt-6.1-terra'
+
+
+async def _request_design_alternative(model, http, api_key, path, body, emit, *, usage_sink, job_id, session_id):
+    fallback_body = {**body, 'model': model}
+    if (response_format := body.get('text', {}).get('format', {})).get('type') == 'json_schema':
+        # The compact contract permits optional fields. Python still validates the result.
+        fallback_body['text'] = {**body['text'], 'format': {**response_format, 'strict': False}}
+    async with asyncio.timeout(INITIAL_DESIGN_TIMEOUT):
+        return await request_openai(
+            http, api_key, path, fallback_body, emit, stage_label=INITIAL_DESIGN_STAGE,
+            usage_sink=usage_sink, job_id=job_id, session_id=session_id,
+            shortform=False, allow_fallback=False, max_attempts=1,
+        )
+
+
+async def _recover_truncated_design(response, http, api_key, path, body, emit, *, usage_sink, job_id, session_id):
+    if (response.get('status') != 'incomplete'
+            or (response.get('incomplete_details') or {}).get('reason') not in ('length', 'max_output_tokens')
+            or any(part.get('type') == 'refusal' for item in response.get('output') or ()
+                   for part in item.get('content') or ())):
+        return response
+    schema = body.get('text', {}).get('format', {}).get('schema', {})
+    if 'eventStates' in schema.get('properties', {}) and 'flow' not in schema.get('required', ()):
+        from .spatial_phases import extract_compact_event_response
+
+        normalization = {}
+        try:
+            extract_compact_event_response(response, schema, normalization, lambda *_: None)
+        except ValueError:
+            details = normalization.get('spatialDesignOutputLimit', {})
+            emit('log', '[previs-design] 출력 JSON 복구 불가 '
+                        f"· 끝 공백 {details.get('trailingWhitespaceCharacters', 0)}자 "
+                        f"· 검증 불일치 경로 {details.get('invalidFields', [])}")
+        else:
+            return response
+    emit('log', '[previs-design] Gemma 최초 설계 출력 상한 · GPT 6.1 Terra로 원문 재설계 1회 '
+                f'· 별도 시간 한도 {INITIAL_DESIGN_TIMEOUT}초')
+    try:
+        return await _request_design_alternative(INITIAL_DESIGN_FALLBACK_MODEL, http, api_key, path, body, emit,
+                                                usage_sink=usage_sink, job_id=job_id, session_id=session_id)
+    except (TimeoutError, httpx.TransportError) as error:
+        emit('log', f'[previs-design] 최초 설계 출력 상한 복구 실패 · {type(error).__name__}')
+        return response
 
 
 async def run(agent, job, history, emit):
     started = time.monotonic()
+    if job.get('inspectionRenderSource'):
+        from .projects import DeferredPrevisConnection
+        return await run_scene(DeferredPrevisConnection(agent), job, job['sceneDesign'],
+                               history, emit, resume_prepared=True)
     direct_script = job.get('previsMode') == DIRECT_BLENDER
     gemma_json = job.get('previsMode') == GEMMA_JSON_MODE
     spatial = job.get('previsExecution') == 'spatial_v1'
@@ -261,7 +309,7 @@ async def run(agent, job, history, emit):
             if record is not None:
                 record['request'] = guard_model_request(path, body)
 
-            def record_usage(row):
+            def record_usage(row, *, fallback=False):
                 if record is not None:
                     record.setdefault('usageAttempts', []).append(row)
                 if not admission:
@@ -269,7 +317,7 @@ async def run(agent, job, history, emit):
                     requested = body.get('model')
                     call.update(requestedModel=requested, stage=stage_label,
                                 timeout=call['error_code'] in ('ReadTimeout', 'ConnectTimeout', 'TimeoutError'),
-                                fallback=False)
+                                fallback=fallback)
                     job.setdefault('modelCallTrace', []).append(call)
                     reason = call['error_code']
                     emit('log', f"[previs-model] {stage_label} · 요청={requested} · 응답={call['model']} · 상태={call['call_status']} · 사유={reason} · {call['latency_ms']}ms")
@@ -295,14 +343,41 @@ async def run(agent, job, history, emit):
                 if timeout <= 0:
                     raise RuntimeError('최초 설계 누적 대기 한도에 도달했습니다.')
             call_started = time.monotonic()
+            inspect_initial = initial_design and job.get('designInspection')
+            if inspect_initial and 'inspectionModelInput' not in job:
+                job['inspectionModelInput'] = deepcopy(body)
+                emit('checkpoint', None)
             try:
                 async with asyncio.timeout(timeout):
-                    response = await request_openai(
-                        http, agent.api_key, path, body, emit, stage_label=stage_label,
-                        usage_sink=record_usage, job_id=job['id'], session_id=job.get('sessionId'),
-                        max_attempts=1 if spatial or initial_design or repair_stage or execution_review else 2,
-                        **design_options)
+                    try:
+                        response = await request_openai(
+                            http, agent.api_key, path, body, emit, stage_label=stage_label,
+                            usage_sink=record_usage, job_id=job['id'], session_id=job.get('sessionId'),
+                            max_attempts=1 if spatial or initial_design or repair_stage or execution_review else 2,
+                            **design_options)
+                    except RuntimeError as error:
+                        if not gemma_initial or not isinstance(error.__cause__, httpx.TransportError):
+                            raise
+                        reason = type(error.__cause__).__name__
+                        emit('log', f'[previs-design] Gemma 최초 설계 통신 실패 ({reason}) · {FALLBACK_MODEL} 대체 호출 1회')
+                        response = await _request_design_alternative(
+                            FALLBACK_MODEL, http, agent.api_key, path, body, emit,
+                            usage_sink=lambda row: record_usage(row, fallback=True),
+                            job_id=job['id'], session_id=job.get('sessionId'),
+                        )
+                    else:
+                        if inspect_initial and 'inspectionInitialResponse' not in job:
+                            job['inspectionInitialResponse'] = deepcopy(response)
+                            emit('checkpoint', None)
+                        if gemma_initial:
+                            response = await _recover_truncated_design(
+                                response, http, agent.api_key, path, body, emit,
+                                usage_sink=lambda row: record_usage(row, fallback=True),
+                                job_id=job['id'], session_id=job.get('sessionId'),
+                            )
             except TimeoutError:
+                if gemma_initial:
+                    raise RuntimeError(f'{FALLBACK_MODEL} 프리비즈 대체 설계가 {INITIAL_DESIGN_TIMEOUT}초 내 완료되지 않았습니다.') from None
                 if timeout is None:
                     raise
                 raise RuntimeError(f'최초 설계 요청이 누적 {timeout}초 내 완료되지 않았습니다.') from None

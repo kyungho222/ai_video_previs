@@ -114,13 +114,15 @@ class RuntimeCleanup:
             'optimization-tests', 'previs-reviews', 'diagnostics',
             'server-correction-review', 'shared-environment-review'}
 
-    def _files(self):
+    def _files(self, *, mp4_only=False):
         if not self.root.exists():
             return
         # os.walk does not follow symlinks; explicitly prune Windows junctions too.
         for parent, directories, filenames in os.walk(self.root, followlinks=False):
             directories[:] = [name for name in directories if not _linked(Path(parent)/name)]
             for name in filenames:
+                if mp4_only and not name.lower().endswith('.mp4'):
+                    continue
                 relative = (Path(parent)/name).relative_to(self.root)
                 if self._eligible(relative):
                     try:
@@ -182,7 +184,8 @@ class RuntimeCleanup:
         return bool(set(IDENTIFIER.findall(text)) & ids) or any(
             text == path or text.startswith(path.rstrip('/')+'/') for path in paths)
 
-    def plan(self, *, delete_job_id=None, delete_job_ids=(), now=None, grace_seconds=GRACE_SECONDS):
+    def plan(self, *, delete_job_id=None, delete_job_ids=(), now=None, grace_seconds=GRACE_SECONDS,
+             retain=(), mp4_only=False):
         with LIFECYCLE_LOCK:
             selected_ids = set(delete_job_ids)
             if delete_job_id is not None:
@@ -198,18 +201,19 @@ class RuntimeCleanup:
                 selected_ids or self._history_id(v) in kept_ids or self._source_id(v) in kept_ids
             )]
             stored = [self.service.usage_history.get(r['jobId']) for r in kept] if hasattr(self.service.usage_history, 'get') else []
-            keep_values = [kept, stored, kept_videos, [job for ident, _, job in jobs if ident in kept_ids]]
+            keep_values = [kept, stored, kept_videos, [job for ident, _, job in jobs if ident in kept_ids], retain]
             protected_ids, protected_paths = self._references(keep_values)
             selected_videos = [v for v in videos if v['id'] in owned]
             # A retained video can keep its source files even if that source has its own selected history row.
-            published = self._published_files([v for v in selected_videos if v['id'] not in protected_ids])
+            published = [] if mp4_only else self._published_files(
+                [v for v in selected_videos if v['id'] not in protected_ids])
             selected_records = [r for r in records if r['jobId'] in selected_ids]
             if hasattr(self.service.usage_history, 'get'):
                 selected_records.extend(self.service.usage_history.get(identifier) for identifier in selected_ids)
             owned_assets, _ = self._references([selected_videos, selected_records]) if selected_ids else (set(), set())
             current = time.time() if now is None else now
             files = []
-            for relative, path in self._files():
+            for relative, path in self._files(mp4_only=mp4_only):
                 if self._protected(relative, protected_ids, protected_paths):
                     continue
                 path_ids = set(IDENTIFIER.findall(relative.as_posix()))
@@ -226,7 +230,8 @@ class RuntimeCleanup:
                     'files':files, 'publishedFiles':published, 'filesPlanned':len(files) + len(published),
                     'bytesPlanned':sum(item['size'] for item in files + published),
                     'historyRecordsKept':len(kept), 'graceSeconds':grace_seconds,
-                    'protectedIds':sorted(protected_ids), 'protectedPaths':sorted(protected_paths)}
+                    'protectedIds':sorted(protected_ids), 'protectedPaths':sorted(protected_paths),
+                    **({'mp4Only': True} if mp4_only else {})}
 
     def _published_files(self, videos):
         config = getattr(self.service, 'config', {})
@@ -258,12 +263,13 @@ class RuntimeCleanup:
         source = video['source']
         return source.get('jobId') or source.get('uploadedId') or source.get('recoveredId')
 
-    def apply(self, plan):
+    def apply(self, plan, *, retain=()):
         with LIFECYCLE_LOCK:
             self._idle()
             # Recompute from live History; never accept arbitrary client-supplied file lists.
             current = self.plan(delete_job_id=plan.get('jobId'), delete_job_ids=plan.get('jobIds', ()),
-                                grace_seconds=plan.get('graceSeconds', GRACE_SECONDS))
+                                grace_seconds=plan.get('graceSeconds', GRACE_SECONDS), retain=retain,
+                                mp4_only=plan.get('mp4Only') is True)
             allowed = {item['path']:item for item in current['files']}
             paths = []
             for item in plan['files']:
@@ -333,9 +339,10 @@ class RuntimeCleanup:
             protected_ids = set(current['protectedIds'])
             protected_paths = set(current['protectedPaths'])
             directory_candidates = []
-            for parent, directories, _ in os.walk(self.root, followlinks=False):
-                directories[:] = [name for name in directories if not _linked(Path(parent)/name)]
-                directory_candidates.append((parent, list(directories)))
+            if not current.get('mp4Only'):
+                for parent, directories, _ in os.walk(self.root, followlinks=False):
+                    directories[:] = [name for name in directories if not _linked(Path(parent)/name)]
+                    directory_candidates.append((parent, list(directories)))
             for parent, directories in reversed(directory_candidates):
                 for name in directories:
                     path = Path(parent)/name

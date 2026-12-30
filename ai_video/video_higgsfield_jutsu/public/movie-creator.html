@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>영화 제작 스튜디오</title>
-  <link rel="stylesheet" href="./movie-creator.css?v=back-to-top">
-  <script type="module" src="./movie-creator.js?v=korean-time"></script>
+  <link rel="stylesheet" href="./movie-creator.css?v=storyboard-dialog">
+  <script type="module" src="./movie-creator.js?v=movie-current-scenario"></script>
 <link rel="stylesheet" href="./workspace-shortcuts.css?v=workspace-nav">
 <script type="module" src="./workspace-shortcuts.js?v=workspace-nav"></script>
 </head>
@@ -19,6 +19,7 @@
       <h2>프로젝트</h2>
       <select id="projects" aria-label="저장된 프로젝트"></select>
       <button type="button" id="new-project">＋ 새 프로젝트</button>
+      <button type="button" id="delete-project" class="error" disabled>프로젝트 삭제</button>
       <nav aria-label="제작 단계">
         <button type="button" data-stage="planning">기획과 에셋</button>
         <button type="button" data-stage="story">시나리오와 콘티</button>
@@ -45,6 +46,13 @@
       <section id="screen" aria-label="제작 작업 공간"></section>
     </main>
   </div>
+  <dialog id="storyboard-preview" aria-labelledby="storyboard-preview-title">
+    <form method="dialog" class="card-heading">
+      <h2 id="storyboard-preview-title">콘티 시작 구도</h2>
+      <button type="submit" autofocus>닫기</button>
+    </form>
+    <img alt="">
+  </dialog>
   <button type="button" id="back-to-top" aria-label="페이지 맨 위로"><span aria-hidden="true">↑</span> TOP</button>
 </body>
 </html>

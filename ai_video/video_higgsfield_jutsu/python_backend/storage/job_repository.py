@@ -232,6 +232,11 @@ class VideoJobs:
         with self.db() as db:
             return [self.decode(row) for row in db.execute('SELECT * FROM wan_jobs ORDER BY created DESC')]
 
+    def delete_completed_jobs(self, job_ids):
+        with self.db() as db:
+            db.executemany("DELETE FROM wan_jobs WHERE id=? AND state IN ('completed','failed','archived')",
+                           ((job_id,) for job_id in job_ids))
+
     def for_source(self, source_id):
         return self.for_sources([source_id])
 

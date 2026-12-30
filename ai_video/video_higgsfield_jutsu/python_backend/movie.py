@@ -22,7 +22,9 @@ from .movie_planning import (
     BRIEF_LIMIT, PLAN_GROUPS, PLAN_LIMIT, generate_movie_plan, planning_options, validate_plan,
 )
 from .movie_storyboard import render_storyboard, storyboard_file
-from .movie_production import adopted_clip_attempt, look_digest, movie_timeline_clips, production_cast, project_look
+from .movie_production import (
+    adopted_clip_attempt, current_scenario_clips, look_digest, movie_timeline_clips, production_cast, project_look,
+)
 from .policy.prompt_filter import PromptFilterError, check_prompt_injection
 from .policy.work_settings import request_work_metadata
 from .usage.ai_usage import MOVIE_MAKING, MOVIE_PLAN, MOVIE_SCENARIO
@@ -30,6 +32,7 @@ from .usage.stage_usage import STAGE_USAGE_SINK
 from .usage.usage_registration import bind_usage_tenant, record_request_usage, registration_options
 from .spatial.spatial_guides import GuideError
 from .storage.media_archive import MediaExpired
+from .storage.runtime_cleanup import CleanupBusy, CleanupChanged, CleanupFailed, LIFECYCLE_LOCK, RuntimeCleanup
 from .video.media import inspect_video
 from .video.adapters.replicate import HAPPYWAN_MODEL
 
@@ -117,9 +120,16 @@ class MovieProjects:
                 or not isinstance(document.get("brief", ""), str) or len(document.get("brief", "")) > BRIEF_LIMIT
                 or document.get("aspect") not in tuple(OUTPUT_SIZES)):
             raise HTTPException(422, "프로젝트 제목·기획·화면 비율을 확인하세요.")
+        requirements = document.get("scenarioRequirements", "")
+        if not isinstance(requirements, str) or len(requirements) > 600:
+            raise HTTPException(422, "시나리오 공통 요청사항은 600자 이내로 입력하세요.")
         for name, limit in (("scenes", 40), ("assets", 20), ("clips", 20)):
             rows = document.get(name)
-            if not isinstance(rows, list) or len(rows) > limit or any(not isinstance(row, dict) for row in rows):
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                raise HTTPException(422, "장면·에셋·클립 목록을 확인하세요.")
+            if name == "clips":
+                rows = document[name] = current_scenario_clips(document)
+            if len(rows) > limit:
                 raise HTTPException(422, "장면·에셋·클립 목록을 확인하세요.")
         previous = self.get(project_id)
         if previous["revision"] != revision:
@@ -189,8 +199,10 @@ class MovieProjects:
                        json_array_length(document, '$.scenes'), json_array_length(document, '$.clips')
                 FROM movie_revisions WHERE project_id=? AND revision<? ORDER BY revision DESC LIMIT 21""",
                 (project_id, before if before is not None else project["revision"] + 1)).fetchall()
-            exports = db.execute("SELECT export_key, revision, saved_at FROM movie_exports WHERE project_id=?",
-                                 (project_id,)).fetchall()
+            exports = db.execute("""SELECT e.export_key, e.revision, e.saved_at, r.document
+                FROM movie_exports e LEFT JOIN movie_revisions r
+                ON r.project_id=e.project_id AND r.revision=e.revision
+                WHERE e.project_id=?""", (project_id,)).fetchall()
         return {
             "revisions": [{"revision": rev, "action": action, "savedAt": history_time(timestamp),
                            "title": title, "sceneCount": scenes, "clipCount": clips}
@@ -200,13 +212,24 @@ class MovieProjects:
         }
 
     def output_records(self, project_id, exports):
-        known_exports = {key: (revision, timestamp) for key, revision, timestamp in exports}
+        known_exports = {key: (revision, timestamp, document) for key, revision, timestamp, document in exports}
         files = sorted((path for path in (self.root / project_id).glob("*.mp4")
                         if EXPORT_ID.fullmatch(path.stem) and path.is_file()),
                        key=lambda path: path.stat().st_mtime, reverse=True)
-        return [{**export_result(project_id, path.stem), "revision": known_exports.get(path.stem, (None,))[0],
-                 "savedAt": history_time(known_exports[path.stem][1]) if path.stem in known_exports
-                 else datetime.fromtimestamp(path.stat().st_mtime, KST).isoformat()} for path in files]
+        records = []
+        for path in files:
+            revision, timestamp, document = known_exports.get(path.stem, (None, None, None))
+            duration = None
+            if document:
+                try:
+                    duration = next((duration for key, duration in movie_export_variants(json.loads(document))
+                                     if key == path.stem), None)
+                except (ValueError, KeyError, TypeError):
+                    pass
+            records.append({**export_result(project_id, path.stem, duration), "revision": revision,
+                            "savedAt": history_time(timestamp) if timestamp
+                            else datetime.fromtimestamp(path.stat().st_mtime, KST).isoformat()})
+        return records
 
     def revision(self, project_id, revision):
         with self.connect() as db:
@@ -253,6 +276,64 @@ def saved_movie_jobs(document):
     return jobs
 
 
+def delete_movie_project(project_id, ledger, service, manager):
+    cleanup = RuntimeCleanup(service, manager)
+    with LIFECYCLE_LOCK, ledger.connect() as db:
+        # Serialize deletion with new operations and project document writes.
+        db.execute("BEGIN IMMEDIATE")
+        current = db.execute("SELECT document FROM projects WHERE id=?", (project_id,)).fetchone()
+        if current is None:
+            return
+        operations = db.execute(
+            "SELECT operation_id, stage, state, child_id, started_at FROM movie_operations WHERE project_id=?",
+            (project_id,),
+        ).fetchall()
+        started_at = getattr(service, 'started_at', 0)
+        if any(state in {"submitted", "queued", "preparing", "running"} and not child
+               and (not started or datetime.fromisoformat(history_time(started)).timestamp() >= started_at)
+               for _, _, state, child, started in operations):
+            raise CleanupBusy("진행 중인 영화 작업이 있습니다. 완료 후 프로젝트를 삭제하세요.")
+        owned = {project_id}
+        owned.update(identifier for operation, stage, _, child, _ in operations
+                     for identifier in (operation, child if stage in {"scenario", "previs", "video"} else None)
+                     if is_uuid(identifier))
+        revisions = db.execute("SELECT document FROM movie_revisions WHERE project_id=?", (project_id,)).fetchall()
+        retain = []
+        for (raw,) in [current, *revisions]:
+            document = json.loads(raw)
+            owned.update(child for stage, child in saved_movie_jobs(document) if stage != "storyboard")
+            if is_uuid(document.get("sessionId")):
+                owned.add(document["sessionId"])
+            retain.append(document["assets"])
+        for (raw,) in db.execute(
+            "SELECT document FROM projects WHERE id<>? UNION ALL "
+            "SELECT document FROM movie_revisions WHERE project_id<>?", (project_id, project_id),
+        ):
+            retain.append(json.loads(raw))
+        retain.extend(db.execute(
+            "SELECT child_id, operation_id FROM movie_operations WHERE project_id<>?", (project_id,),
+        ).fetchall())
+        directory = Path("movie") / project_id
+        folder = cleanup._safe(directory)
+        plan = cleanup.plan(delete_job_ids=owned, retain=retain, mp4_only=True)
+        cleanup.apply(plan, retain=retain)
+        for path in folder.glob("*.mp4"):
+            if EXPORT_ID.fullmatch(path.stem):
+                cleanup._safe(directory / path.name).unlink(missing_ok=True)
+        try:
+            folder.rmdir()
+        except OSError:
+            pass  # Console artwork and other files remain in the project folder.
+        removable = set(plan["ownedIds"]) - set(plan["protectedIds"])
+        service.store.delete_completed_jobs(removable)
+        manager.store.delete_completed_jobs(removable)
+        service.usage_history.delete_many(removable)
+        db.execute("DELETE FROM movie_operations WHERE project_id=?", (project_id,))
+        db.execute("DELETE FROM movie_exports WHERE project_id=?", (project_id,))
+        db.execute("DELETE FROM movie_revisions WHERE project_id=?", (project_id,))
+        db.execute("DELETE FROM projects WHERE id=?", (project_id,))
+
+
 def movie_job_page(project, projects, ledger, service, manager, before):
     rows, cursor, known = ledger.page(project["jobId"], before)
     document = project["document"]
@@ -289,6 +370,8 @@ def movie_job_page(project, projects, ledger, service, manager, before):
 def history_action(prior, document, confirm):
     if confirm:
         return "plan_confirmed"
+    if prior.get("scenarioJobId") != document.get("scenarioJobId"):
+        return "scenario"
     for field, action in (("storyboard", "storyboard"), ("scenes", "scenario"), ("plan", "plan"), ("assets", "assets")):
         if document.get(field) != prior.get(field):
             return action
@@ -350,44 +433,78 @@ def asset_snapshots(manager, ids):
     return result
 
 
-def timeline(document):
+def timeline(document, *, fit_60=False):
+    clips = movie_timeline_clips(current_scenario_clips(document))
+    if not clips:
+        raise HTTPException(422, "출력할 클립을 하나 이상 편집에 포함하세요.")
+    lengths = [clip.get("frames") for clip in clips]
+    adjusting = fit_60 and (not all(type(length) is int for length in lengths) or sum(lengths) != TOTAL_FRAMES)
+    if adjusting:
+        durations = [clip.get("duration") for clip in clips]
+        if not all(type(duration) is int and duration > 0 for duration in durations):
+            raise HTTPException(422, "60초 출력에 사용할 씬의 요청 길이를 확인하세요.")
+        lengths = [duration * FPS for duration in durations]
+        if sum(lengths) != TOTAL_FRAMES:
+            raise HTTPException(422, "60초로 맞추려면 편집 합계 또는 포함된 씬의 요청 길이 합계가 60초여야 합니다.")
     items = []
     prior = None
-    for clip in movie_timeline_clips(document["clips"]):
+    for clip, length in zip(clips, lengths):
         attempt = adopted_clip_attempt(clip)
         if attempt is None:
             raise HTTPException(422, "모든 클립에서 현재 계획에 맞는 완료 영상을 하나씩 선택하세요.")
         chosen = attempt["videoId"]
-        if clip.get("transition") == "continuous" and (
-                not prior or
-                prior != (attempt.get("previousVideo"), attempt.get("previousState") or "", attempt.get("previousEnd"))):
-            raise HTTPException(422, "앞 클립의 채택 버전 또는 종료 상태가 바뀌었습니다. 연속 클립을 다시 제작하세요.")
-        start, length = clip.get("inFrame"), clip.get("frames")
+        if clip.get("transition") == "continuous":
+            if prior is None or prior[:2] != (attempt.get("previousVideo"), attempt.get("previousState") or ""):
+                raise HTTPException(422, "앞 클립의 채택 영상 또는 검수 상태가 바뀌었습니다. 연속 클립을 다시 제작하세요.")
+            if adjusting and prior[2] != attempt.get("previousEnd"):
+                raise HTTPException(422, "씬의 요청 길이로 조정하면 연속 클립의 연결 지점이 달라집니다. 현재 편집 설정으로 출력할 수 있습니다.")
+        start = clip.get("inFrame")
         if type(start) is not int or type(length) is not int or start < 0 or length <= 0 or start + length > 60 * FPS:
             raise HTTPException(422, "편집에 사용할 시작점과 길이를 확인하세요.")
         items.append((validate_uuid(chosen), start, length))
         observed = clip.get("observedOut")
         prior = (chosen, observed.strip() if isinstance(observed, str) else "", start + length)
-    if sum(item[2] for item in items) != TOTAL_FRAMES:
-        raise HTTPException(422, "출력하려면 타임라인의 합계가 60초여야 합니다.")
+    if sum(item[2] for item in items) > TOTAL_FRAMES:
+        raise HTTPException(422, "타임라인의 합계를 60초 이하로 조정하세요.")
     return items
+
+
+def timeline_duration(items):
+    return sum(item[2] for item in items) / FPS
 
 
 def export_key(aspect, items):
     return hashlib.sha256(json.dumps([aspect, items]).encode()).hexdigest()[:32]
 
 
-def export_result(project_id, key):
-    return {"url": f"/api/movies/{project_id}/exports/{key}", "duration": 60}
+def movie_export_variants(document):
+    for fit_60 in (False, True):
+        try:
+            items = timeline(document, fit_60=fit_60)
+        except HTTPException:
+            continue
+        yield export_key(document["aspect"], items), timeline_duration(items)
+
+
+def export_result(project_id, key, duration):
+    return {"url": f"/api/movies/{project_id}/exports/{key}", "duration": duration}
 
 
 def render_movie(sources, aspect, output):
     width, height = OUTPUT_SIZES[aspect]
+    invalid_ranges = []
+    for index, (path, start, length) in enumerate(sources, 1):
+        source_frames = math.floor(inspect_video(path)["duration"] * FPS + 0.01)
+        if start + length > source_frames:
+            remaining = max(0, source_frames - start)
+            invalid_ranges.append(
+                f"클립 {index} · 원본 {source_frames / FPS:.2f}초 · 시작 {start / FPS:.2f}초 · "
+                f"편집 길이 {length / FPS:.2f}초 · 시작점 이후 최대 {remaining / FPS:.2f}초"
+            )
+    if invalid_ranges:
+        raise HTTPException(422, "원본 범위를 넘는 클립의 시작점이나 편집 길이를 조정하세요. " + " / ".join(invalid_ranges))
     args, filters, streams = [], [], []
     for index, (path, start, length) in enumerate(sources):
-        info = inspect_video(path)
-        if start + length > math.floor(info["duration"] * FPS + 0.01):
-            raise HTTPException(422, f"클립 {index + 1}의 편집 범위가 실제 영상 길이를 넘습니다.")
         seconds = length / FPS
         args.extend(("-i", str(path)))
         filters.append(f"[{index}:v]fps={FPS},trim=start_frame={start}:end_frame={start+length},"
@@ -410,8 +527,9 @@ def render_movie(sources, aspect, output):
                         "-filter_complex", ";".join(filters), "-map", "[v]", "-map", "[a]",
                         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
                         "-movflags", "+faststart", str(temporary)], check=True, capture_output=True, timeout=300)
-        if abs(inspect_video(temporary)["duration"] - 60) > 1 / FPS:
-            raise HTTPException(422, "출력 길이가 60초와 일치하지 않습니다. 원본 클립을 확인하세요.")
+        expected_duration = timeline_duration(sources)
+        if abs(inspect_video(temporary)["duration"] - expected_duration) > 1 / FPS:
+            raise HTTPException(422, "출력 길이가 편집 타임라인과 일치하지 않습니다. 원본 클립을 확인하세요.")
         temporary.replace(output)
     finally:
         temporary.unlink(missing_ok=True)
@@ -448,6 +566,20 @@ def create_movie_router(service, manager):
     @router.post("", status_code=201)
     def create():
         return projects.create()
+
+    @router.post("/existing")
+    async def existing_projects(request: Request):
+        body = await read_document(request)
+        ids = body.get("ids")
+        if not isinstance(ids, list) or len(ids) > 100 or any(not is_uuid(value) for value in ids):
+            raise HTTPException(422, "프로젝트 ID 목록을 확인하세요.")
+        if not ids:
+            return {"ids": []}
+        def existing():
+            with projects.connect() as db:
+                placeholders = ",".join("?" for _ in ids)
+                return [row[0] for row in db.execute(f"SELECT id FROM projects WHERE id IN ({placeholders})", ids)]
+        return {"ids": await run_in_threadpool(existing)}
 
     @router.post("/assets/resolve")
     async def assets(request: Request):
@@ -527,14 +659,23 @@ def create_movie_router(service, manager):
     def load(project_id: str):
         project = projects.get(validate_uuid(project_id))
         document = project["document"]
+        document["clips"] = current_scenario_clips(document)
         project["lookSha256"] = look_digest(project_look(document))
-        try:
-            key = export_key(document["aspect"], timeline(document))
-        except HTTPException:
-            return project
-        if (projects.root / project_id / f"{key}.mp4").is_file():
-            project["export"] = export_result(project_id, key)
+        for key, duration in movie_export_variants(document):
+            if (projects.root / project_id / f"{key}.mp4").is_file():
+                project["export"] = export_result(project_id, key, duration)
+                break
         return project
+
+    @router.delete("/{project_id}", status_code=204)
+    async def delete(project_id: str):
+        try:
+            await run_in_threadpool(delete_movie_project, validate_uuid(project_id), ledger, service, manager)
+        except (CleanupBusy, CleanupChanged) as error:
+            raise HTTPException(409, str(error)) from None
+        except (CleanupFailed, OSError, sqlite3.Error, ValueError):
+            log.exception("영화 프로젝트 삭제 중단 · project=%s", project_id)
+            raise HTTPException(503, "프로젝트 정리를 완료하지 못했습니다. 다시 시도하세요.") from None
 
     @router.get("/{project_id}/history")
     def history(project_id: str, before: int | None = None):
@@ -576,7 +717,11 @@ def create_movie_router(service, manager):
         project_id = validate_uuid(project_id)
         project = await run_in_threadpool(projects.get, project_id)
         document = project["document"]
-        items = timeline(document)
+        fit_60 = "outputDuration" in body
+        if fit_60 and body["outputDuration"] != 60:
+            raise HTTPException(422, "60초 출력의 요청 길이를 확인하세요.")
+        items = timeline(document, fit_60=fit_60)
+        duration = timeline_duration(items)
         key = export_key(document["aspect"], items)
         output = projects.root / project_id / f"{key}.mp4"
         if not output.is_file():
@@ -605,7 +750,7 @@ def create_movie_router(service, manager):
                     log.exception("movie render failed project=%s", project_id)
                     raise HTTPException(422, "영화 출력을 완료하지 못했습니다. 원본 영상과 서버 인코더를 확인하세요.") from None
         await run_in_threadpool(projects.record_export, project_id, key, project["revision"])
-        return export_result(project_id, key)
+        return export_result(project_id, key, duration)
 
     @router.get("/{project_id}/exports/{key}")
     def export(project_id: str, key: str, download: bool = False):

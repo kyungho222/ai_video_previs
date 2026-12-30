@@ -36,6 +36,14 @@ def adopted_clip_attempt(clip):
                  and row.get("planVersion") == clip.get("planVersion")), None)
 
 
+def current_scenario_clips(document):
+    scenario_id = document.get("scenarioJobId")
+    version = document.get("scenarioPlanVersion")
+    return [clip for clip in document["clips"]
+            if (not scenario_id or not clip.get("scenarioJobId") or clip["scenarioJobId"] == scenario_id)
+            and (version is None or clip.get("productionPlanVersion") in (None, version))]
+
+
 def movie_timeline_clips(clips):
     selected = {}
     for clip in clips:
@@ -108,6 +116,8 @@ def movie_scenario_context(request, service):
         return None
     plan = document["plan"]
     cast = production_cast(document)
+    dialogue_source = document.get("scenarioDialogueSource", movie_dialogue_source(document))
+    requirements = document.get("scenarioRequirements", "").strip()
     return {
         "planVersion": document.get("planVersion", 0),
         "characterCount": len(cast),
@@ -116,11 +126,11 @@ def movie_scenario_context(request, service):
         "props": plan["props"],
         "locations": plan["locations"],
         "storyBeats": plan["storyBeats"],
-        "dialogueSource": document.get("scenarioDialogueSource", movie_dialogue_source(document)),
+        "dialogueSource": "\n\n".join(part for part in (dialogue_source, requirements) if part),
     }
 
 
-def movie_clip_context(request, runtime_root):
+def movie_clip_context(request, runtime_root, *, previs=False, planned_start=False):
     project_id = request.headers.get(PROJECT_JOB_HEADER)
     clip_id = request.headers.get(CLIP_HEADER)
     if not project_id or not clip_id:
@@ -128,11 +138,12 @@ def movie_clip_context(request, runtime_root):
     from .movie import MovieProjects, validate_uuid
     project = MovieProjects(Path(runtime_root) / "runtime" / "movie").get(validate_uuid(project_id))
     document = project["document"]
-    clips = document["clips"]
-    index = next((i for i, row in enumerate(clips) if row.get("id") == clip_id), None)
-    if index is None:
+    clip = next((row for row in document["clips"] if row.get("id") == clip_id), None)
+    if clip is None:
         raise HTTPException(404, "영화 프로젝트에서 제작 클립을 찾을 수 없습니다.")
-    clip = clips[index]
+    clips = current_scenario_clips(document)
+    if clip not in clips:
+        raise HTTPException(409, "이전 시나리오의 클립입니다. 현재 시나리오에서 클립을 선택하세요.")
     if clip.get("productionPlanVersion") is not None and (
             document.get("planStatus") != "confirmed" or clip["productionPlanVersion"] != document.get("planVersion")):
         raise HTTPException(409, "기획이 변경됐습니다. 새 기획으로 만든 시나리오 장면을 클립에 추가하세요.")
@@ -146,19 +157,24 @@ def movie_clip_context(request, runtime_root):
     position = next((i for i, row in enumerate(timeline) if movie_scene_key(row) == movie_scene_key(clip)), 0)
     prior_clip = timeline[position - 1] if position else None
     previous = None
-    if clip.get("transition") == "continuous" and prior_clip:
+    if not planned_start and clip.get("transition") == "continuous" and prior_clip:
         previous = prior_clip.get("observedOut")
     if not previous:
         previous = clip.get("precedingSceneEnd")
     if not previous and current_scenario and type(scene_index) is int and 0 < scene_index < len(scenes):
         preceding = scenes[scene_index - 1]
-        previous = preceding.get("endingState") or preceding.get("prompt")
+        previous = preceding.get("endingState") or (None if planned_start else preceding.get("prompt"))
     if not previous and type(scene_index) is not int and frame == {} and prior_clip:
-        previous = prior_clip.get("outState") or prior_clip.get("prompt")
+        previous = prior_clip.get("outState") or (None if planned_start else prior_clip.get("prompt"))
     previous = " ".join(mask_dialogue(previous if isinstance(previous, str) else "").split())
     look = project_look(document)
     context = {**look, "lookSha256": look_digest(look), "previousVisual": previous[-520:],
                "projectId": project["id"], "clipId": clip_id}
+    if planned_start:
+        opening = clip.get("inState")
+        if not opening and current_scenario and type(scene_index) is int and 0 <= scene_index < len(scenes):
+            opening = scenes[scene_index].get("openingState")
+        context["plannedOpening"] = opening.strip() if isinstance(opening, str) else ""
     if frame:
         context["storyboardLayout"] = {key: frame.get(key) for key in ("projectId", "boardId", "index")}
     if scenario_job:
@@ -167,15 +183,29 @@ def movie_clip_context(request, runtime_root):
         context["sceneIndex"] = scene_index
     if clip.get("storyTransition") in ("cut", "continue"):
         context["storyTransition"] = clip["storyTransition"]
-    if prior_clip and clip.get("transition") == "continuous":
+    if not planned_start and prior_clip and clip.get("transition") == "continuous":
         context["previousClipId"] = prior_clip["id"]
+        context["previousAction"] = " ".join(mask_dialogue(prior_clip.get("prompt") or "").split())[:700]
         selected = prior_clip.get("selected") if adopted_clip_attempt(prior_clip) else None
         context["previousBoundary"] = {
             "jobId": selected, "startFrame": prior_clip.get("inFrame"),
             "frameCount": prior_clip.get("frames"),
         }
-    if clip.get("transition") == "continuous" and not prior_clip:
+    if not planned_start and clip.get("transition") == "continuous" and not prior_clip:
         context["previousBoundary"] = {}
+    if previs and not planned_start and (clip.get('storyTransition') == 'continue' or clip.get('transition') == 'continuous'):
+        context['previousPrevis'] = {}
+        if prior_clip:
+            adopted = adopted_clip_attempt(prior_clip)
+            candidates = [row for row in prior_clip.get('attempts', ())
+                          if row.get('previsId') and type(row.get('mediaIndex')) is int and row['mediaIndex'] >= 0
+                          and not row.get('superseded') and row.get('planVersion') == prior_clip.get('planVersion')]
+            if candidates:
+                previous_previs = next((row for row in candidates if adopted and
+                                       row['previsId'] == adopted.get('previsId')), candidates[-1])
+                context['previousPrevis'] = {'jobId': previous_previs['previsId'],
+                                            'mediaIndex': previous_previs['mediaIndex'], 'clipId': prior_clip['id'],
+                                            'carryCamera': clip.get('transition') == 'continuous'}
     if document.get("planStatus") != "confirmed":
         return context
     fields = clip
@@ -209,6 +239,22 @@ def movie_clip_context(request, runtime_root):
                 and asset["id"] != background)
         ]
     return context
+
+
+def movie_previs_storyboard(root, context, aspect):
+    from .movie_storyboard import storyboard_file
+    from .spatial.spatial_guides import image_data_url
+
+    link = context["storyboardLayout"]
+    if link.get("projectId") != context["projectId"] or type(link.get("index")) is not int or (
+            "sceneIndex" in context and link.get("index") != context["sceneIndex"]):
+        raise ValueError("콘티와 클립의 장면이 일치하지 않습니다.")
+    path, frame = storyboard_file(root, link["projectId"], link["boardId"], link["index"])
+    if frame["aspect"] != aspect or (
+            any(context.get(key) for key in ("cast", "visualStyle", "setting", "locations"))
+            and frame.get("lookSha256") != context["lookSha256"]):
+        raise ValueError("현재 기획 또는 화면 비율과 다른 콘티입니다.")
+    return image_data_url(path, 768), frame["sha256"]
 
 
 def cast_subjects(context, subjects):
@@ -253,6 +299,7 @@ def project_asset_bindings(context, subjects, saved):
 def previs_movie_direction(context, registry):
     return {
         "movieContinuity": movie_continuity_direction(context),
+        **({"moviePlannedOpening": context["plannedOpening"]} if context.get("plannedOpening") else {}),
         "projectAppearanceDefaults": [
             {key: actor[key] for key in ("name", "appearance", "wardrobe", "wardrobeAssetIds") if key in actor}
             for actor, _ in cast_subjects(context, [row for row in registry if row.get("required")])
@@ -264,9 +311,16 @@ def movie_continuity_direction(context):
     if not context:
         return ""
     lines = []
+    planned = "plannedOpening" in context
+    if planned:
+        lines.append(
+            "Stage this clip from its planned opening. Preserve its scripted actions, exact dialogue, "
+            "speakers and timing, and its camera and lighting directions. Use its storyboard tile "
+            "when provided for opening camera framing, screen positions and spatial relationships."
+        )
     if previous := context.get("previousVisual"):
         lines.append("Previous scene for visual continuity only: " + previous)
-        if context.get("storyTransition") == "continue":
+        if context.get("storyTransition") == "continue" and not planned:
             lines.append("Begin in the preceding scene's ending state. Keep the poses, positions, emotions and prop ownership "
                          "unless this scene shows how they change. A camera cut may change the view while the action continues.")
         lines.append("Begin with this scene's action. Carry forward compatible positions, clothing and prop ownership. "

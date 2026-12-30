@@ -248,7 +248,9 @@ def _scene_runtime_source(path, plan):
 
     if not any(t.get('passage') for t in tracks):
         unused['_scene_gate_passages'] = 'None'
-    if not any('signalSwitchAt' in s or 'doorOpenAt' in s or s.get('doorInitialOpen') or s.get('bookInitialOpen') for s in plan['subjects']):
+    has_movie_components = any(row.get('componentValue') is not None for row in
+                               ((plan.get('movieOpening') or {}).get('subjects') or {}).values())
+    if not has_movie_components and not any('signalSwitchAt' in s or 'doorOpenAt' in s or s.get('doorInitialOpen') or s.get('bookInitialOpen') for s in plan['subjects']):
         unused['_scene_animate_fixtures'] = '[]'
     if not any(track.get('faceCamera') and track['action'] == 'turn' and track.get('bodyPart') != 'head'
                for track in tracks):
@@ -307,12 +309,19 @@ def _scene_runtime_source(path, plan):
         source = _replace_source_nodes(source, [(node, 'pass') for node in ast.walk(ast.parse(source))
             if isinstance(node, ast.If) and any(isinstance(value,ast.Name) and value.id=='environment_refs'
                                                 for value in ast.walk(node.test))])
+    if not plan.get('movieBoundary'):
+        unused.update(apply_movie_opening='None', movie_boundary_frame='None')
     return _pack_runtime(_omit_runtime_calls(source, unused))
 
 
 def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, body_expressions=False,
-                  motion_code="", display_changes=(), control_holds=(), pursuit_groups=()):
+                  motion_code="", display_changes=(), control_holds=(), pursuit_groups=(),
+                  movie_boundary=False, movie_opening=None):
     plan = validate_scene(plan, duration)
+    if movie_boundary:
+        from .movie_continuity import movie_opening_plan
+        plan['movieBoundary'] = True
+        plan['movieOpening'] = movie_opening_plan(plan, movie_opening)
     if display_changes:
         plan['displayChanges'] = display_changes
     if control_holds:
@@ -331,7 +340,9 @@ def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, bo
         _interaction_source(resources / 'scene_interaction.py', actions, initial_hinge=any(
             (subject.get('doorInitialOpen') and scene_prop_key(subject) in ('door','fridge'))
             or (subject.get('bookInitialOpen') and scene_prop_key(subject) == 'book')
-            for subject in plan['subjects']), has_passage=any(track.get('passage') for track in plan['tracks'])),
+            for subject in plan['subjects']) or any(row.get('componentValue') is not None for row in
+                ((plan.get('movieOpening') or {}).get('subjects') or {}).values()),
+            has_passage=any(track.get('passage') for track in plan['tracks'])),
     ]
     if not actions.isdisjoint(ENVIRONMENT_PROP_ACTIONS):
         sources.append(_specialized_source(resources / 'scene_environment_actions.py', {
@@ -348,6 +359,8 @@ def compile_scene(plan, duration, aspect, *, job_id=None, compact_data=False, bo
     if motion_code:
         sources.append(motion_code + '\n')
         runtime = re.sub(r'\bsample_track(?=\()', '_hybrid_sample', runtime)
+    if movie_boundary:
+        sources.append(_runtime_source(resources / 'movie_boundary.py'))
     sources.append(runtime)
     # Evidence stays on the saved contract. Blender only reads layout and mesh fields.
     geometry = plan.get('spatialContext',{}).get('setGeometry')

@@ -51,6 +51,9 @@ button:hover:not(:disabled), .button:hover { border-color: var(--accent); }
 button.primary { background: var(--accent); border-color: var(--accent); color: #24150d; font-weight: 750; }
 button:disabled { opacity: .47; cursor: default; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+#storyboard-preview { width: min(960px, calc(100% - 2rem)); max-height: calc(100dvh - 2rem); padding: 1rem; color: inherit; background: var(--panel); border: 1px solid var(--border); border-radius: 13px; }
+#storyboard-preview::backdrop { background: rgb(0 0 0 / .75); }
+#storyboard-preview img { display: block; width: 100%; max-height: calc(100dvh - 9rem); object-fit: contain; }
 #back-to-top {
   position: fixed;
   right: max(1rem, env(safe-area-inset-right));

@@ -709,7 +709,9 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                                           [{'reason': hybrid.get('reason'), 'tracks': hybrid.get('tracks', [])}], emit)
     compile_options = {'motion_code': motion_code, 'display_changes': display_changes, 'control_holds': control_holds,
                        'pursuit_groups': job.get('previsPursuitGroups', ()),
-                       'body_expressions': job.get('previsExecution') == 'spatial_v1'}
+                       'body_expressions': job.get('previsExecution') == 'spatial_v1',
+                       'movie_boundary': bool(job.get('movieProductionContext')),
+                       'movie_opening': job.get('moviePrevisOpening')}
     code = compile_scene(design, job['duration'], job['aspect'], job_id=job['id'], **compile_options)
     # Parse/compile locally before any project mutation; model strings are literals only.
     compile(code, '<server-owned-scene>', 'exec')
@@ -750,6 +752,11 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                             job.get('sourceRequiredEvents', ()), raw_direction, design, source=blocking_source))
     from .event_trace import record_execution as trace_execution
     trace_execution(job, blocking_source, design, resume=resume_prepared)
+    if job.get('designInspection'):
+        job['inspectionExecutionPrepared'] = True
+        emit('checkpoint', None)
+        emit('log', '[previs-design] Python 실행 계획 준비 완료 · 별도 렌더링 대기')
+        return {'message': '프리비즈 설계 확인이 완료되었습니다.', 'media': []}
     emit('checkpoint', None)
     # Compare the executed tracks with the spatial plan actually submitted to Blender.
     # Source requirements and evaluated measurements are still audited independently.

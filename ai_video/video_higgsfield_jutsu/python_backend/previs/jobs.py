@@ -90,7 +90,8 @@ async def execute_job(self, job, history):
                 output = await self.agent.run(job, history, emit)
             finally:
                 timing("AI 및 원격 씬 작업 전체", time.monotonic() - agent_started)
-            await archive_result_media(self.archive, job, safe_event, timing)
+            if not job.get("designInspection"):
+                await archive_result_media(self.archive, job, safe_event, timing)
             output["media"] = job["media"]
         response_started=time.monotonic()
         output["media"] = public_result_media(job, output["media"])

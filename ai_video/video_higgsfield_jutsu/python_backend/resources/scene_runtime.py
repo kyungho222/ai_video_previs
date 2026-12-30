@@ -2996,7 +2996,8 @@ def _scene_build_rigs(scene, plan, body_expressions):
         rig['root']['previs_kind'] = s['kind']
         rig['root']['previs_label'] = s['label']
         rig['root'].scale = s['size']
-        if s['kind']=='prop' and (s['id'] in component_targets
+        previous = ((plan.get('movieOpening') or {}).get('subjects') or {}).get(s['id'], {})
+        if s['kind']=='prop' and (s['id'] in component_targets or previous.get('componentGeometry')
                 or s.get('doorInitialOpen') and scene_prop_key(s) in ('door','fridge')
                 or s.get('bookInitialOpen') and scene_prop_key(s) == 'book'):
             # Rotating nonuniformly scaled children would shear a hinged component.
@@ -3041,7 +3042,14 @@ def _scene_animate_fixtures(scene, rigs, plan, component_targets):
     for fixture in plan['subjects']:
         rig=rigs[fixture['id']]
         role=scene_prop_key(fixture)
-        if role in ('door','fridge') and fixture.get('doorInitialOpen'):
+        prior = ((plan.get('movieOpening') or {}).get('subjects') or {}).get(fixture['id'], {})
+        inherited = prior.get('componentValue')
+        if inherited is not None and role in ('door', 'fridge', 'drawer', 'book', 'sliding_door', 'subway_door'):
+            _operation_geometry(rig, role, inherited, apply=True)
+            rig['componentValue'] = inherited
+            for name in rig['componentStart']:
+                _pv_key(rig['parts'][name], 1)
+        if inherited is None and role in ('door','fridge') and fixture.get('doorInitialOpen'):
             # A door declared open on a linked walkable route starts with its
             # leaf parallel to travel. The existing aperture and leaf checks
             # still evaluate the actual geometry at every frame.
@@ -3052,7 +3060,7 @@ def _scene_animate_fixtures(scene, rigs, plan, component_targets):
             for part in rig['componentStart']:
                 _pv_key(rig['parts'][part],1)
             fixture_timing.append({'id':fixture['id'],'kind':role,'initialAngle':initial})
-        if role == 'book' and fixture.get('bookInitialOpen'):
+        if inherited is None and role == 'book' and fixture.get('bookInitialOpen'):
             initial = _scene_math.radians(125.)
             _operation_geometry(rig, role, initial, apply=True)
             rig['componentValue'] = initial
@@ -4226,6 +4234,19 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
     if any(row['status'] == 'repositioned' for row in prop_framing):
         visibility = previs_validate_visibility({})
     visibility, visibility_fallback = _scene_secondary_visibility(scene, rigs, plan, visibility)
+    movie_boundary = None
+    if plan.get('movieBoundary'):
+        if plan.get('movieOpening'):
+            apply_movie_opening(scene, rigs, plan, samples, plan['movieOpening'])
+            visibility = previs_validate_visibility({})
+        movie_boundary = {
+            'opening': movie_boundary_frame(scene, rigs, plan, 1),
+            'closing': movie_boundary_frame(scene, rigs, plan, scene.frame_end),
+        }
+        if opening := plan.get('movieOpening'):
+            movie_boundary['sourceJobId'] = opening['sourceJobId']
+            movie_boundary['inheritedSubjects'] = sorted(opening['subjects'])
+            movie_boundary['inheritedCamera'] = bool(opening.get('camera'))
     pair_reports=_scene_measure_pairs(scene,rigs,pair_frames) if pair_frames else []
     object_contacts=_scene_measure_object_contacts(scene,rigs,plan,scopes)
     screen_composition = _scene_capture_composition(scene, rigs, plan, pair_reports, grip_history)
@@ -4330,6 +4351,7 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
                              'phaseTiming':{'scene_construction':_built_at-_phase_start,'camera_calculation':_camera_at-_built_at,
                                 'post_camera_actions':_actions_at-_camera_at,'execution_measurement':_measured_at-_actions_at},
                              'screenComposition': screen_composition,
+                             **({'movieBoundary': movie_boundary} if movie_boundary else {}),
                              'secondaryVisibility': {**visibility_fallback, 'propFraming': prop_framing},
                              'facingDiagnostics': facing_diagnostics, 'gazeDiagnostics':gaze_diagnostics,
                              'cameraRefit': camera_refit,

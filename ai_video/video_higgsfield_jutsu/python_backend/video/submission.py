@@ -229,19 +229,25 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
         segmented = True
     movie_references = options.get("movieReferences") or {}
     movie_image_start, movie_images, movie_suffix = 0, [], ""
+    movie_appearance, movie_context = [], {}
     if movie_references:
-        from .movie_references import movie_reference_prompt, prepare_movie_reference_images
+        from .movie_references import (movie_continuity_appearance, movie_continuity_context, movie_reference_prompt,
+                                       prepare_movie_reference_images)
 
         if segmented or mode == "text" or spatial and spatial_input != "references":
             raise VideoError("이 영상 입력 방식은 영화 콘티와 연결 프레임을 함께 전달할 수 없습니다.")
         movie_image_start = len(asset_files) + (len(bundle["guides"]) if spatial else 0)
-        if movie_image_start + len(movie_references) > capabilities.reference_image_limit:
+        required_image_count = movie_image_start + len(movie_references)
+        if required_image_count > capabilities.reference_image_limit:
             raise VideoError("콘티와 직전 영상 프레임을 포함한 참조 이미지 수가 모델 한도를 초과합니다.")
         movie_images = await asyncio.to_thread(
             prepare_movie_reference_images, self, movie_references, guide_directory / "movie-references",
-            capabilities.image_min_side,
+            capabilities.image_min_side, include_previous_look=required_image_count < capabilities.reference_image_limit,
         )
-        movie_suffix = movie_reference_prompt(movie_image_start, movie_images)
+        if previous := movie_references.get("previousEnd"):
+            movie_appearance = movie_continuity_appearance(self.store, previous, metadata, direction)
+            movie_context = movie_continuity_context(self.store, previous, options.get("movieProductionContext") or {})
+        movie_suffix = movie_reference_prompt(movie_image_start, movie_images, movie_appearance, movie_context)
     assembly_limit = capabilities.assembly_prompt_limit
     budget_prompt = prepared["prompt"]
     if event_mode and capabilities.provider == 'wan' and not segmented:
@@ -377,9 +383,15 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
                     startingImageCount=media_types.count('first_frame'))
     if movie_images:
         delivery["movieReferences"] = [
-            {"imageIndex": index, "purpose": image["purpose"], "sha256": image["sha256"]}
+            {key: value for key, value in {**image, "imageIndex": index}.items() if key != "path"}
             for index, image in enumerate(movie_images, movie_image_start + 1)
         ]
+    if movie_appearance:
+        delivery["movieAppearance"] = movie_appearance
+        delivery["movieWardrobe"] = [{"objectId": row["objectId"], "clothing": row["clothing"]}
+                                    for row in movie_appearance if "clothing" in row]
+    if movie_context:
+        delivery["movieContinuityContext"] = movie_context
     if camera_fallback:
         delivery['videoExclusionReason'] = camera_fallback['reason']
     if capabilities.provider == 'replicate_video' and image_assets:
@@ -467,7 +479,9 @@ async def submit_prepared(self, job, owner, reference, update, inputs):
     if not spatial or spatial_input == 'references':
         verify_wardrobe_delivery(direction, submitted_prompt, image_assets)
     if movie_suffix and not all(line in submitted_prompt for line in movie_suffix.strip().splitlines()):
-        raise VideoError("최종 제출문에 영화 콘티 또는 연결 프레임의 역할이 누락됐습니다.")
+        raise VideoError("최종 제출문에 영화 콘티, 연결 프레임 또는 확정 의상 지시가 누락됐습니다.")
+    if movie_suffix and len(submitted_prompt) > capabilities.prompt_limit:
+        raise PromptLengthError("연결 프레임과 의상 지시를 포함한 프롬프트가 모델의 입력 한도를 초과했습니다.")
     if event_mode:
         delivery['voiceSource'] = ('audio_reference' if reference_audio and (
                                    voice_master or options.get('audioMode') == 'voice_reference'

@@ -1595,6 +1595,88 @@ OBJECT_REFERENCE_FIELDS = frozenset({
 OBJECT_REFERENCE_LISTS = frozenset({'focus', 'subjects', 'objectIds', 'sourceObjectIds', 'speaker_ids'})
 
 
+_BACKGROUND_KOREAN = '손님|고객|관객|구경꾼|동료|직원|주민|승객|학생|행인|보행자|사람'
+_BACKGROUND_ENGLISH = 'customer|guest|patron|spectator|bystander|passenger|pedestrian|student|worker'
+_BACKGROUND_LABEL = re.compile(
+    rf'(?:(?:주변|배경|지나가는|다른)\s*|(?:nearby|background|passing|other)\s+)?'
+    rf'({_BACKGROUND_KOREAN}|{_BACKGROUND_ENGLISH}|people)(?:s)?(?:\s*#?\d+)?', re.I)
+_BACKGROUND_GROUP = re.compile(rf'(?<!\w)(?:({_BACKGROUND_KOREAN})들|({_BACKGROUND_ENGLISH})s\b|(people)\b)', re.I)
+_BACKGROUND_NEGATED = re.compile(r'없(?:는|이|어|다)|제외|금지|\b(?:no|without)\b', re.I)
+
+
+def _background_group_evidence(source):
+    groups = {}
+    for clause in re.split(r'(?<=[.!?])\s+|\n', _visual_inventory_source(_registry_source(source))):
+        if _BACKGROUND_NEGATED.search(clause):
+            continue
+        for match in _BACKGROUND_GROUP.finditer(clause):
+            role = next(group for group in match.groups() if group is not None).casefold()
+            groups.setdefault(role, []).append(clause.strip())
+    return groups
+
+
+def restore_source_background_people(direction, registry, source):
+    """Represent an explicit background group without changing the confirmed cast."""
+    from ..resources.scene_motion import face_camera_yaw
+    from .scene_execution_links import _mentions_entity
+    from .scene_intent import source_scene_sections
+
+    if (not registry.get('fixedCast') or not isinstance(direction.get('subjects'), list)
+            or not (groups := _background_group_evidence(source))):
+        return []
+    subjects = direction['subjects']
+    cast_ids = {row['id'] for row in registry['objects'] if row['kind'] == 'human'}
+    cast = [row for row in subjects if row['id'] in cast_ids]
+    if not cast:
+        return []
+    used = {row['id'] for row in subjects}
+    reserved = iter(row for row in registry['candidateIds'] if row not in used)
+    sections = source_scene_sections(source)
+    for generic in ('사람', 'people'):
+        if generic not in groups:
+            continue
+        specific = [role for role in groups if role not in ('사람', 'people')]
+        if len(specific) == 1 and all(any(q in section['text'] for q in groups[specific[0]])
+                for section in sections if any(q in section['text'] for q in groups[generic])):
+            groups[specific[0]].extend(groups.pop(generic))
+    center = [sum(row['position'][axis] for row in cast) / len(cast) for axis in (0, 1)]
+    spread = max(abs(row['position'][0] - center[0]) for row in cast) + .85
+    restored = []
+    for role, quotes in groups.items():
+        existing = sum(1 for row in subjects if row['id'] not in cast_ids and row.get('kind') == 'human'
+                       and (match := _BACKGROUND_LABEL.fullmatch(str(row.get('label') or '').strip()))
+                       and match[1].casefold() == role)
+        count = _registry_instance_limit(role, 'human', source, default=2)
+        for ordinal in range(existing, count):
+            ident = next(reserved, None)
+            if ident is None:
+                return restored
+            index = len(restored) + existing
+            position = [center[0] + (-1 if index % 2 else 1) * (spread + .6 * (index // 2)),
+                        center[1] + 1.2 + .4 * (index // 2), 0.]
+            subjects.append({'id': ident, 'label': f'{role} {ordinal + 1}', 'kind': 'human',
+                             'shape': 'box', 'size': [1., 1., 1.], 'color': [.48, .50, .54],
+                             'position': position})
+            for card, section in enumerate(sections):
+                quote = next((q for q in quotes if q in section['text'] and re.search(
+                    r'바라|쳐다|응시|시선|고개를\s*돌|\b(?:look|watch|stare|turn)\w*\b', q, re.I)), None)
+                if not quote:
+                    continue
+                mentioned = [actor for actor in cast if _mentions_entity(quote, actor)]
+                if not mentioned and not re.search(r'두\s*사람|\b(?:both|the pair|the two)\b', quote, re.I):
+                    continue
+                targets = mentioned or cast
+                beat = next((row for row in direction.get('beats', ()) if row.get('card') == card), None)
+                if beat is not None:
+                    target = targets[ordinal % len(targets)]
+                    subjects[-1].setdefault('yaw', face_camera_yaw(position, target['position'], 0.) + 20.)
+                    beat.setdefault('actions', []).append({'subject': ident, 'action': 'turn',
+                        'target': target['id'], 'bodyPart': 'head', 'role': 'observer'})
+            restored.append({'objectId': ident, 'label': subjects[-1]['label'],
+                             'sourceQuote': quotes[0], 'reason': 'source_background_person_restored'})
+    return restored
+
+
 def bind_object_registry(value, registry, source, *, warning_only=False):
     """Authorize source-backed proposals and bind unambiguous legacy aliases."""
     from .scene_contract import KINDS, SceneValidationError, cast_capacity_issues
@@ -1724,6 +1806,18 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
     kinds = {row.get('id'):row.get('kind') for row in rows if isinstance(row,dict)}
     crowd_role = re.compile(r'(?:crowd(?: person| member)?|pedestrian|군중|보행자|행인)\s*#?\d+', re.I)
     visual_source = _visual_inventory_source(_registry_source(source))
+    background_groups = _background_group_evidence(source)
+    background_roles = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get('kind') != 'human' or row.get('id') not in registry['candidateIds']:
+            continue
+        match = _BACKGROUND_LABEL.fullmatch(str(row.get('label') or '').strip())
+        if not match:
+            continue
+        role = match[1].casefold()
+        quotes = background_groups.get(role)
+        if quotes:
+            background_roles[row['id']] = (role, quotes)
     cast_groups = _source_cast_groups(result.get('requirements', []), rows, visual_source)
     crowd_allowed = not re.search(r'(?:군중|인파)\s*(?:은|는|이|가|을|를)?\s*(?:없이|없|제외|금지)|'
                                   r'\b(?:no|without)\s+(?:a\s+)?(?:crowds?|pedestrians)\b', visual_source, re.I)
@@ -1823,7 +1917,10 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
                                      and relation.get('target') == ident and relation.get('kind') == 'supported_by'
                                      and isinstance(relation.get('evidence'), str)]
         group_evidence = cast_groups.get(ident, [])
-        accepted = (not (registry.get('fixedCast') and row.get('kind') == 'human')
+        background = background_roles.get(ident)
+        if background and not crowd_evidence:
+            crowd_evidence = background[1]
+        accepted = (not (registry.get('fixedCast') and row.get('kind') == 'human' and not crowd_evidence)
                     and ident in registry['candidateIds'] and row.get('kind') in KINDS
                     and bool(evidence or group_evidence or linked_evidence or placement_evidence
                              or ground_evidence or seat_evidence or crowd_evidence)
@@ -1843,7 +1940,11 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
                         and (other.get('label','').casefold()==label.casefold() or
                              _registry_role(row) is not None and _registry_role(other)==_registry_role(row))]
             instance_count=len(equivalent);instance_limit=_registry_instance_limit(label,row['kind'],_registry_source(source))
-            if crowd_evidence:
+            if background:
+                role = background[0]
+                instance_count = sum(candidate_role == role for candidate_role, _ in background_roles.values())
+                instance_limit = _registry_instance_limit(role, 'human', visual_source, default=4)
+            elif crowd_evidence:
                 instance_count = sum(other.get('kind') == 'human' and other.get('id') in registry['candidateIds']
                                      and bool(crowd_role.fullmatch(str(other.get('label') or '').strip())) for other in rows)
                 named_limit = max(_registry_instance_limit(name, 'human', visual_source, default=0)
