@@ -2320,6 +2320,15 @@ def _scene_build_camera(scene, rigs, plan):
                     camera.data.lens = min(camera.data.lens, opening_contact_lens[lock_key])*(1.-blend_lens) + camera.data.lens*blend_lens
                     bpy.context.view_layer.update()
         actual_views = [world_to_camera_view(scene, camera, point) for point in visible_points]
+        if (policy.get('followHeading') and blend < 1 and setup['framing'] in ('full', 'wide')
+                and actual_views and all(point.z > camera.data.clip_start for point in actual_views)):
+            # Refitting the room and smoothing the transition can crop a full-body shot.
+            # Widen the lens without moving the camera off its selected path.
+            extent = max(max(abs(point.x - .5), abs(point.y - .5)) for point in actual_views)
+            if extent > .46:
+                camera.data.lens *= .46 / extent
+                bpy.context.view_layer.update()
+                actual_views = [world_to_camera_view(scene, camera, point) for point in visible_points]
         sampled_target = target
         if setup['movement'] == 'handheld' and not interior and blend >= 1:
             base_rotation = camera.rotation_euler.copy()

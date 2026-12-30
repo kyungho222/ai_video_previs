@@ -16,6 +16,7 @@ from .space_prototype.space import route
 
 _MACRO = re.compile(r"매크로|극근접|접사|\bmacro\b", re.I)
 _REAR_FOLLOW = re.compile(r"정후방|뒤(?:쪽|편)?(?:를|에서|로)?\s*(?:따라|좇)|후방\s*(?:추적|트래킹)|"
+                          r"(?:이동|진행)\s*방향(?:의)?\s*뒤(?:쪽|편)?에서[^.!?。\n;,]{0,24}(?:따라|좇|추적|트래킹)|"
                           r"\b(?:rear tracking|follow\w* from behind)\b", re.I)
 _FULL = re.compile(r"풀\s*(?:샷|숏)|전신|\bfull[ -]shot\b", re.I)
 
