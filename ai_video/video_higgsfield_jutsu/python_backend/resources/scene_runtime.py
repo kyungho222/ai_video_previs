@@ -700,6 +700,7 @@ def _scene_resolve_gaze(scene,rigs,plan):
     import bpy
     from mathutils import Vector
     people={s['id'] for s in plan['subjects'] if s['kind']=='human'}
+    reference_points={s['id'] for s in plan['subjects'] if s.get('geometryRole') == 'region'}
     targets={}
     for track in plan['tracks']:
         ident,target=track['subject'],track.get('target')
@@ -729,6 +730,13 @@ def _scene_resolve_gaze(scene,rigs,plan):
                 points[ident]=scene.camera.matrix_world.translation.copy()
                 continue
             rig=rigs.get(ident)
+            if ident in reference_points:
+                if rig:
+                    points[ident] = rig['root'].matrix_world.translation.copy()
+                else:
+                    time = (frame - scene.frame_start) / 24
+                    points[ident] = Vector(linked_root_sample(plan, ident, time)['position'])
+                continue
             if not rig:
                 continue
             head=rig['parts'].get('Head') or rig['parts'].get('head')
@@ -1914,9 +1922,12 @@ def _scene_build_camera(scene, rigs, plan):
                     interval=interval)
                 resolved_setups[setup_key]=setup
                 direction_diagnostics.append({'shot':index,**diagnostic})
-            if policy.get('followHeading'):
+            if (policy.get('followHeading') or setup['movement'] == 'track'
+                    and policy.get('reference') == 'subject' and policy.get('view') == 'back'):
                 subject = setup['focus'][0]
                 heading = _scene_math.degrees(rigs[subject]['root'].matrix_world.to_euler().z)
+                if policy.get('followHeading'):
+                    heading = scene_travel_heading(plan, subject, time, heading)
                 setup = {**setup, 'azimuth': (180. - heading) % 360}
             position, target = _scene_camera_pose(camera, scene, points, setup, u)
         # Scenario cards are not cuts. Limit motion throughout the entire path,
@@ -2653,6 +2664,15 @@ def _scene_capture_composition(scene, rigs, plan, pair_reports, grip_history):
                         'ownership':rig.get('attachmentSamples', {}).get(frame, []),
                         'joints':{name:[round(float(v),4) for v in rig['parts'][name].matrix_world.translation]
                                   for name in ('L_Hand','R_Hand','L_Foot','R_Foot','Head','Pelvis','Torso') if name in rig['parts']}})
+                    policy = shot['camera'].get('directionPolicy') or {}
+                    if policy.get('followHeading') and ident in shot['camera']['focus']:
+                        from mathutils import Vector
+                        heading = scene_travel_heading(plan, ident, (frame - 1) / 24, objects[-1]['worldYaw'])
+                        front = Vector(_scene_rotate_xy((0, 1, 0), heading))
+                        toward = camera.matrix_world.translation - rig['root'].matrix_world.translation
+                        toward.z = 0
+                        if toward.length > 1e-8:
+                            objects[-1]['travelAngle'] = _scene_math.degrees(front.angle(toward))
                     arm_evidence=rig.get('armEvidence',{}).get(frame)
                     if arm_evidence:
                         objects[-1]['armGestureEvidence']=arm_evidence
@@ -4089,8 +4109,11 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
                     point=[a-b for a,b in zip(center,offset)]
                     if all(palm is not None and _scene_math.dist(palm,point)<=.08 for palm in palms):
                         transfer_ready.add(key)
+            # The rendered interval is half open. Commit a verified placement due at
+            # the closing boundary on the final displayed frame.
+            final_time = duration if frame == scene.frame_end else None
             next_grips = update_prop_grips(plan,live,grips,hands,contacts,t,placement_ready=placement_ready,
-                                          transfer_ready=transfer_ready)
+                                          transfer_ready=transfer_ready,final_time=final_time)
             for ident in set(grips) | set(next_grips):
                 before, after = sorted(grips.get(ident,{}).get('holders',{})), sorted(next_grips.get(ident,{}).get('holders',{}))
                 if not before and after:
@@ -4112,10 +4135,14 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
                 if before and not after:
                     root=rigs[ident]['root']
                     owner=before[0];side=grips[ident]['holders'][owner].get('hand','right')
-                    release=next((x for x in plan['tracks'] if x.get('target')==ident
+                    release=next((x for x in plan['tracks']
+                        if x.get('target')==ident and x['subject']==owner and x.get('hand') in (None,side)
                         and (x.get('releaseTarget') or x.get('releasePosition'))
-                        and x.get('ownership')=='release' and abs(x['end']-t)<=1/24),None)
+                        and x.get('ownership')=='release'
+                        and (abs(x['end']-t) <= 1/24 + 1e-8
+                             or final_time is not None and t <= x['end'] <= final_time)),None)
                     if release and (ident,owner) in placement_ready and ident in contacts:
+                        event['placementReleaseTime'] = release['end']
                         goal=placement_goals[(ident,owner)][0]
                         root.location+=Vector(goal)-Vector(contacts[ident])
                         _pv_key(root,frame)

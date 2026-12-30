@@ -562,7 +562,8 @@ def scene_sample_gaze(plan, actor, tracks, time, current, observe=None):
         before_world=(prior[0]+(0 if world else start_yaw),*prior[1:])
         missing=False
         aim=None
-        if target and (command not in HEAD_ACTIONS or command in ('avert_gaze','listen')):
+        targeted_look = command == 'look_forward' and target is not None
+        if target and (targeted_look or command not in HEAD_ACTIONS or command in ('avert_gaze','listen')):
             pair=observe(actor['id'],target,observed) if observe else None
             if observe is None and target!='camera':
                 pair=_scene_estimated_look(plan,actor,target,observed)
@@ -604,7 +605,7 @@ def scene_sample_gaze(plan, actor, tracks, time, current, observe=None):
                 metadata={'headMotion':'look_forward'}
             continue
 
-        world=command not in HEAD_ACTIONS or command=='listen'
+        world=targeted_look or command not in HEAD_ACTIONS or command=='listen'
         if world:
             goal=(*aim,0.) if aim else (track['yaw'],0.,0.)
             if command=='listen' and aim and 0<elapsed<duration:
@@ -697,6 +698,20 @@ def camera_lock_frames(plan, interval_indices, first_frame, last_frame):
     start = boundary(scenes[first_shot - 1]['end']) if first_shot else first_frame
     stop = boundary(scenes[last_shot]['end']) if last_shot < len(scenes) - 1 else last_frame + 1
     return range(max(first_frame, start), min(last_frame + 1, stop))
+
+
+def scene_travel_heading(plan, subject, time, fallback):
+    """Use the local path tangent without mixing in an adjacent shot's reversal."""
+    track = next((row for row in plan['tracks'] if row['subject'] == subject
+                  and row['action'] in ('walk', 'run', 'move')
+                  and row['start'] <= time < row['end']), None)
+    if track is None:
+        return fallback
+    before = linked_root_sample(plan, subject, max(track['start'], time - .12))['position']
+    after = linked_root_sample(plan, subject, min(track['end'], time + .12))['position']
+    if _scene_math.dist(before[:2], after[:2]) < 1e-5:
+        return fallback
+    return face_camera_yaw(before, after, fallback)
 
 
 def execution_sample_frames(plan, first, last, fps=24):
@@ -898,7 +913,7 @@ def available_prop_hands(actor, prop, preferred, occupied, reserved):
 
 
 def update_prop_grips(plan, samples, links, hands, contact_points, time, *, placement_ready=None,
-                      transfer_ready=None):
+                      transfer_ready=None, final_time=None):
     """Maintain confirmed ownership until a matching release or handover."""
     subjects = {s['id']:s for s in plan['subjects']}
     moving = {t['subject'] for t in plan['tracks'] if t['start'] <= time < t['end']
@@ -912,7 +927,10 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time, *, plac
             hand=grip['hand']
             released=any(t['subject']==actor and t.get('target')==prop and t.get('ownership')=='release'
                 and t.get('hand') in (None,hand)
-                and grip.get('acquiredAt',0)<=(t['end'] if t.get('releaseTarget') or t.get('releasePosition') else t['start'])<=time
+                and grip.get('acquiredAt',0) <= (
+                    t['end'] if t.get('releaseTarget') or t.get('releasePosition') else t['start']
+                ) <= (final_time if final_time is not None and
+                      (t.get('releaseTarget') or t.get('releasePosition')) else time)
                 and (not (t.get('releaseTarget') or t.get('releasePosition'))
                      or placement_ready is None or (prop,actor) in placement_ready)
                 for t in plan['tracks'])
@@ -1015,11 +1033,20 @@ def measured_contact_validation(plan, frames, pair_reports=(), grip_history=()):
         checks.append({'track':index, 'subject':track['subject'], 'target':track['target'],
                        'measuredSamples':len(observed), 'contactSamples':reached,'status':status})
     for track in plan['tracks']:
-        floor_goal = track.get('releasePosition') if track.get('ownership') == 'release' else None
+        floor_goal = (track.get('releasePosition') if track.get('ownership') == 'release'
+                      and not track.get('releaseTarget') else None)
         if not track.get('releaseTarget') and not floor_goal:continue
         until=min((t['start'] for t in plan['tracks'] if t['subject']==track['target']
             and t['start']>=track['end'] and t['action'] in ('move','walk','fly','fall')),default=float('inf'))
-        rows=[r for r in frames if track['end']-1e-6<=r['time']<until]
+        closing = frames[-1]['time'] if frames else -1.
+        terminal_release = (
+            track['end'] > closing
+            and any(event['prop'] == track['target'] and track['subject'] in event['before']
+                    and not event['after'] and abs(event['time'] - closing) <= 1e-6
+                    and event.get('placementReleaseTime') == track['end'] for event in grip_history)
+        )
+        first_time = closing if terminal_release else track['end']
+        rows=[r for r in frames if first_time-1e-6<=r['time']<until]
         receivers = {}
         for later in plan['tracks']:
             if (later.get('action') == 'hold' and later.get('ownership') != 'release'
@@ -1065,7 +1092,8 @@ def measured_contact_validation(plan, frames, pair_reports=(), grip_history=()):
         checks.append({'kind':'release_support','subject':track['target'],'target':track.get('releaseTarget') or 'floor',
             'releaseTime':track['end'], 'contactTimes':contact_times,
             'measuredSamples':measured,'contactSamples':matched,
-            'status':'unverified' if measured!=observed_rows or measured<2 else 'observed' if matched==measured else 'missing'})
+            'status':'unverified' if measured!=observed_rows or measured<(1 if terminal_release else 2)
+            else 'observed' if matched==measured else 'missing'})
     for link in plan.get('executionLinks',{}).get('contacts',[]):
         required=[row for row in frames if link['start']<=row['time']<link['end']]
         values=[c['distance'] for row in required for obj in row['subjects'] if obj['id']==link['subject'] for c in obj.get('anchorContacts',[]) if c['target']==link['target'] and c['hand']==link['hand'] and c['anchor']==link['anchor']]

@@ -234,8 +234,14 @@ def _measure_source_flow_state(plan, scene, actor, semantic, frames):
             return result
         dx, dy, dz = (a-b for a,b in zip(head, pelvis))
         angle = math.degrees(math.atan2(math.hypot(dx, dy), dz))
-        matches = error <= .08 and angle <= 12 and (sample.get('state') or {}).get('posture') not in (
-            'sit', 'sit_up', 'kneel', 'crouch', 'lie_down', 'lie_prone')
+        state = sample.get('state') or {}
+        upright = state.get('posture') not in ('sit', 'sit_up', 'kneel', 'crouch', 'lie_down', 'lie_prone')
+        if not upright and state.get('action') == 'stand_up' and state.get('phase', 0.) >= .95:
+            feet = [joints.get('L_Foot'), joints.get('R_Foot')]
+            # The pre-boundary sampler still labels the preceding posture.
+            # Confirm extension from evaluated joints before accepting completion.
+            upright = all(feet) and dz > 0 and all(pelvis[2] - foot[2] >= .85 * dz for foot in feet)
+        matches = error <= .08 and angle <= 12 and upright
         result['inclinationDegrees'] = angle
     elif kind == 'gaze':
         from .scene_measurement_requirements import _measured_state

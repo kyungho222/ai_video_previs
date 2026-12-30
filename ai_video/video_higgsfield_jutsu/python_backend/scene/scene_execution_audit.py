@@ -951,7 +951,8 @@ def _audit_interactions(plan, runtime, frames, record):
                 result = observations.get((subject, target, 'place', start), {})
                 support_rows = [row for row in (runtime.get('screenComposition', {}).get('contactValidation') or {}).get('checks', [])
                                 if row.get('kind') == 'release_support' and row.get('subject') == target
-                                and row.get('target') == track['releaseTarget']]
+                                and row.get('target') == track['releaseTarget']
+                                and row.get('releaseTime', end) == end]
                 if len(support_rows) == 1:
                     support = support_rows[0]
             measured, matched = result.get('samples', 0), result.get('matchedSamples', 0)
@@ -1034,7 +1035,7 @@ def measured_rear_pullbacks(plan, runtime):
                     continue
                 entity = next((row for row in frame['subjects'] if row['id'] == subject), {})
                 box = entity.get('bbox')
-                angle = entity.get('bodyAngle')
+                angle = entity.get('travelAngle' if policy.get('followHeading') else 'bodyAngle')
                 if box and entity.get('rendered') and entity.get('intersectsFrame') and isinstance(angle, (float, int)):
                     sizes.append((phase['phase'], box[3] - box[1], angle))
         opening = [height for phase, height, angle in sizes if phase <= .40]
