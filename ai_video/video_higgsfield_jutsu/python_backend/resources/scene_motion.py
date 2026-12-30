@@ -160,8 +160,19 @@ def _scene_target_position(plan, subject_id, time, trail=()):
     if subject_id in trail:raise ValueError('attachment_cycle')
     subject=next(s for s in plan['subjects'] if s['id']==subject_id)
     position=subject['position'][:]
+    attachments = plan.get('executionLinks', {}).get('attachments', ())
+    departed = max((row for row in attachments if row['subject'] == subject_id and row['end'] <= time),
+                   key=lambda row: row['end'], default=None)
+    if departed:
+        prior = _scene_math.nextafter(departed['end'], float('-inf'))
+        parent = departed['parent']
+        point = _scene_target_position(plan, parent, prior, (*trail, subject_id))
+        heading = _scene_position_heading(plan, parent, prior)
+        position = [a + b for a,b in zip(point,_scene_rotate_xy(departed['offset'],heading))]
     for track in plan.get('_all_tracks',plan['tracks']):
         if track['subject']!=subject_id or track.get('channel') in ('gesture','vocal','gaze','expression') or scene_is_head_only(track) or track['action'] in ARM_ACTIONS+PROP_ACTIONS+EXPRESSION_ACTIONS or track['action']=='idle' or (track['action']=='turn' and not track.get('motion')):continue
+        if departed and track['start'] < departed['end']:
+            continue
         if time<track['start']:break
         u=min(1.,max(0.,(time-track['start'])/(track['end']-track['start'])))
         destination = _scene_action_destination(position, track)

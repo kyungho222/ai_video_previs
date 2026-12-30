@@ -837,6 +837,10 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             from ..scene.scene_ownership import normalize_source_pickup
             bind_opening_table_posture(candidate, registry_source)
             normalize_source_pickup(candidate, registry_source)
+            from ..scene.scene_ownership import bind_source_observations
+            observations = bind_source_observations(candidate, registry_source, authored_states) if event_state_design and not repairing else []
+            if observations:
+                job.setdefault('directionAdjustments', []).extend(observations)
             if job.get('previsPartialExecution'):
                 from ..scene.scene_ownership import normalize_previs_prop_actions
                 job.setdefault('directionAdjustments', []).extend(normalize_previs_prop_actions(candidate, registry_source))

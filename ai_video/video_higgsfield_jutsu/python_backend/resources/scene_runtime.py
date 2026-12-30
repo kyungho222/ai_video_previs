@@ -870,8 +870,8 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames,interval=
         measured_frames = [old_frame]
     elif group_view:
         measured_frames = list(frames)
-    elif (setup.get('directionPolicy') or {}).get('propDetail'):
-        step = max(1, (frames[-1] - frames[0]) // 10)
+    elif setup.get('_sizedPropClose') or (setup.get('directionPolicy') or {}).get('propDetail'):
+        step = max(1, (frames[-1] - frames[0]) // 16)
         measured_frames = sorted(set((*frames, *range(frames[0], frames[-1], step))))
     elif moving:
         measured_frames = sorted(set([frames[0], *frames, frames[-1]]))
@@ -918,8 +918,11 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames,interval=
                         and not any(policy.get(flag) for flag in ('allowOcclusion','lockAzimuth',
                                                                   'stageFront','authoredViewPath'))
                         and (not policy.get('lockPosition') or fixed_full))
-    for angle in angles:
-        candidate={**setup,'azimuth':angle,'end_azimuth':angle+(setup['end_azimuth']-setup['azimuth'])}
+    candidates = [(angle, setup['elevation']) for angle in angles]
+    detail = bool(setup.get('_sizedPropClose'))
+    for angle, elevation in candidates:
+        candidate={**setup,'azimuth':angle,'end_azimuth':angle+(setup['end_azimuth']-setup['azimuth']),
+                   'elevation': elevation}
         position,target=_scene_camera_pose(camera,scene,envelope,candidate,0)
         camera.location=position;camera.rotation_euler=(target-position).to_track_quat('-Z','Y').to_euler()
         score=0.;missing=[];face_errors=[];body_errors=[]
@@ -954,6 +957,13 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames,interval=
                     points = _scene_bounds([rig['root']],scene,'full')
                     targets = [('center', sum(points, Vector((0,0,0))) / len(points))] if points else []
                     if targets:
+                        if detail:
+                            issues = _scene_projection_issues(
+                                [tuple(world_to_camera_view(scene,camera,point)) for point in points], 'close')
+                            if issues:
+                                score += 25 if issues == ['too_small'] else 100
+                                missing.append({'frame': frame, 'subject': ident, 'part': 'projection',
+                                                'issues': issues})
                         center = targets[0][1]
                         # Score separated parts of a prop as well as the center so
                         # an angle with a clear silhouette beats one with a tiny gap.
@@ -982,7 +992,9 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames,interval=
                     score+=max(0,face-95)*.1
                     if front_subject:score+=face*.01+max(0,face-70)*10
                     face_errors.append(round(face,3))
-        attempts.append({'azimuth':round(angle,3),'score':round(score,4),'blocked':missing,'faceAngles':face_errors,
+        if detail:
+            score += abs(elevation - setup['elevation']) * .01 + abs((angle - setup['azimuth'] + 180) % 360 - 180) * .01
+        attempts.append({'azimuth':round(angle,3),'elevation':round(elevation,3),'score':round(score,4),'blocked':missing,'faceAngles':face_errors,
                          **({'bodyAngles':body_errors} if body_front else {})})
         if best is None or score<best[0]-1e-6:best=(score,candidate)
         if len(attempts) == 1 and missing and allow_adjustment:
@@ -990,8 +1002,14 @@ def _scene_choose_camera_setup(camera,scene,rigs,setup,envelope,frames,interval=
                        if policy.get('view', 'any') == 'any' else (10, -10, 20, -20))
             if fixed_full:
                 offsets = tuple(offset for offset in offsets if abs(offset) <= 30)
-            angles.extend(angle + offset for offset in offsets)
-        if not missing and score <= 1e-6:
+            if detail:
+                elevations = [min(65., elevation + step) for step in (16., 32., 48.)] if -2 <= elevation <= 12 else []
+                offsets = (15, -15, 30, -30, 50, -50)
+                candidates.extend((angle + offset, elevation) for offset in offsets)
+                candidates.extend((angle + offset, height) for height in elevations for offset in (0, 25, -25, 50, -50))
+            else:
+                candidates.extend((angle + offset, elevation) for offset in offsets)
+        if not missing and (score <= 1e-6 or detail and score < 2.):
             break
     scene.frame_set(old_frame);bpy.context.view_layer.update()
     selected=best[1]
@@ -1091,9 +1109,10 @@ def _scene_camera_pose(camera, scene, points, setup, phase):
     tan_y = max(abs(p.y / p.z) for p in corners)
     margin = .70 if setup['framing'] == 'wide' or len(setup['focus']) > 2 else .86
     detail = (setup.get('directionPolicy') or {}).get('propDetail')
-    if detail:
+    sized_prop = setup.get('_sizedPropClose')
+    if detail or sized_prop:
         margin = .92
-    distance = .20 if detail else .5
+    distance = max(.025, camera.data.clip_start * 2) if sized_prop else .20 if detail else .5
     for p in points:
         local = inverse @ (p - target)
         distance = max(distance, local.z + abs(local.x) / (tan_x * margin),
@@ -1766,6 +1785,11 @@ def _scene_build_camera(scene, rigs, plan):
         policy=setup.get('directionPolicy') or {}
         preceding = setups[index-1]['camera'] if index else {}
         previous_policy = preceding.get('directionPolicy', {})
+        prop_close = (setup['framing'] == 'close' and len(setup['focus']) == 1
+                      and setup['focus'][0] in prop_ids and not setup.get('interior')
+                      and not policy.get('handDetail') and not policy.get('propDetail'))
+        if prop_close:
+            setup = {**setup, '_sizedPropClose': True}
         if (index and setup.get('transition','continuous')!='cut' and setup['movement']=='locked'
                 and setup['focus']==[previous_policy.get('panTarget')]
                 and setup['framing']==preceding.get('framing') and policy.get('requireFacing') is False
@@ -1796,7 +1820,7 @@ def _scene_build_camera(scene, rigs, plan):
             points = contact_close_bounds(setup['focus'], time) or points
         # A prop interaction shot includes the participating hands as framing
         # context without adding their owners to the authored camera focus.
-        if set(setup['focus']) <= prop_ids and not policy.get('propDetail'):
+        if set(setup['focus']) <= prop_ids and not policy.get('propDetail') and not prop_close:
             setup={**setup,'_interactionFraming':any(t.get('target') in setup['focus']
                 and t['action'] in ('reach','hold','point') and t['start']<beat['end'] and t['end']>beat['start'] for t in plan['tracks'])}
             points.extend(hand_bounds(setup['focus'], time))
@@ -1859,7 +1883,7 @@ def _scene_build_camera(scene, rigs, plan):
                             contact_envelope.extend(contact)
                         elif first_contact is None:
                             opening_envelope.extend(bounds)
-                    if not policy.get('propDetail'):
+                    if not policy.get('propDetail') and not prop_close:
                         envelope.extend(hand_bounds(setup['focus'], (f-1)/24))
                     if setup['movement']=='locked' and not setup.get('interior'):
                         support_heights.append(_scene_focus_support_height(scene, rigs, plan, setup['focus']))
@@ -3619,6 +3643,9 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
                 released_props[item] = {'position':position, 'yaw':yaw, 'time':t}
         # A released prop keeps its last actual pose until a new explicit root action.
         for ident, released in list(released_props.items()):
+            if samples[ident].get('parentId') and ident not in grips and ident not in falling and ident not in rebounds:
+                released_props.pop(ident)
+                continue
             motions = [x for x in plan['tracks'] if x['subject']==ident and x['action'] in ('move','walk','run','fly','jump','fall','turn')
                        and x['start'] <= t < x['end']]
             if released.get('motionEnd', float('inf')) <= t:

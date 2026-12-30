@@ -771,6 +771,111 @@ def source_support_placements(direction, source):
     return placements
 
 
+def apply_scene_support_placements(plan, source):
+    """Attach a stated prop to its support from the authored scene cut onward."""
+    from math import cos, radians, sin
+    from ..resources.scene_motion import _scene_rotate_xy, sample_track
+    from ..resources.scene_props import scene_support_bounds
+    from .scene_contract import SceneValidationError, validate_scene
+
+    subjects = {row['id']: row for row in plan['subjects']}
+    attachments = list((plan.get('executionLinks') or {}).get('attachments', ()))
+    duration = plan['scenes'][-1]['end']
+    opening = {}
+    for shot in plan['scenes']:
+        opening.setdefault(shot.get('sourceCard'), shot)
+    declared = source_support_placements(plan, source)
+    changes = []
+    for card, relation in declared:
+        if card == 0 or card not in opening:
+            continue
+        child, parent = (subjects[relation[key]] for key in ('subject', 'target'))
+        subject, target = child['id'], parent['id']
+        shot = opening[card]
+        start = shot['start']
+        change = {'subject': subject, 'target': target, 'sourceCard': card,
+                  'evidence': relation['evidence'], 'start': start}
+        if (shot['camera'].get('transition') != 'cut'
+                and (shot.get('continuity') or {}).get('mode') not in ('time_jump', 'location_change')):
+            continue
+        parents = {row['target'] for scene_card, row in declared
+                   if scene_card == card and row['subject'] == subject}
+        if len(parents) > 1:
+            changes.append({**change, 'status': 'conflict', 'reason': 'ambiguous_scene_support'})
+            continue
+        bound = next((link for link in attachments if link['subject'] == subject and link['start'] <= start < link['end']), None)
+        if bound:
+            if bound['parent'] != target:
+                changes.append({**change, 'status': 'conflict', 'reason': 'overlapping_support_state'})
+            continue
+        # A cut cannot overwrite a known hold or a continuously authored move.
+        tracks = [track for track in plan['tracks']
+                  if track['subject'] == subject or track.get('target') == subject
+                  and track['action'] == 'hold']
+        last_hold = max((track for track in tracks if track['start'] < start and track['action'] == 'hold'),
+                        key=lambda track: track['start'], default=None)
+        initially_held = any(link['prop'] == subject for link in plan.get('initialOwnership', ()))
+        if (any(track['start'] < start < track['end'] for track in tracks)
+                or last_hold and last_hold.get('ownership') != 'release'
+                or initially_held and not last_hold):
+            changes.append({**change, 'status': 'conflict', 'reason': 'active_object_state'})
+            continue
+        end = min([duration,
+                   *(track['start'] for track in tracks if track['start'] >= start),
+                   *(opening[later]['start'] for later, row in declared
+                     if later > card and later in opening and row['subject'] == subject and row['target'] != target
+                     and (opening[later]['camera'].get('transition') == 'cut'
+                          or (opening[later].get('continuity') or {}).get('mode') in ('time_jump', 'location_change'))),
+                   *(link['start'] for link in attachments if link['subject'] == subject and link['start'] > start)])
+        if end <= start:
+            continue
+        parent_state = sample_track(plan, target, start)
+        child_state = sample_track(plan, subject, start)
+        low, high = scene_support_bounds(parent)
+        size = parent['size']
+        relative_yaw = child_state['yaw'] - parent_state['yaw']
+        angle = radians(relative_yaw)
+        half = [(abs(cos(angle)) * child['size'][axis] + abs(sin(angle)) * child['size'][1-axis]) / 2
+                for axis in (0, 1)]
+        limits = [(low[i]*size[i]+half[i], high[i]*size[i]-half[i]) for i in (0, 1)]
+        top = high[2] * size[2]
+        if any(lower > upper for lower, upper in limits):
+            changes.append({**change, 'status': 'conflict', 'reason': 'support_footprint_too_small'})
+            continue
+        occupied = []
+        for other in plan['subjects']:
+            if other['id'] in (subject, target) or other['kind'] != 'prop':
+                continue
+            state = sample_track(plan, other['id'], start)
+            delta = [a-b for a,b in zip(state['position'], parent_state['position'])]
+            if -other['size'][2] < delta[2]-top < child['size'][2]:
+                position = _scene_rotate_xy(delta, -parent_state['yaw'])
+                turn = radians(state['yaw'] - parent_state['yaw'])
+                clearance = [(abs(cos(turn))*other['size'][axis] + abs(sin(turn))*other['size'][1-axis])/2
+                             for axis in (0, 1)]
+                occupied.append((position, clearance))
+        axes = [[(lo+hi)/2, lo, hi, (3*lo+hi)/4, (lo+3*hi)/4] for lo, hi in limits]
+        candidates = ((x, y) for x in axes[0] for y in axes[1])
+        point = next((point for point in candidates
+                      if all(any(abs(point[i]-pos[i]) >= half[i]+extent[i]+.015 for i in (0, 1))
+                             for pos, extent in occupied)), None)
+        if point is None:
+            changes.append({**change, 'status': 'conflict', 'reason': 'support_footprint_occupied'})
+            continue
+        link = {'subject': subject, 'parent': target, 'offset': [*point, top],
+                'yawOffset': relative_yaw, 'start': start, 'end': end}
+        revised_links = {'contacts': [], 'requirements': [], **(plan.get('executionLinks') or {}),
+                         'attachments': [*attachments, link]}
+        try:
+            plan = validate_scene({**plan, 'executionLinks': revised_links}, duration)
+        except SceneValidationError as error:
+            changes.append({**change, 'status': 'conflict', 'reason': 'invalid_attachment', 'details': error.issues})
+            continue
+        attachments.append(link)
+        changes.append({**change, 'status': 'placed', 'end': end, 'offset': link['offset']})
+    return plan, changes
+
+
 def normalize_initial_ownership(design, request=''):
     """Repair only explicit registered references and source-backed initial roles."""
     result=deepcopy(design);changes=[]

@@ -22,6 +22,80 @@ def direct_pickup_evidence(prop, source):
                for name in names if name)
 
 
+def bind_source_observations(direction, source, authored_events):
+    """Separate a stated observation from an incompatible physical operation."""
+    from ..resources.scene_interaction import _OPERATION_KINDS
+    from ..resources.scene_props import scene_prop_key
+    from .scene_execution_links import _mentions_entity
+    from .scene_intent import source_quote_match, source_scene_sections
+    from .scene_relations import source_support_placements
+    from ..scenario.sections import mask_dialogue
+
+    cards = source_scene_sections(source)
+    props = {row['id']: row for row in direction.get('subjects', ()) if row['kind'] == 'prop'}
+    placements = {(card, row['subject']): row['evidence']
+                  for card, row in source_support_placements(direction, source)}
+    events = {row['eventId']: row for row in authored_events or ()
+              if isinstance(row, dict) and 'eventId' in row}
+    observe = re.compile(r'바라본|바라보|응시|지켜본|눈길을\s*준다|\b(?:look(?:s|ed)? at|watch(?:es|ed)?|observe[sd]?)\b', re.I)
+    negative = re.compile(r'않|말고|\b(?:not|never)\b', re.I)
+    changes = []
+    for beat in direction.get('beats', ()):
+        card = beat.get('card')
+        proof = beat.get('timingEvidence')
+        if (type(card) is not int or not 0 <= card < len(cards)
+                or not source_quote_match(proof, mask_dialogue(cards[card]['text']))):
+            continue
+        for action in list(beat.get('actions', ())):
+            verb, target = action.get('action'), action.get('target')
+            expected = _OPERATION_KINDS.get(verb)
+            object_row = props.get(target)
+            placement = placements.get((card, target))
+            # Only an exclusively static, source-backed beat can reject the
+            # generated manipulation. Maintain the semantic event elsewhere.
+            if (not expected or not object_row or scene_prop_key(object_row) in expected
+                    or not placement or proof.strip().rstrip('.。') != placement.strip()
+                    or any(action.get(key) for key in ('ownership', 'interactionTarget', 'recipient', 'hand'))
+                    or len(action.get('eventIds', ())) != 1):
+                continue
+            event_id, = action['eventIds']
+            event = events.get(event_id, {})
+            if (event.get('actor') != action.get('subject') or event.get('target') != target
+                    or event.get('action') not in ('watch', 'observe', 'look', 'look_at', 'gaze')
+                    or not source_quote_match(event.get('sourceQuote'), mask_dialogue(cards[card]['text']))):
+                continue
+            observations = []
+            actor = next((row for row in direction['subjects'] if row['id'] == action['subject']), None)
+            if actor is None:
+                continue
+            for other in direction['beats']:
+                text = other.get('timingEvidence')
+                if (other is not beat and other.get('card') == card
+                        and source_quote_match(text, event['sourceQuote'])
+                        and observe.search(text) and not negative.search(text)
+                        and _mentions_entity(text, actor)
+                        and {ident for ident, prop in props.items() if _mentions_entity(text, prop)} == {target}):
+                    observations.append(other)
+            if len(observations) != 1:
+                continue
+            destination, = observations
+            if any(row.get('subject') == actor['id'] and row.get('bodyPart') == 'head'
+                   and row.get('target') != target for row in destination.get('actions', ())):
+                continue
+            if not any(row.get('subject') == actor['id'] and row.get('bodyPart') == 'head'
+                       and row.get('target') == target for row in destination.get('actions', ())):
+                destination.setdefault('actions', []).append({
+                    'action': 'turn', 'bodyPart': 'head', 'subject': actor['id'],
+                    'target': target, 'tracking': 'continuous', 'eventIds': [event_id],
+                })
+            beat['actions'].remove(action)
+            changes.append({'reason': 'stated_observation_not_manipulation', 'eventId': event_id,
+                            'subject': actor['id'], 'target': target, 'rejectedAction': verb,
+                            'sourceCard': card, 'placementEvidence': proof,
+                            'observationEvidence': destination['timingEvidence']})
+    return changes
+
+
 def normalize_source_pickup(direction, source):
     from .scene_execution_links import _mentions_entity
     from .scene_intent import source_scene_sections

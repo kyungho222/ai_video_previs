@@ -387,24 +387,25 @@ def execution_preparation_issues(job, design):
               and row['id'] not in present]
     issues.extend(row for row in job.get('eventReferenceRecovery', ())
                   if row.get('reason') == 'event_identity_unresolved' and row.get('objectId') not in present)
-    # A source-backed reference recovery supplies an identity, not proof that
-    # the model selected a compatible operation for it.
-    if any(row.get('resolvedId') for row in job.get('eventReferenceRecovery', ())):
-        from ..resources.scene_interaction import _OPERATION_KINDS
-        from ..resources.scene_props import scene_prop_key
-        subjects = {row['id']: row for row in design['subjects']}
-        for index, track in enumerate(design.get('tracks', ())):
-            if not track.get('eventIds'):
-                continue
-            action = track['action']
-            target = subjects.get(track.get('target'))
-            expected = _OPERATION_KINDS.get(action, ())
-            if expected and target and scene_prop_key(target) not in expected:
-                issues.append({'kind': 'incompatible_event_operation', 'track': index,
-                               'target': target['id'], 'action': action, 'eventIds': track['eventIds']})
-            if action in ('chop', 'pour', 'write') and not track.get('interactionTarget'):
-                issues.append({'kind': 'event_operation_operand_missing', 'track': index,
-                               'action': action, 'eventIds': track['eventIds']})
+    from ..resources.scene_interaction import _OPERATION_KINDS
+    from ..resources.scene_props import scene_prop_key
+    subjects = {row['id']: row for row in design['subjects']}
+    for index, track in enumerate(design.get('tracks', ())):
+        action = track['action']
+        expected = _OPERATION_KINDS.get(action)
+        if not expected or not track.get('eventIds'):
+            continue
+        target = subjects.get(track.get('target'))
+        context = {'track': index, 'action': action, 'eventIds': track['eventIds']}
+        if not target or target['kind'] != 'prop' or scene_prop_key(target) not in expected:
+            issues.append({'kind': 'incompatible_event_operation', **context, 'target': track.get('target')})
+            continue
+        if action in ('chop', 'pour', 'write'):
+            operand = subjects.get(track.get('interactionTarget'))
+            if not operand or operand['kind'] != 'prop' or operand['id'] == target['id']:
+                issues.append({'kind': 'event_operation_operand_missing', **context})
+    issues.extend({'kind': 'scene_support_unresolved', **row}
+                  for row in job.get('sceneSupportPlacements', ()) if row['status'] == 'conflict')
     state = job.get('eventStateDesign') or {}
     trace = job.get('requiredEventTrace') or {}
     active_tracks = [track for track in design.get('tracks', ()) if track.get('action') != 'idle']
@@ -742,6 +743,12 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                 job['sceneRenderGate'] = {'status': 'blocked_spatial_preflight', 'issues': missing}
                 emit('checkpoint', None)
                 raise SceneQualityGateError('Blender 실행 전에 필수 공간·촬영 대상 누락을 확인했습니다.')
+    if not resume_prepared:
+        from ..scene.scene_relations import apply_scene_support_placements
+        design, scene_placements = apply_scene_support_placements(design, blocking_source)
+        if scene_placements:
+            job['sceneSupportPlacements'] = scene_placements
+            emit('log', f'[previs-prop] 씬 전환 지지 상태 검토 · {len(scene_placements)}건')
     gate_required_locomotion(job, blocking_source, design, emit)
     if not resume_prepared:
         from .hybrid_motion import prepare_motion
