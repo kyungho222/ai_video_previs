@@ -705,8 +705,14 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                 value = {key: item for key, item in value.items() if key != 'connectedStage'}
             if group_cards:
                 value = flatten_card_beats(value, len(cards))
+            recovered_references = []
             if event_state_design and not repairing:
+                from ..scene.object_union import recover_event_references
                 from .event_states import attach_event_actions
+                recovered_references = recover_event_references(value, registry, registry_source)
+                if recovered_references:
+                    job['eventReferenceRecovery'] = recovered_references
+                    job.setdefault('directionAdjustments', []).extend(recovered_references)
                 job['initialEventActionProjectionIssues'] = attach_event_actions(value)
             asset_proposals = value.get('assetBindings', []) if isinstance(value, dict) and not repairing else []
             if isinstance(value, dict) and 'assetBindings' in value:
@@ -729,9 +735,19 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             if compact_spatial:
                 from .spatial_phases import hydrate_direction
                 candidate = hydrate_direction(value, registry_source)
+                from ..scene.scene_relations import source_support_placements
+                later_placements = [
+                    {**relation, 'scope': 'scene', 'sourceCard': card} for card, relation in
+                    source_support_placements(candidate, registry_source) if card > 0
+                ]
+                if later_placements:
+                    job['laterSourcePlacements'] = later_placements
             else:
                 candidate = deepcopy(value)
             if event_state_design:
+                if recovered_references and any(row.get('resolvedId') for row in recovered_references):
+                    from ..scene.scene_execution_audit import source_required_events
+                    job['sourceRequiredEvents'] = source_required_events(registry_source, registry['objects'])
                 authored_states = candidate.pop('eventStates', None)
                 job['rawSceneDirection'] = deepcopy(candidate)
                 from .event_states import audit_action_event_ids, restore_unambiguous_postures

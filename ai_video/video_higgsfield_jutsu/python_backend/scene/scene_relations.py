@@ -723,6 +723,54 @@ def prioritize_relations(design, relations, request):
                 'seatSpacing':seat_spacing,'scopeChanges':scope_changes}
 
 
+def source_support_placements(direction, source):
+    """Recognize literal support clauses without promoting later placement to opening state."""
+    from ..resources.scene_props import scene_support_is_planar
+    from ..scenario.sections import mask_dialogue
+    from .scene_intent import source_scene_sections
+
+    props = [row for row in direction['subjects'] if row['kind'] == 'prop']
+    terms = {}
+    for row in props:
+        key = scene_prop_key(row)
+        terms[row['id']] = '(?:' + '|'.join(re.escape(label) for label in
+            dict.fromkeys([row['label'], *(CATALOG[key][0] if key else ())])) + ')'
+    placements = []
+    for card, section in enumerate(source_scene_sections(source) or [{'text': source}]):
+        for quote in re.split(r'[.!?。\n]', mask_dialogue(section['text'])):
+            if not re.search(r'놓(?:여|인|여진)|얹(?:힌|혀)|올려(?:진|져)|placed|resting', quote, re.I):
+                continue
+            if re.search(r'않|금지|\b(?:not|never)\b', quote, re.I):
+                continue
+            # Accept a unique pair with either a locative support or a modifying
+            # placement phrase, independent of object names and catalog classes.
+            matches = []
+            for child in props:
+                for parent in props:
+                    if child is parent or not scene_support_is_planar(parent):
+                        continue
+                    item, surface = terms[child['id']], terms[parent['id']]
+                    located = re.search(
+                        surface + r'(?:\s*(?:위|상판|표면))?\s*(?:에|에는|위에)[^,]{0,28}?'
+                        + item + r'(?:들)?(?:이|가|은|는)?\s*놓(?:여|인)', quote, re.I)
+                    modified = re.search(
+                        item + r'(?:들)?(?:이|가|은|는)\s+놓(?:인|여진)\s+' + surface, quote, re.I)
+                    placed_on = re.search(
+                        item + r'(?:들)?(?:이|가|은|는)\s+' + surface
+                        + r'\s*(?:위|상판|표면)?\s*(?:에|에는)\s*(?:놓여|놓인|얹혀|올려져)', quote, re.I)
+                    if located or modified or placed_on:
+                        matches.append((child['id'], parent['id']))
+            if len(matches) == 1:
+                child, parent = matches[0]
+                row = {'subject': child, 'target': parent, 'kind': 'supported_by', 'scope': 'initial',
+                       'referenceFrame': 'world', 'evidence': quote.strip()}
+                key = (child, parent)
+                if not any((found['subject'], found['target']) == key and found_card <= card
+                           for found_card, found in placements):
+                    placements.append((card, row))
+    return placements
+
+
 def normalize_initial_ownership(design, request=''):
     """Repair only explicit registered references and source-backed initial roles."""
     result=deepcopy(design);changes=[]

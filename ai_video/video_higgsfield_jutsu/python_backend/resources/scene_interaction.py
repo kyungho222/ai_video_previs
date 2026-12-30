@@ -652,6 +652,7 @@ def _scene_commit_worn_prop(row, actor, root, grips, worn, record, ident, target
 
 def _scene_commit_interactions(requests,rigs,grips,worn,released,report,scene,frame,time,stream):
     """Apply only reachable mechanisms and measure the final contact against the rig."""
+    import bpy
     from mathutils import Vector
     if stream:
         stream.hide_render=True
@@ -716,6 +717,16 @@ def _scene_commit_interactions(requests,rigs,grips,worn,released,report,scene,fr
             root.rotation_euler=pose['rotation'].to_euler()
             root.location=palm-pose['rotation'] @ pose['grip']
             _pv_key(root,frame)
+            if phase >= .22 and not contacts:
+                holder = grips.get(target, {}).get('holders', {}).get(ident)
+                if holder and holder['hand'] == pose['hand']:
+                    bpy.context.view_layer.update()
+                    held_contact = root.matrix_world @ Vector(pose['grip'])
+                    hand_error = (held_contact - _interaction_source_hand(actor, pose['hand']).matrix_world.translation).length
+                    record['handSamples'] += 1
+                    record['maximumError'] = max(record['maximumError'], round(hand_error, 4))
+                    if hand_error > tolerance:
+                        record['matchedSamples'] -= 1
             actual=root.location+pose['rotation'] @ pose['tip']
             if row['weight']>.95:
                 distance=(actual-pose['destination']).length

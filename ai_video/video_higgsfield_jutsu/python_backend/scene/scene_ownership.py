@@ -12,6 +12,16 @@ _AUTHORED_HAND = re.compile(
 )
 
 
+def direct_pickup_evidence(prop, source):
+    from ..resources.scene_props import CATALOG, scene_prop_key
+
+    key = scene_prop_key(prop)
+    names = (prop['label'], *(CATALOG[key][0] if key else ()))
+    return any(re.search(r'(?<![\w])' + re.escape(name)
+                         + r'(?:을|를)\s*(?:손으로\s*)?(?:든다|들어|집는다|잡는다)', source)
+               for name in names if name)
+
+
 def normalize_source_pickup(direction, source):
     from .scene_execution_links import _mentions_entity
     from .scene_intent import source_scene_sections
@@ -37,10 +47,15 @@ def normalize_source_pickup(direction, source):
                 continue
             phrases = [line for line in re.split(r'[.!?。\n]', text)
                        if _mentions_entity(line, prop)
-                       and re.search(r'집어\s*(?:들|든)|들어\s*손에|손에\s*든|pick(?:s|ed)?\s+up', line, re.I)
-                       and not re.search(r'머리\s*위|천장|overhead', line, re.I)]
+                       and (re.search(r'집어\s*(?:들|든)|들어\s*손에|손에\s*든|pick(?:s|ed)?\s+up', line, re.I)
+                            or direct_pickup_evidence(prop, line))
+                       and not re.search(r'머리\s*위|천장|overhead|않|\b(?:not|never)\b', line, re.I)]
             if len(phrases) == 1:
                 action.update(action='hold', ownership='keep', interactionTarget=None)
+                left = bool(re.search(r'왼손|\bleft hand\b', phrases[0], re.I))
+                right = bool(re.search(r'오른손|\bright hand\b', phrases[0], re.I))
+                if left != right and not action.get('hand'):
+                    action['hand'] = 'left' if left else 'right'
 
 
 def normalize_previs_prop_actions(direction, source):
@@ -106,6 +121,23 @@ def normalize_previs_prop_actions(direction, source):
                                         'reason': 'source_supported_release', 'before': verb,
                                         'after': 'hold', 'target': held, 'releaseTarget': support['id']})
                         continue
+            if verb == 'chop' and not action.get('interactionTarget'):
+                from ..resources.scene_props import CATALOG
+                operand = set()
+                for other in objects.values():
+                    if other['kind'] != 'prop' or other['id'] == prop['id']:
+                        continue
+                    key = scene_prop_key(other)
+                    names = (other['label'], *(CATALOG[key][0] if key else ()))
+                    if any(re.search(r'(?<![\w])' + re.escape(name)
+                                     + r'(?:들)?(?:을|를)\s*(?:썰|써는|자르|다지)', line)
+                           for line in re.split(r'[.!?。\n]', cards[card]['text']) if not re.search(r'않|금지', line)
+                           for name in names if name):
+                        operand.add(other['id'])
+                if len(operand) == 1:
+                    action['interactionTarget'] = next(iter(operand))
+                    changes.append({'path': f'beats[{index}].actions[{slot}].interactionTarget',
+                                    'reason': 'source_tool_operand', 'after': action['interactionTarget']})
             replacement = None
             if verb == 'hold' and action.get('ownership') in (None, 'keep'):
                 if kind == 'book' and any(re.search(r'덮|닫|\bclos(?:e|es|ed|ing)\b', line, re.I) for line in clauses):

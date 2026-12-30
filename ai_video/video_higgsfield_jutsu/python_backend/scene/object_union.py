@@ -2077,6 +2077,117 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
     return result,report
 
 
+def recover_event_references(direction, registry, source):
+    """Materialize an omitted identity only when literal, role and reference evidence agree."""
+    from ..scenario.sections import mask_dialogue
+    from ..resources.scene_animals import _QUADRUPED_PROFILES
+    from .scene_contract import ACTIONS, HUMAN_GESTURES, HEAD_ACTIONS, ARM_ACTIONS
+    from .scene_execution_links import _mentions_entity
+    from .scene_intent import source_quote_match, source_scene_sections
+
+    subjects = direction.get('subjects')
+    events = direction.get('eventStates')
+    if not isinstance(subjects, list) or not isinstance(events, list):
+        return []
+    if any(not isinstance(row, dict) or not isinstance(row.get('id'), str)
+           or not isinstance(row.get('kind'), str) for row in subjects):
+        return []
+    present = {row['id'] for row in subjects}
+    registered = {row['id']: row for row in registry['objects']}
+    cards = source_scene_sections(source)
+    uses = {}
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        card = event.get('sourceCard')
+        proof = event.get('sourceQuote')
+        if (type(card) is not int or not 0 <= card < len(cards)
+                or not source_quote_match(proof, mask_dialogue(cards[card]['text']))):
+            continue
+        for field in ('actor', 'target', 'recipient'):
+            ident = event.get(field)
+            if isinstance(ident, str) and ident not in present and ident != 'camera':
+                uses.setdefault(ident, []).append((field, card, proof, event.get('actions') or []))
+
+    def literal_match(row, matches):
+        return all(_mentions_entity(proof, row) for _, _, proof, _ in matches)
+
+    proposals = {}
+    unmatched = [ident for ident in uses if ident not in registered]
+    for ident, matches in uses.items():
+        roles = {field for field, _, _, _ in matches}
+        if ident in registered:
+            row = registered[ident]
+            if row.get('required') and literal_match(row, matches):
+                proposals[ident] = row
+            continue
+        if ident not in registry['candidateIds']:
+            continue
+        # Candidate actors require agent evidence. Merely being a target of a
+        # camera, a gaze, or a movement cannot establish a new identity.
+        if not roles <= {'actor', 'recipient'}:
+            continue
+        compatible = [row for row in registry['objects'] if row['kind'] in ('human', 'quadruped', 'bird')
+                      and row.get('required') and row['id'] not in present and literal_match(row, matches)]
+        if len(compatible) == 1:
+            proposals[ident] = compatible[0]
+            continue
+        if (len(unmatched) != 1 or roles != {'actor'} or compatible or registry.get('fixedCast')
+                or any(row['kind'] in ('human', 'quadruped', 'bird') for row in [*subjects, *registered.values()])
+                or len({card for _, card, _, _ in matches}) < 2):
+            continue
+        human_actions = set(HUMAN_GESTURES + HEAD_ACTIONS + ARM_ACTIONS) & set(ACTIONS)
+        if not any(isinstance(action, dict) and action.get('action') in human_actions
+                   for _, _, _, actions in matches for action in actions):
+            continue
+        labels = set.intersection(*(set(re.findall(r'(?<![\w])([가-힣]{2,}?)(?:께서|은|는|이|가)(?=\s)',
+                                                   proof)) for _, _, proof, _ in matches))
+        labels = {label for label in labels
+                  if not _mentions(label, include_unmodeled=True)
+                  and not any(re.fullmatch(pattern, label, re.I) for pattern, _ in _QUADRUPED_PROFILES)
+                  and not any(_declared_animals(f'{label} 1마리'))}
+        if len(labels) == 1:
+            proposals[ident] = {'id': ident, 'kind': 'human', 'label': next(iter(labels)),
+                                'role': ('person', 1), 'required': True, 'source': 'prompt',
+                                'assetIds': []}
+
+    aliases, changes = {}, []
+    for ident, matches in uses.items():
+        row = proposals.get(ident)
+        if row is None or sum(p['id'] == row['id'] for p in proposals.values()) != 1:
+            changes.append({'objectId': ident, 'reason': 'event_identity_unresolved',
+                            'sourceCards': sorted({card for _, card, _, _ in matches})})
+            continue
+        target = row['id']
+        if target not in registered:
+            registry['objects'].append(row)
+            registry['candidateIds'] = [key for key in registry['candidateIds'] if key != target]
+        subjects.append({key: row[key] for key in ('id', 'kind', 'label')})
+        aliases[ident] = target
+        changes.append({'objectId': ident, 'resolvedId': target, 'reason': 'source_backed_event_identity',
+                        'sourceQuotes': list(dict.fromkeys(proof for _, _, proof, _ in matches))})
+
+    def bind(value):
+        if isinstance(value, dict):
+            state_fact = 'entity' in value and 'property' in value
+            for key, item in value.items():
+                if isinstance(item, str) and (key in OBJECT_REFERENCE_FIELDS or key in ('actor', 'recipient', 'entity')
+                        or key == 'value' and state_fact and value['property'] in
+                        ('owner', 'location', 'support', 'target', 'facing', 'gaze')):
+                    value[key] = aliases.get(item, item)
+                elif key in OBJECT_REFERENCE_LISTS and isinstance(item, list) and all(isinstance(v, str) for v in item):
+                    value[key] = list(dict.fromkeys(aliases.get(v, v) for v in item))
+                else:
+                    bind(item)
+        elif isinstance(value, list):
+            for item in value:
+                bind(item)
+
+    if aliases:
+        bind(direction)
+    return changes
+
+
 def recover_registered_objects(value, registry, source, *, diagnostics=None):
     """Normalize before the recovery gate; restore only source-backed passive scenery.
 

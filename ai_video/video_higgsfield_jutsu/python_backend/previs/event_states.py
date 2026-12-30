@@ -104,6 +104,13 @@ def audit_action_event_ids(direction, expected, authored):
     events.update((row['eventId'], row) for row in expected)
     links = {}
     issues = []
+    beat_slots = {}
+    action_slots = {}
+    for beat in direction.get('beats', ()):
+        card = beat.get('card')
+        slot = beat_slots.get(card, 0)
+        beat_slots[card] = slot + 1
+        action_slots.update((id(action), slot) for action in beat.get('actions', ()))
     for index, (card, action) in enumerate(direction_actions(direction)):
         ids = action.get('eventIds', [])
         if not isinstance(ids, list) or any(not isinstance(ident, str) for ident in ids):
@@ -111,9 +118,17 @@ def audit_action_event_ids(direction, expected, authored):
             continue
         for ident in dict.fromkeys(ids):
             event = events.get(ident)
-            if (event is None or event['sourceCard'] != card or event['actor'] != action.get('subject')
-                    or action.get('action') not in (event.get('acceptableActions') or [event['action']])
-                    or event.get('target') is not None and event['target'] != action.get('target')
+            declared_step = event and any(
+                isinstance(step, dict) and step.get('beatIndex') == action_slots.get(id(action))
+                and step.get('action') == action.get('action')
+                and (step.get('subject') or event['actor']) == action.get('subject')
+                and step.get('target', event.get('target')) == action.get('target')
+                for step in event.get('actions') or ()
+            )
+            parent_match = event and event['actor'] == action.get('subject') and (
+                action.get('action') in (event.get('acceptableActions') or [event['action']])
+                and (event.get('target') is None or event['target'] == action.get('target')))
+            if (event is None or event['sourceCard'] != card or not (declared_step or parent_match)
                     or action.get('recipient') and action['recipient'] != event.get('recipient')):
                 issues.append({'eventId': ident, 'actionIndex': index, 'reason': 'invalid_action_event_link'})
                 continue

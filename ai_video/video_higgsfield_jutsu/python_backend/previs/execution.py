@@ -378,6 +378,49 @@ async def _build_remote_scene(client, job, code, prepared_code, emit):
     return project_id, operation_id, operation, execution_result
 
 
+def execution_preparation_issues(job, design):
+    """Reject structural loss even when recognized source-event coverage is empty."""
+    present = {row['id'] for row in design['subjects']}
+    registry = (job.get('objectRegistry') or {}).get('objects', ())
+    issues = [{'kind': 'required_actor_missing', 'objectId': row['id']}
+              for row in registry if row.get('required') and row.get('kind') in ('human', 'quadruped', 'bird')
+              and row['id'] not in present]
+    issues.extend(row for row in job.get('eventReferenceRecovery', ())
+                  if row.get('reason') == 'event_identity_unresolved' and row.get('objectId') not in present)
+    # A source-backed reference recovery supplies an identity, not proof that
+    # the model selected a compatible operation for it.
+    if any(row.get('resolvedId') for row in job.get('eventReferenceRecovery', ())):
+        from ..resources.scene_interaction import _OPERATION_KINDS
+        from ..resources.scene_props import scene_prop_key
+        subjects = {row['id']: row for row in design['subjects']}
+        for index, track in enumerate(design.get('tracks', ())):
+            if not track.get('eventIds'):
+                continue
+            action = track['action']
+            target = subjects.get(track.get('target'))
+            expected = _OPERATION_KINDS.get(action, ())
+            if expected and target and scene_prop_key(target) not in expected:
+                issues.append({'kind': 'incompatible_event_operation', 'track': index,
+                               'target': target['id'], 'action': action, 'eventIds': track['eventIds']})
+            if action in ('chop', 'pour', 'write') and not track.get('interactionTarget'):
+                issues.append({'kind': 'event_operation_operand_missing', 'track': index,
+                               'action': action, 'eventIds': track['eventIds']})
+    state = job.get('eventStateDesign') or {}
+    trace = job.get('requiredEventTrace') or {}
+    active_tracks = [track for track in design.get('tracks', ()) if track.get('action') != 'idle']
+    projected = [action for beat in (job.get('rawSceneDirection') or {}).get('beats', ())
+                 for action in beat.get('actions', ()) if action.get('action') != 'idle']
+    accepted = {row['eventId'] for row in state.get('accepted', ())}
+    projected_events = {ident for action in projected for ident in action.get('eventIds', ())}
+    executed_events = {ident for track in active_tracks for ident in track.get('eventIds', ())}
+    issues.extend({'kind': 'required_event_tracks_missing', 'eventId': ident}
+                  for ident in sorted((accepted & projected_events) - executed_events))
+    if not active_tracks:
+        if projected or trace.get('events') or any(row.get('actions') for row in state.get('authored', ())):
+            issues.append({'kind': 'no_required_action_executable'})
+    return issues
+
+
 async def run_scene(client, job, design, history, emit,*,correction_request=None, prepared=False, review_request=None, resume_prepared=False):
     job['sceneRenderGate'] = {'status': 'pending'}
     prepared_started=time.monotonic()
@@ -752,6 +795,13 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                             job.get('sourceRequiredEvents', ()), raw_direction, design, source=blocking_source))
     from .event_trace import record_execution as trace_execution
     trace_execution(job, blocking_source, design, resume=resume_prepared)
+    preparation_issues = execution_preparation_issues(job, design)
+    job['executionPreparation'] = {'status': 'blocked' if preparation_issues else 'ready',
+                                   'issues': preparation_issues}
+    if preparation_issues:
+        job['sceneRenderGate'] = {'status': 'blocked_execution_references', 'issues': preparation_issues}
+        emit('checkpoint', None)
+        raise SceneQualityGateError('필수 객체 또는 동작을 실행 계획에 연결하지 못했습니다.')
     if job.get('designInspection'):
         job['inspectionExecutionPrepared'] = True
         emit('checkpoint', None)

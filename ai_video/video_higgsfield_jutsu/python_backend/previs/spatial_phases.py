@@ -176,6 +176,7 @@ def hydrate_direction(direction, source=''):
     humans = [row for row in subjects if row.get('kind') == 'human']
     human_indices = {row['id']: index for index, row in enumerate(humans)}
     prop_index = 0
+    inferred_positions = {row['id'] for row in subjects if 'position' not in row}
     for row in subjects:
         if row.get('kind') == 'human':
             index = human_indices[row['id']]
@@ -194,6 +195,19 @@ def hydrate_direction(direction, source=''):
                                         1.35 + (prop_index // 5) * 1.25, 0.])
             prop_index += 1
         row.setdefault('yaw', None)
+
+    from ..scene.scene_relations import source_support_placements
+    placements = source_support_placements(result, source)
+    for card, relation in placements:
+        if card != 0:
+            continue
+        relations = result.setdefault('relations', [])
+        if not any(row.get('kind') == 'supported_by' and row.get('subject') == relation['subject']
+                   for row in relations):
+            relations.append(relation)
+
+    from ..layout.prop_layout import place_opening_interactions
+    place_opening_interactions(result, source, inferred_positions)
 
     from ..scene.scene_execution_audit import source_locomotion_events
     from ..scene.scene_execution_links import _is_clause_subject, _mentions_entity

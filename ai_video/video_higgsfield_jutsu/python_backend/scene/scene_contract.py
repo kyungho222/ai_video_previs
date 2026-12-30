@@ -733,6 +733,10 @@ def execution_scene(value, duration, *, titles=(), request=''):
         camera = camera if isinstance(camera, dict) else {}
         raw_focus = camera.get('focus')
         focus = list(dict.fromkeys(reference(v) for v in raw_focus if reference(v) in ids)) if isinstance(raw_focus, list) else []
+        if isinstance(raw_focus, list) and raw_focus and len(focus) != len(set(map(reference, raw_focus))):
+            raise SceneValidationError([{'path': f'scenes[{index}].camera.focus',
+                                         'message': 'explicit camera focus requires registered subjects',
+                                         'kind': 'unresolved_camera_subject'}])
         scenes.append({'title': titles[index] if titles else text(interval.get('title'), f'장면 {index + 1}', 120),
             'description': text(interval.get('description'), description, 4000),
             'start': interval['start'] if valid_times else duration*index/count,

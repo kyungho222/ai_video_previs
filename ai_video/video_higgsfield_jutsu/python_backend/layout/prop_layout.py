@@ -214,6 +214,116 @@ def prop_position(key, index, design):
             x*basis['right'][1]+y*basis['depth'][1],z], basis['yaw']
 
 
+def place_opening_interactions(direction, source, inferred_positions):
+    """Replace placeholder positions using an explicit opening station and contact relations."""
+    from ..resources.scene_props import scene_support_is_planar
+    from ..resources.scene_motion import face_camera_yaw, _scene_rotate_xy
+    from ..scenario.sections import mask_dialogue
+    from ..scene.scene_execution_links import _mentions_entity
+    from ..scene.scene_intent import source_scene_sections
+    from ..scene.scene_relations import source_support_placements
+    from ..scene.scene_state import _support_contains, _supported_prop_xy, support_top
+    from ..previs.space_prototype.space import footprint
+
+    subjects = {row['id']: row for row in direction['subjects']}
+    cards = source_scene_sections(source) or [{'text': source}]
+    opening = mask_dialogue(cards[0]['text'])
+    relations = direction.setdefault('relations', [])
+    parents = {row['subject']: row['target'] for row in relations
+               if row.get('kind') == 'supported_by' and row.get('scope') == 'initial'
+               and row['subject'] in subjects and row['target'] in subjects}
+    protected = {row['subject'] for row in relations if row.get('kind') != 'supported_by'}
+    actors = [row for row in subjects.values() if row['kind'] == 'human']
+    anchors = []
+    for line in re.split(r'[.!?。\n]', opening):
+        if not re.search(r'앞(?:에|에서)\s*서|stand\w*\s+in front of', line, re.I):
+            continue
+        for actor in actors:
+            if not _mentions_entity(line, actor):
+                continue
+            fixtures = [row for row in subjects.values() if row['kind'] == 'prop'
+                        and _mentions_entity(line, row) and scene_support_is_planar(row)]
+            if len(fixtures) == 1:
+                anchors.append((actor, fixtures[0], line.strip()))
+    if len(anchors) == 1:
+        actor, station, evidence = anchors[0]
+        if actor['id'] in inferred_positions and actor['id'] not in protected and actor['id'] not in parents:
+            front = _scene_rotate_xy([0., station['size'][1] / 2 + max(.22, actor['size'][1] * .22), 0.],
+                                     station.get('yaw') or 0)
+            actor['position'] = [station['position'][0] + front[0], station['position'][1] + front[1], 0.]
+            actor['yaw'] = face_camera_yaw(actor['position'], station['position'], actor.get('yaw') or 0.)
+        # For a stationary work interval, only place grasped tools and the
+        # explicitly supported operands they interact with on the named surface.
+        handled = {row.get('prop') for row in direction.get('initialOwnership') or []}
+        from ..scene.scene_contract import DESTINATION_PROP_ACTIONS
+        from ..scene.scene_ownership import direct_pickup_evidence
+        reserved_placements = {row['subject'] for card, row in source_support_placements(direction, source)
+                               if card > 0 or row['target'] != station['id']}
+        for beat in direction.get('beats', ()):
+            card = beat.get('card')
+            if not isinstance(card, int) or not 0 <= card < len(cards):
+                continue
+            if any(action.get('subject') == actor['id'] and action.get('action') in ('move', 'walk', 'run')
+                   for action in beat.get('actions', ())):
+                break
+            text = mask_dialogue(cards[card]['text'])
+            for action in beat.get('actions', ()):
+                if action.get('subject') != actor['id'] or action.get('action') not in (
+                        'hold', 'grab_overhead', *DESTINATION_PROP_ACTIONS):
+                    continue
+                tool = subjects.get(action.get('target'))
+                if tool and tool['kind'] == 'prop' and direct_pickup_evidence(tool, text):
+                    candidates = [tool]
+                    if action.get('action') in DESTINATION_PROP_ACTIONS:
+                        for child, support in list(parents.items()):
+                            if support != station['id'] and _mentions_entity(text, subjects[child]):
+                                candidates.append(subjects[support])
+                    for item in candidates:
+                        ident = item['id']
+                        if (ident in inferred_positions and ident not in handled | protected
+                                and ident != station['id'] and ident not in parents
+                                and item['size'][0] < station['size'][0] and item['size'][1] < station['size'][1]
+                                and ident not in reserved_placements):
+                            parents[ident] = station['id']
+                            relations.append({'subject': ident, 'target': station['id'], 'kind': 'supported_by',
+                                              'scope': 'initial', 'referenceFrame': 'world', 'evidence': evidence})
+    pending = dict(parents)
+    occupied = {}
+    while pending:
+        ready = [(child, parent) for child, parent in pending.items() if parent not in pending]
+        if not ready:
+            break
+        for child, parent in ready:
+            pending.pop(child)
+            item, support = subjects[child], subjects[parent]
+            if (child not in inferred_positions or item['kind'] != 'prop'
+                    or not scene_support_is_planar(support)):
+                continue
+            surface = {**support, 'yaw': support.get('yaw') or 0.}
+            center = surface['position']
+            reserved = occupied.setdefault(parent, [])
+            # Try the reachable middle of the surface first, then wider
+            # alternatives for large footprints or already occupied positions.
+            span = min(surface['size'][0] * .28, .22)
+            depth = surface['size'][1] * .25
+            for x, y in ((-span, depth), (span, depth), (0., depth), (0., 0.),
+                         (-surface['size'][0] * .28, -depth), (surface['size'][0] * .28, -depth)):
+                offset = _scene_rotate_xy([x, y, 0.], surface['yaw'])
+                trial = {**item, 'yaw': surface['yaw'],
+                         'position': [center[0] + offset[0], center[1] + offset[1], support_top(surface)]}
+                trial['position'][:2] = _supported_prop_xy(surface, trial)
+                fixture = {**trial, 'center': trial['position'][:2]}
+                bounds = footprint(fixture)
+                box = footprint(fixture, .025)
+                if all(_support_contains(surface, point) for point in
+                       (bounds[:2], bounds[2:], [bounds[0], bounds[3]], [bounds[2], bounds[1]])) and not any(
+                           box[0] < other[2] and box[2] > other[0]
+                           and box[1] < other[3] and box[3] > other[1] for other in reserved):
+                    item.update(position=trial['position'], yaw=trial['yaw'])
+                    reserved.append(box)
+                    break
+
+
 def add_environment_backdrop(request, design):
     """One open rear wall for explicit interiors; no enclosing box or invented furniture."""
     text = str(request or '')

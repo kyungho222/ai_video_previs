@@ -101,7 +101,7 @@ CATALOG = {
     'cutting_board': (('도마','cutting board'), [_box((0,0,.5),(1,1,1),1.12)]),
     'knife': (('칼','식칼','부엌칼','knife'), [
         _box((-.2,0,.62),(.60,.60,.55),1.35), _box((.28,0,.52),(.44,.84,.78),.48)]),
-    'ingredient': (('식재료','재료','ingredient'), [
+    'ingredient': (('식재료','재료','채소','야채','vegetable','vegetables','ingredient'), [
         _box((x,0,.48),(.30,.83,.91),shade) for x,shade in ((-.30,.83),(0,1.13),(.30,.92))]),
     'pot_can': (('냄비','cooking pot','saucepan'), [
         _cyl((0,0,.4),(.82,.85,.78)), _cyl((0,0,.82),(.86,.88,.10),1.26),

@@ -561,6 +561,7 @@ def create_previs_router(service):
             "checks": {key: data[key] for key in (
                 "designValidation", "designCoverage", "designExecutionValidation", "eventStateDesign", "requiredEventTrace",
                 "directionAdjustments", "spatialImplementation", "previsValidationSkips", "modelCallTrace", "previsFallback",
+                "executionPreparation", "eventReferenceRecovery", "laterSourcePlacements",
             ) if key in data},
         }
 
