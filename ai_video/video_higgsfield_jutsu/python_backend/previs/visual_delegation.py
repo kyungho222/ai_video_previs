@@ -107,7 +107,9 @@ def _jump_visually_verified(design, shot, runtime, *, quality=False):
 def _framing_verified(shot, runtime):
     camera = shot['camera']
     focus = camera['focus']
-    count = 1 if camera['framing'] == 'close' else 2 if camera['framing'] == 'medium' else 0
+    full = (camera['framing'] == 'full' and camera['movement'] == 'locked'
+            and (camera.get('directionPolicy') or {}).get('lockPosition'))
+    count = 1 if full or camera['framing'] == 'close' else 2 if camera['framing'] == 'medium' else 0
     if not count or len(focus) != count:
         return False
     report = runtime.get('cameraQuality') or {}
@@ -137,8 +139,11 @@ def _framing_verified(shot, runtime):
         for ident in focus:
             row = subjects.get(ident, {})
             box = row.get('bbox')
-            if not (row.get('rendered') and row.get('headVisible') and box and
-                    min(1, box[2])-max(0, box[0]) >= (.3 if count == 1 else .09)):
+            if not (row.get('rendered') and row.get('headVisible') and box):
+                return False
+            if full and (not row.get('inFront') or not all(.005 <= n <= .995 for n in box)):
+                return False
+            if not full and min(1, box[2])-max(0, box[0]) < (.3 if count == 1 else .09):
                 return False
         times.append(time)
     return len(times) >= 2 and max(times)-min(times) >= (shot['end']-shot['start'])*.4
@@ -375,6 +380,18 @@ def _measured_detail(job, issue, shot, runtime, section, common):
     # An acknowledged action before a contrast is evidence context, not
     # a reported gait failure. Keep any negative motion clause unresolved.
     finding = re.split(r'수행되(?:었으)?나|확인되(?:었으)?나|구현되(?:었으)?나|\bbut\b', text, maxsplit=1)[-1]
+    if (issue.get('path') == 'renderedVideo.motion' and shot['camera']['framing'] == 'full'
+            and _FACE_DETAIL.search(finding) and not _OTHER_ACTION.search(finding)
+            and not re.search(r'목례|자세|숙이|몸통|고개|손|발걸음|시선|바라보|카메라|'
+                              r'\b(?:bow|posture|torso|head|hand|gaze|camera)\b', finding, re.I)
+            and not _GAIT_FAILURE.search(finding) and _framing_verified(shot, runtime)
+            and any(obj['id'] == subject and obj['kind'] == 'human' for obj in job['sceneDesign']['subjects'])):
+        clauses = [line.strip() for line in re.split(r'[.!?。\n]', mask_dialogue(section)) if _FACE_DETAIL.search(line)]
+        if clauses:
+            return {**common, 'kind': 'action', 'reason': 'measured_full_shot_expression_detail',
+                    'subjects': [subject], 'detail': ' '.join(clauses),
+                    'implementation': 'Render the requested facial expression while preserving the measured full shot, '
+                                      'body motion and timing.'}, None
     if (issue.get('path') == 'renderedVideo.motion' and _FACE_DETAIL.search(finding)
             and not _GAIT_FAILURE.search(finding) and _measured_rear_walk(shot, runtime, job, subject)):
         clauses = [line.strip() for line in re.split(r'[.!?。\n]', mask_dialogue(section))
@@ -459,6 +476,34 @@ def classify_visual_details(job, issues):
     for issue, shot in _windows(_split_scene_findings(issues, shots), shots):
         issue = _cast_review_evidence(job, design, runtime, issue)
         text = issue.get('message') or ''
+        times = issue.get('times') or ()
+        if shot is None and issue.get('path') in ('renderedVideo.camera', 'renderedVideo.motion') and len(times) == 1:
+            shot = next((candidate for candidate in shots if candidate['start'] <= times[0] < candidate['end']), None)
+        if shot is None and issue.get('path') == 'renderedVideo.motion' and len(times) == 2:
+            candidates = [candidate for candidate in shots
+                          if candidate['start'] - 1/24 <= times[0] < candidate['end'] - 1/24
+                          and candidate['start'] + 1/24 < times[1] <= candidate['end'] + 1/24]
+            if len(candidates) == 1:
+                shot = candidates[0]
+        if (issue.get('path') == 'renderedVideo.camera' and times
+                and re.search(r'머리|발|다리|\b(?:head|feet|foot|legs?)\b', text, re.I)
+                and re.search(r'잘려|잘렸|잘라|보이지 않|\b(?:cropp\w*|cut off|not visible)\b', text, re.I)
+                and not re.search(r'이동|흔들|가려|카메라 전환|\b(?:moving|shake|occlud\w*)\b', text, re.I)
+                and (runtime.get('cameraQuality') or {}).get('status') == 'matched'):
+            first, last = min(times), max(times)
+            scoped = [row for row in shots if row['start'] <= last and row['end'] > first]
+            samples = [frame for frame in (runtime.get('screenComposition') or {}).get('samples', ())
+                       if first - 1/24 - 1e-4 <= frame['time'] <= last + 1/24 + 1e-4]
+            if (scoped and samples
+                    and all(row['camera']['framing'] == 'full' and row['camera']['movement'] == 'locked'
+                            and (row['camera'].get('directionPolicy') or {}).get('lockPosition') for row in scoped)
+                    and all(any(abs(frame['time'] - time) <= 1/24 + 1e-4 for frame in samples) for time in times)
+                    and all(set(row['camera']['focus']) <= {item['id'] for item in frame.get('subjects', ())
+                        if item.get('rendered') and item.get('inFront')
+                        and isinstance(item.get('bbox'), list) and len(item['bbox']) == 4
+                        and all(.005 <= n <= .995 for n in item['bbox'])}
+                        for row in scoped for frame in samples if row['start'] <= frame['time'] < row['end'])):
+                continue
         card = shot.get('sourceCard') if shot else None
         if type(card) is not int or not 0 <= card < len(cards):
             remaining.append(issue)
@@ -466,6 +511,19 @@ def classify_visual_details(job, issues):
         section = cards[card]['text']
         common = {'stage': 'final', 'purpose': 'structure', 'completionTarget': 'final_video_model',
                   'sourceCards': [card], 'time': [shot['start'], shot['end']], 'validationStatus': 'unverified'}
+        if (issue.get('path') == 'renderedVideo.motion'
+                and re.search(r'목례|\bbow\b', text, re.I)
+                and re.search(r'나타나지|계속 서 있|\b(?:absent|no bow|never bows?)\b', text, re.I)
+                and not re.search(r'과장|각도|너무|다른 동작|\b(?:too|angle|exaggerated)\b', text, re.I)):
+            checks = ((job.get('intentQuality') or {}).get('measurementAudit') or {}).get('checks', ())
+            scoped = [track for track in design.get('tracks', ()) if track['action'] == 'bow'
+                      and track['subject'] in shot['camera']['focus'] and track['start'] < shot['end']
+                      and track['end'] > shot['start']]
+            if scoped and all(any(check.get('kind') == 'bow_pose_execution' and check.get('status') == 'matched'
+                                  and check.get('subject') == track['subject']
+                                  and check.get('sourceBeat') == track.get('sourceBeat')
+                                  for check in checks) for track in scoped):
+                continue
         jump_quality = (bool(re.search(r'높이|역동성|\b(?:height|dynamic)\w*\b', text, re.I))
                         and bool(re.search(r'부족|미흡|\b(?:insufficient|weak|lacks?)\b', text, re.I)))
         if (issue.get('path') == 'renderedVideo.motion' and _JUMP.search(section)

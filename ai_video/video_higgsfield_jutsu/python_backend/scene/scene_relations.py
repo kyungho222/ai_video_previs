@@ -818,6 +818,11 @@ def normalize_initial_ownership(design, request=''):
                 and evidence and _mentions_entity(evidence,objects[other['prop']]) for other in rows)
             if evidence and not competing:
                 link['evidence']=evidence;reason='unique_source_ownership_evidence'
+        if ('beats' in result and initial and prop and owner and prop['kind'] == 'prop'
+                and owner['kind'] == 'human' and not link.get('evidence') and not quote(prop, owner, True)):
+            changes.append({'path': f'initialOwnership[{index}]', 'before': original, 'after': None,
+                            'reason': 'unsupported_initial_ownership'})
+            continue
         evidence = link.get('evidence')
         if (prop and owner and prop['kind'] == 'prop' and owner['kind'] == 'human'
                 and link.get('hand') == 'both' and isinstance(evidence, str) and evidence

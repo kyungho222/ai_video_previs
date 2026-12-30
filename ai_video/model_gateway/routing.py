@@ -434,7 +434,7 @@ async def routed_post(http, openai_key, path, body, *, config=None, allow_fallba
             error = caught
             code = type(caught).__name__
         selected_model = route.model if route else canonical_model(body.get('model'))
-        timed_gemma_retry = bool(gemma_attempt_timeout is not None and route and route.provider == 'gemma'
+        timed_gemma_retry = bool(retry_primary_read_timeout and gemma_attempt_timeout is not None and route and route.provider == 'gemma'
                                  and isinstance(error, httpx.ReadTimeout))
         if attempt or selected_model == fallback_model or safety:
             break

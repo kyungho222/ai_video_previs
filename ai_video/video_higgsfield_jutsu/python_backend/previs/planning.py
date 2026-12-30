@@ -430,6 +430,10 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             for i, section in enumerate(cards)
         ]
     gemma_initial = not repairing and model in ('gemma4-26b-a4b-it', 'google/gemma-4-26B-A4B-it')
+    compact_event_contract = False
+    if gemma_initial and compact_spatial:
+        from .spatial_phases import source_has_dimensions
+        compact_event_contract = not source_has_dimensions(registry_source)
     if not repairing:
         from ..scene.scene_execution_audit import initial_direction_evidence, source_required_events
 
@@ -442,7 +446,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         record_design(job, registry_source)
     if trace_events := design_source_events(job, registry_source, {}):
         payload['sourceBlockingRequirements'] = trace_events
-    event_state_design = gemma_initial
+    event_state_design = True
     if event_state_design:
         from .event_states import INSTRUCTIONS as EVENT_STATE_INSTRUCTIONS, add_wire_schema, assess_states, reconcile_states, source_expectations
 
@@ -505,7 +509,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
     if group_cards:
         instructions += (' Fill every beatsByCard outputGroup before returning. Put each beat only in its own '
                          'source group. Requirements reference zero-based beat indices across groups in source order.')
-    if not repairing or trace_events:
+    if (not repairing or trace_events) and not compact_event_contract:
         instructions += (
             ' In requirements, reuse sourceBlockingRequirements.eventId for each corresponding action '
             'and link its beat indices. For other explicit essential actions or state changes, add an action '
@@ -517,7 +521,26 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                          'to chase its subject. Keep the separately registered lead actors and group members distinct. '
                          'Frame both the runner and pursuing group in a tracking shot. Group members do not speak.')
     if event_state_design:
-        instructions += EVENT_STATE_INSTRUCTIONS
+        instructions += EVENT_STATE_INSTRUCTIONS + (
+            ' Include each explicit change back to a prior state. For each state transition write a matching '
+            'beat action on the affected channel, including return to neutral posture. Gaze and expression '
+            'do not reset body posture. Preserve a continuous fixed shot across cards unless directed otherwise.')
+    if not repairing:
+        instructions += (
+            ' Write eventStates before the beat actions. List every supplied event ID in eventStates, '
+            'including each explicit reversal or return. Then cover each essential source action and '
+            'state change; supplied event IDs are a starter list. For a missing source-backed event '
+            'create a new eventStates ID with a verbatim quote and correct actor and card. Before writing a beat, '
+            'check each action clause in that card in order: an opening pose, the change, and any explicit return '
+            'to a prior state are separate obligations. A gaze, expression or beat description cannot cover a '
+            'body or object state change. Put each implementing '
+            'action INSIDE its eventStates row, alongside endState. Set beatIndex relative to that source card '
+            '(0 for the first beat). Design every actor action in a source-grounded event, even when the starter list '
+            'covers only a secondary action in that card. Beats contain timing and camera only. '
+            'Before camera design, cross-check that each required event has an action that actually '
+            'produces its final state. Give a separate action for returning to an earlier state, '
+            'even when it is simultaneous with an expression or a change of gaze.'
+        )
     if cards and card_references:
         instructions += (' sourceCards.requestTextRange is a zero-based [start,end) character span in request;'
                          ' use that original card text as evidence. Include explicit camera-only cards too.')
@@ -564,6 +587,33 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                       'Preserve path_follow, within_area, around_object, follow and alongside when requested. '
                       'Distinguish shot transitions from in-shot camera movement.')
             body['text']['format']['schema'] = semantic_schema(schema, explicit_geometry=explicit_geometry)
+        if event_state_design and not repairing:
+            from .event_states import use_event_owned_actions
+            use_event_owned_actions(body['text']['format']['schema'])
+            if compact_event_contract:
+                from .spatial_phases import compact_event_response
+                compact_event_response(body['text']['format']['schema'], has_images=bool(images))
+                body['instructions'] += (
+                    '\nReturn one compact JSON object. Close every array and object, and stop at the final brace '
+                    'without trailing whitespace. Emit one event row per actual change and one action per serial step. Keep one beat per '
+                    'distinct camera or required timing interval; use another beat only when a serial action would '
+                    'otherwise run concurrently. Use startState/endState only for facts that change or are '
+                    'necessary to validate the action. An action inherits the event actor and target unless specified '
+                    'otherwise. Explicitly use null when an action has no target but its event has one. '
+                    'Omit inferred fields, empty optional arrays and redundant summaries. '
+                    'Do not repeat an eventStates action in requirements or continuity. '
+                    'Use requirements for independent evidence not already represented by an event. '
+                    'Return subjects and the mandatory spatialDesign before eventStates and beats. '
+                    'Leave spatialDesign.areas or openings empty only if genuinely inapplicable. '
+                    'Use a single action per actor, target and beat for the same continuous operation. '
+                    'At most eight actions per event; keep distinct phases in separate events if needed. '
+                    'For a fixed fixture, encode the mechanism state change, never custody or release. '
+                    'Describe every ordinary actor shot only in beats. '
+                    'Omit spatialDesign.shots unless the source explicitly asks to show the setting alone '
+                    'or distinctly pan away from the actors to a named place or view. '
+                    'Only list environmental objects needed to preserve the source layout.'
+                )
+        if compact_spatial:
             job['spatialDesignInput'] = request_components(payload, body, images)
         if causal_repair:
             body['instructions'] += (
@@ -608,7 +658,11 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         value = registered = None
         asset_proposals = []
         try:
-            value = extract_scene_object(response)
+            if compact_event_contract and not repairing:
+                from .spatial_phases import extract_compact_event_response
+                value = extract_compact_event_response(response, body['text']['format']['schema'], job, emit)
+            else:
+                value = extract_scene_object(response)
             if compact_spatial:
                 from .spatial_phases import record_proposal
                 record_proposal(job, value)
@@ -628,6 +682,9 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                 value = {key: item for key, item in value.items() if key != 'connectedStage'}
             if group_cards:
                 value = flatten_card_beats(value, len(cards))
+            if event_state_design and not repairing:
+                from .event_states import attach_event_actions
+                job['initialEventActionProjectionIssues'] = attach_event_actions(value)
             asset_proposals = value.get('assetBindings', []) if isinstance(value, dict) and not repairing else []
             if isinstance(value, dict) and 'assetBindings' in value:
                 value = {key: item for key, item in value.items() if key != 'assetBindings'}
@@ -654,9 +711,29 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             if event_state_design:
                 authored_states = candidate.pop('eventStates', None)
                 job['rawSceneDirection'] = deepcopy(candidate)
+                from .event_states import audit_action_event_ids, restore_unambiguous_postures
+                if not repairing:
+                    original = assess_states(authored_states, state_requirements, candidate,
+                                             registry_source, registry['objects'])
+                    before = audit_action_event_ids(candidate, state_requirements, original['accepted'])
+                    before['stateIssues'] = original['issues']
+                    before['projectionIssues'] = job.get('initialEventActionProjectionIssues', [])
+                restored = restore_unambiguous_postures(state_requirements, candidate)
                 state_audit = assess_states(authored_states, state_requirements, candidate,
                                             registry_source, registry['objects'])
+                state_audit['restoredActions'] = restored
                 reconcile_states(state_audit, candidate)
+                if state_audit['corrections']:
+                    corrected = {r['eventId']: r for r in state_audit['resolved']}
+                    rows = [corrected.get(r['eventId'], r) if isinstance(r, dict)
+                            and isinstance(r.get('eventId'), str) else r for r in state_audit['authored']]
+                    checked = assess_states(rows, state_requirements, candidate, registry_source, registry['objects'])
+                    state_audit.update(remainingIssues=checked['issues'], bindings=checked['bindings'],
+                                       status='issues_found' if checked['issues'] else 'corrected')
+                if not repairing:
+                    after = audit_action_event_ids(candidate, state_requirements, state_audit['accepted'])
+                    after['stateIssues'] = state_audit['remainingIssues']
+                    state_audit['actionEventLinks'] = {'beforePythonRepair': before, 'afterPythonRepair': after}
                 job['eventStateDesign'] = state_audit
                 emit('log', f"[previs-validation] 필수 사건 상태 · 보정 {len(state_audit['corrections'])}건 "
                             f"· 미해결 {len(state_audit['remainingIssues'])}건")
@@ -665,8 +742,14 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             if not repairing:
                 record_design(job, registry_source, candidate)
             if job.get('previsExecution') == 'spatial_v1':
-                from .spatial_execution import bind_initial_room_positions, bind_spatial_camera_focus, bind_spatial_passage_references
+                from .spatial_execution import (
+                    bind_initial_room_positions, bind_spatial_camera_focus, bind_spatial_passage_references,
+                    preserve_fixture_passage_actions,
+                )
                 from .spatial_route_chain import bind_environment_ids, prepare_internal_route_references
+                if fixture_changes := preserve_fixture_passage_actions(
+                        candidate, job.get('spatialDesignForExecution'), registry_source):
+                    job.setdefault('directionAdjustments', []).extend(fixture_changes)
                 environment_ids = bind_environment_ids(candidate, job.get('spatialDesignForExecution'), registry_source)
                 job['spatialEnvironmentIdBindings'] = environment_ids
                 route_binding = prepare_internal_route_references(

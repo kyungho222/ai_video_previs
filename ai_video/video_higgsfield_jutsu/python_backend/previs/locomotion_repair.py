@@ -18,17 +18,26 @@ def _space(plan, actor, start, end):
         return None
     fixtures = []
     for row in [*geometry.get('walls', ()), *geometry.get('environment', ()), *plan['subjects']]:
-        if row.get('id') == actor or row.get('kind') == 'region' or row.get('blocksMovement') is False:
+        if row.get('id') == actor or row.get('geometryRole') == 'region' or row.get('kind') == 'region' or row.get('blocksMovement') is False:
             continue
         center = row.get('center') or row.get('position')
         size = row.get('size')
         if not center or not size or min(size[:2]) <= 0 or size[2] < .12:
             continue
         if row.get('kind') == 'human':
-            first = sample_track(plan, row['id'], start)['position']
-            last = sample_track(plan, row['id'], end)['position']
-            center = [(a + b) / 2 for a, b in zip(first, last)]
-            size = [.34 * size[i] + abs(last[i] - first[i]) for i in range(2)] + [size[2]]
+            times = {start, end}
+            for track in plan.get('tracks', ()):
+                if track['subject'] == row['id'] and track['action'] in ('walk', 'run', 'move', 'jump'):
+                    times.update(t for t in (track['start'], track['end'], (track['start']+track['end'])/2)
+                                 if start < t < end)
+            points = [sample_track(plan, row['id'], t)['position'] for t in sorted(times)]
+            for first, last in zip(points, points[1:]):
+                fixtures.append({'id': row['id'], 'center': [(first[i]+last[i])/2 for i in (0, 1)],
+                                 'size': [.34*size[i]+abs(last[i]-first[i]) for i in (0, 1)] + [size[2]]})
+            if len(points) == 1:
+                fixtures.append({'id': row['id'], 'center': points[0][:2],
+                                 'size': [.34*size[0], .34*size[1], size[2]]})
+            continue
         elif 'center' in row and center[2] - size[2] / 2 >= 1.8:
             continue
         fixtures.append({'id': row.get('id'), 'center': center[:2], 'size': size,

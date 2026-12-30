@@ -16,6 +16,7 @@ usage() {
   bash deploy.sh pull 1.0.0     레지스트리에서 이미지 다운로드
   bash deploy.sh logs [--since 30m]
   bash deploy.sh status
+  bash deploy.sh storage-status 운영 컨테이너의 실제 저장 경로 확인
   bash deploy.sh auth-status    Higgsfield 인증 상태 확인
   bash deploy.sh down           컨테이너 중지, 볼륨 유지
 EOF
@@ -33,18 +34,58 @@ require_version() {
     fi
     IMAGE="$IMAGE_REPOSITORY:$VERSION"
 }
+storage_check_script() {
+    cat <<'SH'
+[ "${PREVIS_HANDOFF_EXPORT:-}" = 1 ] &&
+    [ "${PREVIS_HANDOFF_RUNTIME_BASE:-}" = /tmp/previs-handoff ] || {
+    echo "운영 History 전송 또는 임시 경로가 설정되지 않았습니다." >&2
+    exit 1
+}
+awk '
+    $5 == "/app/ai_video/runtime" { runtime_ro = $6 ~ /^ro(,|$)/ }
+    $5 == "/FileUpload" { uploads_rw = $6 ~ /^rw(,|$)/ }
+    $5 == "/tmp/previs-handoff" {
+        for (i = 7; i < NF; i++)
+            if ($i == "-") {
+                in_memory = $(i+1) == "tmpfs" && $6 ~ /^rw(,|$)/
+                break
+            }
+    }
+    $5 ~ /^\/tmp\/previs-handoff\/runtime\/(archive|recovered|video|wan|wan-inputs)(\/|$)/ {
+        media_submount = 1
+    }
+    END {
+        if (!runtime_ro) print "기존 /app/ai_video/runtime이 읽기 전용 마운트가 아닙니다."
+        if (!in_memory) print "/tmp/previs-handoff에 쓰기 가능한 tmpfs가 없습니다."
+        if (!uploads_rw) print "/FileUpload에 쓰기 가능한 마운트가 없습니다."
+        if (media_submount) print "History 미디어 경로에 별도 마운트가 있습니다."
+        if (!runtime_ro || !in_memory || !uploads_rw || media_submount) exit 1
+    }
+' /proc/self/mountinfo >&2
+if [ "${1:-}" = prepare ]; then
+    [ "${#PREVIS_HANDOFF_TOKEN}" -ge 32 ] && [ -z "${PREVIS_HANDOFF_SOURCE:-}" ] || {
+        echo "운영 전송에는 전용 토큰이 필요하며 PREVIS_HANDOFF_SOURCE는 로컬 PC에 설정합니다." >&2
+        exit 1
+    }
+    chown video:video /var/lib/previs-handoff-outbox /tmp/previs-handoff/runtime/movie
+    for directory in design-assets voice-assets scenario-sessions; do
+        chown video:video "/tmp/previs-handoff/runtime/data/$directory"
+    done
+fi
+echo "저장 경로 확인 · runtime 읽기 전용 · History tmpfs · FileUpload 마운트"
+SH
+}
+
+storage_status() {
+    compose exec -T video sh -ec "$(storage_check_script)"
+}
+
 deploy() {
     docker image inspect "$IMAGE" >/dev/null
     compose config --quiet
-    # Reject an unconfigured exporter before replacing the running service.
-    compose run --rm --no-deps --user 0 --entrypoint sh video -ec '
-        test "${#PREVIS_HANDOFF_TOKEN}" -ge 32 || { echo "PREVIS_HANDOFF_TOKEN is required"; exit 1; }
-        chown video:video /var/lib/previs-handoff-outbox /tmp/previs-handoff/runtime/movie
-        for directory in design-assets voice-assets scenario-sessions; do
-            chown video:video "/tmp/previs-handoff/runtime/data/$directory"
-        done
-    '
+    compose run --rm --no-deps --user 0 --entrypoint sh video -ec "$(storage_check_script)" -- prepare
     compose up -d --no-build
+    storage_status
     echo "배포 요청 완료: $IMAGE (status 및 auth-status로 확인하세요.)"
 }
 
@@ -72,6 +113,7 @@ case "${1:-help}" in
     help|-h|--help) usage ;;
     logs) shift; compose logs -f "$@" video ;;
     status) compose ps ;;
+    storage-status) storage_status ;;
     auth-status) auth_status ;;
     down) compose down ;;
     push|pull)

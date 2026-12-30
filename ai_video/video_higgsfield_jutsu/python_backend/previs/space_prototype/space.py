@@ -25,8 +25,9 @@ def inside(point, rect, margin=0):
 def footprint(fixture, margin=0):
     x, y = fixture["center"]
     width, depth, _ = fixture["size"]
-    if fixture.get("yaw", 0) % 180 == 90:
-        width, depth = depth, width
+    angle = math.radians(fixture.get("yaw", 0) % 180)
+    c, s = abs(math.cos(angle)), abs(math.sin(angle))
+    width, depth = width * c + depth * s, width * s + depth * c
     return [x - width / 2 - margin, y - depth / 2 - margin,
             x + width / 2 + margin, y + depth / 2 + margin]
 

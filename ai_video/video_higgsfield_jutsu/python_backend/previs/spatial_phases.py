@@ -62,12 +62,110 @@ def source_has_dimensions(source):
                           r'\(\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+', source, re.I))
 
 
+def compact_event_response(schema, *, has_images=False):
+    """Keep source actions and state facts, and make inferred defaults omissible."""
+    fields = schema['properties']
+    # Finish the executable contract before secondary spatial annotations.
+    core = ('subjects', 'spatialDesign', 'initialOwnership', 'eventStates', 'beatsByCard', 'beats')
+    schema['properties'] = fields = dict(sorted(fields.items(), key=lambda item:
+                                             core.index(item[0]) if item[0] in core else len(core)))
+    if 'spatialDesign' in fields:
+        spatial = fields['spatialDesign']
+        spatial['required'] = ['areas', 'openings']
+        for group, optional in {
+            'areas': ('sourceQuote', 'imageId'),
+            'openings': ('sourceQuote',),
+            'environment': ('sourceQuote', 'imageId', 'objectId'),
+        }.items():
+            spec = spatial['properties'][group]['items']
+            spec['required'] = [key for key in spec['required'] if key not in optional]
+            if not has_images:
+                spec['properties'].pop('imageId', None)
+        spatial['properties']['shots']['maxItems'] = len(fields.get('beatsByCard', {}).get('properties', ())) or 12
+    row = fields['eventStates']['items']
+    action = row['properties']['actions']['items']
+    for key in ('releasePosition', 'sourceItem', 'placementReference'):
+        action['properties'].pop(key, None)
+    action['required'] = ['action', 'beatIndex']
+    row['required'] = [key for key in row['required'] if key not in ('target', 'recipient')]
+    subject = fields['subjects']['items']
+    subject['required'] = ['id', 'kind', 'label']
+    groups = fields.get('beatsByCard')
+    arrays = groups['properties'].values() if groups else (fields['beats'],)
+    for array in arrays:
+        beat = array['items']
+        beat['required'] = [key for key in ('card', 'intent', 'camera') if key in beat['properties']]
+        camera = beat['properties']['camera']
+        camera['required'] = ['framing', 'movement']
+    essential = set(schema['required']) - {'flow', 'background', 'requirements', 'relations',
+                                           'appearanceDefaults', 'description'}
+    schema['required'] = [key for key in fields if key in essential]
+    # A complex sequence can span multiple events rather than repeating one row.
+    row['properties']['actions']['maxItems'] = 8
+
+
+def remove_duplicate_event_actions(direction):
+    """Preserve distinct beat, actor, target, motion and custody transitions."""
+    removed = 0
+    for row in direction.get('eventStates') or ():
+        if not isinstance(row, dict) or not isinstance(row.get('actions'), list):
+            continue
+        actions = row['actions']
+        signatures = set()
+        unique = []
+        for action in actions:
+            key = json.dumps(action, sort_keys=True, ensure_ascii=False)
+            if key not in signatures:
+                signatures.add(key)
+                unique.append(action)
+        removed += len(actions) - len(unique)
+        row['actions'] = unique
+    return removed
+
+
+def extract_compact_event_response(response, schema, job, emit):
+    """Only retain length-limited responses that already contain a complete valid contract."""
+    from ..scene.contract_validation import contract_issues
+    from ..scene.scene_response_adapter import extract_scene_object
+
+    if (response.get('status') != 'incomplete'
+            or (response.get('incomplete_details') or {}).get('reason') not in ('length', 'max_output_tokens')):
+        value = extract_scene_object(response)
+        if removed := remove_duplicate_event_actions(value):
+            job['duplicatePrevisActionsRemoved'] = removed
+        return value
+    raw = response.get('output_text') or ''
+    diagnostics = {'reason': 'output_limit', 'characters': len(raw),
+                   'trailingWhitespaceCharacters': len(raw) - len(raw.rstrip())}
+    job['spatialDesignOutputLimit'] = diagnostics
+    try:
+        parsed = extract_scene_object({**response, 'status': 'completed'})
+    except ValueError:
+        prefix = raw.rstrip()
+        if len(prefix) == len(raw):
+            raise
+        # The provider can spend the remaining budget on whitespace before the
+        # root closing brace. Never repair an incomplete member or action.
+        parsed = json.loads(prefix + '}')
+        diagnostics['closedRoot'] = True
+    if removed := remove_duplicate_event_actions(parsed):
+        job['duplicatePrevisActionsRemoved'] = removed
+    if issues := contract_issues(parsed, schema):
+        diagnostics['invalidFields'] = [row['path'] for row in issues[:12]]
+        raise ValueError('출력 한도에 도달한 프리비즈 응답에 유효한 실행 계약이 없습니다.')
+    diagnostics['recovered'] = True
+    emit('log', '[previs-design] 출력 한도 응답의 완전한 설계 계약 복구 · 추가 호출 없음')
+    return parsed
+
+
 def hydrate_direction(direction, source=''):
     """Supply execution defaults via the same canonical adapter used for saved directions."""
     from ..layout.prop_layout import default_prop_spec
     from ..resources.scene_props import scene_prop_key
 
     result = deepcopy(direction)
+    result.setdefault('description', next((beat['intent'] for beat in result.get('beats', ())
+                                           if beat.get('intent')), ''))
     result.setdefault('background', [.12, .14, .18])
     subjects = result.get('subjects') or []
     humans = [row for row in subjects if row.get('kind') == 'human']

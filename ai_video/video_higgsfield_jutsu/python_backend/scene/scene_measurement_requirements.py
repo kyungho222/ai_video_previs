@@ -133,6 +133,10 @@ def _measured_state(kind, actor_id, target_id, actor, target):
         error = gaze.get('errorDegrees')
         if gaze.get('target') == target_id and gaze.get('status') != 'unverified' and type(error) in (int, float):
             return error
+        if target_id == 'camera' and actor.get('headVisible') is True:
+            face_angle = actor.get('faceAngle')
+            if type(face_angle) in (int, float) and math.isfinite(face_angle):
+                return face_angle
         return None
     if kind in ('open', 'close'):
         angle = target.get('openingAngle')
@@ -150,6 +154,40 @@ def _measured_state(kind, actor_id, target_id, actor, target):
     distance = math.sqrt(sum(max(low-point, point-high, 0)**2
                              for point, low, high in zip(torso, lower, upper)))
     return distance <= .30 * math.dist(head, pelvis)
+
+
+def _acquired_then_delivered(plan, frames, actor, target, beats, start, end, observed):
+    """Accept a completed pickup followed by the measured delivery in the same beat."""
+    if not observed or observed[0][1] is not False:
+        return None
+    acquired = next((t for t, held in observed if held is True), None)
+    if acquired is None or observed[-1][1] is not False:
+        return None
+    lost = next(t for t, held in observed if t > acquired and held is False)
+    if any(held is not (time < lost) for time, held in observed if time >= acquired):
+        return None
+    last_held = max(time for time, held in observed if acquired <= time < lost and held)
+    choices = [row for row in plan['tracks'] if row.get('target') == target
+               and row.get('sourceBeat') in beats and row['start'] - 1/24 <= lost
+               and last_held <= row['end'] + 1/24
+               and (row.get('ownership') == 'transfer' and row['subject'] != actor
+                    or row.get('ownership') == 'release' and row['subject'] == actor
+                    and (row.get('releaseTarget') or row.get('releasePosition')))]
+    if len(choices) != 1:
+        return None
+    step, = choices
+    relevant = [rows.get(target, {}) for time, rows in frames if max(start, lost) <= time < end]
+    if not relevant:
+        return None
+    if step['ownership'] == 'transfer':
+        complete = all(row.get('ownership') == [step['subject']] for row in relevant)
+    else:
+        surface = step.get('releaseTarget') or 'floor'
+        complete = all(row.get('ownership') == [] and row.get('placedOn') == surface
+                       for row in relevant)
+    if complete:
+        return {'acquiredAt': acquired, 'deliveredAt': lost, 'deliveryKind': step['ownership']}
+    return None
 
 
 def _open_passage_bindings(plan, sections):
@@ -245,6 +283,29 @@ def audit_measurement_requirements(plan, frames, direction, source):
             continue
         actor, target = ids
         start, end = min(s['start'] for s in shots), max(s['end'] for s in shots)
+        if goal == 'acquire':
+            bindings = {row['target'] for row in plan['tracks'] if row['subject'] == actor
+                        and row.get('sourceItem') == target and row.get('sourceBeat') in beats
+                        and row.get('ownership') == 'keep' and row.get('target')}
+            if len(bindings) == 1:
+                target = bindings.pop()
+                facts['sourceItem'] = ids[1]
+        if goal == 'touch' and re.search(r'내려\s*놓|위에\s*놓|올려\s*놓', quote):
+            placements = [row for row in plan['tracks'] if row['subject'] == actor
+                          and target in (row.get('releaseTarget'), row.get('placementReference'))
+                          and row.get('ownership') == 'release'
+                          and row.get('sourceBeat') in beats]
+            if len(placements) == 1:
+                placement, = placements
+                item = placement.get('target')
+                sampled = [rows[item] for time, rows in frames if placement['start'] <= time < end and item in rows]
+                surface = placement.get('releaseTarget') or 'floor'
+                placed = any(row.get('placedOn') == surface and row.get('ownership') == [] for row in sampled)
+                yield {**facts, 'predicate':'place', 'originalPredicate':'touch','subject':actor,'target':target,
+                       'item':item,'start':placement['start'],'end':end,'measuredSamples':len(sampled),
+                       'status':'matched' if placed else 'mismatch' if sampled else 'unverified',
+                       'reason':'measured_support_release' if placed else 'support_release_unconfirmed'}
+                continue
         if passage is not None:
             start, end = passage['start'], passage['end']
             facts['state'] = 'open_during_passage'
@@ -297,6 +358,10 @@ def audit_measurement_requirements(plan, frames, direction, source):
             matched = values[-1] <= 15 and max(values) - values[-1] >= 30
         elif goal == 'acquire':
             matched = False in values and any(values[values.index(False)+1:]) and bool(values[-1])
+            if complete and not matched and (delivery := _acquired_then_delivered(
+                    plan, frames, actor, target, beats, start, end, observed)):
+                result.update(delivery)
+                matched = True
         elif goal in ('reach', 'touch'):
             result['minimumHandGapMetres'] = round(min(values), 4)
             matched = min(values) <= (.22 if goal == 'reach' else .09)

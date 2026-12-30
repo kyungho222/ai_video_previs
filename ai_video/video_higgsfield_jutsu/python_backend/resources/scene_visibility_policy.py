@@ -21,6 +21,10 @@ def scene_visibility_roles(plan):
     for subject in plan['subjects']:
         if subject.get('kind')=='prop' and classify(subject):
             protect(subject['id'],'structural_environment')
+    geometry = (plan.get('spatialContext') or {}).get('setGeometry') or {}
+    for reference in geometry.get('environmentRefs', ()):
+        if reference.get('fitInShot'):
+            protect(reference['id'], 'source_required_visibility')
     constrained=set()
     for link in plan.get('initialOwnership',[]):
         for ident in (link.get('prop'),link.get('owner')):

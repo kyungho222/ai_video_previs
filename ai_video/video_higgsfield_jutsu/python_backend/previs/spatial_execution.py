@@ -142,6 +142,58 @@ def _fit_unresolved_opening(plan, topology, source, direction):
             'beforeYaw': original['yaw'], 'afterYaw': door['yaw'], 'reason': 'mounted_passage_opening'}
 
 
+def preserve_fixture_passage_actions(direction, semantic, source):
+    """Keep fixed mechanisms separate from custody and anchor source-backed crossings."""
+    from ..resources.scene_interaction import _OPERATION_KINDS
+    from ..resources.scene_props import scene_prop_key
+    from ..scene.scene_intent import source_scene_sections
+    from ..scene.scene_passage import _passage_clauses
+
+    subjects = {row['id']: row for row in direction.get('subjects', ())}
+    spatial = semantic or {}
+    areas = {row['id']: row['kind'] for row in spatial.get('areas', ())}
+    openings = [row for row in spatial.get('openings', ()) if row.get('kind') in ('door', 'open')
+                and row.get('objectId') in subjects and row.get('from') in areas and row.get('to') in areas
+                and row['from'] != row['to']]
+    cards = source_scene_sections(source)
+    changes = []
+    for index, beat in enumerate(direction.get('beats', ())):
+        card = beat.get('card')
+        if type(card) is not int or not 0 <= card < len(cards):
+            continue
+        passages = list(_passage_clauses(cards[card]['text']))
+        for slot, action in enumerate(beat.get('actions', ())):
+            path = f'beats[{index}].actions[{slot}]'
+            verb = action.get('action')
+            target = action.get('target')
+            fixture = subjects.get(target)
+            if (verb in ('open_door', 'close_door', 'open_slide', 'close_slide', 'open_drawer', 'close_drawer')
+                    and fixture and fixture.get('kind') == 'prop'
+                    and scene_prop_key(fixture) in _OPERATION_KINDS[verb]):
+                removed = {key: action.pop(key) for key in
+                           ('ownership', 'releaseTarget', 'releasePosition', 'placementReference', 'sourceItem')
+                           if action.get(key) is not None}
+                if removed:
+                    changes.append({'path': path, 'reason': 'fixture_operation_custody_fields_removed',
+                                    'fields': removed})
+            if (verb not in ('walk', 'run', 'move') or action.get('position') is not None
+                    or action.get('motion') or subjects.get(action.get('subject'), {}).get('kind') != 'human'):
+                continue
+            matches = {(link['objectId'], quote) for link in openings for quote, facing in passages
+                       if quote in source and target in (None, link['objectId'])
+                       and action.get('interactionTarget') in (None, link['objectId'])
+                       and _mentions_entity(quote, subjects[link['objectId']])
+                       and (facing == 'across' or areas[link['from']] == areas[link['to']]
+                            or (areas[link['to']] == 'interior') == (facing == 'inward'))}
+            if len(matches) == 1:
+                boundary, quote = matches.pop()
+                action.update(target=boundary, motion={'reference': 'target', 'mode': 'approach',
+                                                      'distance': None, 'evidence': quote})
+                changes.append({'path': path, 'reason': 'source_passage_boundary_reserved',
+                                'target': boundary, 'sourceQuote': quote})
+    return changes
+
+
 def bind_spatial_passage_references(direction, semantic, source):
     """Separate a source-backed room destination from a physical prop reference."""
     from ..resources.scene_props import scene_prop_key
@@ -268,8 +320,7 @@ def _semantic_door_stage(semantic, source, plan, duration):
 
     areas = {row['id']: row for row in semantic.get('areas', ()) if row['kind'] in ('interior', 'exterior')}
     openings = [row for row in semantic.get('openings', ()) if row['kind'] == 'door'
-                and row['from'] != row['to'] and {row['from'],row['to']} == set(areas)
-                and row['sourceQuote'] and row['sourceQuote'] in source]
+                and row['from'] != row['to'] and {row['from'],row['to']} == set(areas)]
     if len(areas) != 2 or len(openings) != 1:
         return None
     link = openings[0]
@@ -295,8 +346,18 @@ def _semantic_door_stage(semantic, source, plan, duration):
     from ..scene.scene_intent import source_scene_sections
     from ..scene.scene_passage import _passage_clauses
 
+    sections = source_scene_sections(source)
+    if not link['sourceQuote'] or link['sourceQuote'] not in source:
+        direction = ('inward' if areas[link['to']]['kind'] == 'interior' else 'outward') if mixed else 'across'
+        quotes = {quote for section in sections for quote, kind in _passage_clauses(section['text'])
+                  if kind == direction and quote in source and _mentions_entity(quote, door)}
+        if len(quotes) != 1:
+            return None
+        link = {**link, 'sourceQuote': quotes.pop()}
+    environment = [{**row, 'objectId': row.get('objectId') or (row['id'] if row['id'] in props else '')}
+                   for row in semantic.get('environment', ())]
     clauses = {}
-    for index, section in enumerate(source_scene_sections(source)):
+    for index, section in enumerate(sections):
         options = [quote for quote, _ in _passage_clauses(section['text']) if _mentions_entity(quote, door)]
         # The link can quote an approach earlier in the same scene. The
         # actual crossing of the same boundary supplies the motion evidence.
@@ -326,13 +387,29 @@ def _semantic_door_stage(semantic, source, plan, duration):
         elif (not door.get('geometryLocked') and not source_has_dimensions(source)
               and (track.get('target') in (None, door['id']) or mixed and any(
                   row['area'] == link['to'] and row['objectId'] == track.get('target')
-                  for row in semantic.get('environment', ())))
+                  for row in environment))
               and (all(abs(start[n]-end[n]) < .35 for n in (0, 1))
                    or mixed and len(linked) == 1 and not source_has_coordinates(
                        source, end, evidence))):
             inferred_routes.append((track, start, evidence))
     if mixed and len(inferred_routes) > 1:
-        inferred_routes = [row for row in inferred_routes if row[0]['action'] != 'idle']
+        movements = [row for row in inferred_routes if row[0]['action'] != 'idle']
+        if movements:
+            inferred_routes = movements
+        elif len({(row['subject'], row.get('sourceCard')) for row, _, _ in inferred_routes}) == 1:
+            ordered = sorted(inferred_routes, key=lambda item: item[0]['start'])
+            head, start, evidence = ordered[0]
+            has_opening = any(row['subject'] == head['subject'] and row.get('target') == door['id']
+                              and row.get('sourceCard') == head.get('sourceCard') and row['action'] == 'open_door'
+                              and row['start'] <= head['start'] + 1/24
+                              for row in candidate['tracks'])
+            if has_opening and all(not row.get('eventIds') and not row.get('target') for row, _, _ in ordered):
+                for next_row, _, _ in ordered[1:]:
+                    if abs(next_row['start'] - head['end']) > 1/24:
+                        break
+                    head['end'] = next_row['end']
+                    candidate['tracks'].remove(next_row)
+                inferred_routes = [(head, start, evidence)]
     if not routes and len(inferred_routes) == 1:
         track, start, evidence = inferred_routes[0]
         matching_shots = [shot for shot in candidate['scenes']
@@ -343,21 +420,29 @@ def _semantic_door_stage(semantic, source, plan, duration):
                 # An inferred idle may cover the intro camera-only lead-in.
                 # Keep the recovered movement inside its source card.
                 track['start'] = left
-        destinations = {row['objectId'] for row in semantic.get('environment', ()) if row['area'] == link['to']}
-        following = {row.get('target') for row in candidate['tracks'] if row['subject'] == track['subject']
-                     and row['start'] >= track['end'] and row.get('target') in destinations and row['target'] in props}
-        focal = props[next(iter(following))]['position'] if len(following) == 1 else door['position']
+        destinations = {row['objectId'] for row in environment if row['area'] == link['to']}
+        following = [row for row in candidate['tracks'] if row['subject'] == track['subject']
+                     and row['start'] >= track['end'] and row.get('target') in destinations and row['target'] in props]
+        first_time = min((row['start'] for row in following), default=None)
+        anchors = {row['target'] for row in following if row['start'] == first_time}
+        focal = props[next(iter(anchors))]['position'] if len(anchors) == 1 else door['position']
+        # Use the proxy aperture's normal when it agrees with the next interior
+        # destination. A distant lateral seat must not rotate the entry axis.
         axis = int(abs(focal[1]-start[1]) >= abs(focal[0]-start[0]))
+        normal_axis = int(abs(math.cos(math.radians(door['yaw']))) >= .7071)
+        opening_delta = door['position'][normal_axis] - start[normal_axis]
+        if abs(opening_delta) >= .45 and opening_delta * (focal[normal_axis]-start[normal_axis]) > 0:
+            axis = normal_axis
         forward = 1 if focal[axis] >= start[axis] else -1
         distance = abs(focal[axis]-start[axis])
-        reach = max(.85, distance*.50 if len(following) == 1 else distance)
+        reach = max(.65, distance*.50 if len(anchors) == 1 else distance)
         if mixed:
             reach = min(reach, max(.55, (track['end'] - track['start']) * .60))
         door['position'][axis] = start[axis] + forward * reach
         door['position'][1-axis] = start[1-axis]
         door['yaw'] = 0 if axis else 90
         end = start[:]
-        end[axis] = door['position'][axis] + forward * (max(.50, distance*.50-.40) if len(following) == 1 else 1.25)
+        end[axis] = door['position'][axis] + forward * (max(.50, distance-reach-.25) if len(anchors) == 1 else 1.25)
         track['position'] = end
         track['target'] = door['id']
         track.pop('motionPath', None)
@@ -390,13 +475,15 @@ def _semantic_door_stage(semantic, source, plan, duration):
         recovered_track, _, route_evidence = inferred_routes[0]
         if recovered_track.get('passage', {}).get('boundary') == door['id']:
             recovered_track['passage']['sourceQuote'] = route_evidence
+            from ..scene.scene_passage import stage_opening_before_crossing
+            stage_opening_before_crossing(candidate, recovered_track, door)
     forward = end[axis] > start[axis]
     cross = 1-axis
     mid = door['position'][cross]
     width, _, height = door['size']
     centerline = [start,end,door['position']]
     members = {area:[] for area in areas}
-    for row in semantic.get('environment', ()):
+    for row in environment:
         obj = props.get(row.get('objectId'))
         if obj and row['area'] in members:
             members[row['area']].append(obj['position'])

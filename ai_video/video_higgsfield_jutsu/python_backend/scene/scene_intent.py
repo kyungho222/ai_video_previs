@@ -157,6 +157,27 @@ def resolve_scene_membership(direction, request, *, evidence=None):
         if not priority:continue
         index=indices[0]
         beats = _rows(result.get('beats'))
+        value = requirement.get('value')
+        if requirement.get('kind') == 'action' and isinstance(value, str):
+            required = set(requirement.get('subjects') or ())
+            candidates = []
+            for slot, beat in enumerate(beats):
+                if beat.get('card') != matches[0]:
+                    continue
+                performers = {action.get('subject') for action in _rows(beat.get('actions'))
+                              if isinstance(action, dict) and action.get('action') == value}
+                if performers and required <= performers:
+                    candidates.append(slot)
+            if len(candidates) == 1 and candidates[0] != index:
+                changes.append({'reason': 'source_action_requirement_beat', 'before': index,
+                                'after': candidates[0], 'requirement': requirement.get('id')})
+                index = candidates[0]
+                requirement['beats'] = [index]
+            elif (type(index) is int and 0 <= index < len(beats)
+                  and beats[index].get('card') != matches[0]
+                  and any(a.get('eventIds') for a in _rows(beats[index].get('actions')) if isinstance(a, dict))):
+                # The linked beat already implements source-bound actions in its own card.
+                continue
         if requirement.get('kind') == 'dialogue' and type(index) is int and 0 <= index < len(beats):
             speakers = {row.get('subject') for row in _rows(beats[index].get('actions'))
                         if isinstance(row, dict) and row.get('action') == 'speak'}

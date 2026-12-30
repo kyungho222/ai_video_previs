@@ -44,7 +44,7 @@ def _hinge_leaf_intersects(rig, kind, angle, position, radius):
     return (delta - nearest).length < radius + depth * .075
 
 
-def _operation_geometry(rig, key, value, *, apply=False):
+def _operation_geometry(rig, key, value, *, apply=False, hinge_contact=None):
     """Transform the moving component while the cabinet/hinge root stays fixed."""
     from mathutils import Quaternion, Vector
     root=rig['root']
@@ -56,6 +56,8 @@ def _operation_geometry(rig, key, value, *, apply=False):
         rotation=Quaternion((0,0,1),value)
         indices=('part_0','part_1')
         handle=Vector((.37*sx,.58*sy,.60*sz) if fridge else (.36*sx,.1*sy,.48*sz))
+        if hinge_contact is not None:
+            handle.x = (.5 - hinge_contact) * -sx
         center=lambda p:pivot+rotation @ (p-pivot)
     elif key in ('sliding_door','subway_door'):
         if apply:
@@ -242,6 +244,21 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
         if not prop or action in _OPERATION_KINDS and key not in _OPERATION_KINDS[action]:
             row['failure']='unsupported_target_geometry'
             continue
+        if action in ('open_door', 'close_door', 'open_drawer', 'close_drawer') and not sample.get('gesture_hand_specified'):
+            occupied = {state['holders'][ident]['hand'] for state in grips.values()
+                        if ident in state.get('holders', {})}
+            occupied.update(contact['hand'] for contact in (plan.get('executionLinks') or {}).get('contacts', ())
+                            if contact.get('subject') == ident and contact.get('target') != target
+                            and contact['start'] <= time < contact['end'])
+            # Keep the originally selected side where possible, including across frames.
+            operation_key = (start, action, target)
+            preferred = actor.setdefault('operationHands', {}).get(operation_key, side)
+            free = [hand for hand in (preferred, 'left' if preferred == 'right' else 'right')
+                    if hand not in occupied]
+            if not free:
+                row['failure'] = 'hand_occupied'
+                continue
+            side = actor['operationHands'][operation_key] = free[0]
         if action in _HANDHELD_OPERATIONS and not owner:
             row['failure']='held_prop_required'
             continue
@@ -302,7 +319,25 @@ def _scene_interaction_requests(plan,rigs,samples,grips,worn,scene,time):
                     row['failure']='already_closed'
                     continue
                 row['contactTolerance']=min(.06, max(.02, prop.get('componentDimensions',prop['root'].scale)[0]*.20))
-            point=_operation_geometry(prop,key,value)
+            opening_passage = None
+            if action == 'open_door' and key == 'door':
+                tracks = plan.get('tracks', ())
+                opening = next((track for track in tracks if track['subject'] == ident
+                                and track['action'] == action and track.get('target') == target
+                                and track['start'] == start), None)
+                if opening:
+                    opening_passage = next((track['passage'] for track in tracks
+                                            if track['subject'] == ident and track['start'] >= opening['end']
+                                            and track.get('sourceCard') == opening.get('sourceCard')
+                                            and track.get('passage', {}).get('boundary') == target), None)
+            evidence = ' '.join(((opening_passage or {}).get('sourceQuote') or '',
+                                 (sample.get('gesture_motion') or {}).get('evidence') or '')).casefold()
+            if opening_passage and not any(name in evidence for name in ('손잡이', '문고리', 'handle', 'knob', 'latch')):
+                # Push against the leaf closer to the hinge. The contact still follows the
+                # actual moving panel and must pass the same IK and aperture checks.
+                point = _operation_geometry(prop, key, value, hinge_contact=.30)
+            else:
+                point = _operation_geometry(prop, key, value)
             if action == 'close_book' and 'part_3' in prop['parts']:
                 row['closeLeaf']=True
             if 'terminalValue' in row:
@@ -619,6 +654,8 @@ def _scene_commit_interactions(requests,rigs,grips,worn,released,report,scene,fr
             if not record.get('attachedToBody'):
                 record['reason']=row['failure']
             continue
+        if row.get('mechanismReach'):
+            record['operatingHands'] = sorted(set(record.get('operatingHands', ())) | row['hands'].keys())
         if target in used and 'component' in row:
             record['reason']='competing_actuator'
             continue

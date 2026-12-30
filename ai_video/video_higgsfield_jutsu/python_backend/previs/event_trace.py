@@ -161,8 +161,18 @@ def _first_gap(event):
     return None
 
 
-def record_execution(job, source, plan):
+def execution_revision(plan):
+    from .space_prototype.pipeline import digest
+
+    return digest({key: plan.get(key) for key in (
+        'subjects', 'tracks', 'scenes', 'spatialContext', 'initialOwnership', 'executionLinks')})
+
+
+def record_execution(job, source, plan, *, resume=False):
     trace = record_design(job, source)
+    revision = execution_revision(plan)
+    if resume and trace['attempts'] and trace['attempts'][-1].get('executionRevision') == revision:
+        return trace
     # Spatial actions have explicit IDs. Declarative tracks have zero-based indices
     # into this exact execution revision, kept in diagnostics outside Blender code.
     events = [row for row in trace['events'] if row['origin'] == 'source']
@@ -173,7 +183,7 @@ def record_execution(job, source, plan):
     tracks = plan.get('tracks', ())
     spatial_links = {row['requirementId']: row for row in job.get('requiredActionTrace', ())}
     shots = plan.get('scenes', ())
-    attempt = {'number': len(trace['attempts']) + 1, 'events': []}
+    attempt = {'number': len(trace['attempts']) + 1, 'executionRevision': revision, 'events': []}
     trace['attempts'].append(attempt)
     for event in trace['events']:
         card = event['sourceCard']
@@ -243,6 +253,7 @@ def record_measurements(job, validation, *, operation_id=None):
     if not trace or not trace['attempts']:
         return
     attempt = trace['attempts'][-1]
+    validation['executionRevision'] = attempt.get('executionRevision')
     attempt['operationId'] = operation_id
     checks = (validation.get('requiredMeasurements') or {}).get('checks', ())
     passages = (validation.get('boundaryPassage') or {}).get('checks', ())

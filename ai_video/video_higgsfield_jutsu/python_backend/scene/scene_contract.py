@@ -70,6 +70,7 @@ SCENE_SCHEMA = obj({
                          'camera': CAMERA})),
     'background': VECTOR,
 })
+SCENE_SCHEMA['properties']['tracks']['items']['properties']['eventIds'] = array(TEXT)
 SCENE_SCHEMA['properties']['subjects'].update(minItems=1, maxItems=24)
 for timing_field in ('signalSwitchAt','doorOpenAt','doorOpenDuration','doorCloseAt','doorCloseDuration'):
     SCENE_SCHEMA['properties']['subjects']['items']['properties'][timing_field]={
@@ -92,7 +93,9 @@ SCENE_SCHEMA['properties']['spatialContext'] = obj({
         'walls': array(obj({'center': VECTOR, 'size': VECTOR})),
         'areas': array(obj({'id': TEXT, 'label': TEXT, 'kind': TEXT, 'bounds': {**array(NUMBER), 'minItems': 4, 'maxItems': 4},
                             'source': TEXT, 'sourceQuote': TEXT, 'imageId': TEXT})),
-        'environmentRefs': array(obj({'id':TEXT,'area':TEXT})),
+        'environmentRefs': array({**obj({'id':TEXT,'area':TEXT,'fitInShot':{'type':'boolean'},
+                                                     'fitSideLocked':{'type':'boolean'}}),
+                                  'required': ['id', 'area']}),
         'environment': array(obj({'id': TEXT, 'label': TEXT, 'area': TEXT, 'kind': TEXT,
                                   'position': VECTOR, 'shape': TEXT, 'size': VECTOR, 'color': VECTOR,
                                   'detail': {'type': ['string', 'null']}, 'source': TEXT,
@@ -190,6 +193,9 @@ SCENE_SCHEMA['properties']['scenes']['items']['properties']['continuity'] = CONT
 SCENE_SCHEMA['properties']['flowResolution'] = {'type':'object'}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['flowOwned'] = {'type':'boolean'}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['pickupSupport'] = TEXT
+SCENE_SCHEMA['properties']['tracks']['items']['properties']['releasePosition'] = VECTOR
+SCENE_SCHEMA['properties']['tracks']['items']['properties']['sourceItem'] = TEXT
+SCENE_SCHEMA['properties']['tracks']['items']['properties']['placementReference'] = TEXT
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['sourceCard'] = {'type':'integer','minimum':0}
 SCENE_SCHEMA['properties']['scenes']['items']['properties']['sourceCard'] = {'type':'integer','minimum':0}
 SCENE_SCHEMA['properties']['tracks']['items']['properties']['passage'] = obj({
@@ -698,6 +704,8 @@ def execution_scene(value, duration, *, titles=(), request=''):
             **({'channel':channel} if channel != 'legacy' else {}),
             **({'sourceBeat':track['sourceBeat']} if type(track.get('sourceBeat')) is int and track['sourceBeat'] >= 0 else {}),
             **({'pickupSupport':track['pickupSupport']} if isinstance(track.get('pickupSupport'),str) else {}),
+            **{key:reference(track[key]) for key in ('sourceItem','placementReference')
+               if reference(track.get(key)) in ids},
             'position': vector(track.get('position'), -50, 50, [0, 0, 0], ground=True),
             'yaw': number(track.get('yaw'), -720, 720), 'target': target})
         previous[key] = max(previous.get(key,0),end)

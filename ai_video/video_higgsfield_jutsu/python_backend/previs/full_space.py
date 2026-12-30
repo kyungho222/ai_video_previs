@@ -570,8 +570,38 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
                     registry_by_id[canonical] = entry
                 roles = sorted(roles_for(canonical,plan) | {'environment'})
                 entry.update(spatialRoles=roles,spatialArea=area)
-                merged.append({'proposalId':ident,'objectId':canonical,'area':area,'roles':roles,
-                               **_evidence(row,source,images)})
+                item = registered[canonical]
+                evidence = _evidence(row, source, images)
+                merged_row = {'proposalId': ident, 'objectId': canonical, 'area': area,
+                              'roles': roles, **evidence}
+                # Merging IDs must keep the layout intent of passive scenery.
+                # Props used for actions, relationships or shot focus retain their anchors.
+                placed_by_relation = any(canonical in (link.get('subject'), link.get('target'))
+                                         for link in plan.get('relations', ()))
+                if (roles == ['environment'] and canonical not in references and not placed_by_relation
+                        and item.get('sizeMode') == 'dimensions' and not item.get('geometryLocked')
+                        and row['placement'] in ('left', 'right', 'back', 'edge')
+                        and evidence['source'] in ('source_explicit', 'image_observed')):
+                    left, bottom, right, top = room_bounds[area]
+                    u, v = {'left': (.23, .55), 'right': (.77, .55),
+                            'back': (.5, .76), 'edge': (.8, .8)}[row['placement']]
+                    center = [left + u * (right - left), bottom + v * (top - bottom)]
+                    fixture = next((f for f in space.get('fixtures', ()) if f['id'] == canonical), None)
+                    prior_footprint = footprint(fixture) if fixture and fixture['size'][2] > .10 else None
+                    if prior_footprint in occupied:
+                        occupied.remove(prior_footprint)
+                    x0, y0, x1, y1 = footprint({**item, 'center': item['position'][:2]})
+                    position = _place_static_objects(center, (x1-x0, y1-y0), room_bounds[area], occupied, travel)
+                    if position is None:
+                        if prior_footprint:
+                            occupied.append(prior_footprint)
+                        issues.append({'kind': 'merged_environment_placement_unresolved', 'id': canonical, 'area': area})
+                    else:
+                        previous = item['position'][:]
+                        item['position'] = [*position, previous[2]]
+                        merged_row.update(placement=row['placement'], previousPosition=previous,
+                                          position=item['position'][:])
+                merged.append(merged_row)
                 continue
         object_id = row.get('objectId')
         evidence = _evidence(row, source, images)
@@ -619,7 +649,13 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
               max(r[2] for r in room_bounds.values()), max(r[3] for r in room_bounds.values())]
     geometry = physical_set_geometry({**space, 'bounds':bounds,'walls':walls,'openings':openings,'height':2.9})
     geometry['environment'] = environment
-    geometry['environmentRefs'] = [{'id':row['objectId'],'area':row['area']} for row in merged]
+    geometry['environmentRefs'] = [
+        {'id': row['objectId'], 'area': row['area'],
+         **({'fitInShot': True,
+             'fitSideLocked': bool(re.search(r'왼쪽|오른쪽|좌측|우측|\b(?:left|right)\b',
+                                           row['sourceQuote'], re.I))}
+            if row.get('position') and row['source'] == 'source_explicit' else {})}
+        for row in merged]
     geometry['areas'] = [{'id':key,'label':areas[key]['label'],'kind':areas[key]['kind'],'bounds':rect,
                           **_evidence(areas[key],source,images)} for key,rect in room_bounds.items() if key in areas]
     geometry['camera'] = []
@@ -680,9 +716,12 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
                                    'targetId':'','mode':'pan_to_space'})
             existing_pans.add(card)
     from .source_camera_cues import source_tracks_performer
+    from ..scenario.sections import mask_dialogue
+    from ..scene.scene_intent import _source_camera_framing, _source_camera_movement
 
     camera_cards = {row.get('sourceCard', index) for index, row in enumerate(plan['scenes'])}
     performer_cards = set()
+    fixed_full_cards = set()
     for index, row in enumerate(plan['scenes']):
         card = row.get('sourceCard', index)
         focused_people = [registered[key] for key in row['camera']['focus']
@@ -690,10 +729,18 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
         if (focused_people and 0 <= card < len(cards)
                 and source_tracks_performer(cards[card]['text'], focused_people)):
             performer_cards.add(card)
+        if (focused_people and 0 <= card < len(cards)
+                and any(_source_camera_framing(clause) == 'full' and _source_camera_movement(clause) == 'locked'
+                        for clause in re.split(r'[.!?。\n]+', mask_dialogue(cards[card]['text'])))):
+            fixed_full_cards.add(card)
     for shot in shot_proposals:
         area, card = shot['area'], shot['sourceCard']
         if area not in room_bounds or card not in camera_cards:
             issues.append({'kind': 'scenery_shot_unresolved', 'area': area, 'sourceCard': card})
+            continue
+        # A set proposal may describe the background visible behind the cast.
+        # An explicit fixed full shot gives the performer camera that interval.
+        if card in fixed_full_cards:
             continue
         group_view = any(row.get('sourceCard', index) == card and sum(
             registered[key]['kind'] == 'human' for key in row['camera']['focus'] if key in registered

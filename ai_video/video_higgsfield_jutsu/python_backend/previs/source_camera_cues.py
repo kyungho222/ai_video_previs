@@ -214,6 +214,49 @@ def preserve_profile_tracking_gait(plan, source):
     return changes
 
 
+def preserve_fixed_full_shots(plan, sections, cards):
+    """Resolve one shared setup for source-locked, continuous full-body shots."""
+    changes = []
+    shared = None
+    last_card = None
+    for shot in plan['scenes']:
+        card = shot.get('sourceCard')
+        if type(card) is not int or not 0 <= card < len(sections):
+            shared = last_card = None
+            continue
+        direction = cards[card].get('direction', '') if card < len(cards) else ''
+        lines = source_camera_clauses(sections[card]['text'], direction)
+        fixed = [line for line in lines if _source_camera_framing(line) == 'full'
+                 and _source_camera_movement(line) == 'locked'
+                 and not re.search(r'고정하지|고정\s*금지|\bnot\s+(?:static|locked)', line, re.I)]
+        if (not fixed or set(filter(None, map(_source_camera_movement, lines))) != {'locked'}
+                or any(_source_camera_framing(line) not in (None, 'full') for line in lines)):
+            shared = last_card = None
+            continue
+        camera = shot['camera']
+        continuation = any(re.search(r'동일|같은|처음|그대로|유지|\b(?:same|maintain|throughout)\b', line, re.I)
+                           for line in fixed)
+        explicit_cut = any(re.search(r'전환|컷으로|\bcut to\b', line, re.I) for line in lines)
+        authored_view = any(_SIDE_VIEW.search(line) or _REAR_FOLLOW.search(line)
+                            or re.search(r'로우\s*앵글|하이\s*앵글|정면에서|\b(?:low|high) angle\b', line, re.I)
+                            for line in fixed)
+        if (shared is None or card not in (last_card, last_card + 1)
+                or (card != last_card and (explicit_cut or authored_view
+                                           or camera.get('transition') == 'cut' and not continuation))):
+            policy = {**camera.get('directionPolicy', {}), 'lockPosition': True}
+            policy.pop('reframeAtStart', None)
+            shared = {**camera, 'framing': 'full', 'movement': 'locked', 'directionPolicy': policy}
+            transition = camera.get('transition', 'continuous')
+        else:
+            transition = 'continuous'
+        last_card = card
+        resolved = {**deepcopy(shared), 'transition': transition}
+        if camera != resolved:
+            shot['camera'] = resolved
+            changes.append({'sourceCard': card, 'reason': 'source_continuous_fixed_full_shot'})
+    return changes
+
+
 def apply_source_camera_cues(plan, source, scenario=None):
     changes = []
     cards = (scenario or {}).get('scenes', ())
@@ -414,4 +457,17 @@ def apply_source_camera_cues(plan, source, scenario=None):
                                      for t in plan['tracks'])
                         if solo and not active and actor not in following_camera['focus']:
                             following_camera.setdefault('directionPolicy', {})['absentSubject'] = actor
+    # A continuous cut-free sequence can span several scenario cards.
+    for previous, current in zip(plan['scenes'], plan['scenes'][1:]):
+        prior, camera = previous['camera'], current['camera']
+        policy = camera.setdefault('directionPolicy', {})
+        prior_policy = prior.get('directionPolicy', {})
+        if (prior_policy.get('lockPosition') and not policy.get('lockPosition')
+                and camera.get('transition') == 'continuous' and camera.get('movement') == 'locked'
+                and all(camera.get(k) == prior.get(k) for k in
+                        ('movement', 'focus', 'framing', 'azimuth', 'end_azimuth', 'elevation'))
+                and all(prior_policy.get(k) == policy.get(k) for k in ('reference', 'view', 'authoredViewPath'))):
+            policy['lockPosition'] = True
+            changes.append({'sourceCard': current.get('sourceCard'), 'reason': 'continuous_fixed_camera'})
+    changes.extend(preserve_fixed_full_shots(plan, sections, cards))
     return changes

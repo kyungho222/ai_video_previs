@@ -420,7 +420,8 @@ def sample_track(plan, subject_id, time, *, gaze_observer=None):
             persistent = (channel == 'gesture' and sample['action'] in _ARM_HELD
                           and last.get('ownership') != 'release')
             release_endpoint = (channel == 'gesture' and not active and last.get('ownership') == 'release'
-                                and last.get('releaseTarget') and last['end'] <= time < last['end'] + 1/24 - 1e-8)
+                                and (last.get('releaseTarget') or last.get('releasePosition'))
+                                and last['end'] <= time < last['end'] + 1/24 - 1e-8)
             if not active and not persistent and not release_endpoint:
                 continue
             primary[channel + '_action'] = sample['action']
@@ -446,6 +447,7 @@ def sample_track(plan, subject_id, time, *, gaze_observer=None):
                     primary['gesture_seconds']=primary['gesture_duration']
                 primary['ownership']=current.get('ownership')
                 primary['releaseTarget']=current.get('releaseTarget')
+                primary['releasePosition']=current.get('releasePosition')
                 if parallel_holds:
                     second=active[1]
                     primary['parallelHold']={'target':second['target'],'hand':second['hand'],
@@ -910,8 +912,9 @@ def update_prop_grips(plan, samples, links, hands, contact_points, time, *, plac
             hand=grip['hand']
             released=any(t['subject']==actor and t.get('target')==prop and t.get('ownership')=='release'
                 and t.get('hand') in (None,hand)
-                and grip.get('acquiredAt',0)<=(t['end'] if t.get('releaseTarget') else t['start'])<=time
-                and (not t.get('releaseTarget') or placement_ready is None or (prop,actor) in placement_ready)
+                and grip.get('acquiredAt',0)<=(t['end'] if t.get('releaseTarget') or t.get('releasePosition') else t['start'])<=time
+                and (not (t.get('releaseTarget') or t.get('releasePosition'))
+                     or placement_ready is None or (prop,actor) in placement_ready)
                 for t in plan['tracks'])
             if not released:
                 active.setdefault(prop,set()).add(actor)
@@ -1012,7 +1015,8 @@ def measured_contact_validation(plan, frames, pair_reports=(), grip_history=()):
         checks.append({'track':index, 'subject':track['subject'], 'target':track['target'],
                        'measuredSamples':len(observed), 'contactSamples':reached,'status':status})
     for track in plan['tracks']:
-        if not track.get('releaseTarget'):continue
+        floor_goal = track.get('releasePosition') if track.get('ownership') == 'release' else None
+        if not track.get('releaseTarget') and not floor_goal:continue
         until=min((t['start'] for t in plan['tracks'] if t['subject']==track['target']
             and t['start']>=track['end'] and t['action'] in ('move','walk','fly','fall')),default=float('inf'))
         rows=[r for r in frames if track['end']-1e-6<=r['time']<until]
@@ -1035,6 +1039,16 @@ def measured_contact_validation(plan, frames, pair_reports=(), grip_history=()):
                 break
             observed_rows += 1
             bounds=prop.get('worldBounds')
+            if floor_goal:
+                if not bounds:continue
+                measured+=1
+                center=[(a+b)/2 for a,b in zip(bounds['min'],bounds['max'])]
+                if (prop.get('placedOn') == 'floor' and prop.get('ownership') == []
+                        and abs(bounds['min'][2]-floor_goal[2])<=.06
+                        and _scene_math.dist(center[:2], floor_goal[:2])<=.12):
+                    matched+=1
+                    contact_times.append(row['time'])
+                continue
             surface=objects.get(track['releaseTarget'],{}).get('supportSurface')
             if not bounds or not surface:continue
             footprint=surface.get('footprint',[])
@@ -1048,7 +1062,7 @@ def measured_contact_validation(plan, frames, pair_reports=(), grip_history=()):
                     and abs(bounds['min'][2]-surface['height'])<=.06):
                 matched+=1
                 contact_times.append(row['time'])
-        checks.append({'kind':'release_support','subject':track['target'],'target':track['releaseTarget'],
+        checks.append({'kind':'release_support','subject':track['target'],'target':track.get('releaseTarget') or 'floor',
             'releaseTime':track['end'], 'contactTimes':contact_times,
             'measuredSamples':measured,'contactSamples':matched,
             'status':'unverified' if measured!=observed_rows or measured<2 else 'observed' if matched==measured else 'missing'})
@@ -1554,7 +1568,7 @@ def camera_quality(samples, projection_warnings):
                                         'reasons': list(key[1]), 'frames': []})
         group['frames'].append(warning['frame'])
     issues.extend(grouped.values())
-    anchors, drift, pans, pan_errors = {}, {}, {}, {}
+    anchors, drift, lens_drift, pans, pan_errors = {}, {}, {}, {}, {}
     for sample in samples:
         if sample.get('transitioning') and 'lockGroup' not in sample:
             continue
@@ -1577,6 +1591,13 @@ def camera_quality(samples, projection_warnings):
         displacement = max(sum((a-b)**2 for a,b in zip(sample[k], anchor[k])) ** .5 for k in keys)
         if displacement > .02:
             drift[shot] = max(drift.get(shot, 0), displacement)
+        if 'lockGroup' in sample and all(type(row.get('lensMm')) in (int, float) for row in (sample, anchor)):
+            change = abs(sample['lensMm'] - anchor['lensMm'])
+            if change > .1:
+                group = sample['lockGroup']
+                lens_drift[group] = max(lens_drift.get(group, 0), change)
+    issues.extend({'kind': 'locked_lens_drift', 'lockGroup': group, 'maximumLensChangeMm': change}
+                  for group, change in lens_drift.items())
     issues.extend({'kind': 'locked_drift', 'shot': shot, 'distance': distance} for shot, distance in drift.items())
     for (shot,movement), headings in pans.items():
         if len(headings) < 2:

@@ -148,6 +148,17 @@ Compose는 호스트의 `./ai_video/runtime`을 `/app/ai_video/runtime`에 연�
 운영 배포는 기본적으로 로컬 History 전송을 사용합니다. 운영 환경에 토큰을
 설정하고 `bash deploy.sh reload <이미지 버전>`으로 적용합니다. 토큰이
 없으면 배포 스크립트가 기존 서비스를 교체하기 전에 중단합니다.
+직접 빌드하는 경우 서버에 최신 `deploy.sh`, `compose.yaml`, `deploy.compose.yaml`을
+반영하고 `bash deploy.sh <이미지 버전> deploy`로 컨테이너를 교체합니다.
+이미지 빌드나 기존 컨테이너 재시작만으로는 마운트가 바뀌지 않습니다.
+스크립트는 교체 전 검사 컨테이너와 교체 후 실제 서비스에서 저장 경로를 확인합니다.
+운영 중에는 `bash deploy.sh storage-status`로 같은 검사를 실행할 수 있습니다.
+기존 컨테이너에 어느 Compose 파일로 배포했는지 확인하려면 다음 명령을 사용합니다.
+
+```bash
+docker inspect ai_pro_videocreate-video-1 \
+  --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}'
+```
 
 운영의 기존 `ai_video/runtime`은 읽기 전용입니다. 콘솔 History용 프리비즈·최종
 MP4와 작업 메타데이터는 `/tmp/previs-handoff`의 메모리 임시 파일시스템에서
@@ -163,6 +174,27 @@ MP4와 작업 메타데이터는 `/tmp/previs-handoff`의 메모리 임시 파�
 `PREVIS_HANDOFF_ACK_GRACE_SECONDS`(기본 3600초)로 지정합니다.
 수신하기 전에 운영 컨테이너가 중지되면 메모리의 대기 파일이 사라집니다.
 기존 운영 파일은 자동 이전·삭제하지 않습니다.
+
+#### 기존 운영 파일 정리
+
+호스트에서 `du -h -d 1 ai_video/runtime | sort -h`로 용량을 확인합니다.
+컨테이너 교체 전에 기존 운영의 전송 대기 건을 로컬 History에서 수신하고,
+진행 중인 프리비즈·영상 작업이 종료됐는지 확인합니다. 교체 전 보관된
+History 자료는 새 임시 저장소의 자동 전송 대상에 포함되지 않습니다.
+
+- `runtime/archive/<작업 ID>-<번호>.mp4`는 로컬 History에서 같은 작업의
+  프리비즈가 재생되고 원본과 SHA-256이 일치하는 건을 정리 대상으로 잡습니다.
+  로컬에서 해당 작업을 찾을 수 없으면 연결된 작업 메타데이터와 함께 먼저 보관합니다.
+- `runtime/video/<작업 ID>/result.mp4`는 같은 작업의 로컬 사본을 확인합니다.
+  운영에서 다시 재생해야 하는 건은 `create_video`가 가리키는 `/FileUpload`의
+  공개 사본도 실제로 열리는지 확인합니다. 공개 저장 실패로 런타임 경로를 사용하는
+  건은 별도 보관합니다.
+- `runtime/video/<작업 ID>/work/`의 중간 산출물은 해당 작업과 재시도가
+  모두 종료된 뒤 정리 대상으로 잡습니다.
+
+확인한 파일만 경로별로 목록화해 백업 후 정리합니다. 런타임 디렉터리 전체를
+지우면 History 메타데이터, DB, 에셋과 스튜디오 데이터에 영향을 줍니다.
+별도 공개 저장소 `/FileUpload`는 이 정리 범위에서 제외합니다.
 
 
 ## 코드 구조

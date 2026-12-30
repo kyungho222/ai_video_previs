@@ -302,6 +302,94 @@ def restore_opening(passage, track, tracks, boundary):
     return True
 
 
+def stage_opening_before_crossing(plan, crossing, boundary):
+    """Give an inferred crossing a reachable approach and a separate opening interval."""
+    from ..resources.scene_props import scene_prop_key
+
+    passage = crossing['passage']
+    operation = _opening_operation(boundary, passage['sourceQuote'])
+    if not operation or boundary.get('doorInitialOpen'):
+        return False
+    cross_start, end = crossing['start'], crossing['end']
+    gestures = [row for row in plan['tracks'] if row['subject'] == crossing['subject']
+                and row.get('sourceCard') == crossing.get('sourceCard') and row.get('channel') == 'gesture'
+                and row['start'] < end and row['end'] >= cross_start - 1/24]
+    if (len(gestures) != 1 or gestures[0]['action'] != operation
+            or gestures[0].get('target') != boundary['id']):
+        return False
+    opening = gestures[0]
+    start = min(cross_start, opening['start'])
+    placeholders = [row for row in plan['tracks'] if row['subject'] == crossing['subject']
+                    and row is not crossing and row.get('channel') == 'movement'
+                    and row['start'] < cross_start and row['end'] > start]
+    if end - start < 2.4 or any(row['action'] != 'idle' or row.get('target') or row.get('eventIds')
+                                 for row in placeholders):
+        return False
+    origin = sample_track(plan,crossing['subject'],start)['position'] if start < cross_start else passage['startPosition']
+    goal = passage['endPosition']
+    width, depth = boundary['size'][:2]
+    side = passage['orientation']
+    # Approach the requested contact side without entering the leaf sweep.
+    quote = passage['sourceQuote'].casefold()
+    explicit_handle = any(name in quote for name in ('손잡이', '문고리', 'handle', 'knob', 'latch'))
+    lateral = (.20 if explicit_handle else -.17) * width if scene_prop_key(boundary) == 'door' else 0.
+    offset = _scene_rotate_xy([lateral, -side * max(.36, depth * .5 + .22), 0.], boundary['yaw'])
+    approach = [value + offset[i] if i < 2 else origin[2] for i, value in enumerate(boundary['position'])]
+    if passage_path(boundary, [approach, goal]) != side or math.dist(origin,approach) < .06:
+        return False
+    arrival = start + max(.40, math.dist(origin, approach) / 1.25)
+    ready = max(cross_start,arrival + 1.05)
+    if end - ready < max(.7, math.dist(approach, goal) / 1.45):
+        return False
+    yaw = face_camera_yaw(approach, boundary['position'], crossing['yaw'])
+    move = {k: opening[k] for k in ('subject','sourceCard','sourceBeat') if k in opening}
+    move.update(action='walk', channel='movement', target=None, start=start, end=arrival,
+                position=approach, yaw=yaw)
+    opening.update(start=arrival, end=ready, position=approach[:], yaw=yaw)
+    crossing.update(start=ready, yaw=face_camera_yaw(approach, goal, yaw))
+    final_orientation = passage_path(boundary, [approach, *crossing.get('motionPath', ()), goal])
+    if final_orientation != side:
+        crossing.pop('motionPath', None)
+    passage['startPosition'] = approach[:]
+    plan['tracks'] = [row for row in plan['tracks'] if row not in placeholders] + [move]
+    plan['tracks'].sort(key=lambda row: (row['start'], row['end']))
+    return True
+
+
+def reserve_passage_operation_hand(plan, crossing, fixture, source):
+    """Resolve a proposed hand against existing custody unless the scene specifies that hand."""
+    from .scene_execution_links import _mentions_entity
+    from .scene_intent import source_scene_sections
+    from .scene_ownership import _AUTHORED_HAND
+    from ..scenario.sections import mask_dialogue
+
+    card = crossing.get('sourceCard')
+    sections = source_scene_sections(source)
+    if type(card) is not int or not 0 <= card < len(sections):
+        return None
+    sections_text = mask_dialogue(sections[card]['text'])
+    if any(_AUTHORED_HAND.search(line) and _mentions_entity(line, fixture)
+           for line in re.split(r'[.!?。\n]', sections_text)):
+        return None
+    actor = crossing['subject']
+    operations = [row for row in plan['tracks'] if row['subject'] == actor
+                  and row.get('sourceCard') == card and row.get('target') == fixture['id']
+                  and row['action'] == _opening_operation(fixture, crossing['passage']['sourceQuote'])
+                  and row['start'] < crossing['start']]
+    if len(operations) != 1:
+        return None
+    opening = operations[0]
+    # Trust persisted opening custody here. Blender remains authoritative about
+    # which wrists are free on the actual actuation frames.
+    hand = opening.get('hand')
+    held = {row.get('hand') or 'right' for row in plan.get('initialOwnership', ()) if row['owner'] == actor}
+    if hand not in held:
+        return None
+    opening.pop('hand')
+    return {'reason': 'fixture_operation_free_hand', 'subject': actor, 'target': fixture['id'],
+            'proposedHand': hand, 'sourceCard': card}
+
+
 def passage_instruction(passage):
     direction = {
         'inward': 'start outside, pass inward through the boundary, and end inside',

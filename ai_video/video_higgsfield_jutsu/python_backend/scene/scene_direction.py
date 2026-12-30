@@ -102,6 +102,7 @@ def direction_wire_schema(*,source=None,object_registry=None,sections=None,asset
         if isinstance(value,list):return [detach(child) for child in value]
         return value
     result = detach(DIRECTION_SCHEMA)
+    result['properties']['beats']['items']['properties']['actions']['items']['properties'].pop('eventIds', None)
     # Keep provider-facing numeric ranges aligned with the execution validator.
     # Homogeneous vectors remain provider compatible: per-axis ground checks and
     # cross-field actor/ownership rules still run in Python after normalization.

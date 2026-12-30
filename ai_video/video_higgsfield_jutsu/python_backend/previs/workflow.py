@@ -1,5 +1,6 @@
 """Previs generation ordering and stable legacy pipeline entry points."""
 import asyncio
+import json
 import time
 import httpx
 from copy import deepcopy
@@ -195,7 +196,7 @@ async def _build_scene_attempt(request, client, job, history, emit):
             emit('log','[previs-fallback] 실행 오류 기록 · 최소 구성으로 대체 후 렌더링 계속 · 대체 최대 1회')
 
 INITIAL_DESIGN_TIMEOUT = 110
-INITIAL_GEMMA_ATTEMPT_TIMEOUT = 65
+INITIAL_GEMMA_ATTEMPT_TIMEOUT = 180
 
 
 async def run(agent, job, history, emit):
@@ -284,8 +285,10 @@ async def run(agent, job, history, emit):
             design_options = {}
             if gemma_initial:
                 design_options['gemma_attempt_timeout'] = INITIAL_GEMMA_ATTEMPT_TIMEOUT
+                schema = body.get('text', {}).get('format', {}).get('schema', {})
+                schema_bytes = len(json.dumps(schema, ensure_ascii=False).encode('utf-8'))
                 emit('log', f'[previs-design] 최초 설계 시간 한도 · Gemma 호출당 {INITIAL_GEMMA_ATTEMPT_TIMEOUT}초 '
-                            '· 타임아웃 재시도 1회')
+                            f'· 단일 요청 · 응답 스키마 {schema_bytes}바이트')
             elif initial_design:
                 previous_design_wait = (job.get('pipelineTiming') or {}).get('initial_design_total', 0)
                 timeout = INITIAL_DESIGN_TIMEOUT - previous_design_wait

@@ -16,6 +16,8 @@ _PREVIS_OPTIONAL_FIELDS = {
 
 def _previs_optional_fields(path):
     legacy_path = re.sub(r'^\$\.beatsByCard\.card_\d+\[\]', '$.beats[]', path)
+    if legacy_path == '$.eventStates[].actions[]':
+        legacy_path = '$.beats[].actions[]'
     return _PREVIS_OPTIONAL_FIELDS.get(legacy_path, ())
 
 
@@ -155,7 +157,13 @@ def chat_payload(body, route):
         previs = fmt.get('name') == 'previs_scene_design'
         groups = fmt['schema'].get('properties', {}).get('beatsByCard', {}).get('properties', {})
         grouped_gemma = route.provider == 'gemma' and previs and bool(groups)
-        if route.options.get('schema_mode') == 'json_object' or route.provider in ('deepseek','moonshot','kimi'):
+        event_rows = fmt['schema'].get('properties', {}).get('eventStates', {}).get('items', {}).get('properties', {})
+        compact_event_plan = grouped_gemma and 'actions' in event_rows and 'flow' not in fmt['schema'].get('required', ())
+        if compact_event_plan and route.options.get('schema_mode') == 'json_object':
+            payload['response_format'] = {'type':'json_schema','json_schema':{
+                **schema,'schema':_gemma_previs_schema(fmt['schema']),
+            }}
+        elif route.options.get('schema_mode') == 'json_object' or route.provider in ('deepseek','moonshot','kimi'):
             contract = ('\nReturn a JSON INSTANCE containing actual result values for the task above. '
                         'Do not return the schema, field definitions, examples, or explanations. '
                         'Perform the requested analysis and fill each field with its actual result. '
@@ -181,8 +189,10 @@ def chat_payload(body, route):
                         + '. Use the text of each source card for its sourceCards.outputGroup. '
                         'Give each group at least one beat. Add extra beats only within the group they belong to. '
                         'Put continuity, camera and appearanceChanges on the beat object only. '
-                        'Keep actor actions inside its actions array. '
-                        'Use each schema key literally, with its value in a separate JSON position. '
+                        + ('Put every actor action in eventStates[].actions with card-local beatIndex. '
+                           if 'actions' in fmt['schema']['properties'].get('eventStates', {}).get('items', {}).get('properties', {})
+                           else 'Keep actor actions inside its actions array. ')
+                        + 'Use each schema key literally, with its value in a separate JSON position. '
                         'Within one beat, describe each principal action once using the most specific supported action. '
                         'Reach and generic gesture both occupy the arm channel for that actor. Use a generic gesture '
                         'only when it adds a separately requested action in a separate beat. '

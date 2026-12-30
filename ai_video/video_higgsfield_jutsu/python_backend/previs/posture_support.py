@@ -82,6 +82,8 @@ def posture_support_issues(direction, source, *, measurements=None, frames=(), s
             entries[(0, ident, -1)] = (POSTURES[posture], targets, posture == 'floor_sitting')
             if len(targets) == 1:
                 current_support[ident] = next(iter(targets))
+    prior_posture = {ident: POSTURES.get((row.get('initialState') or {}).get('posture'))
+                     for ident, row in subjects.items() if isinstance(row.get('initialState') or {}, dict)}
     for index, beat in enumerate(beats):
         for slot, action in enumerate(beat.get('actions') or ()):
             if not isinstance(action, dict):
@@ -89,6 +91,9 @@ def posture_support_issues(direction, source, *, measurements=None, frames=(), s
             ident, name = action.get('subject'), action.get('action')
             if not isinstance(ident, str) or not isinstance(name, str) or subjects.get(ident, {}).get('kind') != 'human':
                 continue
+            preceding = prior_posture.get(ident)
+            if name in POSTURE_ACTIONS or name in ('bow', 'bend'):
+                prior_posture[ident] = name
             if name in POSTURE_ACTIONS:
                 target = action.get('target')
                 if name == 'lean' and not target and not re.search(
@@ -103,6 +108,11 @@ def posture_support_issues(direction, source, *, measurements=None, frames=(), s
                         entry[1].add(target)
                     continue
                 inherited = current_support.get(ident)
+                if name == 'stand_up' and not target and not inherited and preceding in ('bow', 'bend', 'stand_up'):
+                    position = subjects[ident].get('position') or ()
+                    # An upright recovery on the ground has no furniture support reference.
+                    if len(position) == 3 and isinstance(position[2], (int, float)) and abs(position[2]) <= .06:
+                        continue
                 leaving_seat = name == 'stand_up' and scene_prop_key(subjects.get(inherited, {})) in SEATS
                 target = target if isinstance(target, str) else None if name == 'lean' else inherited
                 entries[(index, ident, slot)] = (name, {target} if target else set(), False)

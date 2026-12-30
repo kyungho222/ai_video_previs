@@ -32,6 +32,99 @@ def add_wire_schema(schema):
     schema['required'].append('eventStates')
 
 
+def use_event_owned_actions(schema):
+    """Place executable source transitions next to their completion facts."""
+    from copy import deepcopy
+    fields = schema['properties']
+    groups = fields.get('beatsByCard')
+    arrays = list(groups['properties'].values()) if groups else [fields['beats']]
+    actions = deepcopy(arrays[0]['items']['properties']['actions'])
+    action = actions['items']
+    action['properties']['beatIndex'] = {'type': 'integer', 'minimum': 0,
+                                         'description': 'Local beat within the event sourceCard, starting at zero.'}
+    action['required'].append('beatIndex')
+    row = fields['eventStates']['items']
+    row['properties']['actions'] = {**actions, 'minItems': 1}
+    row['required'].append('actions')
+    for array in arrays:
+        beat = array['items']
+        del beat['properties']['actions']
+        beat['required'].remove('actions')
+    schema['properties'] = {'eventStates': fields['eventStates'], **fields}
+
+
+def attach_event_actions(direction):
+    """Project event-owned actions into their authored beat without inferring new actions."""
+    by_card = {}
+    for beat in direction.get('beats', []):
+        if isinstance(beat, dict) and type(beat.get('card', 0)) is int:
+            beat.setdefault('actions', [])
+            by_card.setdefault(beat.get('card', 0), []).append(beat)
+    issues = []
+    for event in direction.get('eventStates') or []:
+        if not isinstance(event, dict):
+            continue
+        ident, card = event.get('eventId'), event.get('sourceCard')
+        actions = event.get('actions')
+        if not isinstance(actions, list) or not actions:
+            issues.append({'eventId': ident, 'reason': 'missing_event_actions'})
+            continue
+        for action in actions:
+            slot = action.get('beatIndex') if isinstance(action, dict) else None
+            subject = (action.get('subject') or event.get('actor')) if isinstance(action, dict) else None
+            if (not isinstance(ident, str) or not ident or type(card) is not int or type(slot) is not int
+                    or not 0 <= slot < len(by_card.get(card, [])) or not isinstance(action.get('action'), str)
+                    or not isinstance(subject, str)):
+                issues.append({'eventId': ident, 'reason': 'invalid_event_action_or_beat'})
+                continue
+            beat = by_card[card][slot]
+            projected = {**{key: value for key, value in action.items() if key != 'beatIndex'}, 'subject': subject}
+            if 'target' not in projected and event.get('target') is not None:
+                projected['target'] = event['target']
+            if not isinstance(beat.get('actions'), list):
+                beat['actions'] = []
+            existing = beat['actions']
+            match = next((item for item in existing if isinstance(item, dict)
+                          and {k: v for k, v in item.items() if k != 'eventIds'} == projected), None)
+            if match is None:
+                existing.append({**projected, 'eventIds': [ident]})
+            elif ident not in match.setdefault('eventIds', []):
+                match['eventIds'].append(ident)
+    for card, beats in by_card.items():
+        for index, beat in enumerate(beats):
+            if beat.get('purpose') == 'performance' and not beat.get('actions'):
+                issues.append({'sourceCard': card, 'beatIndex': index,
+                               'reason': 'performance_beat_without_execution', 'intent': beat.get('intent')})
+    return issues
+
+
+def audit_action_event_ids(direction, expected, authored):
+    """Check explicit model links independently of the state-fact audit."""
+    events = {row['eventId']: row for row in authored}
+    events.update((row['eventId'], row) for row in expected)
+    links = {}
+    issues = []
+    for index, (card, action) in enumerate(direction_actions(direction)):
+        ids = action.get('eventIds', [])
+        if not isinstance(ids, list) or any(not isinstance(ident, str) for ident in ids):
+            issues.append({'actionIndex': index, 'reason': 'invalid_event_ids'})
+            continue
+        for ident in dict.fromkeys(ids):
+            event = events.get(ident)
+            if (event is None or event['sourceCard'] != card or event['actor'] != action.get('subject')
+                    or action.get('action') not in (event.get('acceptableActions') or [event['action']])
+                    or event.get('target') is not None and event['target'] != action.get('target')
+                    or action.get('recipient') and action['recipient'] != event.get('recipient')):
+                issues.append({'eventId': ident, 'actionIndex': index, 'reason': 'invalid_action_event_link'})
+                continue
+            links.setdefault(ident, []).append(index)
+    issues.extend({'eventId': ident, 'reason': 'explicit_action_event_link_missing'}
+                  for ident in events if ident not in links)
+    return {'links': links, 'issues': issues,
+            'sourceAdditions': [row['eventId'] for row in authored
+                                if row['eventId'] in links and not any(e['eventId'] == row['eventId'] for e in expected)]}
+
+
 def source_expectations(source, registry, events):
     from .portable_presentation import reveal_clauses
     from .spatial_integration import source_backrests
@@ -40,7 +133,7 @@ def source_expectations(source, registry, events):
     people = [s for s in registry if s.get('kind') == 'human']
     props = [s for s in registry if s.get('kind') == 'prop']
     rows = [dict(eventId=r['eventId'], sourceCard=r['sourceCard'], sourceQuote=r['sourceQuote'],
-                 actor=r['subject'], target=r.get('target'), action=r['action']) for r in events]
+                 actor=r['subject'], target=r.get('target'), action=r['action'], acceptableActions=r.get('acceptableActions')) for r in events]
     sections = source_scene_sections(source) or [{'text': source}]
     for row in rows:
         if row['action'] == 'sit':
@@ -65,14 +158,78 @@ def source_expectations(source, registry, events):
     return rows
 
 
+def bind_events(events, actions, initial=()):
+    """Consume distinct implementing actions in execution order and carry their state forward."""
+    claimed = set()
+    ordered = []
+    issues = []
+    bindings = {}
+    facts = {(link.get('prop'), 'owner'): link.get('owner') for link in initial}
+    for event in events:
+        ident = event['eventId']
+        for index, (card, action) in enumerate(actions):
+            if index in claimed or card != event['sourceCard']:
+                continue
+            if 'eventIds' in action and ident not in (action.get('eventIds') or ()):
+                continue
+            if (action.get('subject') != event['actor']
+                    or action.get('action') not in (event.get('acceptableActions') or [event['action']])
+                    or event.get('target') is not None and action.get('target') != event['target']):
+                continue
+            if action.get('recipient') and action['recipient'] != event.get('recipient'):
+                continue
+            claimed.add(index)
+            bindings[ident] = index
+            ordered.append((index, event))
+            break
+        else:
+            issues.append({'eventId': ident, 'reason': 'implementing_action_missing'})
+    for _, event in sorted(ordered, key=lambda item: item[0]):
+        for fact in event['startState']:
+            key = (fact['entity'], fact['property'].strip().lower())
+            if key in facts and facts[key] != fact['value']:
+                issues.append({'eventId': event['eventId'], 'reason': 'preceding_state_conflict'})
+                break
+        else:
+            for fact in event['endState']:
+                facts[(fact['entity'], fact['property'].strip().lower())] = fact['value']
+    return bindings, issues
+
+
+def restore_unambiguous_postures(events, direction):
+    """Fill an empty posture channel only when the source fixes the actor, action and beat."""
+    from ..scene.scene_contract import action_channel
+    changes = []
+    for event in events:
+        options = event.get('acceptableActions') or [event['action']]
+        if len(options) != 1 or action_channel(options[0]) != 'posture' or event.get('target'):
+            continue
+        beats = [beat for beat in direction.get('beats', ()) if beat.get('card') == event['sourceCard']]
+        if len(beats) != 1:
+            continue
+        actions = beats[0].get('actions')
+        if not isinstance(actions, list) or not event.get('actor'):
+            continue
+        if any(row.get('subject') == event['actor'] and action_channel(row.get('action')) == 'posture'
+               for row in actions):
+            continue
+        actions.append(dict(subject=event['actor'], action=options[0], target=None, role='performer', yaw=None, eventIds=[event['eventId']]))
+        changes.append(dict(eventId=event['eventId'], action=options[0], sourceCard=event['sourceCard']))
+    return changes
+
+
+def direction_actions(direction):
+    return [(beat.get('card', index), action)
+            for index, beat in enumerate(direction.get('beats') or ()) if isinstance(beat, dict)
+            for action in beat.get('actions') or () if isinstance(action, dict)]
+
+
 def assess_states(authored, expected, direction, source, registry):
     from ..scene.scene_intent import source_quote_match
 
     cards = source_scene_sections(source) or [{'text': source}]
     objects = {row['id']: row for row in registry}
     by_id = {row['eventId']: row for row in expected}
-    ownership = {row.get('prop'): row.get('owner') for row in direction.get('initialOwnership', ())
-                 if isinstance(row, dict)}
     issues, accepted = [], []
     seen = set()
     for row in authored if isinstance(authored, list) else ():
@@ -92,7 +249,9 @@ def assess_states(authored, expected, direction, source, registry):
         ) or actor is None:
             reason = 'event_entity_or_action_missing'
         elif required and any(required.get(k) is not None and required[k] != row.get(k)
-                              for k in ('actor', 'target', 'recipient', 'sourceCard', 'action')):
+                              for k in ('actor', 'target', 'recipient', 'sourceCard')):
+            reason = 'required_event_binding_mismatch'
+        elif required and row['action'] not in [required['action'], *(required.get('acceptableActions') or ())]:
             reason = 'required_event_binding_mismatch'
         elif required and not (source_quote_match(row['sourceQuote'], required['sourceQuote'])
                                or source_quote_match(required['sourceQuote'], row['sourceQuote'])):
@@ -134,23 +293,12 @@ def assess_states(authored, expected, direction, source, registry):
                 or recipient is not None and end[(target, 'presentation')] != recipient):
             issues.append({'eventId': ident, 'reason': 'acquisition_or_presentation_state_missing'})
         else:
-            accepted.append(row)
-        for (entity, prop), value in start.items():
-            if prop != 'owner' or entity not in ownership or value == ownership[entity]:
-                continue
-            # A preceding explicit ownership change can legitimately supersede the initial state.
-            earlier = [event for event in authored if isinstance(event, dict)
-                       and type(event.get('sourceCard')) is int and event['sourceCard'] < card
-                       and isinstance(event.get('endState'), list)
-                       and any(isinstance(fact, dict) and fact.get('entity') == entity
-                               and fact.get('property') == prop and fact.get('value') == value
-                               for fact in event['endState'])]
-            if not earlier:
-                issues.append({'eventId': ident, 'reason': 'initial_ownership_conflicts_with_event_start',
-                               'subject': actor, 'target': entity, 'initialOwner': ownership[entity], 'startOwner': value})
+            accepted.append({**row, 'acceptableActions': (required or {}).get('acceptableActions')})
+    bindings, binding_issues = bind_events(accepted, direction_actions(direction), direction.get('initialOwnership') or ())
+    issues.extend(binding_issues)
     issues.extend({'eventId': row['eventId'], 'reason': 'required_event_state_missing'}
                   for row in expected if row['eventId'] not in seen)
-    return {'status': 'issues_found' if issues else 'verified', 'expected': expected,
+    return {'status': 'issues_found' if issues else 'verified' if accepted else 'no_events', 'bindings': bindings, 'expected': expected,
             'authored': authored if isinstance(authored, list) else [], 'accepted': accepted, 'issues': issues}
 
 
@@ -215,6 +363,10 @@ def reconcile_states(audit, direction):
     fixed = {(row['eventId'], row['reason']) for row in corrections}
     audit['remainingIssues'] = [row for row in audit['issues']
                                 if not isinstance(row['eventId'], str) or (row['eventId'], row['reason']) not in fixed]
+    bindings, problems = bind_events(audit['resolved'], direction_actions(direction), direction.get('initialOwnership') or ())
+    audit['bindings'] = bindings
+    audit['remainingIssues'] = [r for r in audit['remainingIssues']
+                                if r['reason'] not in ('implementing_action_missing', 'preceding_state_conflict')] + problems
     audit['status'] = 'issues_found' if audit['remainingIssues'] else 'corrected' if corrections else audit['status']
 
 
@@ -225,6 +377,10 @@ def record_execution_states(job, plan, holds, runtime):
     audit = job.get('eventStateDesign')
     if not audit:
         return
+    tracks = sorted(plan.get('tracks') or (), key=lambda track: track.get('start', 0))
+    bindings, problems = bind_events(audit.get('resolved', audit['accepted']),
+                                     [(t.get('sourceCard'), t) for t in tracks], plan.get('initialOwnership') or ())
+    audit['finalTrackBindings'] = {'bindings': bindings, 'issues': problems}
     object_map = {row['id']: row for row in plan['subjects']}
     samples = [(row['time'], {s['id']: s for s in row['subjects']})
                for row in runtime.get('screenComposition', {}).get('samples', ())]
@@ -236,6 +392,9 @@ def record_execution_states(job, plan, holds, runtime):
         card = expected['sourceCard']
         if expected['action'] == 'present':
             proxy = next((row for row in holds if row.get('purpose') == 'portable_presentation'
+                          and row.get('eventId') == ident
+                          and (not expected.get('actor') or row.get('owner') == expected['actor'])
+                          and (not expected.get('recipient') or row.get('viewer') == expected['recipient'])
                           and row['sourceCard'] == card and row['prop'] == expected['target']), None)
             if not proxy:
                 links.append({'eventId': ident, 'execution': 'missing', 'measurement': 'unverified'})

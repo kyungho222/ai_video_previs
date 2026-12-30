@@ -248,7 +248,10 @@ def plan_hand_reservations(plan, kinds, *, operations=None):
                            "subject": actor, "hand": hand, "heldProp": occupied[slot],
                            "target": prop, "start": row["start"]})
             other = "right" if hand == "left" else "left"
-            if (actor, other) not in occupied and operation == "hold" and not slots:
+            valid_donor = (operation == "receive" and prop not in incoming
+                           and len({owner for owner, _ in slots}) == 1
+                           and all(owner != actor for owner, _ in slots))
+            if (actor, other) not in occupied and (operation == "hold" and not slots or valid_donor):
                 alternatives[i] = other
             continue
         if operation == "receive":
@@ -313,7 +316,10 @@ def proxy_pickup_reachable(actor_position, shoulder_local, yaw, prop_position, p
 
 
 def _reachable(plan, row, prop, hand, reaches):
-    if (any(link.get("prop") == prop["id"] for link in plan.get("initialOwnership", ()))
+    contact_goal = row.get("handPosition") if row.get("ownership") == "transfer" else None
+    if row.get("ownership") == "transfer" and not contact_goal:
+        return False  # A moving donor requires a resolved shared contact point.
+    if not contact_goal and (any(link.get("prop") == prop["id"] for link in plan.get("initialOwnership", ()))
             or any(t["start"] < row["start"] and (t["subject"] == prop["id"]
                        or t.get("target") == prop["id"] and t["action"] == "hold")
                    for t in plan["tracks"] if t is not row)):
@@ -327,7 +333,7 @@ def _reachable(plan, row, prop, hand, reaches):
         prop_sample = sample_track(plan, prop["id"], time)
         if not proxy_pickup_reachable(sample["position"], pose["joints"][hand[0].upper() + "_Shoulder"],
                                       sample["yaw"], prop_sample["position"],
-                                      {**prop, "yaw": prop_sample["yaw"]}, track.get("handPosition")):
+                                      {**prop, "yaw": prop_sample["yaw"]}, track.get("handPosition") or contact_goal):
             return False
     return True
 
@@ -374,7 +380,7 @@ def repair_inferred_hands(plan, request):
                     repaired = True
                     break
                 continue
-            if any(t.get("ownership") == "transfer" or any(
+            if any((t is not row and t.get("ownership") == "transfer") or any(
                     other is not t and bimanual_hold_pair(t, other) for other in plan["tracks"])
                    for t in related):
                 continue

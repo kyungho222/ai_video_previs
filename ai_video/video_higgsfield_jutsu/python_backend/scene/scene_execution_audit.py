@@ -428,6 +428,21 @@ def source_required_events(source, subjects):
     people = [row for row in subjects if row.get("kind") == "human" and row.get("required", True)]
     for card, section in enumerate(source_scene_sections(source)):
         body = _SOURCE_STAGING.split(section["text"], maxsplit=1)[0]
+        # Generated cards can place an actor-less blocking instruction below the
+        # staging heading. Its performer is unambiguous in a single-person cast.
+        if len(people) == 1:
+            from ..scenario.contract import scene_directive
+            prose = list(re.split(r'[.!?。;\n]+', mask_dialogue(body)))[1:]
+            directives = [line for line in mask_dialogue(section['text']).splitlines()
+                          if (directive := scene_directive(line)) and directive[0] == 'action']
+            for line in (*prose, *directives):
+                if _SOURCE_NEGATION.search(line):
+                    continue
+                for label, pattern, actions in _SOURCE_BLOCKING_ACTIONS:
+                    match = re.search(pattern, line)
+                    if match and not any(e['sourceCard'] == card and e['action'] == label for e in events):
+                        events.append({'sourceCard': card, 'subject': people[0]['id'], 'action': label,
+                                       'acceptableActions': list(actions), 'sourceQuote': match[0]})
         detail_closeup = operation_closeup_requested(section["text"])
         for clause in re.finditer(r"[^.!?。;\n]+", mask_dialogue(body)):
             text = clause[0]
@@ -1186,8 +1201,15 @@ def audit_execution_measurements(plan, runtime, *, direction=None, source=''):
             minimum = 40 if kneeling else 12
             peak = max(angles, default=None)
             record('bow_pose_execution', 'unverified' if peak is None else 'matched' if peak >= minimum else 'mismatch',
-                   subject=track['subject'], sourceBeat=track.get('sourceBeat'), action='bow',
+                   track=track_index, subject=track['subject'], sourceBeat=track.get('sourceBeat'), action='bow',
                    maximumInclination=peak, minimumInclination=minimum, measuredSamples=len(angles))
+        if track['action'] == 'stand_up':
+            from .scene_state import _measure_source_flow_state
+
+            result = _measure_source_flow_state(plan, track, track['subject'], ('upright', None, None), frames)
+            record('upright_pose_execution', result['status'], track=track_index, subject=track['subject'],
+                   sourceBeat=track.get('sourceBeat'), action=track['action'],
+                   **{key: value for key, value in result.items() if key not in ('status', 'target')})
         if track.get('faceCamera') and track['action']=='turn' and track.get('bodyPart')!='head':
             # Check the settled end of the requested turn, including inherited
             # head orientation. A concurrent speech/gesture track is not a
@@ -1261,7 +1283,9 @@ def audit_execution_measurements(plan, runtime, *, direction=None, source=''):
         record('ownership' if observed else 'required_measurement_missing','unverified' if len(observed)!=len(values) or not values else
                'matched' if all(link['owner'] in s['ownership'] for s in observed) else 'mismatch',
                subject=link['prop'],owner=link['owner'],hand=link['hand'],measuredSamples=len(observed))
-    for transfer in [t for t in plan.get('tracks',[]) if t.get('ownership')=='transfer']:
+    for transfer_index, transfer in enumerate(plan.get('tracks', ())):
+        if transfer.get('ownership') != 'transfer':
+            continue
         changes=[t['end'] if t.get('releaseTarget') else t['start'] for t in plan.get('tracks',[]) if t is not transfer
             and t.get('target')==transfer.get('target') and t.get('ownership') in ('transfer','release')
             and t['start']>=transfer['end']]
@@ -1274,7 +1298,7 @@ def audit_execution_measurements(plan, runtime, *, direction=None, source=''):
         observed=[s for s in values if isinstance(s.get('ownership'),list)]
         status=('unverified' if not values or len(observed)!=len(values) else
             'matched' if all(set(s['ownership'])=={transfer['subject']} for s in observed) else 'mismatch')
-        record('ownership_transfer',status,subject=transfer['target'],owner=transfer['subject'],
+        record('ownership_transfer',status,track=transfer_index,subject=transfer['target'],owner=transfer['subject'],
             hand=transfer.get('hand') or 'right',start=transfer['start'],end=transfer['end'],measuredSamples=len(observed))
         receiver=transfer['subject'];prop=transfer['target'];start=transfer['start'];end=transfer['end']
         changes=[event for event in runtime.get('propGripDiagnostics') or []
@@ -1283,7 +1307,7 @@ def audit_execution_measurements(plan, runtime, *, direction=None, source=''):
                  and receiver not in event.get('before', [])]
         event=changes[0] if len(changes)==1 else {}
         donors=event.get('before', []); when=event.get('time')
-        facts=dict(subject=prop, owner=receiver, start=start, end=end, changedAt=when)
+        facts=dict(track=transfer_index, subject=prop, owner=receiver, start=start, end=end, changedAt=when)
         prior=[s['ownership'] for row in frames if when is not None and row['time']<when-1e-6
                for s in row['subjects'] if s['id']==prop and isinstance(s.get('ownership'),list)]
         pre_status=('unverified' if not event else 'mismatch' if len(donors)!=1 else

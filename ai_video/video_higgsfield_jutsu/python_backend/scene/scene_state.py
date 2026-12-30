@@ -32,6 +32,21 @@ def _source_flow_state(plan, scene, goal, source):
                 and not re.search(r'않|금지|\b(?:not|never)\b', quote, re.I)
                 and any(row['action'] == 'sit' and row.get('target') == target for row in ending)):
             return 'seat', target, None
+    if (target in (None, 'camera') and goal.get('offset') in (None, [0, 0, 0])
+            and re.search(r'서서|서\s*있|선\s*자세|직립|\bupright\b|\bstanding (?:pose|posture)\b', quote, re.I)
+            and not re.search(r'않|금지|이동|다가|걸어|\b(?:not|walk\w*|move\w*)\b', quote, re.I)
+            and (any(row['action'] == 'stand_up' for row in ending)
+                 or (objects.get(actor, {}).get('initialState') or {}).get('posture') == 'standing'
+                 and not any(row.get('channel') in ('movement', 'posture') and row['action'] != 'idle'
+                             for row in tracks))):
+        return 'upright', None, None
+    if target == 'camera' and goal.get('offset') in (None, [0, 0, 0]):
+        from .scene_intent import source_quote_match
+        cues = initial_direction_evidence(source, cards, [dict(row, required=True) for row in objects.values()])
+        if any(cue['kind'] == 'gaze' and cue['actor'] == actor and cue['target'] == 'camera'
+               and (source_quote_match(quote, cue['sourceQuote']) or source_quote_match(cue['sourceQuote'], quote))
+               for section in cues.get('sceneCues', ()) if section['card'] == card for cue in section['cues']):
+            return 'gaze', 'camera', None
     if target or goal.get('offset') is not None:
         return None
     if re.search(r'바라|쳐다|응시|시선|\b(?:look|gaze)\w*\b', quote, re.I):
@@ -212,10 +227,21 @@ def _measure_source_flow_state(plan, scene, actor, semantic, frames):
         matches = (sample.get('state', {}).get('posture') == 'sit' and error <= .08 and height_error <= .05
                    and _surface_contains(contact, surface['footprint']))
         result['supportHeightError'] = height_error
+    elif kind == 'upright':
+        joints = sample.get('joints') or {}
+        head, pelvis = joints.get('Head'), joints.get('Pelvis')
+        if not head or not pelvis:
+            return result
+        dx, dy, dz = (a-b for a,b in zip(head, pelvis))
+        angle = math.degrees(math.atan2(math.hypot(dx, dy), dz))
+        matches = error <= .08 and angle <= 12 and (sample.get('state') or {}).get('posture') not in (
+            'sit', 'sit_up', 'kneel', 'crouch', 'lie_down', 'lie_prone')
+        result['inclinationDegrees'] = angle
     elif kind == 'gaze':
-        gaze = sample.get('gazeMeasurement') or {}
-        angle = gaze.get('errorDegrees')
-        if gaze.get('target') != target or not isinstance(angle, (int, float)):
+        from .scene_measurement_requirements import _measured_state
+
+        angle = _measured_state('gaze', actor, target, sample, {})
+        if angle is None:
             return result
         matches = error <= .08 and angle <= 12
         result['angleError'] = angle
@@ -294,7 +320,7 @@ def validate_scene_flow_measurements(plan, runtime, *, source=None):
     for unresolved in plan.get('flowResolution',{}).get('issues',[]):
         if (unresolved['reason'] in ('ambiguous_flow_endpoint', 'flow_endpoint_coordinates_unconfirmed')
                 and any(row.get('scene') == unresolved['scene'] and row.get('subject') == unresolved['subject']
-                        and row.get('basis') in ('seat','gaze','travel') for row in checks)):
+                        and row.get('basis') in ('seat','gaze','travel','upright') for row in checks)):
             continue
         if not any(all(row.get(key) == value for key, value in unresolved.items()) for row in issues):
             issues.append(dict(unresolved, status='unverified'))

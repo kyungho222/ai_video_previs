@@ -263,6 +263,16 @@ def _resolved_design_geometry(job, warning, issue):
     path = issue.get('path', '')
     match = re.fullmatch(r'subjects\[(\d+)\]\.yaw', path)
     field = 'yaw'
+    camera = re.fullmatch(r'beats\[(\d+)\]\.camera\.(azimuth|end_azimuth|elevation)', path)
+    if camera:
+        index, field = int(camera[1]), camera[2]
+        beats = raw.get('beats', ())
+        if index >= len(beats) or (beats[index].get('camera') or {}).get(field) is not None:
+            return False
+        shots = [row['camera'] for row in final.get('scenes', ())
+                 if row.get('sourceBeat') == index and row.get('sourceCard') == beats[index].get('card')]
+        return bool(shots) and all(type(shot.get(field)) in (int, float) and math.isfinite(shot[field])
+                                   for shot in shots)
     if match:
         index = int(match[1])
         source = raw.get('subjects', ())
@@ -344,6 +354,12 @@ def completion_outcome(job):
             match.update(issue)
         else:
             issues.append(issue)
+    runtime = (job.get('serverSceneCorrection') or {}).get('runtime') or {}
+    for prop in (runtime.get('secondaryVisibility') or {}).get('propFraming', ()):
+        if prop['status'] == 'unresolved':
+            issues.append({'kind': 'requested_prop_offscreen', 'status': 'mismatch',
+                           'subject': prop['subject'], 'reason': prop['reason'],
+                           'message': '요청된 소품을 고정 샷의 화면 안에 배치하지 못했습니다.'})
     verified_destinations = _measured_spatial_destinations(job)
     verified_routes = {(row.get('sourceCard'), row.get('subject'), row.get('action'))
                        for row in (job.get('requiredLocomotion') or {}).get('runtime', ())
@@ -418,7 +434,10 @@ def completion_outcome(job):
         and all(is_measured_hand_detail(row) for row in validation['requiredMeasurements'].get('issues', ())))
     semantic_verified = ((quality or {}).get('semanticStatus') in ('matched', 'verified')
                          and not any(is_measured_hand_detail(row) for row in issues))
-    verified = bool(not incomplete and not outstanding and (semantic_verified or measurement_only_handoff))
+    render_verified = bool(visual_reviews and visual_reviews[-1].get('status') in ('passed', 'issues_found')
+                           and (validation.get('camera') or {}).get('passed') is True)
+    verified = bool(not incomplete and not outstanding
+                    and (semantic_verified or measurement_only_handoff or render_verified))
     passage_passed = bool(validation.get('boundaryPassage', {}).get('checks')
                           and issues and all(row.get('passageDetail') for row in issues))
     # Multiple stages report the same obstruction. Keep the measured interval

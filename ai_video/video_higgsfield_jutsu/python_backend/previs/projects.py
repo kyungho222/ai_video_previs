@@ -207,16 +207,33 @@ async def ensure_project(client, job, emit):
             diagnostic = {'result': 'call_failed', **_rpc_diagnostic(error)}
         diagnostic['seconds'] = round(time.monotonic() - started, 2)
         creation['createDiagnostic'] = diagnostic
-        if diagnostic['result'] != 'id_received':
-            _project_log(emit, '생성 응답', diagnostic)
         if diagnostic.get('status', diagnostic.get('httpStatus')) == 429:
-            creation['resumeAfter'] = time.time() + _rate_pause(diagnostic)
+            pause = _rate_pause(diagnostic)
+            creation['resumeAfter'] = time.time() + pause
             if _confirmed_rate_rejection(diagnostic):
                 creation['state'] = 'rate_limited'
+                action = ('대기 후 같은 설계로 재시도'
+                          if creation['attempts'] < 2 and pause <= PROJECT_RATE_LIMIT_MAX_PAUSE
+                          else '재시도 한도 도달 · 준비된 설계 보존')
             else:
                 # The provider did not confirm rejection. Wait before read-only reconciliation.
                 creation['state'] = 'unconfirmed'
+                action = ('대기 후 기존 프로젝트 조회' if pause <= PROJECT_RATE_LIMIT_MAX_PAUSE
+                          else '대기 한도 초과 · 준비된 설계 보존')
+            reasons = {'project_limit': '프로젝트 한도', 'queue_full': '공급사 대기열 가득 참',
+                       'concurrency_limit': '동시 실행 한도', 'credit_limit': '크레딧 한도',
+                       'rate_limit': '요청 빈도 제한'}
+            reason = reasons.get(diagnostic.get('remoteReason'), '세부 사유 미확인')
+            code = diagnostic.get('remoteCode') or diagnostic.get('upstreamCode') or '-'
+            request_id = diagnostic.get('remoteRequestId', '-')
+            retry_after = diagnostic.get('retryAfterSeconds')
+            retry_hint = '미제공' if retry_after is None else f'{retry_after}초'
+            emit('log', f'[previs-project] Higgsfield 호출 제한 · 작업={job["id"]} · 프로젝트 생성 · HTTP 429 '
+                        f'· 사유={reason} · 코드={code} · 공급사 요청 ID={request_id} '
+                        f'· 공급사 대기 안내={retry_hint} · 적용 대기={pause:g}초 · {action}')
             emit('checkpoint', None)
+        elif diagnostic['result'] != 'id_received':
+            _project_log(emit, '생성 응답', diagnostic)
 
     if not isinstance(ident, str) or not ident:
         confirmation_source = 'list_projects'

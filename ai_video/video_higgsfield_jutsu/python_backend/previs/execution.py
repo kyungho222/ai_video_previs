@@ -500,45 +500,6 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
 
             final_findings = execution_findings(job, design, blocking_source)
             job.setdefault('scopedPreflight', {})['issues'] = final_findings
-    if job.get('previsExecution') == 'spatial_v1' and not resume_prepared:
-        from .spatial_preflight import check_space_before_blender
-
-        missing = check_space_before_blender(job, design, blocking_source)
-        from .spatial_coverage import assess_coverage, source_coverage
-        geometry = (design.get('spatialContext') or {}).get('setGeometry') or {}
-        semantic = job.get('spatialDesignForExecution') or job.get('spatialRawDesign')
-        coverage = job.get('requiredSpatialCoverage') or source_coverage(blocking_source)
-        if semantic:
-            subjects = {row['id']:row for row in design['subjects']}
-            refs = [{'area':row['area'],'id':row['id'],'kind':'registered',
-                     'label':subjects[row['id']]['label']} for row in geometry.get('environmentRefs', ())
-                    if row['id'] in subjects]
-            declared = {**semantic, 'areas':geometry.get('areas', ()),
-                        'environment':[*geometry.get('environment', ()), *refs],
-                        'shots': geometry.get('camera', ())}
-            design_camera = {'beats': [{'card':s.get('sourceCard',index), 'camera':s['camera']}
-                                       for index,s in enumerate(design['scenes'])]}
-            checks = assess_coverage(declared, coverage, direction=design_camera)
-            if (job.get('spatialImplementation') or {}).get('topologySkip'):
-                for row in checks:
-                    if row['kind'] == 'connected_travel':
-                        row.update(status='skipped', reason='room_connection_unconfirmed')
-            report = job.setdefault('spatialCoverage', {})
-            report['executionChecks'] = checks
-            statuses = {row['status'] for row in checks}
-            report['status'] = ('missing' if 'missing' in statuses else
-                                'incomplete' if 'skipped' in statuses else 'represented')
-            missing.extend({**row,'kind':'required_spatial_coverage','requirement':row['kind']}
-                           for row in checks if row['status'] == 'missing')
-        if missing:
-            from .spatial_phases import record_execution
-            record_execution(job, design, space_issues=missing)
-            if job.get('previsPartialExecution'):
-                record_previs_validation_skip(job, 'spatial_preflight', missing, emit)
-            else:
-                job['sceneRenderGate'] = {'status': 'blocked_spatial_preflight', 'issues': missing}
-                emit('checkpoint', None)
-                raise SceneQualityGateError('Blender 실행 전에 필수 공간·촬영 대상 누락을 확인했습니다.')
     if not resume_prepared and spatial_auto and scoped_quality and job.get('sceneDirection') and correction_request is not None:
         design, findings = await repair_preflight(correction_request, job, design, blocking_source, emit)
         emit('log', f'[previs-validation] 공간 확정 후 행동·카메라 대조 · {len(findings)}건')
@@ -612,17 +573,6 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         design, jump_timing = fit_natural_jump_timing(design, blocking_source, job['duration'])
         if jump_timing:
             job.setdefault('executionTimingRepairs', []).extend(jump_timing)
-        from .source_camera_cues import apply_source_camera_cues
-        from ..scene.scene_contract import SceneValidationError, validate_scene as validate_final_timeline
-        candidate = deepcopy(design)
-        if camera_cues := apply_source_camera_cues(candidate, blocking_source, job.get('scenarioDirection')):
-            try:
-                design = validate_final_timeline(candidate, job['duration'])
-            except SceneValidationError as error:
-                record_previs_validation_skip(job, 'source_camera_cues', error.issues, emit)
-            else:
-                job.setdefault('cameraReframePlan', []).extend(camera_cues)
-                emit('log', f'[previs-camera] 원문 매크로·후방 추적·화면 이탈 반영 · {len(camera_cues)}건')
         if job.get('previsExecution') == 'spatial_v1':
             from .spatial_integration import align_seated_landmark_gaze
 
@@ -644,14 +594,45 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             job.setdefault('directionAdjustments', []).extend(reading)
             emit('log', f'[previs-prop] 원문 기반 초기 펼침 상태 연결 · {len(reading)}건')
     if not resume_prepared:
-        from .prop_handover_staging import repair_placed_handover
+        from .prop_handover_staging import (
+            align_handover_pickup, repair_placed_handover, repair_supported_relocations, restore_passage_carry,
+        )
         from .roll_acquisition import repair_roll_acquisition
         from .route_clearance import repair_requested_lane_clearance
+        from ..scene.scene_passage import reserve_passage_operation_hand, stage_opening_before_crossing
+
+        boundaries = {row['id']: row for row in design['subjects']}
+        for track in list(design['tracks']):
+            passage = track.get('passage')
+            if not passage:
+                continue
+            if stage_opening_before_crossing(design, track, boundaries[passage['boundary']]):
+                emit('log', '[previs-motion] 개구부 접근·개폐·통과 시간 분리')
+            if grips := restore_passage_carry(design, blocking_source, track['subject'], passage,
+                                               track.get('sourceCard')):
+                job.setdefault('directionAdjustments', []).extend(
+                    {'reason': 'source_passage_opening_carry', **row} for row in grips)
+                emit('log', f'[previs-prop] 후속 내려놓기 원문에 근거한 시작 소지 연결 · {len(grips)}건')
+            if change := reserve_passage_operation_hand(design, track, boundaries[passage['boundary']],
+                                                         blocking_source):
+                job.setdefault('directionAdjustments', []).append(change)
 
         design, placed_handover = repair_placed_handover(design, blocking_source, job['duration'])
         if placed_handover:
             job.setdefault('directionAdjustments', []).extend(placed_handover)
             emit('log', '[previs-prop] 지지면에 놓기와 후속 인계 동작 연결')
+        design, supported_relocations = repair_supported_relocations(design, blocking_source, job['duration'])
+        if supported_relocations:
+            job.setdefault('directionAdjustments', []).extend(supported_relocations)
+            emit('log', f'[previs-prop] 지지물에서 획득·이동·내려놓기 연결 · {len(supported_relocations)}건')
+        from .distributed_carry import repair_distributed_carries
+        design, distributed = repair_distributed_carries(design, blocking_source, job['duration'])
+        if distributed:
+            job.setdefault('directionAdjustments', []).extend(distributed)
+            emit('log', f'[previs-prop] 인물별 소품 획득·운반·배치 연결 · {len(distributed)}건')
+        if aligned := align_handover_pickup(design, blocking_source):
+            job.setdefault('directionAdjustments', []).extend(aligned)
+            emit('log', f'[previs-prop] 내려놓기 위치 기준 인계 방향 보정 · {len(aligned)}건')
 
         design, roll_acquisition = repair_roll_acquisition(design, blocking_source, job['duration'])
         if roll_acquisition:
@@ -661,6 +642,17 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         if clearance:
             job.setdefault('directionAdjustments', []).extend(clearance)
             emit('log', f'[previs-motion] 원문 통로 비켜서기 · {len(clearance)}명')
+        from .source_camera_cues import apply_source_camera_cues
+        from ..scene.scene_contract import SceneValidationError, validate_scene as validate_final_timeline
+        candidate = deepcopy(design)
+        if camera_cues := apply_source_camera_cues(candidate, blocking_source, job.get('scenarioDirection')):
+            try:
+                design = validate_final_timeline(candidate, job['duration'])
+            except SceneValidationError as error:
+                record_previs_validation_skip(job, 'source_camera_cues', error.issues, emit)
+            else:
+                job.setdefault('cameraReframePlan', []).extend(camera_cues)
+                emit('log', f'[previs-camera] 원문 매크로·후방 추적·화면 이탈 반영 · {len(camera_cues)}건')
         from .source_camera_cues import include_full_shot_interaction_partners, preserve_profile_tracking_gait
 
         full_shot_changes = include_full_shot_interaction_partners(design, blocking_source)
@@ -668,6 +660,45 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         if full_shot_changes:
             job.setdefault('cameraReframePlan', []).extend(full_shot_changes)
             emit('log', f'[previs-camera] 측면 전신 구도 반영 · {len(full_shot_changes)}개 구간')
+    if job.get('previsExecution') == 'spatial_v1' and not resume_prepared:
+        from .spatial_preflight import check_space_before_blender
+
+        missing = check_space_before_blender(job, design, blocking_source)
+        from .spatial_coverage import assess_coverage, source_coverage
+        geometry = (design.get('spatialContext') or {}).get('setGeometry') or {}
+        semantic = job.get('spatialDesignForExecution') or job.get('spatialRawDesign')
+        coverage = job.get('requiredSpatialCoverage') or source_coverage(blocking_source)
+        if semantic:
+            subjects = {row['id']:row for row in design['subjects']}
+            refs = [{'area':row['area'],'id':row['id'],'kind':'registered',
+                     'label':subjects[row['id']]['label']} for row in geometry.get('environmentRefs', ())
+                    if row['id'] in subjects]
+            declared = {**semantic, 'areas':geometry.get('areas', ()),
+                        'environment':[*geometry.get('environment', ()), *refs],
+                        'shots': geometry.get('camera', ())}
+            design_camera = {'beats': [{'card':s.get('sourceCard',index), 'camera':s['camera']}
+                                       for index,s in enumerate(design['scenes'])]}
+            checks = assess_coverage(declared, coverage, direction=design_camera)
+            if (job.get('spatialImplementation') or {}).get('topologySkip'):
+                for row in checks:
+                    if row['kind'] == 'connected_travel':
+                        row.update(status='skipped', reason='room_connection_unconfirmed')
+            report = job.setdefault('spatialCoverage', {})
+            report['executionChecks'] = checks
+            statuses = {row['status'] for row in checks}
+            report['status'] = ('missing' if 'missing' in statuses else
+                                'incomplete' if 'skipped' in statuses else 'represented')
+            missing.extend({**row,'kind':'required_spatial_coverage','requirement':row['kind']}
+                           for row in checks if row['status'] == 'missing')
+        if missing:
+            from .spatial_phases import record_execution
+            record_execution(job, design, space_issues=missing)
+            if job.get('previsPartialExecution'):
+                record_previs_validation_skip(job, 'spatial_preflight', missing, emit)
+            else:
+                job['sceneRenderGate'] = {'status': 'blocked_spatial_preflight', 'issues': missing}
+                emit('checkpoint', None)
+                raise SceneQualityGateError('Blender 실행 전에 필수 공간·촬영 대상 누락을 확인했습니다.')
     gate_required_locomotion(job, blocking_source, design, emit)
     if not resume_prepared:
         from .hybrid_motion import prepare_motion
@@ -717,9 +748,8 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         coverage.update(status='issues_found' if final_gaps else 'no_gaps_detected', issues=final_gaps,
                         requiredEvents=required_event_coverage(
                             job.get('sourceRequiredEvents', ()), raw_direction, design, source=blocking_source))
-    if not resume_prepared or timing_changes or not (job.get('requiredEventTrace') or {}).get('attempts'):
-        from .event_trace import record_execution as trace_execution
-        trace_execution(job, blocking_source, design)
+    from .event_trace import record_execution as trace_execution
+    trace_execution(job, blocking_source, design, resume=resume_prepared)
     emit('checkpoint', None)
     # Compare the executed tracks with the spatial plan actually submitted to Blender.
     # Source requirements and evaluated measurements are still audited independently.
@@ -1046,7 +1076,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         # Retry only from a settled scene with measured or source-backed failures.
         feedback = causal_feedback or critical
         if job.get('previsPartialExecution'):
-            keys = ('path', 'kind', 'reason', 'subject', 'target', 'sourceCard', 'action')
+            keys = ('path', 'kind', 'reason', 'eventId', 'subject', 'target', 'sourceCard', 'action', 'start', 'end')
             fingerprint = {tuple(str(row.get(key, '')) for key in keys) for row in feedback}
             if any(fingerprint == {tuple(str(row.get(key, '')) for key in keys)
                                    for row in attempt.get('issuesBefore', ())} for attempt in attempts):
