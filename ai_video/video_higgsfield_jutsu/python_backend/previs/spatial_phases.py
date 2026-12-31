@@ -202,7 +202,7 @@ def hydrate_direction(direction, source=''):
         row.setdefault('yaw', None)
 
     from ..scene.scene_relations import source_support_placements
-    placements = source_support_placements(result, source)
+    placements = source_support_placements(result, source) if subjects else ()
     for card, relation in placements:
         if card != 0:
             continue
@@ -212,7 +212,8 @@ def hydrate_direction(direction, source=''):
             relations.append(relation)
 
     from ..layout.prop_layout import place_opening_interactions
-    place_opening_interactions(result, source, inferred_positions)
+    if subjects:
+        place_opening_interactions(result, source, inferred_positions)
 
     from ..scene.scene_execution_audit import source_locomotion_events
     from ..scene.scene_execution_links import _is_clause_subject, _mentions_entity
