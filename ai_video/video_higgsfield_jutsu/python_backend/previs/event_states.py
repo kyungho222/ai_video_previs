@@ -7,10 +7,10 @@ from ..scenario.sections import mask_dialogue
 
 INSTRUCTIONS = (
     ' Return eventStates for every essential source action and state change, including acquisition and presentation. '
-    'Reuse the supplied eventId when the event is listed in sourceEventStates or sourceBlockingRequirements. '
+    'Treat sourceEventStates as Python hints. The original card controls actor, action and target. Ignore conflicting hints; reuse source-backed IDs. '
     'Every row needs the zero-based sourceCard, verbatim sourceQuote, registered actor and target or null, '
     'recipient or null, action, and explicit startState and endState facts. Use registered IDs for entity and '
-    'relational values. Use null for no owner. Describe what changes, even if the beat uses a coarse proxy. '
+    'relational values. Use null for no owner. Keep area, support, nearby object and camera targets distinct. Touch and adjustment preserve support, attachment and custody. Explicit acquisition, release or transfer changes custody. '
     'Do not put a later acquisition into initialOwnership. Separate a load-bearing support from a backrest. '
     'Use support=floor for floor seating and backrest=<registered object> for back orientation. '
     'For taking out and holding an object toward another subject, use action=present and model owner null to '
@@ -53,18 +53,97 @@ def use_event_owned_actions(schema):
     schema['properties'] = {'eventStates': fields['eventStates'], **fields}
 
 
-def attach_event_actions(direction):
+AREA_TARGET_ACTIONS = frozenset(('walk', 'run', 'move', 'enter', 'exit', 'cross', 'pass_by', 'look', 'turn'))
+CAMERA_TARGET_ACTIONS = frozenset(('look', 'turn', 'turn_body', 'wave', 'wave_both'))
+
+
+def repair_source_event_targets(direction, area_ids, source):
+    """Resolve semantic targets without assigning a new support or shooting subject."""
+    import re
+    from ..scene.scene_intent import source_quote_match
+
+    cards = source_scene_sections(source) or [{'text': source}]
+    changes = []
+    camera_body_turn = re.compile(
+        r'(?:카메라|렌즈)(?:를|을)?\s*(?:쪽으로|향해|향하여)\s*(?:몸(?:을)?|상체(?:를)?)\s*돌'
+        r'|\bturn\w*\s+(?:(?:his|her|their|the)\s+)?(?:body\s+)?'
+        r'(?:toward(?:s)?|to face)\s+(?:the\s+)?camera\b', re.I)
+    for event in direction.get('eventStates') or ():
+        if not isinstance(event, dict):
+            continue
+        card, target, proof = (event.get(key) for key in ('sourceCard', 'target', 'sourceQuote'))
+        if (type(card) is not int or not 0 <= card < len(cards)
+                or not source_quote_match(proof, mask_dialogue(cards[card]['text']))):
+            continue
+        if event.get('action') == 'sit' and isinstance(target, str):
+            floor_alias = (any(target == f'{area}_floor' for area in area_ids)
+                           and re.search(r'바닥|지면|\b(?:floor|ground)\b', proof, re.I))
+            if target in area_ids or floor_alias:
+                event['target'] = None
+                for action in event.get('actions') or ():
+                    if isinstance(action, dict) and action.get('action') == 'sit' and action.get('target') == target:
+                        action['target'] = None
+                changes.append({'eventId': event.get('eventId'), 'before': target, 'after': None,
+                                'reason': 'location_is_not_posture_support', 'sourceQuote': proof})
+        if event.get('action') in ('turn', 'turn_body') and camera_body_turn.search(proof):
+            for action in event.get('actions') or ():
+                if (isinstance(action, dict) and action.get('action') in ('turn', 'turn_page')
+                        and action.get('target') in (None, 'camera')
+                        and action.get('subject') in (None, event.get('actor'))):
+                    before = action['action']
+                    if before == 'turn' and action.get('target') == 'camera' and target == 'camera':
+                        continue
+                    action.update(action='turn', target='camera')
+                    event['target'] = 'camera'
+                    changes.append({'eventId': event.get('eventId'), 'before': before, 'after': 'turn',
+                                    'reason': 'source_body_turn_to_camera', 'sourceQuote': proof})
+    return changes
+
+
+def remove_foreign_card_beats(direction, source):
+    """Remove only empty copies with literal evidence in their actual card."""
+    from ..scene.scene_intent import source_quote_match
+
+    cards = source_scene_sections(source)
+    beats = direction.get('beats') or []
+    quotes = [(beat.get('continuity') or {}).get('sourceQuote') for beat in beats]
+    valid = {quote for beat, quote in zip(beats, quotes) if isinstance(quote, str)
+             and type(beat.get('card')) is int and 0 <= beat['card'] < len(cards)
+             and source_quote_match(quote, cards[beat['card']]['text'])}
+    verified_cards = {beat['card'] for beat, quote in zip(beats, quotes)
+                      if type(beat.get('card')) is int and 0 <= beat['card'] < len(cards)
+                      and (beat.get('actions') or isinstance(quote, str) and source_quote_match(quote, cards[beat['card']]['text']))}
+    changes, retained = [], []
+    for beat, quote in zip(beats, quotes):
+        card = beat.get('card')
+        if (isinstance(quote, str) and quote in valid and type(card) is int and card in verified_cards
+                and not beat.get('actions') and not source_quote_match(quote, cards[card]['text'])):
+            changes.append({'reason': 'duplicate_foreign_card_beat', 'sourceCard': card, 'sourceQuote': quote})
+        else:
+            retained.append(beat)
+    direction['beats'] = retained
+    return changes
+
+
+def attach_event_actions(direction, *, source=None):
     """Project event-owned actions into their authored beat without inferring new actions."""
     by_card = {}
     for beat in direction.get('beats', []):
         if isinstance(beat, dict) and type(beat.get('card', 0)) is int:
             beat.setdefault('actions', [])
             by_card.setdefault(beat.get('card', 0), []).append(beat)
+    from ..scene.scene_intent import source_quote_match
+
+    cards = (source_scene_sections(source) or [{'text': source}]) if source else []
     issues = []
     for event in direction.get('eventStates') or []:
         if not isinstance(event, dict):
             continue
         ident, card = event.get('eventId'), event.get('sourceCard')
+        if cards and (type(card) is not int or not 0 <= card < len(cards)
+                      or not source_quote_match(event.get('sourceQuote'), mask_dialogue(cards[card]['text']))):
+            issues.append({'eventId': ident, 'reason': 'event_source_or_card_mismatch'})
+            continue
         actions = event.get('actions')
         if not isinstance(actions, list) or not actions:
             issues.append({'eventId': ident, 'reason': 'missing_event_actions'})
@@ -72,6 +151,11 @@ def attach_event_actions(direction):
         for action in actions:
             slot = action.get('beatIndex') if isinstance(action, dict) else None
             subject = (action.get('subject') or event.get('actor')) if isinstance(action, dict) else None
+            if (cards and type(slot) is int and slot > 0 and len(by_card.get(card, ())) == 1
+                    and subject == event.get('actor')):
+                issues.append({'eventId': ident, 'reason': 'unambiguous_local_beat_recovered',
+                               'sourceCard': card, 'before': slot, 'after': 0})
+                slot = 0
             if (not isinstance(ident, str) or not ident or type(card) is not int or type(slot) is not int
                     or not 0 <= slot < len(by_card.get(card, [])) or not isinstance(action.get('action'), str)
                     or not isinstance(subject, str)):
@@ -148,7 +232,9 @@ def source_expectations(source, registry, events):
     people = [s for s in registry if s.get('kind') == 'human']
     props = [s for s in registry if s.get('kind') == 'prop']
     rows = [dict(eventId=r['eventId'], sourceCard=r['sourceCard'], sourceQuote=r['sourceQuote'],
-                 actor=r['subject'], target=r.get('target'), action=r['action'], acceptableActions=r.get('acceptableActions')) for r in events]
+                 actor=r['subject'], target=r.get('target'), action=r['action'], acceptableActions=r.get('acceptableActions'),
+                 **{key: r[key] for key in ('passageDirection', 'camera', 'returnToOrigin') if key in r})
+            for r in events]
     sections = source_scene_sections(source) or [{'text': source}]
     for row in rows:
         if row['action'] == 'sit':
@@ -200,13 +286,13 @@ def bind_events(events, actions, initial=()):
         else:
             issues.append({'eventId': ident, 'reason': 'implementing_action_missing'})
     for _, event in sorted(ordered, key=lambda item: item[0]):
-        for fact in event['startState']:
+        for fact in event.get('startState') or ():
             key = (fact['entity'], fact['property'].strip().lower())
             if key in facts and facts[key] != fact['value']:
                 issues.append({'eventId': event['eventId'], 'reason': 'preceding_state_conflict'})
                 break
         else:
-            for fact in event['endState']:
+            for fact in event.get('endState') or ():
                 facts[(fact['entity'], fact['property'].strip().lower())] = fact['value']
     return bindings, issues
 
@@ -239,7 +325,7 @@ def direction_actions(direction):
             for action in beat.get('actions') or () if isinstance(action, dict)]
 
 
-def assess_states(authored, expected, direction, source, registry):
+def assess_states(authored, expected, direction, source, registry, *, area_ids=(), sparse=False):
     from ..scene.scene_intent import source_quote_match
 
     cards = source_scene_sections(source) or [{'text': source}]
@@ -247,12 +333,15 @@ def assess_states(authored, expected, direction, source, registry):
     by_id = {row['eventId']: row for row in expected}
     issues, accepted = [], []
     seen = set()
+    represented = set()
     for row in authored if isinstance(authored, list) else ():
         if not isinstance(row, dict):
             continue
         ident = row.get('eventId')
         card, actor, target, recipient = (row.get(k) for k in ('sourceCard', 'actor', 'target', 'recipient'))
         required = by_id.get(ident) if isinstance(ident, str) else None
+        if required:
+            represented.add(ident)
         reason = None
         if not isinstance(ident, str) or not ident or ident in seen:
             reason = 'invalid_or_duplicate_event_id'
@@ -260,8 +349,12 @@ def assess_states(authored, expected, direction, source, registry):
             reason = 'event_source_or_card_mismatch'
         elif not isinstance(row.get('action'), str) or not row['action'].strip() or any(
             value is not None and (not isinstance(value, str) or value not in objects)
-            for value in (actor, target, recipient)
-        ) or actor is None:
+            for value in (actor, recipient)
+        ) or actor is None or (target is not None and (
+            not isinstance(target, str) or target not in objects
+            and not (target in area_ids and row['action'] in AREA_TARGET_ACTIONS)
+            and not (target == 'camera' and row['action'] in CAMERA_TARGET_ACTIONS)
+        )):
             reason = 'event_entity_or_action_missing'
         elif required and any(required.get(k) is not None and required[k] != row.get(k)
                               for k in ('actor', 'target', 'recipient', 'sourceCard')):
@@ -271,11 +364,14 @@ def assess_states(authored, expected, direction, source, registry):
         elif required and not (source_quote_match(row['sourceQuote'], required['sourceQuote'])
                                or source_quote_match(required['sourceQuote'], row['sourceQuote'])):
             reason = 'required_event_evidence_mismatch'
+        inherited_start = []
+        if not reason and sparse and 'startState' not in row and required and required['action'] == 'present':
+            inherited_start = [{'entity': target, 'property': 'owner', 'value': None}]
         fact_sets = {}
         if not reason:
             for phase in ('startState', 'endState'):
-                facts = row.get(phase)
-                if not isinstance(facts, list) or not facts:
+                facts = row.get(phase, inherited_start if sparse and phase == 'startState' else None)
+                if not isinstance(facts, list) or not sparse and not facts:
                     reason = 'missing_state'
                     break
                 fact_map = {}
@@ -308,11 +404,11 @@ def assess_states(authored, expected, direction, source, registry):
                 or recipient is not None and end[(target, 'presentation')] != recipient):
             issues.append({'eventId': ident, 'reason': 'acquisition_or_presentation_state_missing'})
         else:
-            accepted.append({**row, 'acceptableActions': (required or {}).get('acceptableActions')})
+            accepted.append({'startState': inherited_start, **row, 'acceptableActions': (required or {}).get('acceptableActions')})
     bindings, binding_issues = bind_events(accepted, direction_actions(direction), direction.get('initialOwnership') or ())
     issues.extend(binding_issues)
     issues.extend({'eventId': row['eventId'], 'reason': 'required_event_state_missing'}
-                  for row in expected if row['eventId'] not in seen)
+                  for row in expected if row['eventId'] not in represented)
     return {'status': 'issues_found' if issues else 'verified' if accepted else 'no_events', 'bindings': bindings, 'expected': expected,
             'authored': authored if isinstance(authored, list) else [], 'accepted': accepted, 'issues': issues}
 
@@ -383,6 +479,123 @@ def reconcile_states(audit, direction):
     audit['remainingIssues'] = [r for r in audit['remainingIssues']
                                 if r['reason'] not in ('implementing_action_missing', 'preceding_state_conflict')] + problems
     audit['status'] = 'issues_found' if audit['remainingIssues'] else 'corrected' if corrections else audit['status']
+
+
+def restore_event_continuity(direction, audit, source):
+    """Project bound event goals into the existing per-beat verification contract."""
+    from ..scene.scene_contract import action_channel
+    from ..scene.scene_intent import non_owning_hand_action, source_quote_match
+    from ..scene.scene_relations import source_has_coordinates
+    from .posture_support import _valid_target
+
+    cards = source_scene_sections(source) or [{'text': source}]
+    beats = direction.get('beats') or []
+    objects = {row['id']: row for row in direction.get('subjects', ())}
+    events = {row['eventId']: row for row in audit.get('resolved', ())}
+    blocked = {row['eventId'] for row in audit.get('remainingIssues', ())
+               if row.get('reason') == 'preceding_state_conflict'}
+    actions = [(index, action) for index, beat in enumerate(beats)
+               for action in beat.get('actions') or () if isinstance(action, dict)]
+    finishing = {}
+    for ident, index in audit.get('bindings', {}).items():
+        if ident in blocked or ident not in events or not 0 <= index < len(actions):
+            continue
+        event = events[ident]
+        quote, card = event['sourceQuote'], event['sourceCard']
+        if (not isinstance(quote, str) or type(card) is not int or not 0 <= card < len(cards)
+                or quote not in source or not source_quote_match(quote, mask_dialogue(cards[card]['text']))):
+            continue
+        beat, bound_action = actions[index]
+        event_actions = [(slot, action) for slot, action in actions
+                         if beats[slot].get('card') == card and ident in (action.get('eventIds') or ())]
+        last = max((slot for slot, _ in event_actions), default=beat)
+        finishing.setdefault(last, []).append((event, bound_action, event_actions))
+
+    custody = {}
+    for link in direction.get('initialOwnership') or ():
+        quote = link.get('evidence')
+        owner, prop = link.get('owner'), link.get('prop')
+        if (isinstance(quote, str) and quote.strip() and quote in cards[0]['text']
+                and owner in objects and prop in objects and objects[prop]['kind'] == 'prop'
+                and not non_owning_hand_action(quote)):
+            custody[prop] = {'owner': owner, 'prop': prop, 'sourceQuote': quote}
+
+    changes = []
+    for slot, beat in enumerate(beats):
+        continuity = beat.get('continuity') or {}
+        if continuity.get('mode', 'continue') != 'continue':
+            custody.clear()
+        last_root = {}
+        last_hold = {}
+        for action in beat.get('actions') or ():
+            if not isinstance(action, dict):
+                continue
+            subject, target = action.get('subject'), action.get('target')
+            if isinstance(subject, str) and action_channel(action.get('action'), action.get('bodyPart')) in ('movement', 'posture'):
+                last_root[subject] = action
+            if action.get('action') == 'hold' and isinstance(target, str):
+                last_hold[target] = action
+                if action.get('ownership') in ('release', 'transfer'):
+                    custody.pop(target, None)
+        endpoints = []
+        for event, bound, linked in finishing.get(slot, ()):
+            actor, quote = event['actor'], event['sourceQuote']
+            end = {(fact['entity'], fact['property'].strip().lower()): fact['value']
+                   for fact in event['endState']}
+            event_actions = [action for _, action in linked] or [bound]
+            if not non_owning_hand_action(quote):
+                for (prop, prop_field), owner in end.items():
+                    if (prop_field != 'owner' or prop not in objects or objects[prop]['kind'] != 'prop'
+                            or owner not in objects and owner is not None):
+                        continue
+                    holds = [action for action in event_actions if action.get('action') == 'hold'
+                             and action.get('target') == prop]
+                    if not holds or (prop in last_hold and last_hold[prop] is not holds[-1]):
+                        continue
+                    final_hold = holds[-1]
+                    if owner is None:
+                        if final_hold.get('ownership') == 'release':
+                            custody.pop(prop, None)
+                    elif final_hold.get('subject') == owner and final_hold.get('ownership') != 'release':
+                        custody[prop] = {'owner': owner, 'prop': prop, 'sourceQuote': quote}
+            if continuity.get('mode', 'continue') != 'continue' or last_root.get(actor) is not bound:
+                continue
+            position = bound.get('position')
+            support = end.get((actor, 'support'))
+            endpoint = {'subject': actor, 'position': None, 'target': None, 'offset': None, 'sourceQuote': quote}
+            if (bound.get('action') in ('walk', 'run', 'move', 'fly')
+                    and isinstance(position, list) and source_has_coordinates(quote, position, source)):
+                endpoint['position'] = position[:]
+            elif (bound.get('action') == 'sit' and support and support == bound.get('target')
+                  and _valid_target(objects, actor, support, 'sit', False)
+                  and _mentions_entity(quote, objects[support])):
+                endpoint['target'] = support
+            else:
+                continue
+            endpoints.append(endpoint)
+
+        if not endpoints and not custody:
+            continue
+        if not isinstance(beat.get('continuity'), dict):
+            beat['continuity'] = {}
+        continuity = beat['continuity']
+        continuity.setdefault('mode', 'continue')
+        continuity.setdefault('sourceQuote', None)
+        continuity.setdefault('outcome', beat.get('intent') or '')
+        existing_ends = continuity.setdefault('endStates', [])
+        existing_held = continuity.setdefault('heldAfter', [])
+        for key, field, rows, existing in (
+            ('endStates', 'subject', endpoints, existing_ends),
+            ('heldAfter', 'prop', custody.values(), existing_held),
+        ):
+            occupied = {row.get(field) for row in existing if isinstance(row, dict)}
+            for row in rows:
+                if row[field] in occupied:
+                    continue
+                existing.append(row.copy())
+                occupied.add(row[field])
+                changes.append({'beat': slot, 'field': key, field: row[field], 'sourceQuote': row['sourceQuote']})
+    return changes
 
 
 def record_execution_states(job, plan, holds, runtime):

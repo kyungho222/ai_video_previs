@@ -1216,7 +1216,8 @@ def _inside_single_room_camera(position, target, rooms, *, margin=.20):
 
 def _scene_connected_camera_pose(scene, camera, position, target, points, stage, prior, *, keep_angle,
                                   focus_roots=(), destination_rooms=(), preferred=None, previous_ray=None, rear_track=None,
-                                  heads_only=False, outside_points=(), path_probes=(), static_occluders=()):
+                                  heads_only=False, outside_points=(), path_probes=(), static_occluders=(),
+                                  minimum_lens=None, preferred_only=False):
     """Fit inside the set, with a limited angle search only for inferred views."""
     from bpy_extras.object_utils import world_to_camera_view
     from mathutils import Quaternion, Vector
@@ -1333,7 +1334,7 @@ def _scene_connected_camera_pose(scene, camera, position, target, points, stage,
         excursion = max((max(abs(point.x - .5), abs(point.y - .5)) for point in projections), default=.48)
         if excursion > .48:
             lens = intended_lens * .479 / excursion
-            if lens < (6. if passage else 12.):
+            if lens < max(minimum_lens or 0., 6. if passage else 12.):
                 return None
             camera.data.lens = lens
             bpy.context.view_layer.update()
@@ -1365,6 +1366,8 @@ def _scene_connected_camera_pose(scene, camera, position, target, points, stage,
                 fitted = evaluate(candidate, recenter, crossing)
                 if fitted:
                     return fitted
+    if preferred_only:
+        return None
     factors = (1., .84, .72, .60, .50, .41, .33, .26, .20)
     if destination_rooms:
         factors = (1., 1.25, 1.5, 1.8, 2.2, 2.7, *factors[1:])
@@ -1738,10 +1741,11 @@ def _scene_build_camera(scene, rigs, plan):
                     if (continuous and actors and previous_position is not None and rect
                             and all(rect[0] < p.x < rect[2] and rect[1] < p.y < rect[3]
                                     for p in (previous_position, position))):
-                        scenic_origins[index] = (previous_position.copy(), camera.data.lens)
+                        scenic_origins[index] = (previous_position.copy(), camera.data.lens, previous_target.copy())
                     else:
-                        scenic_origins[index] = (position.copy(), 28.)
-                position, initial_lens = scenic_origins[index]
+                        aim = previous_target.copy() if continuous and previous_target is not None else None
+                        scenic_origins[index] = (position.copy(), 28., aim)
+                position, initial_lens, prior_aim = scenic_origins[index]
             weight = min(1., max(0., (progress-holding)/max(.90-holding,.08)))
             weight = weight*weight*(3.-2.*weight)
             if scenic_shot['mode']=='pan_to_space' and actors:
@@ -1749,6 +1753,15 @@ def _scene_build_camera(scene, rigs, plan):
                 start_target = sum(points, Vector((0., 0., 0.))) / len(points)
                 if (position - start_target).length > .2:
                     destination = start_target.lerp(destination, weight)
+            elif scenic_shot['mode'] == 'pan_to_space' and prior_aim is not None:
+                # Preserve pitch as well as yaw when the outgoing shot has
+                # no actor to supply a look target.
+                start_ray, end_ray = prior_aim - position, destination - position
+                if min(start_ray.length, end_ray.length) > .2:
+                    rotation = start_ray.rotation_difference(end_ray)
+                    from mathutils import Quaternion
+                    ray = Quaternion().slerp(rotation, weight) @ start_ray.normalized()
+                    destination = position + ray * end_ray.length
             camera.location = position
             camera.rotation_euler = (destination-position).to_track_quat('-Z','Y').to_euler()
             camera.data.lens = initial_lens + (40-initial_lens)*weight if scenic_shot['mode']=='pan_to_space' else 32
@@ -2068,6 +2081,45 @@ def _scene_build_camera(scene, rigs, plan):
                             if has_aperture_route and last_connected_position is not None else None)
             fixed = setup['movement'] in ('locked', 'pan') and blend >= 1
             fitted = connected_locks.get(lock_key) if fixed else None
+            axial_move = (setup['movement'] in ('push', 'pull') and not has_aperture_route
+                          and last_connected_position is not None and previous_target is not None
+                          and not reframe
+                          and previous_setup['framing'] == setup['framing']
+                          and set(previous_setup['focus']) == set(setup['focus'])
+                          and not any(policy.get(flag) for flag in ('lockAzimuth', 'authoredViewPath', 'stageFront'))
+                          and abs(setup['end_azimuth'] - setup['azimuth']) < .01)
+            if axial_move:
+                # Start the dolly on the last visible ray, including a preceding
+                # fixed shot whose in-room fit changed its original angle.
+                ray = last_connected_position - previous_target
+                if ray.length > .01:
+                    start_position, start_target = transition_origins[index]
+                    start_distance = (start_position - start_target).length
+                    phase = u * u * (3. - 2. * u)
+                    desired_distance = (start_distance * (1. - .23 * phase) if setup['movement'] == 'push'
+                                        else _scene_camera_pull(start_distance, phase))
+                    advance = desired_distance - ray.length
+                    if setup['movement'] == 'push':
+                        advance = min(0., advance)
+                    else:
+                        advance = max(0., advance)
+                    advance = max(-.12, min(.12, advance))
+                    lens_limit = last_connected_lens * .97
+                    # Prefer an optically stable, smaller move over selecting a
+                    # new side of the room on every frame.
+                    for fraction in (1., .5, .25, 0.):
+                        candidate = target + ray.normalized() * (ray.length + advance * fraction)
+                        camera.data.lens = last_connected_lens
+                        fitted = _scene_connected_camera_pose(
+                            scene, camera, candidate, target, visible_points, stage, last_connected_position,
+                            keep_angle=True, focus_roots=roots, preferred=candidate,
+                            minimum_lens=lens_limit, preferred_only=True)
+                        if fitted:
+                            break
+                    if not fitted:
+                        camera.data.lens = 50
+                        motion_warnings.append({'frame': frame, 'shot': index,
+                                                'reason': 'axial_camera_fit_unavailable'})
             fixed_coverage = fixed and setup['movement'] == 'locked' and not has_aperture_route
             if (strict_lock or fixed_coverage) and fitted is None and lock_key not in connected_envelope_attempted:
                 connected_envelope_attempted.add(lock_key)
@@ -4316,7 +4368,8 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
     environment_validation=validate_environment_execution(plan,screen_composition['samples'], rest_dimensions=rest_dimensions,
                                                           excluded_by_frame=excluded_by_frame,
                                                           contact_checks=screen_composition['contactValidation']['checks'])
-    continuity_validation=validate_execution_continuity(plan,screen_composition['samples'])
+    continuity_validation=validate_execution_continuity(plan,screen_composition['samples'],
+                                                        grip_history=grip_history)
     _measured_at=_phase_clock.perf_counter()
     scene.frame_set(1)
     final_positions = world_positions()

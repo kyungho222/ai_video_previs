@@ -86,7 +86,33 @@ function showPlanOverview(plan) {
   }));
 }
 
+function showDesignScore(result) {
+  const panel = byId("design-score");
+  panel.hidden = !["completed", "failed", "expired", "cancelled"].includes(result?.state);
+  if (panel.hidden) return;
+
+  const trace = result.checks?.requiredEventTrace;
+  const sourceEvents = (trace?.events ?? []).filter(event => event.origin === "source");
+  const finalEvents = trace?.attempts?.at(-1)?.events;
+  const finalById = new Map((finalEvents ?? []).map(event => [event.eventId, event]));
+  const total = sourceEvents.length;
+  if (!total || !trace.initialDesignRecorded || !finalEvents ||
+      !sourceEvents.every(event => finalById.has(event.eventId))) {
+    show("design-score-value", "산정 불가");
+    show("design-score-detail", total ? "최초 설계와 최종 실행 트랙의 검증 기록이 모두 필요합니다." :
+      "검증 기록에서 확인된 원문 필수 사건이 없습니다.");
+    return;
+  }
+
+  const designed = sourceEvents.filter(event => event.design?.status === "represented").length;
+  const linked = sourceEvents.filter(event => finalById.get(event.eventId).status === "represented").length;
+  const score = Math.round(50 * (designed + linked) / total);
+  show("design-score-value", score + " / 100");
+  show("design-score-detail", `최초 설계 반영 ${designed}/${total}건 · 최종 실행 연결 ${linked}/${total}건`);
+}
+
 function showDesign(result) {
+  showDesignScore(result);
   show("model-input", result.designInput, placeholders["model-input"]);
   const raw = result.initialResponse;
   const resolved = result.resolvedResponse;
@@ -161,6 +187,7 @@ form.addEventListener("submit", event => {
     show("job-id", "");
     show("plan-summary", "");
     showPlanOverview();
+    showDesignScore();
     show("render-job-id", "");
     for (const [id, text] of Object.entries(placeholders)) show(id, text);
     status("설계 요청 접수 중");

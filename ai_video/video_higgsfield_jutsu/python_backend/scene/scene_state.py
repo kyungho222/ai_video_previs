@@ -224,8 +224,25 @@ def _measure_source_flow_state(plan, scene, actor, semantic, frames):
         if contact is None or not surface.get('footprint') or not isinstance(surface.get('height'), (int, float)):
             return result
         height_error = abs(contact[2] - surface['height'])
-        matches = (sample.get('state', {}).get('posture') == 'sit' and error <= .08 and height_error <= .05
-                   and _surface_contains(contact, surface['footprint']))
+        state = sample.get('state') or {}
+        seated = state.get('posture') == 'sit'
+        if (not seated and state.get('action') == 'sit' and state.get('target') == target
+                and state.get('phase', 0.) >= .95):
+            # The final visible frame can still carry the in-flight posture label.
+            sit_tracks = [track for track in plan['tracks'] if track['subject'] == actor
+                          and track['action'] == 'sit' and track.get('target') == target
+                          and track['start'] <= frame['time'] < track['end']]
+            if len(sit_tracks) == 1:
+                start = sit_tracks[0]['start']
+                opening = min(frames, key=lambda row: abs(row['time'] - start))
+                first = next((row for row in opening['subjects'] if row['id'] == actor), {})
+                initial_pelvis = (first.get('joints') or {}).get('Pelvis')
+                final_pelvis = (sample.get('joints') or {}).get('Pelvis')
+                if initial_pelvis and final_pelvis and abs(opening['time'] - start) <= 1/24 + 1e-6:
+                    drop = initial_pelvis[2] - final_pelvis[2]
+                    result['pelvisDropMetres'] = drop
+                    seated = drop >= .12
+        matches = seated and error <= .08 and height_error <= .05 and _surface_contains(contact, surface['footprint'])
         result['supportHeightError'] = height_error
     elif kind == 'upright':
         joints = sample.get('joints') or {}

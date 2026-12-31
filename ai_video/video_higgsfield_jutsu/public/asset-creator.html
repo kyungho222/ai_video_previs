@@ -116,7 +116,7 @@
   }
 </style>
 <link rel="stylesheet" href="./workspace-shortcuts.css?v=workspace-nav">
-<script type="module" src="./workspace-shortcuts.js?v=workspace-nav"></script>
+<script type="module" src="./workspace-shortcuts.js?v=remove-previs-upload"></script>
 </head>
 <body>
 <div class="page">
@@ -159,7 +159,11 @@
         </div>
       </fieldset>
       <label for="image-style">이미지 스타일</label>
-      <select id="image-style" name="style"><option value="photo">실사</option></select>
+      <select id="image-style" name="style">
+        <option value="photo">실사</option>
+        <option value="animation_2d">애니메이션2D</option>
+        <option value="animation_3d">애니메이션3D</option>
+      </select>
       <div id="character-photo-options">
         <label for="character-photo">참조 인물 사진 (선택)</label>
         <input type="file" id="character-photo" accept="image/jpeg,image/png,image/webp" multiple
@@ -459,8 +463,9 @@
     .then((config) => {
       profiles = config.profiles;
       if (config.styles?.length) {
+        const selectedStyle = styleSelect.value;
         styleSelect.replaceChildren(...config.styles.map(({id, label}) => new Option(label, id)));
-        styleSelect.value = config.defaultStyle;
+        styleSelect.value = config.styles.some(({id}) => id === selectedStyle) ? selectedStyle : config.defaultStyle;
       }
       document.querySelector("#model").textContent = [config.model, config.quality].filter(Boolean).join(" · ");
       if (config.database) {

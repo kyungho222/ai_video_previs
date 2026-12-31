@@ -733,6 +733,10 @@ def execution_sample_frames(plan, first, last, fps=24):
                 *(row for row in (plan.get('executionLinks') or {}).get('requirements', ())
                   if row['kind'] in ('oral_pickup','ground_roll'))]:
         start, end = row['start'], row['end']
+        # A rounded start may land before a fractional-frame boundary.
+        # Include the first rendered frame inside the interval as evidence.
+        inside = first + _scene_math.ceil(start * fps - 1e-9)
+        frames.add(max(first, min(last, inside)))
         for time in (start, (start + end) / 2, end):
             frame = int(round(time * fps)) + first
             frames.update((max(first, min(last, frame)), max(first, min(last, frame - 1))))
@@ -1173,7 +1177,7 @@ def _measure_spatial_path_progress(plan,frames,check):
               endpointError=end_error)
 
 
-def validate_execution_continuity(plan,frames):
+def validate_execution_continuity(plan,frames,*,grip_history=()):
     """Independent execution checks: no AI requirements needed to measure state."""
     checks=[];subjects={s['id']:s for s in plan['subjects']}
     if not frames and (plan.get('initialOwnership') or plan.get('executionConstraints',{}).get('distances') or any(
@@ -1223,7 +1227,13 @@ def validate_execution_continuity(plan,frames):
             released=any(t['subject']==link['prop'] and t['start']<=time and t['action'] in ('move','fly','fall') for t in plan['tracks'])
             released=released or any(t.get('target')==link['prop'] and (t['end'] if t.get('releaseTarget') and t.get('ownership')=='release' else t['start'])<=time and
                 (t.get('ownership')=='release' or (t.get('ownership')=='transfer' and t['subject'] in prop.get('ownership',[]))) for t in plan['tracks'])
-            if released or prop.get('bodyAttachment')==link['owner']:continue
+            # Once the original owner physically handed the prop over, a
+            # recipient's later placement must not restore the opening grip.
+            transferred = any(change['prop'] == link['prop'] and change['time'] <= time + 1e-6
+                              and change.get('evidence') == 'measured_hand_contact'
+                              and link['owner'] in change['before'] and change['after']
+                              and link['owner'] not in change['after'] for change in grip_history)
+            if released or transferred or prop.get('bodyAttachment')==link['owner']:continue
             hand=owner.get('joints',{}).get('L_Hand' if link['hand']=='left' else 'R_Hand')
             bounds=prop.get('worldBounds');center=[(a+b)/2 for a,b in zip(bounds['min'],bounds['max'])] if bounds else None
             error=_scene_math.dist(hand,center) if hand and center else None

@@ -1412,7 +1412,13 @@ def _explicit_cast_identities(source, visual_source):
                  if any(re.fullmatch(_LABELLED_CAST_NAME, name) for name in match.groups())
                  and all(valid(name) for name in match.groups())
                  for name in match.groups())
-    for name in (*speakers, *pairs):
+    # A performer named by a role and an explicit slot can be introduced
+    # in action prose as well as in a cast list or a coordinated noun phrase.
+    marked_roles = re.findall(
+        r'(?<![\w-])([가-힣]{2,12}[ \t]+[A-Z])(?:께서|에게|한테|은|는|이|가)(?![가-힣])',
+        visual_source,
+    )
+    for name in (*speakers, *pairs, *marked_roles):
         keys = _cast_name_keys(name)
         if valid(name) and not keys & claimed:
             identities[name] = []
@@ -1837,6 +1843,9 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
                     if isinstance(r,dict) and ident in r.get('subjects',[]) and isinstance(r.get('sourceQuote'),str)
                     and r['sourceQuote'].strip() and r['sourceQuote'] in _registry_source(source)
                     and any(term.strip() and term.casefold() in r['sourceQuote'].casefold() for term in label_terms)]
+        recovered_identity = (registry.get('scopedIdentityEvidence') or {}).get(ident, {})
+        if recovered_identity.get('label') == label and recovered_identity.get('kind') == row.get('kind'):
+            evidence.extend(quote for quote in recovered_identity['quotes'] if quote in visual_source)
         linked_evidence=[]
         placement_evidence=[]
         literal=[]
@@ -2077,8 +2086,149 @@ def bind_object_registry(value, registry, source, *, warning_only=False):
     return result,report
 
 
-def recover_event_references(direction, registry, source):
+def bind_scoped_duplicate_references(direction, registry, source):
+    """Split distinct, source-named identities and resolve their local references."""
+    from .scene_execution_links import _mentions_entity
+    from .scene_intent import source_quote_match, source_scene_sections
+    from ..scenario.sections import mask_dialogue
+
+    subjects = direction.get('subjects')
+    if not isinstance(subjects, list):
+        return []
+    groups = {}
+    for row in subjects:
+        if isinstance(row, dict) and all(isinstance(row.get(key), str) for key in ('id', 'kind', 'label')):
+            groups.setdefault(row['id'], []).append(row)
+    cards = [mask_dialogue(card['text']) for card in source_scene_sections(source)] or [mask_dialogue(source)]
+    used = set(groups)
+    candidates = [ident for ident in registry.get('candidateIds', ()) if ident not in used]
+    registered = {row['id']: row for row in registry['objects']}
+    splits, findings, redundant = {}, [], set()
+
+    def mentioned(row, quote):
+        # The duplicated ID itself cannot be used as source evidence.
+        role = _registry_role(row)
+        role = role[0] if isinstance(role, tuple) else role
+        terms = {'male': ('남자', '남성'), 'female': ('여자', '여성')}.get(role, ())
+        return _mentions_entity(quote, {**row, 'id': ''}) or any(
+            _mentions_entity(quote, {**row, 'id': '', 'label': term}) for term in terms)
+
+    for ident, rows in groups.items():
+        if len(rows) < 2:
+            continue
+        known = registered.get(ident)
+        if (known and known.get('required') and rows[0]['label'] == known['label']
+                and rows[0]['kind'] == known['kind'] and all(row == rows[0] for row in rows[1:])
+                and _registry_instance_limit(known['label'], known['kind'], source) == 1):
+            redundant.update(id(row) for row in rows[1:])
+            findings.append({'kind': 'duplicate_definition_collapsed', 'objectId': ident,
+                             'duplicates': len(rows) - 1, 'status': 'recovered'})
+            continue
+        primary = [row for row in rows if known and row['kind'] == known['kind']
+                   and row['label'].strip().casefold() == known['label'].strip().casefold()]
+        if (len(primary) != 1 or len(candidates) < len(rows) - 1
+                or len({row['label'].strip().casefold() for row in rows}) != len(rows)
+                or not all(any(mentioned(row, card) for card in cards) for row in rows if row is not primary[0])):
+            findings.append({'kind': 'ambiguous_duplicate_identity', 'objectId': ident, 'status': 'unverified'})
+            continue
+        splits[ident] = rows
+        for row in rows:
+            if row is not primary[0]:
+                row['id'] = candidates.pop(0)
+                quotes = [line.strip() for card in cards for line in card.splitlines()
+                          if re.search(r'(?<![\w])' + re.escape(row['label']) + r'(?![A-Za-z0-9_])', line, re.I)
+                          and not re.search(r'제외|금지|\b(?:without|exclude)\b', line, re.I)]
+                if quotes:
+                    registry.setdefault('scopedIdentityEvidence', {})[row['id']] = {
+                        'label': row['label'], 'kind': row['kind'], 'quotes': list(dict.fromkeys(quotes))}
+                findings.append({'kind': 'source_backed_duplicate_split', 'objectId': ident,
+                                 'resolvedId': row['id'], 'label': row['label'], 'status': 'recovered'})
+    if redundant:
+        subjects[:] = [row for row in subjects if id(row) not in redundant]
+    if not splits:
+        return findings
+
+    references = OBJECT_REFERENCE_FIELDS | {'actor', 'recipient', 'entity', 'speaker'}
+    state_properties = {'owner', 'location', 'support', 'target', 'facing', 'gaze'}
+    custody = {'initialOwnership', 'heldAfter'}
+
+    def resolve(ident, key, evidence, card, path):
+        if not isinstance(ident, str) or ident not in splits:
+            return ident
+        rows = [row for row in splits[ident] if key != 'owner' or row['kind'] == 'human']
+        rows = [row for row in rows if key != 'prop' or row['kind'] == 'prop']
+        for text in evidence:
+            matches = [row for row in rows if mentioned(row, text)
+                       and (card is None or mentioned(row, cards[card]))]
+            if len(matches) == 1:
+                resolved = matches[0]['id']
+                if resolved != ident:
+                    findings.append({'kind': 'source_backed_reference', 'objectId': ident, 'resolvedId': resolved,
+                                     'sourceCard': card, 'path': path, 'status': 'recovered'})
+                return resolved
+            if len(matches) > 1:
+                break
+        findings.append({'kind': 'ambiguous_object_reference', 'objectId': ident, 'sourceCard': card,
+                         'path': path, 'status': 'unverified'})
+        # A dedicated invalid reference lets existing validators defer the
+        # affected field/action instead of resolving it to the first object.
+        return 'unresolved_' + ident
+
+    def walk(node, path='', card=None, evidence=()):
+        if isinstance(node, list):
+            for index, item in enumerate(node):
+                walk(item, f'{path}[{index}]', card, evidence)
+            return
+        if not isinstance(node, dict):
+            return
+        declared = node.get('sourceCard', node.get('card', card))
+        card = declared if type(declared) is int and 0 <= declared < len(cards) else card
+        scope = cards[card] if card is not None else source
+        quotes = [node.get(key) for key in ('sourceQuote', 'evidence')]
+        quotes = tuple(quote for quote in quotes if isinstance(quote, str)
+                       and quote.strip() and source_quote_match(quote, scope))
+        # Narrative text can distinguish two names already present in the
+        # source card. It cannot authorize an identity absent from that card.
+        cues = tuple(text for key in ('intent', 'outcome') if card is not None
+                     and isinstance(text := node.get(key), str) and text.strip())
+        evidence = (*quotes, *cues, *evidence)
+        for key, item in list(node.items()):
+            path_key = f'{path}.{key}' if path else key
+            if key == 'subjects' and not path:
+                continue
+            if key == 'beatsByCard' and isinstance(item, dict):
+                for name, beats in item.items():
+                    match = re.fullmatch(r'card_(\d+)', name)
+                    if match and int(match[1]) < len(cards):
+                        walk(beats, f'{path_key}.{name}', int(match[1]), evidence)
+            elif key in custody and isinstance(item, list):
+                retained = []
+                for index, link in enumerate(item):
+                    if (isinstance(link, dict)
+                            and any(isinstance(link.get(field), str) and link[field] in splits for field in ('owner', 'prop'))
+                            and not any(isinstance(link.get(field), str) and link[field].strip()
+                                        and source_quote_match(link[field], scope) for field in ('evidence', 'sourceQuote'))):
+                        findings.append({'kind': 'unverified_custody', 'sourceCard': card,
+                                         'path': f'{path_key}[{index}]', 'status': 'unverified', 'original': deepcopy(link)})
+                        continue
+                    walk(link, f'{path_key}[{index}]', card, evidence)
+                    retained.append(link)
+                node[key] = retained
+            elif key in references or key == 'value' and node.get('property') in state_properties:
+                node[key] = resolve(item, key, (*evidence, scope) if card is not None else evidence, card, path_key)
+            elif key in OBJECT_REFERENCE_LISTS and isinstance(item, list):
+                node[key] = [resolve(value, key, (*evidence, scope) if card is not None else evidence, card, path_key)
+                             for value in item]
+            else:
+                walk(item, path_key, card, evidence)
+
+    walk(direction)
+    return findings
+
+
+def recover_event_references(direction, registry, source, *, area_ids=()):
     """Materialize an omitted identity only when literal, role and reference evidence agree."""
+    from ..previs.event_states import AREA_TARGET_ACTIONS
     from ..scenario.sections import mask_dialogue
     from ..resources.scene_animals import _QUADRUPED_PROFILES
     from .scene_contract import ACTIONS, HUMAN_GESTURES, HEAD_ACTIONS, ARM_ACTIONS
@@ -2106,11 +2256,33 @@ def recover_event_references(direction, registry, source):
             continue
         for field in ('actor', 'target', 'recipient'):
             ident = event.get(field)
+            if (field == 'target' and isinstance(ident, str) and ident in area_ids
+                    and event.get('action') in AREA_TARGET_ACTIONS):
+                continue
             if isinstance(ident, str) and ident not in present and ident != 'camera':
-                uses.setdefault(ident, []).append((field, card, proof, event.get('actions') or []))
+                role = ('recipient' if field == 'target' and ident == event.get('recipient') else field)
+                uses.setdefault(ident, []).append((role, card, proof, event.get('actions') or []))
 
     def literal_match(row, matches):
-        return all(_mentions_entity(proof, row) for _, _, proof, _ in matches)
+        label = row['label']
+        label_pattern = r'(?<![\w-])' + re.escape(label)
+        for field, _, proof, _ in matches:
+            if not _mentions_entity(proof, row):
+                return False
+            if not re.fullmatch(_LABELLED_CAST_NAME, label):
+                continue
+            # When a clause names several lettered performers, distinguish
+            # the subject from its receiver rather than interpreting proximity.
+            competitors = [obj for obj in registered.values() if obj['id'] != row['id']
+                           and obj['kind'] == 'human' and _mentions_entity(proof, obj)]
+            if not competitors:
+                continue
+            suffix = (r'(?:께서|은|는|이|가)' if field == 'actor'
+                      else r'(?:에게|한테|께)' if field == 'recipient'
+                      else r'(?:에게|한테|께|을|를)')
+            if not re.search(label_pattern + suffix + r'(?![가-힣])', proof):
+                return False
+        return True
 
     proposals = {}
     unmatched = [ident for ident in uses if ident not in registered]

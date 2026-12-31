@@ -1078,7 +1078,7 @@ function newClip(scene, seconds = sceneClipSeconds(scene) ?? 15) {
     storyTransition: scene.storyTransition,
     precedingSceneEnd: doc().scenes[sceneIndex - 1]?.endingState,
     duration: seconds, frames: seconds * fps, inFrame: 0,
-    transition: sceneIndex > 0 && scene.storyTransition === "continue" ? "continuous" : "cut",
+    transition: sceneIndex > 0 ? "continuous" : "cut",
     inState: scene.openingState ?? "", outState: scene.endingState ?? "",
     planVersion: 0, selected: null, attempts: []};
 }

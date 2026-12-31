@@ -81,6 +81,38 @@ def _open_work_zone(area, source):
                           + re.escape(reference) + r'\b', quote, re.I))
 
 
+def _registered_zone_anchor(area, source, objects):
+    """Infer an open subarea from a unique registered prop and a literal relation."""
+    from ..scene.scene_relations import object_reference_candidates
+    from ..scenario.sections import mask_dialogue
+
+    label = area['label'].strip()
+    match = re.fullmatch(r'(.+?)\s*(?:주변|근처|곁|옆|앞|뒤|양옆|구역)', label)
+    if not match:
+        match = re.fullmatch(r'(?:around|near|beside)\s+(?:the\s+)?(.+)', label, re.I)
+    if not match:
+        return None
+    reference = match[1].strip()
+    ids = object_reference_candidates(objects, reference, kind='prop')
+    if len(ids) != 1:
+        return None
+    ident = next(iter(ids))
+    prop = next(row for row in objects if row['id'] == ident)
+    names = '|'.join(re.escape(name) for name in {prop['label'], reference})
+    relation = re.compile(
+        r'(?:' + names + r')\s*(?:의\s*)?(?:주변|근처|곁|옆|앞|뒤|양쪽|양옆|위(?:에|로)|상판)'
+        r'|\b(?:around|near|beside|by|on(?: top of)?)\s+(?:the\s+)?(?:' + names + r')\b', re.I)
+    boundary = re.compile(
+        r'별도|독립|다른\s*(?:방|공간|층)|건너편\s*(?:방|공간)|벽|칸막이|출입구|출입문|'
+        r'문을\s*(?:열|통과)|복도|계단|이어(?:진|지|서)|'
+        r'\b(?:separate|another room|door|wall|partition|hallway|stairs|leads?\s+to)\b', re.I)
+    related = [line for line in re.split(r'[.!?。\n]+', mask_dialogue(source))
+               if re.search(names, line, re.I)]
+    if any(boundary.search(line) for line in related):
+        return None
+    return next(((ident, line.strip()) for line in related if relation.search(line)), None)
+
+
 def normalize_spatial_design(proposal, job):
     """Project model output onto the execution contract and retain discarded evidence."""
     from ..scene.contract_validation import contract_issues
@@ -139,20 +171,62 @@ def normalize_spatial_design(proposal, job):
             rows.append(row)
 
     source_text = job.get('scenePrompt') or job.get('request', '')
+    exterior_place = re.compile(r'거리|도로|골목|광장|\b(?:street|road|alley|square)\b', re.I)
+    open_air = re.compile(r'실외|야외|눈(?:이)?\s*내리|비(?:가)?\s*내리|\b(?:outdoor|open.air|snowing|raining)\b', re.I)
+    indoor = re.compile(r'실내|건물\s*안|세트장|\b(?:indoor|interior|stage)\b', re.I)
+    for row in normalized['areas']:
+        label = row['label']
+        if row['kind'] != 'interior' or not exterior_place.search(label) or indoor.search(label):
+            continue
+        proofs = [line.strip() for line in source_text.splitlines() if label in line
+                  and open_air.search(line) and not indoor.search(line)]
+        if proofs and not any(label in line and indoor.search(line) for line in source_text.splitlines()):
+            evidence[f"areaKind:{row['id']}"] = {'before': row['kind'], 'after': 'exterior', 'sourceQuote': proofs[0]}
+            row['kind'] = 'exterior'
     interior = [row for row in normalized['areas'] if row['kind'] == 'interior']
     linked = {row[key] for row in normalized['openings'] for key in ('from', 'to')}
-    subareas = [row for row in interior if row['id'] not in linked and not row['imageId']
-                and _open_work_zone(row, source_text)]
-    rooms = [row for row in interior if row not in subareas]
-    if len(rooms) == 1 and subareas:
-        parent = rooms[0]['id']
-        merged = {row['id']: row for row in subareas}
+    topology = job.get('autoSpatialStage')
+    if isinstance(topology, dict) and isinstance(topology.get('connections'), list):
+        connected_ids = {value for row in topology['connections'] if isinstance(row, dict)
+                         for key in ('from', 'to') if isinstance(value := row.get(key), str)}
+        linked.update(connected_ids)
+        if isinstance(topology.get('rooms'), list):
+            connected_labels = {row['label'] for row in topology['rooms'] if isinstance(row, dict)
+                                and isinstance(row.get('id'), str) and row['id'] in connected_ids
+                                and isinstance(row.get('label'), str)}
+            linked.update(row['id'] for row in interior if row['label'] in connected_labels)
+    registry = (job.get('objectRegistry') or {}).get('objects', ())
+    subareas = {}
+    for row in interior:
+        if row['id'] in linked or row['imageId']:
+            continue
+        anchor = _registered_zone_anchor(row, source_text, registry)
+        if anchor or _open_work_zone(row, source_text):
+            subareas[row['id']] = (row, anchor)
+    rooms = [row for row in interior if row['id'] not in subareas]
+    room_ids = {row['id'] for row in rooms}
+    merged = {}
+    for key, (row, anchor) in subareas.items():
+        if anchor:
+            object_id, quote = anchor
+            parents = {room['id'] for room in rooms if room['label'] in quote}
+            parents.update(item['area'] for item in normalized['environment']
+                           if item['objectId'] == object_id and item['area'] in room_ids)
+        else:
+            parents = set()
+        if not parents and len(rooms) == 1:
+            parents = room_ids
+        if len(parents) == 1:
+            merged[key] = {**row, 'parentArea': next(iter(parents))}
+            if anchor:
+                merged[key].update(anchorObjectId=object_id, resolvedSourceQuote=quote)
+    if merged:
         for group in ('environment', 'shots'):
             for row in normalized[group]:
                 if row['area'] in merged:
-                    row['area'] = parent
+                    row['area'] = merged[row['area']]['parentArea']
         normalized['areas'] = [row for row in normalized['areas'] if row['id'] not in merged]
-        evidence['openWorkZones'] = {key: {**row, 'parentArea': parent} for key, row in merged.items()}
+        evidence['openWorkZones'] = merged
 
     areas = {row['id'] for row in normalized['areas']}
     for group, keys in (('openings', ('from', 'to')), ('environment', ('area',)), ('shots', ('area',))):

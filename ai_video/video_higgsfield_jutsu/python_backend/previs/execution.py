@@ -385,7 +385,7 @@ def execution_preparation_issues(job, design):
     issues = [{'kind': 'required_actor_missing', 'objectId': row['id']}
               for row in registry if row.get('required') and row.get('kind') in ('human', 'quadruped', 'bird')
               and row['id'] not in present]
-    issues.extend(row for row in job.get('eventReferenceRecovery', ())
+    issues.extend({'kind': 'event_identity_unresolved', **row} for row in job.get('eventReferenceRecovery', ())
                   if row.get('reason') == 'event_identity_unresolved' and row.get('objectId') not in present)
     from ..resources.scene_interaction import _OPERATION_KINDS
     from ..resources.scene_props import scene_prop_key
@@ -406,6 +406,14 @@ def execution_preparation_issues(job, design):
                 issues.append({'kind': 'event_operation_operand_missing', **context})
     issues.extend({'kind': 'scene_support_unresolved', **row}
                   for row in job.get('sceneSupportPlacements', ()) if row['status'] == 'conflict')
+    for ref in (job.get('sceneInformationPreservation') or {}).get('references', ()):
+        if not ref.get('path', '').endswith('.focus'):
+            continue
+        focus = ref.get('resolvedId')
+        if not focus or not any(shot.get('sourceCard', 0) == ref.get('sourceCard')
+                                and focus in shot['camera']['focus'] for shot in design.get('scenes', ())):
+            issues.append({'kind': 'explicit_camera_target_unresolved', 'sourceCard': ref.get('sourceCard'),
+                           'objectId': focus or ref['objectId'], 'path': ref['path']})
     state = job.get('eventStateDesign') or {}
     trace = job.get('requiredEventTrace') or {}
     active_tracks = [track for track in design.get('tracks', ()) if track.get('action') != 'idle']
@@ -420,6 +428,47 @@ def execution_preparation_issues(job, design):
         if projected or trace.get('events') or any(row.get('actions') for row in state.get('authored', ())):
             issues.append({'kind': 'no_required_action_executable'})
     return issues
+
+
+def verify_execution_preparation(job, design, emit):
+    issues = execution_preparation_issues(job, design)
+    skipped = []
+    if job.get('previsPartialExecution'):
+        deferred_events = {
+            ident: row
+            for warning in job.get('pythonValidationWarnings', ())
+            if warning.get('stage') == 'partial_direction_recovery'
+            for row in warning.get('issues', ())
+            if row.get('status') == 'deferred'
+            for ident in (row.get('originalAction') or {}).get('eventIds', ())
+        }
+        unresolved = []
+        for issue in issues:
+            deferred = deferred_events.get(issue.get('eventId'))
+            if issue['kind'] == 'required_event_tracks_missing' and deferred is not None:
+                action = deferred['originalAction']
+                skipped.append({**issue, 'subject': action.get('subject'), 'action': action.get('action'),
+                                'reason': deferred.get('reason'), 'delegatedToVideo': True})
+            else:
+                unresolved.append(issue)
+        issues = unresolved
+    trace = job.get('requiredEventTrace') or {}
+    attempt = (trace.get('attempts') or [{}])[-1]
+    events = [row for row in attempt.get('events', ()) if row['status'] in ('missing', 'mismatch')]
+    space = job.get('spatialImplementation') or {}
+    # Structural readiness permits a partial render. Keep source coverage and
+    # actual measurements separate from that ability to submit Blender code.
+    job['executionPreparation'] = {
+        'status': 'blocked' if issues else 'ready_with_warnings' if skipped or events or space.get('issues') else 'ready',
+        'issues': issues, 'skipped': skipped,
+        'sourceCoverage': {'unresolvedEventIds': [row['eventId'] for row in events],
+                           'spatialIssues': deepcopy(space.get('issues', []))},
+    }
+    record_previs_validation_skip(job, 'execution_references', skipped, emit)
+    if issues:
+        job['sceneRenderGate'] = {'status': 'blocked_execution_references', 'issues': issues}
+        emit('checkpoint', None)
+        raise SceneQualityGateError('필수 객체 또는 동작을 실행 계획에 연결하지 못했습니다.')
 
 
 async def run_scene(client, job, design, history, emit,*,correction_request=None, prepared=False, review_request=None, resume_prepared=False):
@@ -639,7 +688,8 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
             emit('log', f'[previs-prop] 원문 기반 초기 펼침 상태 연결 · {len(reading)}건')
     if not resume_prepared:
         from .prop_handover_staging import (
-            align_handover_pickup, repair_placed_handover, repair_supported_relocations, restore_passage_carry,
+            align_handover_pickup, repair_placed_handover, repair_received_placement,
+            repair_supported_carry, repair_supported_relocations, restore_passage_carry,
         )
         from .roll_acquisition import repair_roll_acquisition
         from .route_clearance import repair_requested_lane_clearance
@@ -661,6 +711,11 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                                                          blocking_source):
                 job.setdefault('directionAdjustments', []).append(change)
 
+        design, received = repair_received_placement(design, blocking_source, job['duration'])
+        design, carried = repair_supported_carry(design, blocking_source, job['duration'])
+        if received or carried:
+            job.setdefault('directionAdjustments', []).extend(received + carried)
+            emit('log', f'[previs-prop] 원문 기반 인계·지지면 배치·획득 후 이동 연결 · {len(received + carried)}건')
         design, placed_handover = repair_placed_handover(design, blocking_source, job['duration'])
         if placed_handover:
             job.setdefault('directionAdjustments', []).extend(placed_handover)
@@ -802,13 +857,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                             job.get('sourceRequiredEvents', ()), raw_direction, design, source=blocking_source))
     from .event_trace import record_execution as trace_execution
     trace_execution(job, blocking_source, design, resume=resume_prepared)
-    preparation_issues = execution_preparation_issues(job, design)
-    job['executionPreparation'] = {'status': 'blocked' if preparation_issues else 'ready',
-                                   'issues': preparation_issues}
-    if preparation_issues:
-        job['sceneRenderGate'] = {'status': 'blocked_execution_references', 'issues': preparation_issues}
-        emit('checkpoint', None)
-        raise SceneQualityGateError('필수 객체 또는 동작을 실행 계획에 연결하지 못했습니다.')
+    verify_execution_preparation(job, design, emit)
     if job.get('designInspection'):
         job['inspectionExecutionPrepared'] = True
         emit('checkpoint', None)

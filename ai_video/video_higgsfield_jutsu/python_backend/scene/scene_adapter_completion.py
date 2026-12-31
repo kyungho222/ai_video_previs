@@ -729,12 +729,51 @@ def reserve_source_scene_windows(adapted,source,duration, *, sections=None):
     return result
 
 
+def required_event_completion_items(direction, expected, sections):
+    """Ask the existing patch call for source-proven actions with one possible beat."""
+    from .scene_contract import ACTIONS, array, obj
+    from .scene_intent import source_quote_match
+
+    subjects = {row['id'] for row in direction.get('subjects', ())}
+    beats = direction.get('beats', ())
+    items = {}
+    for event in expected:
+        card, actor, target = (event.get(key) for key in ('sourceCard', 'actor', 'target'))
+        actions = [action for action in (event.get('acceptableActions') or [event.get('action')])
+                   if action in ACTIONS and action != 'idle']
+        if (type(card) is not int or not 0 <= card < len(sections) or actor not in subjects
+                or target is not None and target not in subjects or not actions
+                or not source_quote_match(event.get('sourceQuote'), sections[card]['text'])):
+            continue
+        slots = [(index, beat) for index, beat in enumerate(beats) if beat.get('card') == card]
+        if len(slots) != 1:
+            continue
+        index, beat = slots[0]
+        if any(row.get('subject') == actor and row.get('action') in actions
+               and (target is None or row.get('target') == target) for row in beat.get('actions', ())):
+            continue
+        path = f'beats[{index}].actions'
+        context = items.setdefault(path, {'source': sections[card]['text'][:1800],
+                                          'operation': 'append_required_events',
+                                          'issue': 'source_event_action_unrepresented', 'events': []})
+        context['events'].append({'eventId': event['eventId'], 'sourceQuote': event['sourceQuote'],
+                                  'subject': actor, 'target': target, 'actions': actions})
+    schema = array(obj({'eventId': {'type': 'string'}, 'action': {'type': 'string'}}))
+    return [{'path': path, 'schema': {**schema, 'maxItems': len(context['events'])}, 'context': context}
+            for path, context in items.items()]
+
+
 async def adapt_with_completion(request, response, job, *, source, duration, titles=()):
     from .scene_intent import source_scene_sections
     sections = job.get('scenarioSourceCards') if not job.get('baseSnapshot') else None
     sections = sections or source_scene_sections(source)
     adapted=await _adapt_structural_fields(request,response,job,source=source,duration=duration,titles=titles)
     items=semantic_field_items(adapted['direction'],source,sections=sections)
+    used_paths = {item['path'] for item in items}
+    if 'beats' not in used_paths:
+        items.extend(item for item in required_event_completion_items(
+            adapted['direction'], (job.get('eventStateDesign') or {}).get('expected', ()), sections)
+                     if item['path'] not in used_paths)
     from ..resources.scene_motion import EXPRESSION_ACTIONS
     for change in adapted['changes']:
         if change.get('reason') != 'expression_unresolved' or not isinstance(change.get('before'), str):
@@ -765,6 +804,25 @@ async def adapt_with_completion(request, response, job, *, source, duration, tit
     special=set()
     for item in reversed(items):
         path=item['path'];operation=item['context'].get('operation')
+        if path in patches and operation == 'append_required_events':
+            special.add(path)
+            index = int(re.search(r'\[(\d+)\]', path)[1])
+            expected = {row['eventId']: row for row in item['context']['events']}
+            seen = set()
+            for row in patches[path]:
+                event = expected.get(row['eventId'])
+                if not event or row['eventId'] in seen or row['action'] not in event['actions']:
+                    job['sceneAdapterCompletion'].setdefault('fieldRejections', []).append(
+                        {'path': path, 'reason': 'source_event_action_out_of_scope'})
+                    continue
+                seen.add(row['eventId'])
+                expanded['beats'][index]['actions'].append({
+                    'action': row['action'], 'subject': event['subject'], 'target': event['target'],
+                    'role': 'performer', 'position': None, 'yaw': None,
+                    'eventIds': [row['eventId']]})
+            if not seen:
+                patches.pop(path)
+            continue
         if path not in patches or operation not in ('expand_prop_action','resolve_movement_target'):continue
         special.add(path)
         indices=[int(i) for i in re.findall(r'\[(\d+)\]',path)]
@@ -841,6 +899,8 @@ async def adapt_with_completion(request, response, job, *, source, duration, tit
     repaired['changes']=[*adapted['changes'],*repaired['changes'],
         *[{'path':p,'after':v,'reason':'source_backed_semantic_completion'} for p,v in patches.items()]]
     remaining=semantic_field_items(repaired['direction'],source,sections=sections)
+    remaining.extend(required_event_completion_items(
+        repaired['direction'], (job.get('eventStateDesign') or {}).get('expected', ()), sections))
     execution_issues=repaired.get('executionRecoveryIssues') or []
     job['sceneAdapterCompletion']['applied']=list(patches)
     job['sceneAdapterCompletion']['revalidation']={'status':'remaining_issues' if remaining or execution_issues else 'accepted',

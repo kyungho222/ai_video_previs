@@ -90,6 +90,43 @@ def _anchored_entry(boundary, track, tracks, objects, source):
     return outside, inside
 
 
+# A relative clause that describes a place does not itself direct a crossing.
+_PASSAGE_MODIFIER = re.compile(r'^(?:는|던|을|올|오는|가는)(?=\s|$)')
+_PASSAGE_SUBJECT = re.compile(r'(?<![\w-])([가-힣]+?)(?:은|는|이|가|께서)(?=\s)')
+_PASSAGE_SETTING = re.compile(r'^(?:\s*(?:햇살|햇빛|빛|바람|물|연기|소리|빗물)(?:[이가은는]\s+)|'
+                              r'\s*(?:the\s+)?(?:sunlight|light|wind|water|smoke|sound)\s+)', re.I)
+
+
+def passage_actor_candidates(quote, actors, direction):
+    """Resolve the grammatical actor of a crossing, including a bare action line."""
+    from .scene_execution_links import _mentions_entity
+    from .scene_relations import object_reference_candidates
+
+    pattern = {'inward': _IN, 'outward': _OUT, 'across': _THROUGH}[direction]
+    for clause in re.split(r'[,;]', quote):
+        for verb in pattern.finditer(clause):
+            if _PASSAGE_MODIFIER.match(clause[verb.end():]) or _PASSAGE_SETTING.match(clause):
+                continue
+            prefix = clause[:verb.start()].strip()
+            subjects = list(_PASSAGE_SUBJECT.finditer(prefix))
+            if subjects:
+                label = subjects[-1][1]
+                matched = object_reference_candidates(actors, label, kind='human')
+                if matched:
+                    return [actor for actor in actors if actor['id'] in matched]
+                if label in ('주인공', '인물', '배역', '사람', '그', '그녀') and len(actors) == 1:
+                    return actors[:]
+                continue
+            named = [actor for actor in actors if _mentions_entity(prefix, actor)]
+            if named:
+                return named
+            if len(actors) == 1 and (not prefix or re.fullmatch(
+                r'(?:\S+(?:에서|으로|로|을\s*통해)\s*|\s*(?:이어서|그다음|천천히|곧바로)\s*)+', prefix
+            )):
+                return actors[:]
+    return []
+
+
 def _passage_clauses(text):
     from ..scenario.sections import mask_dialogue
     clauses = {}

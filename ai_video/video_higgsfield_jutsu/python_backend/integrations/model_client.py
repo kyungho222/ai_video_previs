@@ -47,7 +47,10 @@ async def request_openai(http, api_key, path, body, emit, *, stage_label=None, s
         limits = {'shortform_scenario':1600, 'previs_scene_design':20000,
                   'character_direction':2200, 'video_input_review':900,
                   'video_output_review':2400, 'spatial_guide_verification':1000}
-        body = {**body, 'max_output_tokens':limits.get(stage,3000)}
+        default_limit = limits.get(stage, 3000)
+        if stage == 'previs_scene_design' and model_provider(body.get('model')) == 'gemma':
+            default_limit = 40000
+        body = {**body, 'max_output_tokens': default_limit}
     body = guard_model_request(path, body)
     started = time.monotonic()
     route_metadata = {'provider':'openai', 'model':body.get('model')}

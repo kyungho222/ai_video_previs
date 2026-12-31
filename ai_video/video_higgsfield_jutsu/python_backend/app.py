@@ -48,9 +48,6 @@ CONSOLE_ASSETS = (
     "previs-console.js",
     "stylesheet-picker.js",
     "shortform.js",
-    "wan-upload.html",
-    "wan-upload.js",
-    "wan-upload.css",
 )
 
 DEFAULT_CORS_ORIGINS = (

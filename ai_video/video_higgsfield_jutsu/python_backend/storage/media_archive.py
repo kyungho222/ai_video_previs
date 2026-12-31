@@ -190,7 +190,7 @@ class MediaArchive:
                       'previsExecution','executionStructure','requiredActionTrace','requiredLocomotion','modelCallTrace',
                       'spatialQualityWarnings','spatialShotDesign','spatialArrivalMarkers','spatialCapabilityReview',
                       'spatialRawDesign','spatialNormalizedDesign','spatialImplementation','spatialBackgroundImages','observedCameraCards',
-                      'scopedRepairResponses','sourceRequiredEvents','requiredEventTrace','eventStateDesign'):
+                      'scopedRepairResponses','sourceRequiredEvents','requiredEventTrace','eventStateDesign','sceneInformationPreservation'):
             if field in job:data[field]=job[field]
         target = self.safe_path(Path("runtime/archive") / ("scene-" + job_id + ".json"))
         target.parent.mkdir(parents=True, exist_ok=True)

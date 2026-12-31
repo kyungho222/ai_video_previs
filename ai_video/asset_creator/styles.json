@@ -4,6 +4,14 @@
     "photo": {
       "label": "실사",
       "direction": "Render every panel as photorealistic photography with natural optical perspective, physically realistic materials and textures, and credible lighting. Use the same realism for overhead and cutaway views. Exclude illustration, cartoon, anime, stylized 3D imagery, and painterly effects."
+    },
+    "animation_2d": {
+      "label": "애니메이션2D",
+      "direction": "Render every panel as hand-drawn 2D animation artwork with clean contours, flat color fills, and cel shading. Use a consistent line weight and palette across all viewpoints. Preserve the subject's recognizable proportions, silhouettes, and spatial layout. Exclude photographic rendering and 3D CGI shading."
+    },
+    "animation_3d": {
+      "label": "애니메이션3D",
+      "direction": "Render every panel as stylized 3D animation CGI with clearly modeled volumes, simplified materials, and soft lighting that shows depth and form. Preserve the same geometry, proportions, materials, and palette across all viewpoints. Exclude photorealistic photography and flat 2D line art."
     }
   }
 }

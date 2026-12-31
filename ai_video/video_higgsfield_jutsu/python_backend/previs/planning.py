@@ -451,8 +451,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
     from .event_trace import design_source_events, record_design
     if not repairing:
         record_design(job, registry_source)
-    if trace_events := design_source_events(job, registry_source, {}):
-        payload['sourceBlockingRequirements'] = trace_events
+    trace_events = design_source_events(job, registry_source, {})
     event_state_design = True
     if event_state_design:
         from .event_states import INSTRUCTIONS as EVENT_STATE_INSTRUCTIONS, add_wire_schema, assess_states, reconcile_states, source_expectations
@@ -535,12 +534,13 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
         instructions = SEMANTIC_INSTRUCTIONS + '\n' + KOREAN_ATMOSPHERE_RULE + '\n' + FRONT_CAMERA_RULE
     if group_cards:
         instructions += (' Fill every beatsByCard outputGroup before returning. Put each beat only in its own '
-                         'source group. Requirements reference zero-based beat indices across groups in source order.')
+                         'source group, using that source card only. Number its beats locally from zero.')
     if (not repairing or trace_events) and not compact_event_contract:
         instructions += (
-            ' In requirements, reuse sourceBlockingRequirements.eventId for each corresponding action '
-            'and link its beat indices. For other explicit essential actions or state changes, add an action '
-            'requirement with exact sourceQuote, subjects and linked beats. Use the corresponding action enum '
+            ' When requirements are needed, reuse sourceEventStates.eventId for each corresponding action. '
+            'For other explicit essential actions or state changes, add an action '
+            'requirement with exact sourceQuote and subjects. For beatsByCard, use the separate requirements.beats '
+            'field only when independently needed; keep event action beatIndex card-local. Use the action enum '
             'as value when available. If the scene has no implementing beat, leave beats empty.'
         )
     if registry.get('pursuitGroups'):
@@ -548,7 +548,17 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                          'to chase its subject. Keep the separately registered lead actors and group members distinct. '
                          'Frame both the runner and pursuing group in a tracking shot. Group members do not speak.')
     if event_state_design:
-        instructions += EVENT_STATE_INSTRUCTIONS
+        instructions += (EVENT_STATE_INSTRUCTIONS.replace(
+            'explicit startState and endState facts', 'an endState array'
+        ) if compact_event_contract else EVENT_STATE_INSTRUCTIONS)
+        if compact_event_contract:
+            instructions += (
+                ' Omit startState unless it is an explicit prerequisite or independent check. '
+                'Write changed or explicitly required endState facts, or [] if no state changes. '
+                'Use continuity.endStates only for independent placement that cannot be expressed in an event. '
+                'Python reconstructs continuity.heldAfter. For acquisition or transfer record the new owner '
+                'in endState; for release use owner=null. Omit unchanged ownership.'
+            )
     if event_state_design and not compact_event_contract:
         instructions += (
             ' Include each explicit change back to a prior state. For each state transition write a matching '
@@ -556,7 +566,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             'do not reset body posture. Preserve a continuous fixed shot across cards unless directed otherwise.')
     if not repairing and not compact_event_contract:
         instructions += (
-            ' Write eventStates before the beat actions. List every supplied event ID in eventStates, '
+            ' Write eventStates before the beat actions. Cover source-supported events, '
             'including each explicit reversal or return. Then cover each essential source action and '
             'state change; supplied event IDs are a starter list. For a missing source-backed event '
             'create a new eventStates ID with a verbatim quote and correct actor and card. Before writing a beat, '
@@ -625,7 +635,7 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                 body['instructions'] += (
                     '\nReturn compact JSON through the final brace, without trailing whitespace. '
                     'Write subjects and spatialDesign first. Include applicable areas and openings plus layout-critical objects. '
-                    'Cover every supplied event ID and add IDs for missing explicit actions, with verbatim evidence. '
+                    'Add source-supported events missing from the Python hints. '
                     'Distinguish opening pose, changes and explicit returns. Gaze and expression do not reset posture. '
                     'Put executable actions in eventStates[].actions with a zero-based beatIndex within that card. '
                     'Use one action per continuous actor-target operation per beat and at most eight actions per event. '
@@ -633,8 +643,8 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                     'Keep only state facts needed to describe or verify the change. Fixed fixtures change mechanism state, not ownership. '
                     'Use separate beats for sequential actions and preserve authored camera timing, including continuous fixed shots. '
                     'Use beats for actor shots and spatialDesign.shots only for explicit setting-only views or pans to named views. '
-                    'Omit inferred fields and empty optional arrays. Use requirements and continuity only for independent evidence, '
-                    'without restating event actions.'
+                    'Keep beat intent and outcome as short summaries. Put facts that change execution in eventStates once. '
+                    'Omit inferred fields and empty optional arrays, including the optional requirements array unless it contains independent measurement evidence.'
                 )
         if compact_spatial:
             job['spatialDesignInput'] = request_components(payload, body, content if isinstance(content, list) else ())
@@ -689,6 +699,20 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             if compact_spatial:
                 from .spatial_phases import record_proposal
                 record_proposal(job, value)
+            from ..scene.object_union import bind_scoped_duplicate_references
+            if not repairing:
+                initial_trace = deepcopy(value)
+            reference_fixes = bind_scoped_duplicate_references(value, registry, registry_source)
+            if reference_fixes:
+                job.setdefault('directionAdjustments', []).extend(
+                    row for row in reference_fixes if row['status'] == 'recovered')
+                _record_validation_warning(job, {'issues': [
+                    row for row in reference_fixes if row['status'] == 'unverified'
+                ]}, 'identity_preservation')
+                job.setdefault('sceneInformationPreservation', {})['references'] = reference_fixes
+            if not repairing and 'connectedStage' in value and job.get('previsExecution') == 'spatial_v1':
+                job['autoSpatialStage'] = value.get('connectedStage')
+                value = {key: item for key, item in value.items() if key != 'connectedStage'}
             if spatial_design and 'spatialDesign' in value:
                 from .full_space import normalize_spatial_design, repair_environment_group
                 from .spatial_coverage import complete_spatial_coverage
@@ -700,20 +724,37 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                 if not (job.get('spatialCoverage') or {}).get('repair'):
                     proposal = await repair_environment_group(request, actual_model, proposal, registry_source, job)
                 job['spatialDesignForExecution'] = normalize_spatial_design(proposal, job)
-            if not repairing and 'connectedStage' in value and job.get('previsExecution') == 'spatial_v1':
-                job['autoSpatialStage'] = value.get('connectedStage')
-                value = {key: item for key, item in value.items() if key != 'connectedStage'}
             if group_cards:
                 value = flatten_card_beats(value, len(cards))
+            if not repairing:
+                if group_cards:
+                    initial_trace = flatten_card_beats(initial_trace, len(cards))
+                if event_state_design:
+                    from .event_states import attach_event_actions
+                    attach_event_actions(initial_trace)
             recovered_references = []
+            semantic = job.get('spatialDesignForExecution') or {}
+            area_ids = {row['id'] for row in semantic.get('areas', ())}
             if event_state_design and not repairing:
                 from ..scene.object_union import recover_event_references
                 from .event_states import attach_event_actions
-                recovered_references = recover_event_references(value, registry, registry_source)
+                from .event_states import repair_source_event_targets
+                target_fixes = repair_source_event_targets(value, area_ids, registry_source)
+                if target_fixes:
+                    job.setdefault('directionAdjustments', []).extend(target_fixes)
+                recovered_references = recover_event_references(value, registry, registry_source, area_ids=area_ids)
                 if recovered_references:
                     job['eventReferenceRecovery'] = recovered_references
                     job.setdefault('directionAdjustments', []).extend(recovered_references)
-                job['initialEventActionProjectionIssues'] = attach_event_actions(value)
+                from .prop_handover_staging import bind_source_handover_targets
+                role_changes = bind_source_handover_targets(value, registry_source)
+                if role_changes:
+                    job.setdefault('directionAdjustments', []).extend(role_changes)
+                job['initialEventActionProjectionIssues'] = attach_event_actions(value, source=registry_source)
+                from .event_states import remove_foreign_card_beats
+                foreign_beats = remove_foreign_card_beats(value, registry_source)
+                if foreign_beats:
+                    job.setdefault('directionAdjustments', []).extend(foreign_beats)
             asset_proposals = value.get('assetBindings', []) if isinstance(value, dict) and not repairing else []
             if isinstance(value, dict) and 'assetBindings' in value:
                 value = {key: item for key, item in value.items() if key != 'assetBindings'}
@@ -753,33 +794,39 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
                 from .event_states import audit_action_event_ids, restore_unambiguous_postures
                 if not repairing:
                     original = assess_states(authored_states, state_requirements, candidate,
-                                             registry_source, registry['objects'])
+                                             registry_source, registry['objects'], area_ids=area_ids, sparse=compact_event_contract)
                     before = audit_action_event_ids(candidate, state_requirements, original['accepted'])
                     before['stateIssues'] = original['issues']
                     before['projectionIssues'] = job.get('initialEventActionProjectionIssues', [])
                 restored = restore_unambiguous_postures(state_requirements, candidate)
                 state_audit = assess_states(authored_states, state_requirements, candidate,
-                                            registry_source, registry['objects'])
+                                            registry_source, registry['objects'], area_ids=area_ids, sparse=compact_event_contract)
                 state_audit['restoredActions'] = restored
                 reconcile_states(state_audit, candidate)
                 if state_audit['corrections']:
                     corrected = {r['eventId']: r for r in state_audit['resolved']}
                     rows = [corrected.get(r['eventId'], r) if isinstance(r, dict)
                             and isinstance(r.get('eventId'), str) else r for r in state_audit['authored']]
-                    checked = assess_states(rows, state_requirements, candidate, registry_source, registry['objects'])
+                    checked = assess_states(rows, state_requirements, candidate, registry_source, registry['objects'], area_ids=area_ids, sparse=compact_event_contract)
                     state_audit.update(remainingIssues=checked['issues'], bindings=checked['bindings'],
                                        status='issues_found' if checked['issues'] else 'corrected')
                 if not repairing:
                     after = audit_action_event_ids(candidate, state_requirements, state_audit['accepted'])
                     after['stateIssues'] = state_audit['remainingIssues']
                     state_audit['actionEventLinks'] = {'beforePythonRepair': before, 'afterPythonRepair': after}
+                if compact_event_contract:
+                    from .event_states import restore_event_continuity
+                    restored_continuity = restore_event_continuity(candidate, state_audit, registry_source)
+                    if restored_continuity:
+                        state_audit['restoredContinuity'] = restored_continuity
+                        emit('log', f'[previs-validation] 사건 기반 종료 상태 복원 · {len(restored_continuity)}건')
                 job['eventStateDesign'] = state_audit
                 emit('log', f"[previs-validation] 필수 사건 상태 · 보정 {len(state_audit['corrections'])}건 "
                             f"· 미해결 {len(state_audit['remainingIssues'])}건")
             else:
                 job['rawSceneDirection'] = deepcopy(candidate)
             if not repairing:
-                record_design(job, registry_source, candidate)
+                record_design(job, registry_source, initial_trace)
             if job.get('previsExecution') == 'spatial_v1':
                 from .spatial_execution import (
                     bind_initial_room_positions, bind_spatial_camera_focus, bind_spatial_passage_references,
@@ -860,7 +907,9 @@ async def plan_scene(request, job, history, emit, *, feedback=None):
             represented_cards = {beat.get('card') for beat in registered.get('beats', ())
                                  if isinstance(beat, dict) and beat.get('actions')}
             missing_cards = set(range(len(cards))) - represented_cards
-            if job.get('regenerateIncomplete') and not missing_cards:
+            if (job.get('regenerateIncomplete') and not missing_cards
+                    and not (job.get('eventStateDesign') or {}).get('remainingIssues',
+                        (job.get('eventStateDesign') or {}).get('issues', ()))):
                 from ..scene.common_scene_adapter import adapt_scene_response
                 adapted = adapt_scene_response(adapter_input, request=adapter_source, **adapter_args)
             else:

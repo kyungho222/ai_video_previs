@@ -478,3 +478,224 @@ def repair_supported_relocations(plan, source, duration):
         changes.append({'reason':'source_supported_pickup_and_place','sourceCard':card,'subject':actor,
                         'target':ident,'parent':carrier,'releaseTarget':support,'sourceQuote':quote})
     return plan,changes
+
+
+def _handover_roles(source, subjects):
+    actors = [row for row in subjects if row.get('kind') == 'human']
+    props = [row for row in subjects if row.get('kind') == 'prop']
+    for card, section in enumerate(source_scene_sections(source) or [{'text': source}]):
+        for quote, donor, receiver, item in source_handover_requests(section['text'], actors, props):
+            give, _, receive = re.split(r'(건네고|전달하고|건넨 뒤)', quote, maxsplit=1) if re.search(
+                r'건네고|전달하고|건넨 뒤', quote) else (quote, '', '')
+            supports = [row['id'] for row in props if row['id'] != item and re.search(
+                re.escape(row['label']) + r'\s*(?:위|상판)에\s*(?:내려\s*)?놓', receive)]
+            yield dict(sourceCard=card, donor=donor, receiver=receiver, prop=item,
+                       support=supports[0] if len(supports) == 1 else None, sourceQuote=quote,
+                       donorHand=_specified_hand(give), receiverHand=_specified_hand(receive),
+                       restoreInitial=not re.search(r'집어|꺼내|들어 올|줍', give))
+
+
+def _specified_hand(text):
+    hands = re.findall(r'(왼|오른)\s*손으로', text)
+    return {'왼': 'left', '오른': 'right'}[hands[0]] if len(set(hands)) == 1 else None
+
+
+def bind_source_handover_targets(direction, source):
+    """Keep the transferred object separate from the actor and placement surface."""
+    changes = []
+    for roles in _handover_roles(source, direction.get('subjects', ())):
+        giver, receiver, prop, support = (roles[key] for key in ('donor', 'receiver', 'prop', 'support'))
+        for event in direction.get('eventStates', ()):
+            if event.get('sourceCard') != roles['sourceCard']:
+                continue
+            actor = event.get('actor')
+            target = event.get('target')
+            if actor == giver and target == receiver:
+                event.update(target=prop, recipient=receiver)
+                for step in event.get('actions', ()):
+                    if step.get('action') in ('hold', 'reach') and step.get('target') in (None, receiver):
+                        step['target'] = prop
+                changes.append({'reason': 'handover_prop_recipient_separated', **roles})
+            elif actor == receiver and support and target == support and event.get('action') == 'place':
+                event['target'] = prop
+                for step in event.get('actions', ()):
+                    if step.get('action') == 'hold' and step.get('target') in (None, support):
+                        step.update(target=prop, ownership='release', releaseTarget=support)
+                changes.append({'reason': 'handover_prop_placement_support_separated', **roles})
+    return changes
+
+
+def _card_shots(plan, card):
+    return [row for row in plan['scenes'] if row.get('sourceCard', 0) == card]
+
+
+def _track(actor, shot, action, start, end, position, yaw, **fields):
+    if not fields.get('eventIds'):
+        fields.pop('eventIds', None)
+    if not fields.get('motionPath'):
+        fields.pop('motionPath', None)
+    fields.setdefault('target', None)
+    return dict(subject=actor, action=action, channel=action_channel(action), start=start, end=end, position=position, yaw=yaw,
+                sourceCard=shot.get('sourceCard', 0), sourceBeat=shot.get('sourceBeat', 0), **fields)
+
+
+def _commit_tracks(original, revised, duration, change):
+    revised['tracks'].sort(key=lambda row: (row['start'], row['end']))
+    try:
+        return validate_scene(revised, duration), [change]
+    except SceneValidationError:
+        return original, []
+
+
+def repair_received_placement(plan, source, duration):
+    """Stage a same-card handover and placement on the explicitly named support."""
+    matches = [row for row in _handover_roles(source, plan['subjects'])
+               if row['support'] and row['restoreInitial']]
+    if len(matches) != 1:
+        return plan, []
+    roles = matches[0]
+    card, giver, receiver, prop, support = (roles[k] for k in ('sourceCard', 'donor', 'receiver', 'prop', 'support'))
+    shots = _card_shots(plan, card)
+    objects = {row['id']: row for row in plan['subjects']}
+    table = objects[support]
+    if card != 0 or not shots or not scene_support_is_planar(table):
+        return plan, []
+    a, d = shots[0]['start'], shots[-1]['end']
+    if d-a < 3 or any(objects[k].get('geometryLocked') for k in (giver, receiver)):
+        return plan, []
+    superseded = [row for row in plan['tracks'] if row.get('sourceCard', 0) == card
+                  and row['subject'] in (giver, receiver) and row.get('target') in (prop, receiver, support)
+                  and row['action'] in ('hold', 'reach', 'hand_heart', 'unfasten_belt', 'push')]
+    if any(row['action'] in ('walk', 'run', 'move', 'turn', 'sit', 'stand_up')
+           and row.get('sourceCard', 0) == card and row['subject'] in (giver, receiver) for row in plan['tracks']):
+        return plan, []
+    if any(link['prop'] == prop and link['owner'] != giver for link in plan.get('initialOwnership', ())):
+        return plan, []
+    revised = deepcopy(plan)
+    objects = {row['id']: row for row in revised['subjects']}
+    donor_hand, receiver_hand = roles['donorHand'] or 'right', roles['receiverHand'] or 'left'
+    recipient_start = objects[receiver]['position']
+    donor_start = objects[giver]['position']
+    transfer_end, release_start = a+(d-a)*.43, a+(d-a)*.74
+    for goal in _surface_approaches(table, recipient_start):
+        if path := _route(plan, receiver, transfer_end, release_start, goal, ignore=(prop,)):
+            break
+    else:
+        return plan, []
+    giver_yaw = face_camera_yaw(donor_start, recipient_start, objects[giver]['yaw'])
+    receiver_yaw = face_camera_yaw(recipient_start, donor_start, objects[receiver]['yaw'])
+    placement_yaw = face_camera_yaw(goal, table['position'], receiver_yaw)
+    objects[giver]['yaw'], objects[receiver]['yaw'] = giver_yaw, receiver_yaw
+    revised['initialOwnership'] = [row for row in revised.get('initialOwnership', ()) if row['prop'] != prop]
+    revised['initialOwnership'].append(dict(owner=giver, prop=prop, hand=donor_hand, evidence=roles['sourceQuote']))
+    revised['tracks'] = [row for row in revised['tracks'] if row not in superseded]
+    giver_events = sorted({ident for row in superseded if row['subject'] == giver
+                           for ident in row.get('eventIds', ())})
+    receiver_events = sorted({ident for row in superseded if row['subject'] == receiver
+                              for ident in row.get('eventIds', ())})
+    revised['tracks'].extend([
+        _track(receiver, shots[0], 'hold', a, transfer_end, recipient_start, receiver_yaw,
+               target=prop, hand=receiver_hand, ownership='transfer', eventIds=giver_events),
+        _track(receiver, shots[0], 'walk', transfer_end, release_start, goal, placement_yaw,
+               motionPath=path[1:-1]),
+        _track(receiver, shots[-1], 'hold', release_start, d, goal, placement_yaw,
+               target=prop, hand=receiver_hand, ownership='release', releaseTarget=support, eventIds=receiver_events),
+    ])
+    return _commit_tracks(plan, revised, duration, {'reason': 'source_handover_and_placement', **roles})
+
+
+def _pickup_roles(plan, source):
+    from ..scene.scene_execution_audit import source_locomotion_events
+
+    props = [row for row in plan['subjects'] if row['kind'] == 'prop']
+    events = list(source_locomotion_events(source, plan['subjects']))
+    for event in events:
+        quote = event['sourceQuote']
+        pickup = re.search(r'(.+?(?:에서|에서부터))\s+(.+?)(?:을|를)\s+(?:집어\s*들|들어|꺼내)', quote)
+        if not pickup or not event.get('target') or event['action'] != 'walk':
+            continue
+        items = [row for row in props if _mentions_entity(pickup[2], row) and row['id'] != event['target']]
+        supports = [row for row in props if _mentions_entity(pickup[1], row) and row['id'] != event['target']]
+        returns = [row for row in events if row['subject'] == event['subject'] and row.get('returnToOrigin')
+                   and row['sourceCard'] == event['sourceCard']+1]
+        if len(items) == len(supports) == len(returns) == 1 and items[0] != supports[0] and (
+                _mentions_entity(returns[0]['sourceQuote'], items[0])):
+            yield event, items[0], supports[0], returns[0]
+
+
+def repair_supported_carry(plan, source, duration):
+    """Stage acquisition before travel and preserve the original departure point."""
+    from ..scene.scene_execution_links import _stage_pickup_support
+    from .locomotion_repair import _destinations
+
+    matches = list(_pickup_roles(plan, source))
+    if len(matches) != 1:
+        return plan, []
+    event, item, support, returning = matches[0]
+    actor, card, item_id, support_id = event['subject'], event['sourceCard'], item['id'], support['id']
+    outbound = _card_shots(plan, card)
+    inbound = _card_shots(plan, returning['sourceCard'])
+    if not outbound or not inbound or item.get('geometryLocked'):
+        return plan, []
+    a, b, d = outbound[0]['start'], outbound[-1]['end'], inbound[-1]['end']
+    if min(b-a, d-b) < 3:
+        return plan, []
+    allowed = {'idle', 'walk', 'move', 'turn', 'hold', 'reach'}
+    tracks = [row for row in plan['tracks'] if row['subject'] == actor and row.get('sourceCard', 0) in
+              (card, returning['sourceCard']) and row['action'] in allowed and
+              row.get('target') in (None, item_id, event['target'], support_id)]
+    if any(row['subject'] == actor and row.get('sourceCard', 0) in (card, returning['sourceCard'])
+           and row['action'] in ('walk', 'run', 'move', 'turn', 'sit', 'stand_up') and
+           (row not in tracks or row.get('passage')) for row in plan['tracks']):
+        return plan, []
+    work = deepcopy(plan)
+    work['tracks'] = [row for row in work['tracks'] if row not in tracks]
+    obj = {row['id']: row for row in work['subjects']}
+    origin = sample_track(work, actor, a)['position']
+    prior_yaw = sample_track(work, actor, a)['yaw']
+    approach_end, pickup_end, turn_end = a+(b-a)*.26, a+(b-a)*.49, b+(d-b)*.22
+    cue = {'sourceCard': card, 'start': approach_end}
+    if not _stage_pickup_support(work, obj[actor], obj[item_id], obj[support_id], cue, source):
+        return plan, []
+    item_pos = obj[item_id]['position']
+    for pickup in _surface_approaches(support, origin):
+        if math.dist(pickup[:2], item_pos[:2]) > .51:
+            continue
+        if approach := _route(work, actor, a, approach_end, pickup, ignore=(item_id,)):
+            break
+    else:
+        return plan, []
+    pickup_yaw = face_camera_yaw(pickup, item_pos, prior_yaw)
+    outbound_events = sorted({ident for row in tracks if row.get('sourceCard', 0) == card
+                              for ident in row.get('eventIds', ())})
+    turn_events = sorted({ident for row in tracks if row.get('sourceCard', 0) == returning['sourceCard']
+                          and row['action'] == 'turn' for ident in row.get('eventIds', ())})
+    return_events = sorted({ident for row in tracks if row.get('sourceCard', 0) == returning['sourceCard']
+                            and row['action'] != 'turn' for ident in row.get('eventIds', ())})
+    work['tracks'].extend([
+        _track(actor, outbound[0], 'walk', a, approach_end, pickup, pickup_yaw,
+               target=support_id, motionPath=approach[1:-1]),
+        _track(actor, outbound[0], 'hold', approach_end, pickup_end, pickup, pickup_yaw,
+               target=item_id, ownership='keep', pickupSupport=support_id, eventIds=outbound_events),
+    ])
+    for goal in _destinations(work, event, None, pickup, pickup_yaw, pickup_end, b):
+        if outward := _route(work, actor, pickup_end, b, goal, ignore=(item_id,)):
+            break
+    else:
+        return plan, []
+    work['tracks'].append(_track(actor, outbound[-1], 'walk', pickup_end, b, goal,
+                                 face_camera_yaw(pickup, goal, pickup_yaw),
+                                 target=event['target'], motionPath=outward[1:-1], eventIds=outbound_events))
+    back = _route(work, actor, turn_end, d, origin, ignore=(item_id,))
+    if not back:
+        return plan, []
+    return_yaw = face_camera_yaw(goal, back[1], pickup_yaw)
+    work['tracks'].extend([
+        _track(actor, inbound[0], 'turn', b, turn_end, goal, return_yaw, eventIds=turn_events),
+        _track(actor, inbound[-1], 'walk', turn_end, d, origin, return_yaw,
+               motionPath=back[1:-1], eventIds=return_events),
+    ])
+    return _commit_tracks(plan, work, duration, {'reason': 'source_pickup_then_travel_and_return',
+                                                'subject': actor, 'prop': item_id, 'support': support_id,
+                                                'destination': event['target'], 'origin': origin,
+                                                'sourceQuote': event['sourceQuote']})

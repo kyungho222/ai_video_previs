@@ -23,15 +23,7 @@ from PIL import Image, UnidentifiedImageError
 from mutagen import MutagenError
 from mutagen.mp3 import MP3
 from mutagen.wave import WAVE
-from fastapi import (
-    APIRouter,
-    File,
-    Form,
-    HTTPException,
-    Request,
-    UploadFile,
-)
-from fastapi.responses import FileResponse
+from fastapi import HTTPException, Request
 from fastapi.routing import APIRoute
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
@@ -435,7 +427,6 @@ class LimitedUploadRoute(APIRoute):
 
     upload_limits = {
         "/assets": (MAX_IMAGE_BYTES, "에셋 업로드 요청이 20MB 제한을 초과합니다."),
-        "/previs": (MAX_REFERENCE_BYTES, "프리비즈 업로드 요청이 100MB 제한을 초과합니다."),
     }
 
     def get_route_handler(self):
@@ -503,125 +494,6 @@ class UploadedPrevis:
             "videoUrl": self.api_prefix + "/previs/" + source_id + "/video",
             "expiresAt": asset["expiresAt"],
         }, path
-
-    async def save(self, file, scene_prompt=""):
-        name = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1][:200]
-        if not name.lower().endswith(".mp4"):
-            raise VideoError("프리비즈는 MP4 파일로 등록하세요.")
-        if len(scene_prompt) > 8000:
-            raise VideoError("장면 설명은 8000자 이하여야 합니다.")
-        source_id = str(uuid4())
-        folder = self.directory / source_id
-        # safe_path also rejects symlink ancestors before creating any files.
-        target = self.archive.safe_path(Path(self.storage_subdir) / source_id / "previs.mp4")
-        folder.mkdir(parents=True, exist_ok=False)
-        partial = folder / "previs.part"
-        record = folder / "source.json"
-        published = False
-        try:
-            size = 0
-            with partial.open("xb") as output:
-                while chunk := await file.read(1024 * 1024):
-                    if size == 0 and chunk[4:8] != b"ftyp":
-                        raise VideoError("올바른 MP4 파일이 아닙니다.")
-                    size += len(chunk)
-                    if size > MAX_REFERENCE_BYTES:
-                        raise VideoError("프리비즈 MP4는 100MB 이하여야 합니다.", status_code=413)
-                    output.write(chunk)
-            if not size:
-                raise VideoError("빈 MP4 파일은 등록할 수 없습니다.")
-            try:
-                metadata = await asyncio.to_thread(
-                    inspect_video, partial, max_duration=None, min_fps=0, check_dimensions=False
-                )
-            except VideoError as error:
-                metadata = {
-                    "duration": None,
-                    "fps": None,
-                    "width": None,
-                    "height": None,
-                    "inspectionWarning": str(error),
-                }
-            data = {
-                "id": source_id,
-                "name": name,
-                "metadata": metadata,
-                "size": size,
-                "scenePrompt": scene_prompt.strip(),
-            }
-            record.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            partial.replace(target)
-            self.archive.track("uploaded-" + source_id, target)
-            result, _ = self.get(source_id)
-            published = True
-            return result
-        finally:
-            partial.unlink(missing_ok=True)
-            if not published:
-                target.unlink(missing_ok=True)
-                record.unlink(missing_ok=True)
-                folder.rmdir()
-
-    def recent(self):
-        from ..storage.media_archive import MediaExpired
-
-        records = sorted(
-            self.directory.glob("*/source.json"),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
-        )
-        result = []
-        for record in records:
-            if not re.fullmatch(UUID, record.parent.name):
-                continue
-            try:
-                result.append(self.get(record.parent.name)[0])
-            except (MediaExpired, FileNotFoundError, VideoError):
-                continue
-            if len(result) >= 30:
-                break
-        return result
-
-
-
-def create_previs_upload_router(previs, *, api_prefix=None):
-    from ..storage.media_archive import MediaExpired
-
-    api_prefix = previs.api_prefix if api_prefix is None else api_prefix
-    router = APIRouter(route_class=LimitedUploadRoute)
-
-    @router.post(api_prefix + "/previs", status_code=201)
-    async def upload_previs(
-        file: UploadFile = File(...), scene_prompt: str = Form("", alias="scenePrompt")
-    ):
-        try:
-            return await previs.save(file, scene_prompt)
-        except VideoError as error:
-            raise HTTPException(error.status_code or 400, detail=str(error)) from None
-        finally:
-            await file.close()
-
-    @router.get(api_prefix + "/previs")
-    async def list_previs():
-        return {"sources": await asyncio.to_thread(previs.recent)}
-
-    @router.get(api_prefix + "/previs/{source_id}/video")
-    async def preview_previs(source_id: str):
-        try:
-            _, path = previs.get(source_id)
-        except MediaExpired as error:
-            raise HTTPException(410, detail=str(error)) from None
-        except FileNotFoundError:
-            raise HTTPException(404, detail="등록된 프리비즈 파일이 없습니다.") from None
-        except VideoError as error:
-            raise HTTPException(400, detail=str(error)) from None
-        return FileResponse(
-            path,
-            media_type="video/mp4",
-            headers={"cache-control": "no-store", "x-content-type-options": "nosniff"},
-        )
-
-    return router
 
 
 

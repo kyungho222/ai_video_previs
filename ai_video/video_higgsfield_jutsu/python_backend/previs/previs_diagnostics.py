@@ -131,6 +131,7 @@ def build_previs_diagnostics(job):
                                 ]},
             'aiRepairBudget': deepcopy(job.get('aiRepairBudget')),
             'designCoverage':deepcopy(job.get('designCoverage')),
+            'sceneInformationPreservation':deepcopy(job.get('sceneInformationPreservation')),
             'postureSupportDesign':deepcopy(job.get('postureSupportDesign')),
             'postureSupportRepairs':deepcopy(job.get('postureSupportRepairs')),
             'sceneRenderGate':deepcopy(job.get('sceneRenderGate')),

@@ -562,6 +562,7 @@ def create_previs_router(service):
                 "designValidation", "designCoverage", "designExecutionValidation", "eventStateDesign", "requiredEventTrace",
                 "directionAdjustments", "spatialImplementation", "previsValidationSkips", "modelCallTrace", "previsFallback",
                 "executionPreparation", "eventReferenceRecovery", "laterSourcePlacements", "sceneSupportPlacements",
+                "sceneInformationPreservation",
             ) if key in data},
         }
 
@@ -591,7 +592,7 @@ def create_previs_router(service):
             "chatModel", "initialDesignModel", "repairModel", "previsPartialExecution", "scopedExecutionQuality",
             "validationWarningsOnly", "objectRegistry", "previsPursuitGroups", "previsControlHolds", "previsDisplayChanges",
             "previsValidationSkips", "previsFallback", "sceneVersion", "timingMode", ACCOUNT_DB_FIELD,
-            "sceneSupportPlacements", "eventReferenceRecovery",
+            "sceneSupportPlacements", "eventReferenceRecovery", "sceneInformationPreservation",
         )
         job.update({key: design[key] for key in inherited_fields if key in design})
         job.update(sessionId=session, scenePrompt=design["scenePrompt"], inspectionRenderSource=job_id,

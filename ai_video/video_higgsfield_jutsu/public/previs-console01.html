@@ -251,7 +251,6 @@ h1{font-size:21px;margin:3px 0}
 <div class="console-status-bar">
 <label id="usage-db-control" style="padding:8px 16px;font-size:13px;white-space:nowrap"><input id="usage-db-enabled" type="checkbox" role="switch" checked> 사용량·영상 완료 로그 등록 <strong id="usage-db-state">ON</strong></label>
 <div id="status" role="status">연결 상태 확인중…</div>
-<nav aria-label="영상 생성 기능"><a id="wan-upload-link" href="https://api-aipro.chatbaram.com/v1/previs/wan-upload.html">완성된 프리비즈 업로드 → Wan 생성</a></nav>
 <div id="queue-status" role="status">작업 상태 확인 중…</div>
 </div>
 <nav class="console-tabs" role="tablist" aria-label="콘솔 보기"><button id="console-shortform-tab" type="button" class="active" role="tab" aria-selected="true" aria-controls="shortform-panel" data-console-view="shortform">시나리오 생성</button><button id="console-chat-tab" type="button" role="tab" aria-selected="false" aria-controls="console-panel" tabindex="-1" data-console-view="chat">프리비즈 생성</button><button id="console-history-tab" type="button" role="tab" aria-selected="false" aria-controls="usage-history-panel" tabindex="-1" data-console-view="history">History</button></nav>
@@ -340,7 +339,7 @@ if (devConsole) {
   document.getElementById('console-environment').textContent = '개발 콘솔 · 공용 API';
   document.title = '개발 · ' + document.title;
 }
-void import(devConsole ? apiBase + '/workspace-shortcuts.js?v=workspace-nav' : './workspace-shortcuts.js?v=workspace-nav');
+void import(devConsole ? apiBase + '/workspace-shortcuts.js?v=remove-previs-upload' : './workspace-shortcuts.js?v=remove-previs-upload');
 document.getElementById("connect").href = apiBase + "/api/jutsu/connect";
 const contentFilterToggle = document.getElementById("content-filter-enabled");
 const updateContentFilterLabel = () => {
@@ -348,7 +347,6 @@ const updateContentFilterLabel = () => {
 };
 contentFilterToggle.addEventListener("change", updateContentFilterLabel);
 updateContentFilterLabel();
-document.querySelector("#wan-upload-link").href = apiBase + "/wan-upload.html";
 let activateHistory;
 let activatePrevis;
 const tabs = [...document.querySelectorAll('[data-console-view]')];
@@ -380,7 +378,7 @@ const [{initUsageHistory}, {renderVideoValidation}, {createApiClient}, {initPrev
   import(apiBase + '/usage-history.js?v=history-member-id'),
   import(apiBase + '/video-validation.js?v=20261214-frame-layout'),
   import(apiBase + '/api-client.js?v=shared-console-api'),
-  import(apiBase + '/previs-console.js?v=remove-guide-sample')
+  import(apiBase + '/previs-console.js?v=remove-previs-upload')
 ]);
 const {
   apiUrl,

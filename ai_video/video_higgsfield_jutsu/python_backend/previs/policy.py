@@ -24,7 +24,7 @@ opening state -> ordered change -> resulting state -> next opening. Keep source 
 camera subjects separate. For each object operation, decide whether the item starts held, is acquired
 on screen, changes owner, is released or simply stays held. Represent the prerequisite and resulting
 state with executable beats and carry the same IDs across cuts. Use initialDesignEvidence and
-sourceBlockingRequirements as source-backed aids, including their explicit camera constraints.
+sourceEventStates as source-backed aids, including their explicit camera constraints.
 When an event specifies a target ID, include it on the executable action. For prop_use, use a
 supported proxy action directed at that prop. When the actor holds the item during use, put
 the actual acquisition before use unless the source establishes opening possession. Do not
@@ -69,7 +69,7 @@ the full sequence, counting each beat in sourceCards order. With a flat beats sc
 sourceCards.card into beat.card when available and include every source card in order.
 Use sourceCards.wardrobeAssignments as per-wearer clothing evidence. Resolve each wearer to its own
 registry ID. Preserve the original scene prose and dialogue, and prioritize explicit user revisions.
-Use sourceBlockingRequirements as a checklist for explicit actions in each card. For each essential
+Use sourceEventStates as a checklist for explicit actions in each card. For each essential
 action, emit its executable action and actor under the correct card and link the exact source quote
 with requirements.beats. Include prerequisites, the directed reaction and the resulting state in order.
 For explicitly requested physical outcomes, also add requirements with kind=measurement,

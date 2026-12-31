@@ -23,6 +23,11 @@ button:disabled { opacity: .55; cursor: wait; }
 #status, .job { margin: 10px 0 0; color: #bfd0e7; overflow-wrap: anywhere; }
 #status[data-error="true"] { color: #ffb0a8; }
 .job:empty { display: none; }
+.design-score { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 24px; margin-bottom: 12px; padding: 12px 16px; background: #0f1724; border: 1px solid #526988; border-radius: 8px; }
+.design-score[hidden] { display: none; }
+#design-score-value { display: block; color: #a9c8ff; font-size: 1.55rem; }
+.design-score p { margin: 4px 0; }
+.design-score-note { color: #bfd0e7; font-size: .85rem; }
 details { border-top: 1px solid #32445e; padding: 11px 0; }
 summary { cursor: pointer; font-weight: 600; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: 420px; padding: 12px; margin: 8px 0 0; border-radius: 8px; font-size: .85rem; line-height: 1.55; }

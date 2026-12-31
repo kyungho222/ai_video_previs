@@ -29,12 +29,6 @@ const shortcuts = [
     file: "previs-design-inspector.html",
     icon: "M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7",
   },
-  {
-    id: "upload",
-    label: "프리비즈 업로드",
-    file: "wan-upload.html",
-    icon: "M12 16V4 M7 9l5-5 5 5 M4 15v5h16v-5",
-  },
 ];
 
 function toolUrl(id, file, current) {

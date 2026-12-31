@@ -31,6 +31,8 @@ def inherit_video_request(body, manager, service, *, read_reference):
     if not isinstance(source, dict):
         raise HTTPException(400, detail='완료된 프리비즈 jobId 또는 source를 전달하세요.')
     source = dict(source)
+    if 'uploadedId' in source and not previous:
+        raise HTTPException(410, detail='프리비즈 파일 업로드 기능이 종료되었습니다. 생성된 프리비즈를 선택하세요.')
     if 'jobId' in source:
         source.setdefault('mediaIndex', 0)
     body['source'] = source

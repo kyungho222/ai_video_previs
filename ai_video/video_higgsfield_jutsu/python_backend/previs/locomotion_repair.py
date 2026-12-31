@@ -99,6 +99,28 @@ def _destinations(plan, event, old, origin, yaw, start, end, *, passing=False):
             return
         goal = sample_track(plan, target, end)['position']
         gap = math.dist(origin[:2], goal[:2])
+        if event.get('sideReference'):
+            # A stationary landmark is a lateral constraint, not a destination
+            # inside its mesh. Keep the actor's heading and clear both bodies.
+            angle = math.radians(yaw)
+            forward = [-math.sin(angle), math.cos(angle)]
+            side = [forward[1], -forward[0]]
+            offset = sum((origin[i] - goal[i]) * side[i] for i in range(2))
+            axis = math.radians(obj.get('yaw', 0))
+            across = abs(side[0] * math.cos(axis) + side[1] * math.sin(axis))
+            along = abs(-side[0] * math.sin(axis) + side[1] * math.cos(axis))
+            clearance = .5 * (across * obj['size'][0] + along * obj['size'][1]) + .36
+            progress = sum((goal[i] - origin[i]) * forward[i] for i in range(2))
+            distance = min(4., (3.2 if event['action'] == 'run' else 1.4) * (end - start))
+            if progress < -1. or progress > distance + .8:
+                return
+            side_sign = 1 if offset >= 0 else -1
+            for advance in (min(distance, max(.65, progress + .65)), distance * .75, distance * .5):
+                if advance >= .12:
+                    yield [origin[i] + forward[i] * advance + side[i] *
+                           (side_sign * max(min(abs(offset), clearance + .7), clearance) - offset)
+                           for i in range(2)] + [origin[2]]
+            return
         if passing:
             if gap > .1:
                 axis = [(goal[i] - origin[i]) / gap for i in range(2)]
@@ -288,7 +310,8 @@ def repair_required_travel(job, source, plan):
     rebased_events = {row['eventId'] for row in rebased}
     for checked in sorted(checks, key=lambda row: row['sourceCard']):
         if checked.get('reason') not in ('stationary_root', 'motion_window_too_short', 'locomotion_track_missing',
-                                          'planned_approach_not_reached', 'planned_pass_by_not_completed', 'planned_return_not_reached'):
+                                          'planned_approach_not_reached', 'planned_pass_by_not_completed', 'planned_return_not_reached',
+                                          'planned_landmark_out_of_range'):
             continue
         before_checks = required_locomotion_checks(events, direction, plan, source=source)
         current = next(row for row in before_checks if row['eventId'] == checked['eventId'])
@@ -364,6 +387,9 @@ def repair_required_travel(job, source, plan):
             elif pass_request:
                 track['motion'] = {'reference': 'target', 'mode': 'pass_by', 'distance': None,
                                    'evidence': pass_request['sourceQuote']}
+            elif current.get('sideReference'):
+                track['motion'] = {'reference': 'absolute', 'mode': 'path_follow', 'distance': None,
+                                   'evidence': current['sourceQuote']}
             elif track['target'] and not track.get('motion'):
                 track['motion'] = {'reference': 'target', 'mode': 'approach', 'distance': None,
                                    'evidence': current['sourceQuote']}

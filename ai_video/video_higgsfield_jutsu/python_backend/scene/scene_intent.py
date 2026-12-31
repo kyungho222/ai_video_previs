@@ -909,6 +909,13 @@ def non_owning_hand_action(quote):
         return None
     if re.search(r'만지|만져|만진|쓰다듬|어루만|\b(?:touch\w*|stroke\w*|brush\w* against)\b', text, re.I):
         return 'touch'
+    if operation_only_measurement('retain', text) or re.search(
+        r'(?:걸(?:린|려\s*있)|붙(?:은|어\s*있)|달(?:린|려\s*있))[^.!?\n]{0,80}'
+        r'(?:정리|조정|고치|바로잡)|'
+        r'\b(?:adjust|straighten|reposition)\w*\b[^.!?\n]{0,80}\b(?:attached|mounted|hanging)\b',
+        text, re.I
+    ):
+        return 'manipulate'
     if re.search(r'손(?:을)?\s*뻗|팔(?:을)?\s*뻗|\breach\w*\s+(?:for|toward|out)\b', text, re.I):
         return 'reach'
     return None

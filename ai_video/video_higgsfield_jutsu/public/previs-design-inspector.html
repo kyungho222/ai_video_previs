@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>프리비즈 설계 확인</title>
-  <link rel="stylesheet" href="./previs-design-inspector.css">
+  <link rel="stylesheet" href="./previs-design-inspector.css?v=design-score">
   <link rel="stylesheet" href="./workspace-shortcuts.css?v=workspace-nav">
-  <script type="module" src="./workspace-shortcuts.js?v=workspace-nav"></script>
-  <script type="module" src="./previs-design-inspector.js?v=local-open"></script>
+  <script type="module" src="./workspace-shortcuts.js?v=remove-previs-upload"></script>
+  <script type="module" src="./previs-design-inspector.js?v=design-score"></script>
 </head>
 <body>
   <main>
@@ -37,6 +37,16 @@
     </form>
     <section id="results" class="panel" aria-labelledby="results-heading">
       <h2 id="results-heading">설계 단계</h2>
+      <section id="design-score" class="design-score" aria-labelledby="design-score-heading" hidden>
+        <div>
+          <h3 id="design-score-heading">설계 총점</h3>
+          <strong id="design-score-value" aria-live="polite"></strong>
+        </div>
+        <div>
+          <p id="design-score-detail"></p>
+          <p class="design-score-note">검증에서 식별한 원문 필수 사건 기준 · 각 항목 50점 · 렌더링 전 평가</p>
+        </div>
+      </section>
       <p id="plan-summary" class="job" aria-live="polite"></p>
       <div id="plan-overview" class="overview" hidden></div>
       <details>

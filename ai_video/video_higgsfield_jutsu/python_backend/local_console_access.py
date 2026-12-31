@@ -19,7 +19,7 @@ SESSION_SECONDS = 8 * 60 * 60
 LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1'}
 LOCAL_PAGES = {
     '/', '/previs-console01.html', '/previs-console-dev.html', '/jutsu-remote.html',
-    '/movie-creator.html', '/asset-creator.html', '/voice-creator.html', '/wan-upload.html',
+    '/movie-creator.html', '/asset-creator.html', '/voice-creator.html',
     '/previs-design-inspector.html',
 }
 INSPECTOR_ASSETS = {

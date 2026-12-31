@@ -27,7 +27,7 @@ from ..scene.scene_flow import FIRST_SCENE_CONTINUITY
 from ..spatial.spatial_guides import spatial_guide_budget
 from .camera_mp4 import CAMERA_MP4_MODE, REFERENCE_CLIP_SECONDS
 from .errors import UUID, MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, AssetError, VideoError
-from .media import LimitedUploadRoute, inspect_video, create_previs_upload_router
+from .media import LimitedUploadRoute, inspect_video
 from .prompts import DEFAULT_VIDEO_PROMPT, PROMPT_POLICY_VERSION
 
 from ..spatial.camera_reference import scene_project_id, source_scene_reference
@@ -87,7 +87,6 @@ def create_video_router(service):
     fallback_adapter = wan_adapter if wan_adapter and wan_adapter.configured else manager.client
     router = APIRouter(route_class=LimitedUploadRoute)
     router.manager = manager
-    router.include_router(create_previs_upload_router(manager.previs))
     from ..assets.stylesheet_routes import create_stylesheet_router
     stylesheet_router = create_stylesheet_router(service.config, manager.assets)
     manager.stylesheet_router = stylesheet_router
@@ -278,6 +277,20 @@ def create_video_router(service):
                 else "선택한 영상모델의 API 인증을 설정하세요."
             ),
         }
+
+    @router.get("/api/video/previs/{source_id}/video")
+    async def historical_previs_video(source_id: str):
+        # Read-only playback for existing usage history.
+        try:
+            _, path = manager.previs.get(source_id)
+        except MediaExpired as error:
+            raise HTTPException(410, detail=str(error)) from None
+        except FileNotFoundError:
+            raise HTTPException(404, detail="등록된 프리비즈 파일이 없습니다.") from None
+        except VideoError as error:
+            raise HTTPException(400, detail=str(error)) from None
+        return FileResponse(path, media_type="video/mp4",
+                            headers={"cache-control": "no-store", "x-content-type-options": "nosniff"})
 
     @router.get("/api/video/sources")
     async def sources():

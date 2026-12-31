@@ -197,7 +197,6 @@ async def _build_scene_attempt(request, client, job, history, emit):
 
 INITIAL_DESIGN_TIMEOUT = 110
 INITIAL_GEMMA_ATTEMPT_TIMEOUT = 180
-INITIAL_DESIGN_FALLBACK_MODEL = 'gpt-6.1-terra'
 
 
 async def _request_design_alternative(model, http, api_key, path, body, emit, *, usage_sink, job_id, session_id):
@@ -213,35 +212,64 @@ async def _request_design_alternative(model, http, api_key, path, body, emit, *,
         )
 
 
+def _design_hit_output_limit(response):
+    return (
+        response.get('status') == 'incomplete'
+        and (response.get('incomplete_details') or {}).get('reason') in ('length', 'max_output_tokens')
+        and not any(part.get('type') == 'refusal' for item in response.get('output') or ()
+                    for part in item.get('content') or ())
+    )
+
+
+def _recover_compact_design(response, schema, emit):
+    if 'eventStates' not in schema.get('properties', {}) or 'flow' in schema.get('required', ()):
+        return False
+    from .spatial_phases import extract_compact_event_response
+
+    normalization = {}
+    try:
+        extract_compact_event_response(response, schema, normalization, lambda *_: None)
+    except ValueError:
+        details = normalization.get('spatialDesignOutputLimit', {})
+        emit('log', '[previs-design] 출력 JSON 복구 불가 '
+                    f"· 끝 공백 {details.get('trailingWhitespaceCharacters', 0)}자 "
+                    f"· 검증 불일치 경로 {details.get('invalidFields', [])}")
+        return False
+    return True
+
+
 async def _recover_truncated_design(response, http, api_key, path, body, emit, *, usage_sink, job_id, session_id):
-    if (response.get('status') != 'incomplete'
-            or (response.get('incomplete_details') or {}).get('reason') not in ('length', 'max_output_tokens')
-            or any(part.get('type') == 'refusal' for item in response.get('output') or ()
-                   for part in item.get('content') or ())):
+    if not _design_hit_output_limit(response):
         return response
     schema = body.get('text', {}).get('format', {}).get('schema', {})
-    if 'eventStates' in schema.get('properties', {}) and 'flow' not in schema.get('required', ()):
-        from .spatial_phases import extract_compact_event_response
-
-        normalization = {}
-        try:
-            extract_compact_event_response(response, schema, normalization, lambda *_: None)
-        except ValueError:
-            details = normalization.get('spatialDesignOutputLimit', {})
-            emit('log', '[previs-design] 출력 JSON 복구 불가 '
-                        f"· 끝 공백 {details.get('trailingWhitespaceCharacters', 0)}자 "
-                        f"· 검증 불일치 경로 {details.get('invalidFields', [])}")
-        else:
-            return response
-    emit('log', '[previs-design] Gemma 최초 설계 출력 상한 · GPT 6.1 Terra로 원문 재설계 1회 '
+    if _recover_compact_design(response, schema, emit):
+        return response
+    text = response.get('output_text') or ''
+    if isinstance(text, str):
+        trailing = len(text) - len(text.rstrip())
+        if trailing >= 2048 and trailing * 2 >= len(text):
+            emit('log', f'[previs-design] 미완성 JSON 뒤 공백 반복 · {trailing}자 · 동일 Gemma 1회 재시도')
+            retry = {**body, 'max_output_tokens': min(body.get('max_output_tokens') or 8192, 8192)}
+            try:
+                async with asyncio.timeout(INITIAL_DESIGN_TIMEOUT):
+                    repeated = await request_openai(
+                        http, api_key, path, retry, emit, stage_label=INITIAL_DESIGN_STAGE,
+                        usage_sink=usage_sink, job_id=job_id, session_id=session_id,
+                        shortform=False, allow_fallback=False, max_attempts=1)
+            except (TimeoutError, RuntimeError, httpx.TransportError) as error:
+                emit('log', f'[previs-design] 동일 Gemma 재시도 실패 · {type(error).__name__}')
+            else:
+                if not _design_hit_output_limit(repeated) or _recover_compact_design(repeated, schema, emit):
+                    return repeated
+                emit('log', '[previs-design] 동일 Gemma 재시도도 출력 상한에 도달 · Luna로 전환')
+    emit('log', f'[previs-design] Gemma 최초 설계 출력 상한 · {FALLBACK_MODEL}로 원문 재설계 1회 '
                 f'· 별도 시간 한도 {INITIAL_DESIGN_TIMEOUT}초')
     try:
-        return await _request_design_alternative(INITIAL_DESIGN_FALLBACK_MODEL, http, api_key, path, body, emit,
+        return await _request_design_alternative(FALLBACK_MODEL, http, api_key, path, body, emit,
                                                 usage_sink=usage_sink, job_id=job_id, session_id=session_id)
     except (TimeoutError, httpx.TransportError) as error:
         emit('log', f'[previs-design] 최초 설계 출력 상한 복구 실패 · {type(error).__name__}')
         return response
-
 
 async def run(agent, job, history, emit):
     started = time.monotonic()

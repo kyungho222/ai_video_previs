@@ -302,8 +302,15 @@ def _source_movement_target(action, objects, source):
 
     actor = objects.get(action.get('subject'))
     quote = (action.get('motion') or {}).get('evidence')
-    if not actor or not source_quote_match(quote, source) or not _is_clause_subject(quote, actor):
+    if not actor or not source_quote_match(quote, source):
         return None
+    if not _is_clause_subject(quote, actor):
+        from .scene_execution_audit import _SOURCE_ACTOR
+        from .scene_relations import object_reference_candidates
+        references = [ids for mention in _SOURCE_ACTOR.finditer(quote)
+                      if (ids := object_reference_candidates(list(objects.values()), mention[1], kind='human'))]
+        if not references or references[0] != {actor['id']}:
+            return None
     if re.search(r'금지|않|\b(?:not|never)\b', quote, re.I):
         return None
     approach = r'다가|이동|걸어|걷|달려|달리|달린|뛰|뛴|질주|향하|돌파|날아'
@@ -315,7 +322,7 @@ def _source_movement_target(action, objects, source):
     if not destination:
         return None
     # Coordinated clauses may mention a held object before the actual destination.
-    phrase = re.split(r'(?<=하며)\s+|(?<=하고)\s+|(?<=면서)\s+|\b(?:while|and)\b', destination[1])[-1]
+    phrase = re.split(r'(?<=하며)\s+|(?<=하고)\s+|(?<=면서)\s+|(?<=들고)\s+|(?<=든 채)\s+|(?<=쥔 채)\s+|\b(?:while|and)\b', destination[1])[-1]
     candidates = [ident for ident, row in objects.items() if ident != actor['id']
                   and _mentions_entity(phrase, row)]
     return candidates[0] if len(candidates) == 1 else None
@@ -384,8 +391,9 @@ def inherit_action_positions(direction, *, source='', recover_invalid=False):
                                   and position[:2] == beat_start[actor][:2])
                     if can_bind and (position is None or stationary):
                         action.update(target=anchored, position=None, action=row['action'],
-                                      motion={'reference': 'target', 'mode': 'approach', 'distance': None,
-                                              'evidence': row['sourceQuote']})
+                                      motion={'reference': 'target',
+                                              'mode': 'path_follow' if row.get('sideReference') else 'approach',
+                                              'distance': None, 'evidence': row['sourceQuote']})
                         name, motion, position = action['action'], action['motion'], None
                         changes.append({'path': path, 'reason': 'source_locomotion_anchor', 'eventId': row['eventId']})
                     elif can_bind and action.get('target') is None:

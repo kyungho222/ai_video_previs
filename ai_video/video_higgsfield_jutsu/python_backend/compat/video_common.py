@@ -21,7 +21,6 @@ from .video_media import (
     VideoAssets,
     LimitedUploadRoute,
     UploadedPrevis,
-    create_previs_upload_router,
     download_video,
 )
 

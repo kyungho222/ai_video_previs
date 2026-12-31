@@ -78,9 +78,7 @@ class AssetRepository(Protocol):
 
 class UploadedPrevisRepository(Protocol):
     api_prefix: str
-    async def save(self, file, scene_prompt=""): ...
     def get(self, source_id): ...
-    def recent(self): ...
 
 
 class ArchiveRepository(Protocol):

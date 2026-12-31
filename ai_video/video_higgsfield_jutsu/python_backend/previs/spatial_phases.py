@@ -87,7 +87,9 @@ def compact_event_response(schema, *, has_images=False):
     for key in ('releasePosition', 'sourceItem', 'placementReference'):
         action['properties'].pop(key, None)
     action['required'] = ['action', 'beatIndex']
-    row['required'] = [key for key in row['required'] if key not in ('target', 'recipient')]
+    row['required'] = [key for key in row['required'] if key not in ('target', 'recipient', 'startState')]
+    row['properties']['endState'] = {key: value for key, value in row['properties']['endState'].items()
+                                     if key != 'minItems'}
     subject = fields['subjects']['items']
     subject['required'] = ['id', 'kind', 'label']
     groups = fields.get('beatsByCard')
@@ -97,6 +99,9 @@ def compact_event_response(schema, *, has_images=False):
         beat['required'] = [key for key in ('card', 'intent', 'camera') if key in beat['properties']]
         camera = beat['properties']['camera']
         camera['required'] = ['framing', 'movement']
+        continuity = beat['properties']['continuity']
+        continuity['required'] = ['mode']
+        continuity['properties'].pop('heldAfter', None)
     essential = set(schema['required']) - {'flow', 'background', 'requirements', 'relations',
                                            'appearanceDefaults', 'description'}
     schema['required'] = [key for key in fields if key in essential]

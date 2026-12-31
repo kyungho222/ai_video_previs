@@ -1010,7 +1010,7 @@ export function initPrevis({request, apiUrl, renderVideoValidation, getWorkSetti
           };
           result.append(revise);
         }
-        if (source && (output.previsFallbackMode !== 'minimal' || output.previsModelHandoff))
+        if (source && !source.uploadedId && (output.previsFallbackMode !== 'minimal' || output.previsModelHandoff))
           void attachWan(result, source, media.scenePrompt ?? '', media.sourceDuration, media.workSettings,
                          output.initialVideoDuration);
       }

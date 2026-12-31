@@ -38,11 +38,10 @@ def design_source_events(job, source, direction):
     extra = [dict(row, action='pass_by', acceptableActions=['walk', 'run', 'move'])
              for row in source_pass_by_requests(source, human)]
     sections = source_scene_sections(source) or [{'text': source}]
+    from ..scene.scene_passage import passage_actor_candidates
     for card, section in enumerate(sections):
         for quote, direction in _passage_clauses(section['text']):
-            # An explicit crossing may use a counted or unlabelled actor phrase.
-            # Resolve it only if the actor is named or the cast is unambiguous.
-            actors = [row for row in human if _mentions_entity(quote, row)] or human
+            actors = passage_actor_candidates(quote, human, direction)
             if len(actors) == 1 and _normalized(quote) in _normalized(section['text']):
                 extra.append({'sourceCard': card, 'sourceQuote': quote, 'subject': actors[0]['id'],
                               'action': {'inward': 'enter', 'outward': 'exit', 'across': 'cross'}[direction],
@@ -145,7 +144,7 @@ def record_design(job, source, direction=None):
                    for req in authored.get('requirements', ())):
                 design['evidence'] = 'explicit_event_id'
         record = {key: event[key] for key in ('eventId', 'sourceCard', 'sourceQuote', 'subject', 'action',
-                                              'target', 'acceptableActions', 'passageDirection') if key in event}
+                                              'target', 'acceptableActions', 'passageDirection', 'sideReference') if key in event}
         trace['events'].append({**record, 'origin': 'source', 'design': design})
     trace['events'].extend({**event, 'origin': 'model_declaration'}
                            for event in _declared_events(source, authored, source_events))
@@ -236,15 +235,45 @@ def record_execution(job, source, plan, *, resume=False):
                   if key in tracks[i]}} for i in candidates]
         windows = [[shot['start'], shot['end']] for shot in shots if shot.get('sourceCard', 0) == card]
         direction_evidence = {}
+        if event['action'] == 'turn_body':
+            head = re.split(r'쪽(?:으)?로|(?:을|를)?\s*향해|\btowards?\b', event['sourceQuote'], maxsplit=1)
+            if len(head) > 1:
+                phrase = head[0] if not re.search(r'\btowards?\b', event['sourceQuote'], re.I) else head[1]
+                targets = [row['id'] for row in plan['subjects'] if row['id'] != event.get('subject')
+                           and _mentions_entity(phrase, row)]
+                if len(targets) == 1:
+                    direction_evidence['sourceTarget'] = targets[0]
+                    if links and not any(link.get('target') == targets[0] for link in links):
+                        status = 'mismatch'
         if expected := event.get('passageDirection'):
             directions = {link['passage']['direction'] for link in links if link.get('passage')}
             direction_evidence = {'directionStatus': ('matched' if directions == {expected} else
                                                        'mismatch' if directions else 'unverified')}
             if directions and expected not in directions:
                 status = 'mismatch'
+        resolved = source_events.get(event['eventId'])
+        resolved_status = (resolved.get('design', 'unverified') if resolved is not None else
+                           (declared.get(event['eventId']) or {}).get('design', {}).get('status', 'unverified'))
         attempt['events'].append({'eventId': event['eventId'], 'status': status, 'tracks': links,
+                                  'resolvedDesignStatus': resolved_status,
                                   'cardWindows': windows, 'requirementBeatIndices': list(beats),
                                   **direction_evidence})
+    from collections import Counter
+
+    initial = Counter(row['design']['status'] for row in trace['events'])
+    corrected = Counter(row['resolvedDesignStatus'] for row in attempt['events'])
+    submitted = Counter(row['status'] for row in attempt['events'])
+    preservation = job.setdefault('sceneInformationPreservation', {})
+    preservation['eventCoverage'] = {
+        'recognized': len(trace['events']), 'initialDesign': dict(initial),
+        'resolvedDesign': dict(corrected), 'executionTracks': dict(submitted),
+        'blender': {'status': 'not_measured'},
+    }
+    actual_ids = {row['id'] for row in plan.get('subjects', ())}
+    preservation['requiredObjects'] = {
+        row['id']: 'present' if row['id'] in actual_ids else 'missing'
+        for row in (job.get('objectRegistry') or {}).get('objects', ()) if row.get('required')
+    }
     return trace
 
 
@@ -307,10 +336,17 @@ def record_measurements(job, validation, *, operation_id=None):
         statuses = {row['status'] for row in evidence}
         execution['measurement'] = {
             'status': ('not_attempted' if execution['status'] == 'missing' and not execution['tracks']
-                       else 'mismatch' if 'mismatch' in statuses
+                       else 'mismatch' if execution['status'] == 'mismatch' or 'mismatch' in statuses
                        else 'verified' if statuses == {'matched'} else 'unverified'),
             'evidence': evidence,
         }
+
+
+    coverage = (job.get('sceneInformationPreservation') or {}).get('eventCoverage')
+    if coverage is not None:
+        from collections import Counter
+        coverage['blender'] = {'status': 'measured', 'events': dict(Counter(
+            row['measurement']['status'] for row in attempt['events']))}
 
 
 def event_rows(trace):

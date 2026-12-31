@@ -146,10 +146,13 @@ def route(space, start, end, clearance, exempt=(), *, allow_clearance_exit=False
     # Leave clearance for sampling and interpolation between frames at corners.
     epsilon = .08
     points = [start, end]
+    # The route search is planar. Detour nodes on a level elevated support
+    # must stay at that level. Ramps/stairs continue to own height changes.
+    support_height = start[2] if len(start) == len(end) == 3 and abs(start[2] - end[2]) <= 1e-6 else 0
     for left, bottom, right, top in obstacles:
         for x in (left - epsilon, right + epsilon):
             for y in (bottom - epsilon, top + epsilon):
-                point = [x, y, 0]
+                point = [x, y, support_height]
                 if inside(point, space["bounds"], clearance) and allowed(point, point):
                     points.append(point)
     distances, paths = {0: 0}, {0: [start]}

@@ -154,7 +154,7 @@ _RUN_KOREAN = (
 _SOURCE_TRAVEL = re.compile(
     rf'(?P<run>{_RUN_KOREAN}'
     r'|\b(?:runs?|running|sprints?|sprinting|dashes)\s+(?:toward|to\b|away|across|along|out|into|down|up))'
-    rf'|(?P<walk>(?<![가-힣])(?:걸어\s*{_TRAVEL_ENDINGS}|걷는다|걸으며)'
+    rf'|(?P<walk>(?<![가-힣])(?:걸어\s*{_TRAVEL_ENDINGS}|걷(?:는다|다가|고|는|기\s*시작)|걸으며)'
     r'|\b(?:walks?|walking)\s+(?:toward|to\b|away|across|along|out|into|down|up))', re.I)
 _RUN_DIRECTION = re.compile(rf'{_RUN_KOREAN}|\b(?:run|runs|running|sprint(?:s|ing)?|dash(?:es|ing)?)\b', re.I)
 _EXPLICIT_ORIGIN_RETURN = re.compile(
@@ -220,6 +220,12 @@ def source_locomotion_events(source, subjects):
                 if not _SOURCE_NEGATION.search(body) and not _LOCAL_OR_JUMP.search(body):
                     named = [actor['id'] for actor in grounded_actors
                              if _mentions_entity(body[:origin_return.start()], actor)]
+                    if not named:
+                        mentions = list(_SOURCE_ACTOR.finditer(body[:origin_return.start()]))
+                        if mentions:
+                            matches = object_reference_candidates(grounded_actors, mentions[-1][1], kind='human')
+                            if len(matches) == 1:
+                                named = list(matches)
                     if not named and len(grounded_actors) == 1 and not _SOURCE_ACTOR.search(body[:origin_return.start()]):
                         named = [grounded_actors[0]['id']]
                     for actor in named:
@@ -264,10 +270,20 @@ def source_locomotion_events(source, subjects):
                 target = _source_movement_target(
                     {'subject': actor, 'motion': {'evidence': quote}},
                     {row['id']: row for row in subjects}, source)
+                side_reference = None
+                if not target and action in ('walk', 'run', 'move'):
+                    side = re.search(r'옆(?:을|으로|에서)?[ \t]*$|\b(?:beside|alongside)\s+(.+)$', left, re.I)
+                    english_side = re.match(r'\s+(?:beside|alongside)\s+([^,.;]+)', right, re.I)
+                    if side or english_side:
+                        phrase = english_side[1] if english_side else side[1] or left[:side.start()]
+                        close = [row['id'] for row in subjects if row['kind'] == 'prop' and _mentions_entity(phrase, row)]
+                        if len(close) == 1:
+                            target = side_reference = close[0]
                 yield {'eventId': f'travel_{card}_{actor}_{action}_{seen[key]}',
                        'sourceCard': card, 'subject': actor, 'action': action,
                        'acceptableActions': [action], 'sourceQuote': quote,
                        **({'target': target} if target else {}),
+                       **({'sideReference': side_reference} if side_reference else {}),
                        **({'returnToOrigin': True} if not target and _RETURN_TRAVEL.search(quote) else {})}
 
 
@@ -521,6 +537,19 @@ def prior_travel_origin(plan, subject, start):
             continue
         from_point = sample_track(plan, subject, track['start'])['position']
         if math.dist(from_point[:2], track['position'][:2]) >= .12:
+            # An approach to an acquisition support and subsequent departure
+            # are one outbound sequence, starting before the approach.
+            card = track.get('sourceCard', 0)
+            pickup = next((row for row in plan['tracks'] if row['subject'] == subject
+                           and row.get('sourceCard', 0) == card and row['action'] == 'hold'
+                           and row.get('pickupSupport') and abs(row['end']-track['start']) < 1e-6), None)
+            if pickup:
+                approach = next((row for row in plan['tracks'] if row['subject'] == subject
+                                 and row.get('sourceCard', 0) == card and row['action'] in ('walk','move')
+                                 and row.get('target') == pickup['pickupSupport']
+                                 and abs(row['end']-pickup['start']) < 1e-6), None)
+                if approach:
+                    return sample_track(plan, subject, approach['start'])['position']
             return from_point
     return None
 
@@ -565,8 +594,15 @@ def required_locomotion_checks(events, direction, execution, *, source='', runti
         return_goal = prior_travel_origin(execution, row['subject'], start) if row.get('returnToOrigin') else None
         if return_goal is not None:
             row['returnOrigin'] = return_goal
+        landmark = next((obj for obj in execution['subjects'] if obj['id'] == row.get('sideReference')), None)
+        side_limit = max(landmark['size'][:2]) / 2 + 1.25 if landmark else None
+        if landmark:
+            row['plannedLandmarkGapMetres'] = math.dist(
+                path[-1][:2], sample_track(execution, landmark['id'], end)['position'][:2])
         if distance < .12:
             row['reason'] = 'stationary_root'
+        elif landmark and row['plannedLandmarkGapMetres'] > side_limit:
+            row['reason'] = 'planned_landmark_out_of_range'
         elif return_goal is not None and math.dist(path[-1][:2], return_goal[:2]) > .25:
             row['reason'] = 'planned_return_not_reached'
         elif passing and not pass_by_crossed(path[0], target_start, path[-1], target_end):
@@ -597,6 +633,18 @@ def required_locomotion_checks(events, direction, execution, *, source='', runti
             row.update(trajectoryStatus='mismatch', reason='measured_destination_mismatch')
         elif math.dist(actual[0][:2], path[0][:2]) > max(.25, limit / 24 + .08):
             row.update(trajectoryStatus='mismatch', reason='measured_origin_mismatch')
+        elif landmark:
+            last_frame = next((frame for frame in frames if frame['time'] == measured[-1][0]), {})
+            mark = next((obj.get('worldPosition') for obj in last_frame.get('subjects', ())
+                         if obj['id'] == landmark['id']), None)
+            if mark is None:
+                row.update(trajectoryStatus='unverified', reason='missing_measured_landmark')
+            else:
+                gap = math.dist(actual[-1][:2], mark[:2])
+                row['measuredLandmarkGapMetres'] = gap
+                row['trajectoryStatus'] = 'verified' if gap <= side_limit else 'mismatch'
+                if gap > side_limit:
+                    row['reason'] = 'measured_landmark_out_of_range'
         elif approach or passing:
             last_frame = next((frame for frame in frames if frame['time'] == measured[-1][0]), {})
             target_position = next((obj['worldPosition'] for obj in last_frame.get('subjects', ())
@@ -1211,6 +1259,36 @@ def audit_execution_measurements(plan, runtime, *, direction=None, source=''):
             record('upright_pose_execution', result['status'], track=track_index, subject=track['subject'],
                    sourceBeat=track.get('sourceBeat'), action=track['action'],
                    **{key: value for key, value in result.items() if key not in ('status', 'target')})
+        if (track['action'] == 'turn' and track.get('bodyPart') != 'head'
+                and track.get('target') not in (None, 'camera') and not track.get('faceCamera')):
+            errors = []
+            minimum_time = track['end'] - max(2 / 24, .15 * (track['end'] - track['start']))
+            settled = [(row, obj) for row, obj in values if row['time'] >= minimum_time]
+            for row, obj in settled:
+                target = next((item for item in row['subjects'] if item['id'] == track['target']), {})
+                a, b = obj.get('worldPosition'), target.get('worldPosition')
+                yaw = obj.get('worldYaw')
+                if a and b and _measurement_number(yaw) and math.dist(a[:2], b[:2]) > .05:
+                    desired = face_camera_yaw(a, b, yaw)
+                    errors.append(abs((yaw - desired + 180) % 360 - 180))
+            record('targeted_body_turn', 'unverified' if not errors or len(errors) != len(settled)
+                   else 'matched' if max(errors) <= 12 else 'mismatch',
+                   subject=track['subject'], target=track['target'], track=track_index,
+                   maximumError=max(errors, default=None), measuredSamples=len(errors))
+        if track['action'] == 'lower_arms':
+            sides = ('L_Hand',) if track.get('hand') == 'left' else ('R_Hand',) if track.get('hand') == 'right' else ('L_Hand', 'R_Hand')
+            heights = []
+            for _, obj in values:
+                joints = obj.get('joints') or {}
+                if all(name in joints for name in (*sides, 'Torso')):
+                    heights.append([joints[name][2] - joints['Torso'][2] for name in sides])
+            opening = [max(row[i] for row in heights[:3]) for i in range(len(sides))] if len(heights) >= 6 else []
+            ending = [max(row[i] for row in heights[-3:]) for i in range(len(sides))] if opening else []
+            drops = [a - b for a, b in zip(opening, ending)]
+            record('lowered_hands_trajectory', 'unverified' if not drops
+                   else 'matched' if all(drop >= .04 and final <= -.12 for drop, final in zip(drops, ending))
+                   else 'mismatch', subject=track['subject'], target=track.get('target'), track=track_index,
+                   measuredSamples=len(heights), verticalDrops=drops)
         if track.get('faceCamera') and track['action']=='turn' and track.get('bodyPart')!='head':
             # Check the settled end of the requested turn, including inherited
             # head orientation. A concurrent speech/gesture track is not a
