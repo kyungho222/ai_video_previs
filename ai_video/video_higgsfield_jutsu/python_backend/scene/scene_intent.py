@@ -538,11 +538,13 @@ def _source_camera_movement(text):
     if re.search(r'하지\s*(?:말|않)|금지|do\s+not|never', text, re.I) and not re.search(r'고정|움직이지\s*않|\blocked\b|\bstatic\b', text, re.I):
         return None
     for value, pattern in (
-        ('locked', r'고정|움직이지\s*않|\blocked\b|\bstatic\b'),
         ('orbit', r'오빗|공전|\borbit\b|주위를?\s*돈'),
-        ('pull', r'멀어|뒤로\s*(?:이동|물러)|(?:줌|돌리)\s*아웃|pull[- ]?back|dolly[- ]?out'),
         ('pan', r'\bpan\b|패닝|팬\s*(?:\(|하|한|해|했|할|을|으)'),
-        ('push', r'접근|다가|(?:줌|돌리)\s*인|push[- ]?in|dolly[- ]?in'),
+        ('zoom_in', r'줌\s*인|\bzoom(?:s|ing)?[- ]+in\b'),
+        ('zoom_out', r'줌\s*아웃|\bzoom(?:s|ing)?[- ]+out\b'),
+        ('locked', r'고정|움직이지\s*않|\blocked\b|\bstatic\b'),
+        ('pull', r'멀어|뒤로\s*(?:이동|물러)|돌리\s*아웃|pull[- ]?back|dolly[- ]?out'),
+        ('push', r'접근|다가|돌리\s*인|push[- ]?in|dolly[- ]?in'),
         ('track', r'추적|트래킹|따라(?:가|간|갈|갔|오|온)|따라\s*이동|tracking'),
         ('handheld', r'핸드\s*헬드|\bhand[ -]?held\b|(?:카메라|camera)[^.!?\n]{0,32}(?:흔들|shak\w*)'),
     ):
@@ -657,7 +659,7 @@ def _apply_source_camera(result, request, changes, *, sections=None):
             if framing:
                 setup['framing'] = framing
             if focus:
-                if (phase_index and framing == 'wide' and movement == 'pull'
+                if (phase_index and framing == 'wide' and movement in ('pull', 'zoom_out')
                         and not re.search(r'제외|빼고|말고|without|only', phase, re.I)):
                     focus = list(dict.fromkeys([*setups[-1]['focus'], *focus]))
                 setup['focus'] = focus
@@ -669,9 +671,11 @@ def _apply_source_camera(result, request, changes, *, sections=None):
                     if setup.get('movement') == 'pan' and movement is None:
                         setup['movement'] = 'locked'
             if len(phases) > 1:
-                # Continuous target/framing changes already interpolate existing
-                # camera bounds between these shots. Avoid applying a second zoom.
-                setup['movement'] = movement if movement in ('orbit', 'pan', 'track', 'handheld') else 'locked'
+                # Continuous framing changes already interpolate camera bounds.
+                # Explicit optical phases still need their own lens animation.
+                setup['movement'] = movement if movement in (
+                    'orbit', 'pan', 'tilt', 'track', 'handheld', 'zoom_in', 'zoom_out'
+                ) else 'locked'
                 if phase_index and framing=='close' and movement=='push' and any(
                     action.get('subject') in setup.get('focus', [])
                     and action.get('action') in ('walk','run','move')

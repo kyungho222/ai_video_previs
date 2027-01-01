@@ -55,9 +55,6 @@ function toolUrl(id, file, current) {
     if (id === "shortform") return new URL("./previs-console-dev.html", pageUrl).href;
     return new URL(file, "https://api-aipro.chatbaram.com/v1/previs/").href;
   }
-  if (pageUrl.hostname === "api-aipro.chatbaram.com" && id === "asset") {
-    return "https://php8.han.kr/study/asset-creator.html";
-  }
   return new URL("./" + file, pageUrl).href;
 }
 

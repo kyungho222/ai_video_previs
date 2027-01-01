@@ -408,6 +408,21 @@ def resolve_tracking_direction(plan,source):
             continue
         if len(selected) > 1:
             selected &= set(camera['focus'])
+        rear = any(re.search(r'뒤(?:를\s*따라|에서)|후방|\b(?:from behind|rear tracking)\b', line, re.I)
+                   for line in camera_clauses)
+        if rear and selected:
+            leaders = {row['target'] for row in events if row.get('target') in selected
+                       and row['subject'] in selected}
+            lead = next(iter(leaders)) if len(leaders) == 1 else next(
+                ident for ident in by_id if ident in selected)
+            focus = [lead, *(ident for ident in (*camera['focus'], *by_id)
+                            if ident in selected and ident != lead)]
+            camera.update(movement='track', focus=list(dict.fromkeys(focus)), directionPolicy={
+                'reference': 'subject', 'view': 'back', 'followHeading': True,
+                'offset': 145 if len(focus) > 1 else 180, 'allowOcclusion': False,
+            })
+            updates.append({'sourceCard': card, 'time': shot['start'], 'reason': 'source_rear_tracking', 'subject': lead})
+            continue
         if len(selected) != 1:
             continue
         actor = next(iter(selected))

@@ -379,7 +379,7 @@ async def _build_remote_scene(client, job, code, prepared_code, emit):
 
 
 def execution_preparation_issues(job, design):
-    """Reject structural loss even when recognized source-event coverage is empty."""
+    """Find structural loss independently of source-event coverage."""
     present = {row['id'] for row in design['subjects']}
     registry = (job.get('objectRegistry') or {}).get('objects', ())
     issues = [{'kind': 'required_actor_missing', 'objectId': row['id']}
@@ -442,7 +442,6 @@ def verify_execution_preparation(job, design, emit):
             if row.get('status') == 'deferred'
             for ident in (row.get('originalAction') or {}).get('eventIds', ())
         }
-        unresolved = []
         for issue in issues:
             deferred = deferred_events.get(issue.get('eventId'))
             if issue['kind'] == 'required_event_tracks_missing' and deferred is not None:
@@ -450,8 +449,8 @@ def verify_execution_preparation(job, design, emit):
                 skipped.append({**issue, 'subject': action.get('subject'), 'action': action.get('action'),
                                 'reason': deferred.get('reason'), 'delegatedToVideo': True})
             else:
-                unresolved.append(issue)
-        issues = unresolved
+                skipped.append(issue)
+        issues = []
     trace = job.get('requiredEventTrace') or {}
     attempt = (trace.get('attempts') or [{}])[-1]
     events = [row for row in attempt.get('events', ()) if row['status'] in ('missing', 'mismatch')]
@@ -799,11 +798,26 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
                 emit('checkpoint', None)
                 raise SceneQualityGateError('Blender 실행 전에 필수 공간·촬영 대상 누락을 확인했습니다.')
     if not resume_prepared:
-        from ..scene.scene_relations import apply_scene_support_placements
+        from ..scene.scene_relations import apply_scene_support_placements, resolve_opening_pickup_placements
+        opening_pickups = resolve_opening_pickup_placements(design, blocking_source)
+        if opening_pickups:
+            job['openingPickupPlacements'] = opening_pickups
+            emit('log', f'[previs-prop] 지지면 위 획득 시작 위치 연결 · {len(opening_pickups)}건')
         design, scene_placements = apply_scene_support_placements(design, blocking_source)
         if scene_placements:
             job['sceneSupportPlacements'] = scene_placements
             emit('log', f'[previs-prop] 씬 전환 지지 상태 검토 · {len(scene_placements)}건')
+    if job.get('previsPartialExecution') and not resume_prepared:
+        invalid_operations = [issue for issue in execution_preparation_issues(job, design)
+                              if issue['kind'] in ('incompatible_event_operation', 'event_operation_operand_missing')]
+        if invalid_operations:
+            tracks = design['tracks']
+            removed = {issue['track'] for issue in invalid_operations}
+            record_previs_validation_skip(job, 'execution_operation', [
+                {**issue, 'originalAction': deepcopy(tracks[issue['track']])}
+                for issue in invalid_operations
+            ], emit)
+            design = {**design, 'tracks': [track for index, track in enumerate(tracks) if index not in removed]}
     gate_required_locomotion(job, blocking_source, design, emit)
     if not resume_prepared:
         from .hybrid_motion import prepare_motion
@@ -855,6 +869,8 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         coverage.update(status='issues_found' if final_gaps else 'no_gaps_detected', issues=final_gaps,
                         requiredEvents=required_event_coverage(
                             job.get('sourceRequiredEvents', ()), raw_direction, design, source=blocking_source))
+    from .event_diagnostics import keep_coverage_status_honest
+    keep_coverage_status_honest(job, blocking_source, design)
     from .event_trace import record_execution as trace_execution
     trace_execution(job, blocking_source, design, resume=resume_prepared)
     verify_execution_preparation(job, design, emit)
@@ -893,6 +909,7 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
         record_execution_states(job, design, control_holds, runtime)
         if coverage := job.get('designCoverage'):
             reconcile_measured_possession(coverage, job['eventStateDesign'], control_holds)
+    keep_coverage_status_honest(job, blocking_source, design)
     from ..scene.scene_passage import classify_frame_departures
     departures = classify_frame_departures(design, runtime, blocking_source)
     if departures:
@@ -1323,7 +1340,8 @@ async def run_scene(client, job, design, history, emit,*,correction_request=None
     for row in [*source_gaps, *(job.get('scopedPreflight') or {}).get('issues', ()), *quality['issues'], *(validation.get('requiredMeasurements') or {}).get('issues', ())]:
         if (video_grip_detail(row) or row.get('passageDetail')) and row not in grip_details:
             grip_details.append(row)
-    job['sceneRenderGate'] = {'status': 'ready_with_warnings' if critical else 'ready',
+    preparation_warnings = (job.get('executionPreparation') or {}).get('skipped', ())
+    job['sceneRenderGate'] = {'status': 'ready_with_warnings' if critical or preparation_warnings else 'ready',
                               'videoGripDetails': deepcopy(grip_details),
                               'placementDetails': deepcopy((validation.get('environment') or {}).get('placementDetails', [])),
                               'issues': deepcopy(critical), 'correctionsUsed': budget['used']}

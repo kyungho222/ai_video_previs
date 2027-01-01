@@ -112,6 +112,12 @@ bash deploy.sh push dev
 
 이미지는 API, FFmpeg, Playwright/Chromium을 포함합니다. 운영 설정과 생성 파일은 서버의 `.env`와 영구 마운트에서 읽습니다. 배포 명령과 로그 조회는 [배포 및 로그 명령어](배포_및_로그_명령어.md)를 참고합니다.
 
+### 운영 콘솔 로그인
+
+운영 서버의 환경 파일에 `PREVIS_PRODUCTION_CONSOLE_USERNAME`, `PREVIS_PRODUCTION_CONSOLE_PASSWORD`(UTF-8 16~256바이트), `PREVIS_PRODUCTION_CONSOLE_ASSET_DB`를 설정한 뒤 `PREVIS_PRODUCTION_CONSOLE_LOGIN=1`로 켭니다. 에셋 콘솔이 기존 `php8.han.kr`의 개발 에셋을 사용해야 하면 DB를 `dev_user`로 지정합니다. 로그인 주소는 `https://api-aipro.chatbaram.com/v1/previs/console/login`입니다. HTTPS 프록시는 공개 Host를 백엔드에 전달해야 합니다. 현재 단일 Uvicorn 워커에서 세션을 관리하며 컨테이너를 재시작하면 다시 로그인해야 합니다.
+
+`php8.han.kr/study/`에서 제공하던 에셋·숏폼 페이지는 기능을 켤 때 같은 파일명의 `https://api-aipro.chatbaram.com/v1/previs/` 페이지로 리다이렉트합니다. 숏폼과 영화의 쿼리 문자열은 리다이렉트 시 보존합니다. 로그인은 콘솔 화면, 생성·조회 요청 및 호환 경로에도 적용됩니다. 상태 확인, History 전송, Higgsfield OAuth 콜백은 기존 방식으로 동작합니다. 브라우저 세션 없이 공유 API를 호출하는 클라이언트는 운영 전환 전에 확인해야 합니다.
+
 ### Higgsfield 인증
 
 저장된 OAuth 토큰을 재사용하거나 갱신합니다. OAuth 콜백은 `JUTSU_OAUTH_REDIRECT_URL`과 배포 주소가 일치해야 합니다. 프리비즈의 인증 준비 대기는 `JUTSU_AUTH_READY_TIMEOUT_SECONDS`로 설정하며 기본 300초, 최대 600초입니다.

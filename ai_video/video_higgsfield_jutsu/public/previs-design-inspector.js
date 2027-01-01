@@ -41,8 +41,10 @@ async function jsonRequest(url, options, kind = "design") {
   let body;
   try { body = JSON.parse(text); }
   catch { body = text; }
-  traces[kind].response = {status: response.status, body};
-  if (traceKind.value === kind) showTrace();
+  if (kind) {
+    traces[kind].response = {status: response.status, body};
+    if (traceKind.value === kind) showTrace();
+  }
   if (!response.ok) {
     throw new Error(typeof body?.detail === "string" ? body.detail : "요청 실패 (HTTP " + response.status + ")");
   }
@@ -91,24 +93,25 @@ function showDesignScore(result) {
   panel.hidden = !["completed", "failed", "expired", "cancelled"].includes(result?.state);
   if (panel.hidden) return;
 
-  const trace = result.checks?.requiredEventTrace;
-  const sourceEvents = (trace?.events ?? []).filter(event => event.origin === "source");
-  const finalEvents = trace?.attempts?.at(-1)?.events;
-  const finalById = new Map((finalEvents ?? []).map(event => [event.eventId, event]));
-  const total = sourceEvents.length;
-  if (!total || !trace.initialDesignRecorded || !finalEvents ||
-      !sourceEvents.every(event => finalById.has(event.eventId))) {
-    show("design-score-value", "산정 불가");
-    show("design-score-detail", total ? "최초 설계와 최종 실행 트랙의 검증 기록이 모두 필요합니다." :
-      "검증 기록에서 확인된 원문 필수 사건이 없습니다.");
-    return;
-  }
-
-  const designed = sourceEvents.filter(event => event.design?.status === "represented").length;
-  const linked = sourceEvents.filter(event => finalById.get(event.eventId).status === "represented").length;
-  const score = Math.round(50 * (designed + linked) / total);
-  show("design-score-value", score + " / 100");
-  show("design-score-detail", `최초 설계 반영 ${designed}/${total}건 · 최종 실행 연결 ${linked}/${total}건`);
+  const metrics = result.designMetrics ?? {};
+  const rows = [
+    ["최초 설계 정확도", metrics.initialDesign, "산정 불가"],
+    ["설계 참조 정합성", metrics.referenceIntegrity, "산정 불가"],
+    ["Python 실행 변환율", metrics.executionConversion, "검증 기록 없음"],
+    ["Blender 실측 충족률", metrics.blenderMeasurement, "미측정"],
+  ];
+  byId("design-score-values").replaceChildren(...rows.map(([label, metric, unavailable]) => {
+    const row = document.createElement("div");
+    const name = document.createElement("dt");
+    name.textContent = label;
+    const value = document.createElement("dd");
+    value.textContent = metric?.percent == null ? unavailable :
+      `${metric.percent}% (${metric.passed}/${metric.total})`;
+    row.append(name, value);
+    return row;
+  }));
+  const conflicts = metrics.sourceConflicts?.length ?? 0;
+  show("design-score-conflicts", conflicts ? `원문에 없는 동작 ${conflicts}건 별도 기록` : "");
 }
 
 function showDesign(result) {
@@ -212,6 +215,14 @@ async function watchRender(jobId) {
       if (index == null || index < 0) throw new Error("완료된 작업에서 프리비즈 MP4를 찾지 못했습니다.");
       preview.src = new URL(encodeURIComponent(jobId) + "/media/" + index, jobs);
       preview.hidden = false;
+      try {
+        const evaluationUrl = new URL(api.href + "/" + encodeURIComponent(designId));
+        evaluationUrl.searchParams.set("renderJobId", jobId);
+        const evaluation = await jsonRequest(evaluationUrl, undefined, null);
+        showDesignScore(evaluation);
+      } catch (error) {
+        console.warn("Blender 측정값 조회 실패", error);
+      }
       status(terminal.value.completionStatus === "incomplete" ?
         "MP4 재생 가능 · 연출 검토 필요" : "프리비즈 렌더링 완료");
       return;

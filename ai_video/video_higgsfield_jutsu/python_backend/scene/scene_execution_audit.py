@@ -456,6 +456,11 @@ def source_required_events(source, subjects):
                     continue
                 for label, pattern, actions in _SOURCE_BLOCKING_ACTIONS:
                     match = re.search(pattern, line)
+                    if match and label in ('enter', 'exit', 'approach'):
+                        subjects_in_clause = list(_SOURCE_ACTOR.finditer(line[:match.start()]))
+                        if subjects_in_clause and not object_reference_candidates(
+                                people, subjects_in_clause[-1][1], kind='human'):
+                            continue
                     if match and not any(e['sourceCard'] == card and e['action'] == label for e in events):
                         events.append({'sourceCard': card, 'subject': people[0]['id'], 'action': label,
                                        'acceptableActions': list(actions), 'sourceQuote': match[0]})
@@ -1351,13 +1356,18 @@ def audit_execution_measurements(plan, runtime, *, direction=None, source=''):
             expected='L' if track.get('hand')=='left' else 'R'
             record('executed_hand' if rows else 'required_measurement_missing','unverified' if not rows else 'matched' if all(r['side']==expected for r in rows) else 'mismatch',
                    subject=track['subject'],expectedHand=expected,actualHands=sorted({r['side'] for r in rows}))
+    grip_events = runtime.get('propGripDiagnostics') or []
     for link in plan.get('initialOwnership',[]):
+        measured_end = next((event['time'] for event in grip_events
+            if event.get('prop') == link['prop'] and _measurement_number(event.get('time'))
+            and link['owner'] in event.get('before', []) and link['owner'] not in event.get('after', [])
+            and event.get('evidence') == 'measured_hand_contact'), None)
         releases=[t['end'] if t.get('releaseTarget') else t['start'] for t in plan.get('tracks',[]) if (t.get('target')==link['prop'] and t.get('ownership')=='release')
                   or (t['subject']==link['prop'] and t['action'] in ('fly','fall','move'))]
         releases.extend(t['start'] for t in plan.get('tracks',[]) if t.get('target')==link['prop']
             and t.get('ownership')=='transfer' and t['subject']!=link['owner'])
-        until=min(releases,default=float('inf'))
-        values=[s for row in frames if row['time']<until for s in row['subjects'] if s['id']==link['prop']]
+        until = measured_end if measured_end is not None else min(releases,default=float('inf'))
+        values=[s for row in frames if row['time']<until-1e-6 for s in row['subjects'] if s['id']==link['prop']]
         observed=[s for s in values if isinstance(s.get('ownership'),list)]
         record('ownership' if observed else 'required_measurement_missing','unverified' if len(observed)!=len(values) or not values else
                'matched' if all(link['owner'] in s['ownership'] for s in observed) else 'mismatch',
@@ -1371,6 +1381,13 @@ def audit_execution_measurements(plan, runtime, *, direction=None, source=''):
         changes.extend(t['start'] for t in plan.get('tracks',[]) if t['subject']==transfer['target']
                        and t['action'] in ('move','fly','fall') and t['start']>=transfer['end'])
         until=min(changes,default=float('inf'))
+        # An observed final-frame placement may stand for the half-open endpoint.
+        placed = [event['time'] for event in grip_events if event.get('prop') == transfer['target']
+                  and set(event.get('before', [])) == {transfer['subject']} and not event.get('after')
+                  and event.get('placementReleaseTime') == until and event.get('evidence') == 'measured_hand_contact'
+                  and _measurement_number(event.get('time')) and until-1/24-1e-6 <= event['time'] <= until]
+        if placed:
+            until = min(placed) - 1e-6
         # Final keyed frame can precede the authored endpoint by one 24fps frame.
         values=[s for row in frames if transfer['end']-1/24-1e-6<=row['time']<until
             for s in row['subjects'] if s['id']==transfer['target']]
@@ -1412,7 +1429,7 @@ def audit_execution_measurements(plan, runtime, *, direction=None, source=''):
             maintained=('mismatch' if next_change<horizon or any(isinstance(owners,list) and set(owners)!={receiver}
                         for _,owners in ongoing) else 'matched' if ongoing
                         and all(isinstance(owners,list) for _,owners in ongoing)
-                        and ongoing[-1][0]>=horizon-2/24-1e-6 else 'unverified')
+                        and max(ongoing[-1][0], min(placed, default=0))>=horizon-2/24-1e-6 else 'unverified')
             record('transfer_ownership_maintenance',maintained,**facts,until=horizon,measuredSamples=len(ongoing))
         else:
             record('transfer_ownership_maintenance','unverified',**facts,measuredSamples=0)

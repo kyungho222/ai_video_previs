@@ -1657,8 +1657,32 @@ def camera_quality(samples, projection_warnings):
             issues.append({'kind': movement+'_motion_unobserved', 'shot': shot, 'degrees': round(travel, 3)})
     issues.extend({'kind': 'pan_target_unreached', 'shot': shot, 'degrees': round(error, 3)}
                   for shot, error in pan_errors.items() if error > 8)
+    optical_shots = {}
+    for sample in samples:
+        if sample.get('movement') in ('zoom_in', 'zoom_out', 'push', 'pull') and sample.get('opticsEvidence'):
+            optical_shots.setdefault((sample['shot'], sample['movement']), []).append(sample)
+    optics = []
+    for (shot, movement), frames in optical_shots.items():
+        first, last = frames[0], frames[-1]
+        travel = max(_scene_math.dist(first['position'], frame['position']) for frame in frames)
+        lens_variation = max(abs(frame['lensMm'] - first['lensMm']) for frame in frames)
+        lens_delta = last['lensMm'] - first['lensMm']
+        initial_distance = _scene_math.dist(first['position'], first['target'])
+        radial_change = _scene_math.dist(last['position'], first['target']) - initial_distance
+        zoom = movement in ('zoom_in', 'zoom_out')
+        if zoom:
+            correct = travel <= .02 and lens_delta * (1 if movement == 'zoom_in' else -1) > .1
+        else:
+            correct = lens_variation <= .1 and radial_change * (-1 if movement == 'push' else 1) > .02
+        finding = dict(shot=shot, movement=movement, status='matched' if correct else 'mismatch',
+                       positionTravelMetres=travel, radialChangeMetres=radial_change,
+                       startLensMm=first['lensMm'], endLensMm=last['lensMm'],
+                       maximumLensChangeMm=lens_variation, evidence=first['opticsEvidence'])
+        optics.append(finding)
+        if not correct:
+            issues.append({'kind': 'camera_technique_mismatch', **finding})
     return {'status': 'mismatch' if issues else ('matched' if samples else 'unknown'), 'issues': issues,
-            'frames': len(samples)}
+            'frames': len(samples), 'optics': optics}
 
 
 def linked_root_sample(plan,subject_id,time,trail=()):

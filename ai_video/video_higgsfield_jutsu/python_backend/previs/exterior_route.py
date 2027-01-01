@@ -160,3 +160,118 @@ def place_exterior_dead_end(proposal, areas, bounds, primary, plan, fixtures, so
                               'destination': stop, 'distance': math.dist(stop[:2], finish[:2])}
     plan['tracks'] = sorted(kept, key=lambda row: row['start'])
     return result
+
+
+_TRAVEL = {'walk', 'run', 'move'}
+_FOLLOW = re.compile(r'뒤(?:를\s*따라|따르|따른|따라)|따라(?:간|가)|\b(?:follow\w*|walk behind)\b', re.I)
+_DESCENT = re.compile(r'내려(?:가|간|오|온|서)|하산|\b(?:descend\w*|downhill|walks? down)\b', re.I)
+
+
+def bind_exterior_travel(direction, semantic, source, authored_events):
+    """Keep verified outdoor destinations separate from physical object IDs."""
+    from ..scene.scene_execution_links import _mentions_entity
+    from ..scene.scene_intent import source_quote_match
+
+    if not isinstance(semantic, dict):
+        return []
+    areas = {row['id']: row for row in semantic.get('areas', ()) if row['kind'] == 'exterior'}
+    subjects = {row['id']: row for row in direction.get('subjects', ())}
+    people = {key for key, row in subjects.items() if row['kind'] == 'human'}
+    cards = source_scene_sections(source)
+    bindings = []
+    for beat in direction.get('beats', ()):
+        card = beat.get('card')
+        if type(card) is not int or not 0 <= card < len(cards):
+            continue
+        for move in beat.get('actions', ()):
+            actor, area = move.get('subject'), move.get('target')
+            if actor not in people or area not in areas or area in subjects or move.get('action') not in _TRAVEL:
+                continue
+            events = [event for event in authored_events if event.get('sourceCard') == card
+                      and isinstance(event.get('eventId'), str)
+                      and source_quote_match(event.get('sourceQuote'), cards[card]['text'])]
+            arrival = next((event for event in events if event.get('actor') == actor
+                            and event.get('target') == area and _mentions_entity(event['sourceQuote'], areas[area])), None)
+            if arrival is None:
+                continue
+            followers = {event['actor']: event['eventId'] for event in events
+                         if event.get('actor') in people - {actor} and event.get('target') == actor
+                         and _FOLLOW.search(event['sourceQuote'])
+                         and any(row.get('action') in _TRAVEL for row in event.get('actions', ()))}
+            move['target'] = None
+            if (move.get('motion') or {}).get('reference') == 'target':
+                move['motion'] = None
+            binding = {'sourceCard': card, 'area': area, 'subject': actor,
+                       'sourceQuote': arrival['sourceQuote'], 'eventId': arrival['eventId'],
+                       'followers': followers}
+            if binding not in bindings:
+                bindings.append(binding)
+    return bindings
+
+
+def place_exterior_travel(bindings, areas, bounds, primary, plan, fixtures):
+    """Infer a clear route and stagger followers along the leader's heading."""
+    from ..resources.scene_motion import sample_track
+    from .space_prototype.space import footprint
+
+    if areas[primary]['kind'] != 'exterior':
+        return []
+    occupied = [footprint(row) for row in fixtures if row['size'][2] > .10]
+    results = []
+    for binding in bindings:
+        area, card, lead = (binding[key] for key in ('area', 'sourceCard', 'subject'))
+        shots = [row for row in plan['scenes'] if row.get('sourceCard') == card]
+        if not shots or area == primary or area not in areas:
+            continue
+        start, end = shots[0]['start'], shots[-1]['end']
+        roles = [(lead, binding['eventId']), *binding['followers'].items()]
+        origins = {actor: sample_track(plan, actor, start)['position'] for actor, _ in roles}
+        origin = origins[lead]
+        travel = min(5., (end - start) * 1.05)
+        if travel < 1.6 + .8 * len(binding['followers']):
+            continue
+        goal_y = origin[1] - travel
+        if area in bounds:
+            rect = bounds[area]
+            if not (rect[0] + .35 < origin[0] < rect[2] - .35 and rect[1] + .35 < goal_y < rect[3] - .35):
+                continue
+        seam = min(pos[1] for pos in origins.values()) - .55
+        slope = .12 if _DESCENT.search(binding['sourceQuote']) else 0.
+        if slope and (results or any(abs(pos[2]) > .05 for pos in origins.values())):
+            continue
+
+        def ground(y):
+            return min(0., (y - seam) * slope)
+
+        tracks = []
+        for index, (actor, event) in enumerate(roles):
+            x, y, z = origins[actor]
+            destination = goal_y + index * .9
+            if any(min(x, origin[0]) - .34 < rect[2] and rect[0] < max(x, origin[0]) + .34
+                   and destination - .34 < rect[3] and rect[1] < y + .34 for rect in occupied):
+                break
+            points = [[x, seam, ground(seam)]]
+            if index:
+                align = min(seam - .2, destination + .45)
+                points.append([origin[0], align, ground(align)])
+            goal = [origin[0], destination, ground(destination)]
+            tracks.append({'subject': actor, 'action': 'walk', 'channel': 'movement',
+                           'target': lead if index else None, 'eventIds': [event],
+                           'start': start + index * .65, 'end': end, 'position': goal,
+                           'motionPath': points, 'yaw': face_camera_yaw([x, y, z], goal, 180.),
+                           'sourceCard': card, 'sourceBeat': shots[0]['sourceBeat']})
+        if len(tracks) != len(roles):
+            continue
+        plan['tracks'] = sorted([row for row in plan['tracks'] if not (
+            row.get('sourceCard') == card and row['subject'] in origins and row['action'] in _TRAVEL
+        )] + tracks, key=lambda row: row['start'])
+        if area not in bounds:
+            left, _, right, top = bounds[primary]
+            if slope:
+                bounds[primary] = [left, seam, right, top]
+            bounds[area] = [left, goal_y - .65, right, seam]
+        result = {**binding, 'destination': tracks[0]['position']}
+        if slope:
+            result['floorGrade'] = {'startY': seam, 'slope': slope}
+        results.append(result)
+    return results

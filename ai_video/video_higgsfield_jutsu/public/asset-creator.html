@@ -69,6 +69,8 @@
   .character .sheet-panel:first-child { grid-column: span 4; grid-row: span 2; }
   .character .sheet-panel:nth-child(2), .character .sheet-panel:nth-child(3) { grid-column: span 3; }
   .character .sheet-panel:nth-child(n+4) { grid-column: span 2; }
+  .character-2d { grid-template-columns: 2fr 3fr; grid-template-rows: 1fr 1fr .8fr; }
+  .character-2d .sheet-panel:first-child { grid-row: 1 / -1; }
   .background { grid-template-columns: repeat(4, minmax(0, 1fr)); grid-template-rows: 3fr 2fr; }
   .background .sheet-panel:first-child { grid-column: 1 / -1; }
   .object { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -165,10 +167,10 @@
         <option value="animation_3d">애니메이션3D</option>
       </select>
       <div id="character-photo-options">
-        <label for="character-photo">참조 인물 사진 (선택)</label>
+        <label for="character-photo">캐릭터 참조 이미지 (선택)</label>
         <input type="file" id="character-photo" accept="image/jpeg,image/png,image/webp" multiple
                aria-describedby="character-photo-note character-photo-count">
-        <p class="input-note" id="character-photo-note">같은 인물의 사진을 최대 5장까지 추가할 수 있습니다. JPG, PNG, WebP · 장당 8MB</p>
+        <p class="input-note" id="character-photo-note">실사는 같은 인물의 사진, 애니메이션은 같은 인물의 사진이나 캐릭터 그림을 최대 5장까지 추가할 수 있습니다. JPG, PNG, WebP · 장당 8MB</p>
         <p class="caption" id="character-photo-count" aria-live="polite"></p>
         <ul id="character-photo-list" aria-label="등록한 참조 사진" hidden></ul>
         <button id="character-photo-clear" type="button" hidden>사진 모두 지우기</button>
@@ -257,6 +259,10 @@
       panels: ["정면", "측면", "후면"],
       caption: "세 방향에서 사물 전체를 같은 크기와 바닥선으로 담습니다.",
     },
+  };
+  const character2dLayout = {
+    panels: ["대표 전신", "표정 5종", "동작 4종", "색상·작화 가이드"],
+    caption: "왼쪽에 대표 전신을 배치하고 오른쪽에 표정, 동작, 색상·작화 가이드를 배치합니다.",
   };
 
   const form = document.querySelector("#asset-form");
@@ -372,8 +378,9 @@
 
   function showLayout() {
     const kind = form.elements.kind.value;
-    const layout = layouts[kind];
-    sheet.className = "sheet " + kind;
+    const character2d = kind === "character" && styleSelect.value === "animation_2d";
+    const layout = character2d ? character2dLayout : layouts[kind];
+    sheet.className = "sheet " + (character2d ? "character-2d" : kind);
     sheet.replaceChildren(...layout.panels.map((name) => {
       const panel = document.createElement("div");
       panel.className = "sheet-panel";

@@ -196,7 +196,28 @@ async def _build_scene_attempt(request, client, job, history, emit):
             emit('log','[previs-fallback] 실행 오류 기록 · 최소 구성으로 대체 후 렌더링 계속 · 대체 최대 1회')
 
 INITIAL_DESIGN_TIMEOUT = 110
-INITIAL_GEMMA_ATTEMPT_TIMEOUT = 180
+INITIAL_GEMMA_ATTEMPT_TIMEOUT = 90
+INITIAL_GEMMA_MAX_ATTEMPTS = 2
+
+
+async def _request_gemma_design(http, api_key, path, body, emit, *, usage_sink, job_id, session_id):
+    for attempt in range(1, INITIAL_GEMMA_MAX_ATTEMPTS + 1):
+        emit('log', f'[previs-design] Gemma 최초 설계 시도 {attempt}/{INITIAL_GEMMA_MAX_ATTEMPTS} '
+                    f'· 시간 한도 {INITIAL_GEMMA_ATTEMPT_TIMEOUT}초')
+        try:
+            response = await request_openai(
+                http, api_key, path, body, emit, stage_label=INITIAL_DESIGN_STAGE,
+                usage_sink=usage_sink, job_id=job_id, session_id=session_id,
+                shortform=False, allow_fallback=False, max_attempts=1,
+                gemma_attempt_timeout=INITIAL_GEMMA_ATTEMPT_TIMEOUT,
+            )
+        except RuntimeError as error:
+            if not isinstance(error.__cause__, httpx.TimeoutException) or attempt == INITIAL_GEMMA_MAX_ATTEMPTS:
+                raise
+            emit('log', f'[previs-design] Gemma {attempt}차 시간 초과 '
+                        f'({type(error.__cause__).__name__}) · 동일 모델 재시도')
+        else:
+            return response, attempt
 
 
 async def _request_design_alternative(model, http, api_key, path, body, emit, *, usage_sink, job_id, session_id):
@@ -238,24 +259,25 @@ def _recover_compact_design(response, schema, emit):
     return True
 
 
-async def _recover_truncated_design(response, http, api_key, path, body, emit, *, usage_sink, job_id, session_id):
+async def _recover_truncated_design(response, http, api_key, path, body, emit, *,
+                                    usage_sink, fallback_usage_sink, job_id, session_id, attempts_used):
     if not _design_hit_output_limit(response):
         return response
     schema = body.get('text', {}).get('format', {}).get('schema', {})
     if _recover_compact_design(response, schema, emit):
         return response
     text = response.get('output_text') or ''
-    if isinstance(text, str):
+    if attempts_used < INITIAL_GEMMA_MAX_ATTEMPTS and isinstance(text, str):
         trailing = len(text) - len(text.rstrip())
         if trailing >= 2048 and trailing * 2 >= len(text):
             emit('log', f'[previs-design] 미완성 JSON 뒤 공백 반복 · {trailing}자 · 동일 Gemma 1회 재시도')
             retry = {**body, 'max_output_tokens': min(body.get('max_output_tokens') or 8192, 8192)}
             try:
-                async with asyncio.timeout(INITIAL_DESIGN_TIMEOUT):
-                    repeated = await request_openai(
-                        http, api_key, path, retry, emit, stage_label=INITIAL_DESIGN_STAGE,
-                        usage_sink=usage_sink, job_id=job_id, session_id=session_id,
-                        shortform=False, allow_fallback=False, max_attempts=1)
+                repeated = await request_openai(
+                    http, api_key, path, retry, emit, stage_label=INITIAL_DESIGN_STAGE,
+                    usage_sink=usage_sink, job_id=job_id, session_id=session_id,
+                    shortform=False, allow_fallback=False, max_attempts=1,
+                    gemma_attempt_timeout=INITIAL_GEMMA_ATTEMPT_TIMEOUT)
             except (TimeoutError, RuntimeError, httpx.TransportError) as error:
                 emit('log', f'[previs-design] 동일 Gemma 재시도 실패 · {type(error).__name__}')
             else:
@@ -266,7 +288,7 @@ async def _recover_truncated_design(response, http, api_key, path, body, emit, *
                 f'· 별도 시간 한도 {INITIAL_DESIGN_TIMEOUT}초')
     try:
         return await _request_design_alternative(FALLBACK_MODEL, http, api_key, path, body, emit,
-                                                usage_sink=usage_sink, job_id=job_id, session_id=session_id)
+                                                usage_sink=fallback_usage_sink, job_id=job_id, session_id=session_id)
     except (TimeoutError, httpx.TransportError) as error:
         emit('log', f'[previs-design] 최초 설계 출력 상한 복구 실패 · {type(error).__name__}')
         return response
@@ -358,13 +380,11 @@ async def run(agent, job, history, emit):
             initial_design = stage_label == INITIAL_DESIGN_STAGE
             gemma_initial = initial_design and model_provider(body.get('model')) == 'gemma'
             timeout = None
-            design_options = {}
             if gemma_initial:
-                design_options['gemma_attempt_timeout'] = INITIAL_GEMMA_ATTEMPT_TIMEOUT
                 schema = body.get('text', {}).get('format', {}).get('schema', {})
                 schema_bytes = len(json.dumps(schema, ensure_ascii=False).encode('utf-8'))
                 emit('log', f'[previs-design] 최초 설계 시간 한도 · Gemma 호출당 {INITIAL_GEMMA_ATTEMPT_TIMEOUT}초 '
-                            f'· 단일 요청 · 응답 스키마 {schema_bytes}바이트')
+                            f'· 최대 {INITIAL_GEMMA_MAX_ATTEMPTS}회 · 응답 스키마 {schema_bytes}바이트')
             elif initial_design:
                 previous_design_wait = (job.get('pipelineTiming') or {}).get('initial_design_total', 0)
                 timeout = INITIAL_DESIGN_TIMEOUT - previous_design_wait
@@ -378,16 +398,24 @@ async def run(agent, job, history, emit):
             try:
                 async with asyncio.timeout(timeout):
                     try:
-                        response = await request_openai(
-                            http, agent.api_key, path, body, emit, stage_label=stage_label,
-                            usage_sink=record_usage, job_id=job['id'], session_id=job.get('sessionId'),
-                            max_attempts=1 if spatial or initial_design or repair_stage or execution_review else 2,
-                            **design_options)
+                        if gemma_initial:
+                            response, attempts_used = await _request_gemma_design(
+                                http, agent.api_key, path, body, emit, usage_sink=record_usage,
+                                job_id=job['id'], session_id=job.get('sessionId'))
+                        else:
+                            response = await request_openai(
+                                http, agent.api_key, path, body, emit, stage_label=stage_label,
+                                usage_sink=record_usage, job_id=job['id'], session_id=job.get('sessionId'),
+                                max_attempts=1 if spatial or initial_design or repair_stage or execution_review else 2)
                     except RuntimeError as error:
                         if not gemma_initial or not isinstance(error.__cause__, httpx.TransportError):
                             raise
                         reason = type(error.__cause__).__name__
-                        emit('log', f'[previs-design] Gemma 최초 설계 통신 실패 ({reason}) · {FALLBACK_MODEL} 대체 호출 1회')
+                        failure = (f'Gemma 최초 설계 {INITIAL_GEMMA_MAX_ATTEMPTS}회 시간 초과'
+                                   if isinstance(error.__cause__, httpx.TimeoutException)
+                                   else 'Gemma 최초 설계 통신 실패')
+                        emit('log', f'[previs-design] {failure} ({reason}) · {FALLBACK_MODEL} 전환 '
+                                    f'· 별도 시간 한도 {INITIAL_DESIGN_TIMEOUT}초')
                         response = await _request_design_alternative(
                             FALLBACK_MODEL, http, agent.api_key, path, body, emit,
                             usage_sink=lambda row: record_usage(row, fallback=True),
@@ -400,8 +428,8 @@ async def run(agent, job, history, emit):
                         if gemma_initial:
                             response = await _recover_truncated_design(
                                 response, http, agent.api_key, path, body, emit,
-                                usage_sink=lambda row: record_usage(row, fallback=True),
-                                job_id=job['id'], session_id=job.get('sessionId'),
+                                usage_sink=record_usage, fallback_usage_sink=lambda row: record_usage(row, fallback=True),
+                                job_id=job['id'], session_id=job.get('sessionId'), attempts_used=attempts_used,
                             )
             except TimeoutError:
                 if gemma_initial:

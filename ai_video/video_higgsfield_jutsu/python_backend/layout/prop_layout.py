@@ -107,6 +107,8 @@ PROFILES = {
     'pot_can': ([.34,.31,.24], [.45,.49,.54]),
     'pan': ([.45,.29,.095], [.27,.29,.31]),
     'cup': ([.1, .1, .12], [.65, .65, .7]),
+    'flower': ([.16,.16,.32],[.83,.45,.58]),
+    'food': ([.16,.13,.085],[.72,.50,.26]),
     'bottle': ([.09, .09, .28], [.4, .6, .5]),
     'phone': ([.08, .015, .16], [.3, .3, .35]),
     'book': ([.2, .25, .04], [.5, .3, .25]),
@@ -140,6 +142,26 @@ PROFILES.update({
 def default_prop_spec(key):
     size, color = PROFILES.get(key, ([.7, .7, .9], [.4, .4, .4]))
     return list(size), list(color)
+
+
+def inferred_prop_spec(subject, source):
+    """Use a catalog proxy and scale it only for unambiguous object modifiers."""
+    key = scene_prop_key(subject)
+    size, color = default_prop_spec(key)
+    if key not in PROFILES:
+        return size, color
+    aliases = [subject['label'], *CATALOG[key][0]]
+    names = '|'.join(re.escape(label) for label in sorted(set(filter(None, aliases)), key=len, reverse=True))
+    if not names:
+        return size, color
+    pattern = r'(?<![\w])(?P<size>아주\s*작은|작은|커다란|큰|tiny|small|large|big)\s+(?:' + names + r')(?![A-Za-z])'
+    sizes = {match['size'].replace(' ', '').lower() for match in re.finditer(pattern, source, re.I)}
+    small = sizes & {'아주작은','작은','tiny','small'}
+    large = sizes & {'커다란','큰','large','big'}
+    if bool(small) != bool(large):
+        factor = .5 if small & {'아주작은','tiny'} else .65 if small else 1.35
+        size = [round(value * factor, 4) for value in size]
+    return size, color
 
 
 def recover_environment_dimensions(subjects, source):

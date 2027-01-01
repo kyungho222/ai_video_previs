@@ -499,12 +499,12 @@ def support_top(subject):
     return subject['position'][2] + subject['size'][2] * top
 
 
-def _support_contains(subject, position):
+def _support_contains(subject, position, *, bounds=None):
     angle=math.radians(-subject.get('yaw',0))
     dx,dy=position[0]-subject['position'][0],position[1]-subject['position'][1]
     x=(math.cos(angle)*dx-math.sin(angle)*dy)/subject['size'][0]
     y=(math.sin(angle)*dx+math.cos(angle)*dy)/subject['size'][1]
-    low,high=scene_support_bounds(subject)
+    low,high=bounds or scene_support_bounds(subject)
     return low[0]-.02<=x<=high[0]+.02 and low[1]-.02<=y<=high[1]+.02
 
 
@@ -543,7 +543,7 @@ def _lying_support_xy(support, actor, track):
     return [support['position'][0]+c*xy[0]-s*xy[1],support['position'][1]+s*xy[0]+c*xy[1]]
 
 
-def _supported_prop_xy(support, prop):
+def _supported_prop_xy(support, prop, *, bounds=None):
     """Clamp the prop footprint into the local axes of its planar support."""
     angle = math.radians(support.get('yaw', 0))
     c, s = math.cos(angle), math.sin(angle)
@@ -556,7 +556,7 @@ def _supported_prop_xy(support, prop):
     corners = [(x*rc-y*rs,x*rs+y*rc)
                for x in (prop_low[0]*prop['size'][0],prop_high[0]*prop['size'][0])
                for y in (prop_low[1]*prop['size'][1],prop_high[1]*prop['size'][1])]
-    low, high = scene_support_bounds(support)
+    low, high = bounds or scene_support_bounds(support)
     for axis in range(2):
         start = low[axis] * support['size'][axis] - min(corner[axis] for corner in corners)
         end = high[axis] * support['size'][axis] - max(corner[axis] for corner in corners)

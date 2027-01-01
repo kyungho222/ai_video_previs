@@ -205,6 +205,8 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
                 await service.close()
 
     async def validate_origin(request: Request):
+        if getattr(request.state, 'production_console_authenticated', False):
+            return
         origin = request.headers.get("origin")
         request_origin = f"{request.url.scheme}://{request.url.netloc}"
         if (

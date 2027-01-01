@@ -1634,6 +1634,7 @@ def _scene_build_camera(scene, rigs, plan):
     connected_destinations = {}
     connected_destination_attempts = {}
     tilt_origins = {}
+    axial_origins = {}
     context = plan.get('spatialContext') or {}
     geometry = context.get('setGeometry') or {}
     stage = context.get('connectedStage') or {}
@@ -1718,7 +1719,8 @@ def _scene_build_camera(scene, rigs, plan):
         index = execution_shot_index(plan, time)
         beat = setups[index]
         scenic_shot = scenic.get(beat.get('sourceCard', index))
-        if (beat['camera'].get('directionPolicy') or {}).get('propDetail'):
+        if ((beat['camera'].get('directionPolicy') or {}).get('propDetail')
+                or beat['camera']['movement'] in ('zoom_in', 'zoom_out')):
             scenic_shot = None
         if scenic_shot:
             position, destination = Vector(scenic_shot['origin']), Vector(scenic_shot['target'])
@@ -1965,7 +1967,7 @@ def _scene_build_camera(scene, rigs, plan):
                 heading = _scene_math.degrees(rigs[subject]['root'].matrix_world.to_euler().z)
                 if policy.get('followHeading'):
                     heading = scene_travel_heading(plan, subject, time, heading)
-                setup = {**setup, 'azimuth': (180. - heading) % 360}
+                setup = {**setup, 'azimuth': (policy.get('offset', 180.) - heading) % 360}
             position, target = _scene_camera_pose(camera, scene, points, setup, u)
         # Scenario cards are not cuts. Limit motion throughout the entire path,
         # including changes of framing, not just the first .3 seconds of a card.
@@ -2405,6 +2407,67 @@ def _scene_build_camera(scene, rigs, plan):
                 camera.data.lens *= .46 / extent
                 bpy.context.view_layer.update()
                 actual_views = [world_to_camera_view(scene, camera, point) for point in visible_points]
+        movement = setup['movement']
+        if movement in ('zoom_in', 'zoom_out', 'push', 'pull'):
+            if index not in axial_origins:
+                start_lens = float(camera.data.lens)
+                if movement in ('zoom_in', 'zoom_out'):
+                    envelope = []
+                    end_frame = min(scene.frame_end, _scene_math.ceil(beat['end'] * 24 - 1e-8))
+                    for f in range(frame, end_frame + 1):
+                        scene.frame_set(f)
+                        envelope.extend(_scene_bounds(opening_roots, scene, setup['framing'], precise=focus_core))
+                    scene.frame_set(frame)
+                    camera.location = position
+                    camera.rotation_euler = (target - position).to_track_quat('-Z', 'Y').to_euler()
+                    camera.data.lens = start_lens
+                    bpy.context.view_layer.update()
+                    projections = [world_to_camera_view(scene, camera, point) for point in envelope]
+                    extent = max((max(abs(point.x - .5), abs(point.y - .5))
+                                  for point in projections if point.z > camera.data.clip_start), default=0.)
+                    if extent > 0:
+                        max_lens = start_lens * .475 / extent
+                        start_lens = min(start_lens, max_lens / (1.28 if movement == 'zoom_in' else 1.))
+                axial_origins[index] = (position.copy(), target.copy(), start_lens)
+            start_position, start_target, start_lens = axial_origins[index]
+            phase = _prop_ease((time - beat['start']) / max(beat['end'] - beat['start'] - 1/24, 1/24))
+            target = start_target.copy()
+            camera.data.lens = start_lens
+            if movement in ('zoom_in', 'zoom_out'):
+                position = start_position.copy()
+                camera.data.lens *= 1. + (.28 if movement == 'zoom_in' else -.22) * phase
+            else:
+                ray = start_position - start_target
+                destination = start_position + ray * (-.23 if movement == 'push' else .30) * phase
+                prior = (previous_position if camera_samples and camera_samples[-1]['shot'] == index
+                         else start_position)
+                position = prior.copy()
+                for fraction in (1., .5, .25):
+                    camera.data.lens = start_lens
+                    candidate = prior.lerp(destination, fraction)
+                    if stage and not interior:
+                        fitted = _scene_connected_camera_pose(scene, camera, candidate, target, visible_points,
+                            stage, prior, keep_angle=True, focus_roots=roots,
+                            static_occluders=static_occluders, minimum_lens=start_lens,
+                            preferred=candidate, preferred_only=True)
+                        if not fitted:
+                            continue
+                        candidate = fitted[0]
+                    camera.location = candidate
+                    camera.rotation_euler = (target - candidate).to_track_quat('-Z', 'Y').to_euler()
+                    bpy.context.view_layer.update()
+                    projected = [world_to_camera_view(scene, camera, point) for point in visible_points]
+                    if all(q.z > camera.data.clip_start and .02 <= q.x <= .98 and .02 <= q.y <= .98
+                           for q in projected):
+                        position = candidate
+                        break
+                camera.data.lens = start_lens
+            camera.location = position
+            camera.rotation_euler = (target - position).to_track_quat('-Z', 'Y').to_euler()
+            last_connected_position = position.copy()
+            last_connected_lens = camera.data.lens
+            bpy.context.view_layer.update()
+            actual_views = [world_to_camera_view(scene, camera, point) for point in visible_points]
         sampled_target = target
         if setup['movement'] == 'handheld' and not interior and blend >= 1:
             base_rotation = camera.rotation_euler.copy()
@@ -3554,15 +3617,28 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
     scene.world.color = plan['background']
     set_geometry = plan.get('spatialContext', {}).get('setGeometry', {})
     left, bottom, right, top = set_geometry.get('floorBounds', (-60, -60, 60, 60))
-    _scene_primitive('ENV_floor', 'box', ((left + right) / 2, (bottom + top) / 2, -.1),
-                     (right - left, top - bottom, .2), (.28, .3, .33))
+    grade = set_geometry.get('floorGrade') or {}
+    floor_start = max(bottom, grade.get('startY', bottom))
+    _scene_primitive('ENV_floor', 'box', ((left + right) / 2, (floor_start + top) / 2, -.1),
+                     (right - left, top - floor_start, .2), (.28, .3, .33))
     for index, wall in enumerate(set_geometry.get('walls', ())):
         _scene_primitive(f'ENV_wall_{index}', 'box', wall['center'], wall['size'], (.63, .64, .59))
     for area in set_geometry.get('areas', ()):
         if area['kind'] == 'exterior':
             x,y,a,b = area['bounds']
-            _scene_primitive('ENV_ground_'+area['id'], 'box', ((x+a)/2,(y+b)/2,.007),
-                             (a-x,b-y,.012), (.27,.44,.20))
+            name = 'ENV_ground_' + area['id']
+            if grade and y < floor_start:
+                ys = [y, floor_start, b] if y < floor_start < b else [y, b]
+                mesh = bpy.data.meshes.new(name)
+                vertices = [(xx, yy, .007 + min(0., (yy-floor_start)*grade['slope']))
+                            for yy in ys for xx in (x, a)]
+                mesh.from_pydata(vertices, [], [(i, i+1, i+3, i+2) for i in range(0, len(vertices)-2, 2)])
+                ground = _scene_primitive(name, 'box', (0,0,0), (1,1,1), (.27,.44,.20))
+                mesh.materials.append(ground.data.materials[0])
+                ground.data = mesh
+            else:
+                _scene_primitive(name, 'box', ((x+a)/2,(y+b)/2,.007),
+                                 (a-x,b-y,.012), (.27,.44,.20))
     environment_meshes = {}
     for row in set_geometry.get('environment', ()):
         mesh = _scene_primitive('ENV_item_'+row['id'],row['shape'],row['position'],row['size'],row['color'])
@@ -3862,14 +3938,16 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
                                           for hand in request.get('hands', {})}
         for actor, sample in samples.items():
             prop = action_target(sample)
-            if (sample.get('pickupSupport') and sample.get('gesture_action') == 'hold'
+            if (sample.get('gesture_action') == 'hold' and sample.get('ownership') not in ('transfer', 'release')
+                    and prop in grip_targets and prop in rigs
                     and actor not in grips.get(prop, {}).get('holders', {})):
                 eligible = available_prop_hands(actor, prop, sample.get('gesture_hand_specified'),
                                                 used_hands, reserved_hands)
                 if eligible:
                     points = _scene_bounds([rigs[prop]['root']],scene,'full')
-                    hand = eligible[0]
-                    if points and len(eligible) > 1:
+                    preferred = sample.get('gesture_hand')
+                    hand = preferred if preferred in eligible else eligible[0]
+                    if points and preferred not in eligible and len(eligible) > 1:
                         from mathutils import Vector
                         center = Vector([(min(point[i] for point in points)+max(point[i] for point in points))/2
                                          for i in range(3)])
@@ -4381,6 +4459,14 @@ def build_declarative_scene(plan, duration, aspect, *, body_expressions=False):
     globals()['subjects'] = [r['root'] for r in rigs.values() if r['root'].get('previs_geometry_role') != 'region']
     scene['declarative_scene_version'] = 1
     projection = json.loads(scene.camera.get('previs_projection_warnings', '[]'))
+    for sample in samples:
+        if sample.get('movement') not in ('zoom_in', 'zoom_out', 'push', 'pull'):
+            continue
+        scene.frame_set(sample['frame'])
+        evaluated_camera = scene.camera.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        sample.update(position=list(evaluated_camera.matrix_world.translation),
+                      lensMm=float(evaluated_camera.data.lens), opticsEvidence='evaluated_blender_camera')
+    scene.frame_set(1)
     quality = camera_quality(samples, projection)
     scenic_pans = {}
     for sample in samples:

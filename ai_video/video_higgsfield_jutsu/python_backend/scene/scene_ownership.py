@@ -22,6 +22,36 @@ def direct_pickup_evidence(prop, source):
                for name in names if name)
 
 
+_PICKUP_USE_WORDS = {
+    'drink': r'마시|마신|삼킨|\b(?:drink\w*|sip\w*)\b',
+    'eat': r'먹|한입|\b(?:eat\w*|bite\w*)\b',
+    'pour': r'따르|따른|붓|\bpour\w*\b',
+    'toast': r'건배|\btoast\w*\b',
+    'use_phone': r'휴대폰을\s*보|화면을\s*(?:누르|터치)|\b(?:use|tap)\w* (?:the )?phone\b',
+    'answer_phone': r'전화(?:를)?\s*받|\banswer\w* (?:the )?phone\b',
+}
+
+
+def source_pickup_use(prop, text, *, use='drink', require_use=True):
+    from .scene_execution_links import _mentions_entity
+    from ..resources.scene_props import scene_prop_key
+    from ..resources.scene_interaction import _OPERATION_KINDS
+
+    if require_use and (use not in _PICKUP_USE_WORDS or scene_prop_key(prop) not in _OPERATION_KINDS.get(use, ())):
+        return False
+
+    if not isinstance(text, str) or prop.get('kind') != 'prop':
+        return False
+    for clause in re.split(r'[.!?。\n]', text):
+        if not _mentions_entity(clause, prop) or re.search(
+                r'않|말고|금지|머리\s*위|천장|\b(?:not|never|without|overhead)\b', clause, re.I):
+            continue
+        pickup = re.search(r'집어\s*(?:들|든)|손에\s*(?:들|든|쥐)|\bpick\w*\s+up\b', clause, re.I)
+        if pickup and (not require_use or re.search(_PICKUP_USE_WORDS[use], clause[pickup.end():], re.I)):
+            return True
+    return False
+
+
 def bind_source_observations(direction, source, authored_events):
     """Separate a stated observation from an incompatible physical operation."""
     from ..resources.scene_interaction import _OPERATION_KINDS
@@ -223,9 +253,14 @@ def normalize_previs_prop_actions(direction, source):
                     re.search(r'머리\s*위|천장|overhead', line, re.I) for line in clauses):
                 if any(row['subject'] == action['subject'] and row.get('target') == prop['id']
                        and row.get('action') == 'drink' for row in actions):
-                    absorbed.add(slot)
-                    changes.append({'path': f'beats[{index}].actions[{slot}]', 'reason': 'pickup_in_drink',
-                                    'before': verb, 'after': 'drink'})
+                    if source_pickup_use(prop, cards[card]['text']):
+                        action.update(action='hold', ownership='keep', interactionTarget=None)
+                        changes.append({'path': f'beats[{index}].actions[{slot}]', 'reason': 'explicit_pickup_before_drink',
+                                        'before': verb, 'after': 'hold', 'target': prop['id']})
+                    else:
+                        absorbed.add(slot)
+                        changes.append({'path': f'beats[{index}].actions[{slot}]', 'reason': 'pickup_in_drink',
+                                        'before': verb, 'after': 'drink'})
             if replacement or action.get('interactionTarget') == prop['id'] and verb in ('hold', 'open_door', 'close_door'):
                 if replacement:
                     action.update(action=replacement, ownership=None)

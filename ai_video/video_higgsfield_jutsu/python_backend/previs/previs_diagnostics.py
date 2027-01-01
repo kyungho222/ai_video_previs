@@ -122,6 +122,7 @@ def build_previs_diagnostics(job):
             'previsValidationSkips':deepcopy(job.get('previsValidationSkips')),
             'previsFallback':deepcopy(job.get('previsFallback')),
             'executionPreflight':deepcopy(job.get('executionPreflight')),
+            'executionPreparation':deepcopy(job.get('executionPreparation')),
             'scopedPreflight': {'issues': deepcopy((job.get('scopedPreflight') or {}).get('issues', [])),
                                 'attemptCount': len((job.get('scopedPreflight') or {}).get('attempts', ())),
                                 'rejectedTravel': [

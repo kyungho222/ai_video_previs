@@ -542,7 +542,9 @@ def create_previs_router(service):
         return _submission_response(job, session)
 
     @router.get("/api/previs/design-inspector/{job_id}")
-    def inspect_design(job_id: str):
+    def inspect_design(job_id: str, renderJobId: str | None = None):
+        from .design_inspector_metrics import inspector_metrics
+
         if not re.fullmatch(UUID, job_id):
             raise HTTPException(404, "설계 작업을 찾을 수 없습니다.")
         snapshot = service.store.get(job_id)
@@ -550,7 +552,19 @@ def create_previs_router(service):
             raise HTTPException(404, "설계 작업을 찾을 수 없습니다.")
         data = snapshot["data"]
         events = snapshot["events"]
+        plan = data.get("sceneDesign") if data.get("inspectionExecutionPrepared") else None
+        rendered = {}
+        if renderJobId:
+            child = service.store.get(renderJobId, after=2**63 - 1) if re.fullmatch(UUID, renderJobId) else None
+            if not child or child["data"].get("inspectionRenderSource") != job_id:
+                raise HTTPException(404, "이 설계의 렌더링 작업을 찾을 수 없습니다.")
+            rendered = child["data"]
+        metrics = inspector_metrics(
+            data.get("inspectionModelInput"), data.get("inspectionInitialResponse"), plan,
+            render_plan=(rendered or data).get("sceneDesign"), render_trace=(rendered or data).get("requiredEventTrace"),
+        )
         return {
+            "designMetrics": metrics,
             "jobId": job_id, "state": snapshot["state"],
             "logs": [event["value"] for event in events if event["type"] == "log"][-50:],
             "error": next((event["value"] for event in reversed(events) if event["type"] == "error"), None),
@@ -559,7 +573,7 @@ def create_previs_router(service):
             "resolvedResponse": data.get("rawSceneModelResponse"),
             "pythonPlan": data.get("sceneDesign") if data.get("inspectionExecutionPrepared") else None,
             "checks": {key: data[key] for key in (
-                "designValidation", "designCoverage", "designExecutionValidation", "eventStateDesign", "requiredEventTrace",
+                "initialDesignAudit", "initialEventContractIssues", "semanticPropEvents", "authoredEventOrderIssues", "semanticFinalization", "designValidation", "designCoverage", "designExecutionValidation", "eventStateDesign", "requiredEventTrace",
                 "directionAdjustments", "spatialImplementation", "previsValidationSkips", "modelCallTrace", "previsFallback",
                 "executionPreparation", "eventReferenceRecovery", "laterSourcePlacements", "sceneSupportPlacements",
                 "sceneInformationPreservation",

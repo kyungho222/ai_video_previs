@@ -23,6 +23,43 @@ Use Python defaults by omitting unrequested numerical geometry, or using null fo
 """
 
 
+COMPACT_EVENT_INSTRUCTIONS = """
+Use the original source card as the authority. Extracted events are hints: reuse an event ID
+only when its card, actor and action agree with the source. Add missing source actions with a verbatim quote.
+Give each registered object one identity. Use a candidate ID only for an essential object absent
+from the registry, with a source-backed setting requirement; never rename an existing ID.
+For sitting or leaning on furniture, put the registered support ID on the action itself,
+including an opening pose. Use null for floor sitting and record support=floor.
+An area is a location or travel destination; a prop is a physical action target; camera.focus
+is the subject actually filmed. A gaze does not make its target the next camera subject.
+Declare execution beats in beatsByCard, before eventStates. One camera shot can span several beats.
+Give each sequential action its own beat even when the camera framing and movement stay the same.
+Simultaneous actions may use one beat. If card_1 has three beats, its only indices are 0, 1, 2.
+For indices 0, 1, 2, 3 the card array must contain four separate beat objects. Put the action
+phase in each beat.intent. Then use those positions in the event rows. Copy the current camera on
+consecutive phases when the camera should stay; do not merge them into a single shot summary.
+Every event has eventId, sourceCard, sourceQuote, actor, action, actions, and endState.
+Each ordinary event must have a nonempty actions array. For example, these two actors can walk
+together at index 0: "actions":[{"subject":"person_1","action":"walk","target":"area_1","beatIndex":0},
+{"subject":"person_2","action":"walk","target":"area_1","beatIndex":0}].
+When an actor looks at a prop, use an executable look_forward action targeting the prop. The camera
+has an independent target. A parent label like "look" or an intent alone produces no action.
+Acquire, handover and put_down also put their local beatIndex inside actions[]. Use endState: []
+for these custody events. A pickup at index 0 and a subsequent drink at index 1 need two declared beats.
+Before closing JSON, verify the declared index and required action array for every event in every card.
+Use continuity.endStates only for independent placement outside the event facts. Omit heldAfter.
+Keep requirements for independent measurements or explicitly requested behavior the action contract
+cannot represent. Preserve the exact source evidence and affected registered IDs.
+For a requested view through a window, complete the chain: registered opening, exterior area,
+environment features in that area, and a spatialDesign.shots entry for its reveal on the source card.
+Put the return to the actor in that card's subsequent camera beat; a look out the window alone
+does not request a landscape shot. Use exact source quotes for observed features and mark inferred
+placements or features with empty evidence. Do not add an unrequested camera cut.
+Return compact JSON through the closing brace. Python computes unspecified coordinates, movement
+paths and camera values. Omit unused optional fields and empty optional arrays.
+"""
+
+
 def semantic_schema(wire, *, explicit_geometry):
     """Keep semantic fields while limiting geometry to source requests that contain measurements."""
     result = deepcopy(wire)
@@ -65,8 +102,8 @@ def source_has_dimensions(source):
 def compact_event_response(schema, *, has_images=False):
     """Keep source actions and state facts, and make inferred defaults omissible."""
     fields = schema['properties']
-    # Finish the executable contract before secondary spatial annotations.
-    core = ('subjects', 'spatialDesign', 'initialOwnership', 'eventStates', 'beatsByCard', 'beats')
+    # Declare the card-local beat inventory before actions refer to its slots.
+    core = ('subjects', 'spatialDesign', 'initialOwnership', 'beatsByCard', 'beats', 'eventStates')
     schema['properties'] = fields = dict(sorted(fields.items(), key=lambda item:
                                              core.index(item[0]) if item[0] in core else len(core)))
     if 'spatialDesign' in fields:
@@ -87,11 +124,18 @@ def compact_event_response(schema, *, has_images=False):
     for key in ('releasePosition', 'sourceItem', 'placementReference'):
         action['properties'].pop(key, None)
     action['required'] = ['action', 'beatIndex']
+    action['properties']['beatIndex']['description'] = (
+        'Index of an existing entry in beatsByCard for this event sourceCard, starting at 0. '
+        'Add a beat before using a new index; ordered phases use increasing beat indices.'
+    )
     row['required'] = [key for key in row['required'] if key not in ('target', 'recipient', 'startState')]
     row['properties']['endState'] = {key: value for key, value in row['properties']['endState'].items()
                                      if key != 'minItems'}
     subject = fields['subjects']['items']
     subject['required'] = ['id', 'kind', 'label']
+    subject['properties']['propType'] = {
+        'type': 'string', 'description': 'Existing execution function for a prop, such as food, cup or book; omit when unknown.'
+    }
     groups = fields.get('beatsByCard')
     arrays = groups['properties'].values() if groups else (fields['beats'],)
     for array in arrays:
@@ -106,7 +150,18 @@ def compact_event_response(schema, *, has_images=False):
                                            'appearanceDefaults', 'description'}
     schema['required'] = [key for key in fields if key in essential]
     # A complex sequence can span multiple events rather than repeating one row.
+    if groups:
+        for array in groups['properties'].values():
+            array['description'] = (
+                'Execution slots for this source card; declare every referenced slot, including sequential actions '
+                'under the same camera shot. The array position is the zero-based beatIndex.'
+            )
+            array['items']['properties']['intent']['description'] = (
+                'This execution phase only. A different sequential phase requires a separate beat object.'
+            )
     row['properties']['actions']['maxItems'] = 8
+    from .semantic_prop_actions import add_event_fields
+    add_event_fields(schema)
 
 
 def remove_duplicate_event_actions(direction):
@@ -128,6 +183,58 @@ def remove_duplicate_event_actions(direction):
     return removed
 
 
+def event_slot_issues(direction):
+    """Check B event form and card-local references without changing the model response."""
+    from .semantic_prop_actions import custody_step
+
+    groups = direction.get('beatsByCard')
+    if not isinstance(groups, dict):
+        return []
+    rows = direction.get('eventStates')
+    if not isinstance(rows, list) or not rows:
+        return [{'path': 'eventStates', 'reason': 'missing_event_inventory'}]
+    issues = []
+    for index, row in enumerate(rows):
+        path = f'eventStates[{index}]'
+        if not isinstance(row, dict):
+            issues.append({'path': path, 'reason': 'invalid_event'})
+            continue
+        card = row.get('sourceCard')
+        slots = groups.get(f'card_{card}')
+        if type(card) is not int or not isinstance(slots, list) or not slots:
+            issues.append({'path': path + '.sourceCard', 'reason': 'undeclared_event_card', 'card': card})
+            continue
+        _, custody_error = custody_step(row)
+        if custody_error:
+            issues.append({'path': path + '.actions', 'reason': custody_error, 'action': row.get('action')})
+        actions = row.get('actions')
+        if not isinstance(actions, list) or not actions:
+            if not custody_error:
+                issues.append({'path': path + '.actions', 'reason': 'missing_ordinary_actions', 'action': row.get('action')})
+            continue
+        entries = [(f'{path}.actions[{i}]', action) for i, action in enumerate(actions)]
+        for location, action in entries:
+            slot = action.get('beatIndex') if isinstance(action, dict) else None
+            if type(slot) is not int or not 0 <= slot < len(slots):
+                if not isinstance(action, dict) or 'beatIndex' not in action:
+                    reason = 'missing_local_beat'
+                elif type(slot) is not int:
+                    reason = 'invalid_local_beat_type'
+                else:
+                    reason = 'undeclared_local_beat'
+                issues.append({'path': location + '.beatIndex', 'reason': reason,
+                               'card': card, 'slot': slot, 'declaredBeats': len(slots)})
+    return issues
+
+
+def _record_event_slot_issues(value, job, emit):
+    issues = event_slot_issues(value)
+    job['initialEventContractIssues'] = issues
+    if issues:
+        emit('log', f'[previs-design] 최초 사건 계약 불일치 {len(issues)}건')
+    return issues
+
+
 def extract_compact_event_response(response, schema, job, emit):
     """Only retain length-limited responses that already contain a complete valid contract."""
     from ..scene.contract_validation import contract_issues
@@ -136,6 +243,7 @@ def extract_compact_event_response(response, schema, job, emit):
     if (response.get('status') != 'incomplete'
             or (response.get('incomplete_details') or {}).get('reason') not in ('length', 'max_output_tokens')):
         value = extract_scene_object(response)
+        _record_event_slot_issues(value, job, emit)
         if removed := remove_duplicate_event_actions(value):
             job['duplicatePrevisActionsRemoved'] = removed
         return value
@@ -160,7 +268,7 @@ def extract_compact_event_response(response, schema, job, emit):
         raise ValueError('모델 장면 응답은 JSON 객체여야 합니다.')
     if removed := remove_duplicate_event_actions(parsed):
         job['duplicatePrevisActionsRemoved'] = removed
-    if issues := contract_issues(parsed, schema):
+    if issues := contract_issues(parsed, schema) + _record_event_slot_issues(parsed, job, emit):
         diagnostics['invalidFields'] = [row['path'] for row in issues[:12]]
         raise ValueError('출력 한도에 도달한 프리비즈 응답에 유효한 실행 계약이 없습니다.')
     diagnostics['recovered'] = True
@@ -170,8 +278,7 @@ def extract_compact_event_response(response, schema, job, emit):
 
 def hydrate_direction(direction, source=''):
     """Supply execution defaults via the same canonical adapter used for saved directions."""
-    from ..layout.prop_layout import default_prop_spec
-    from ..resources.scene_props import scene_prop_key
+    from ..layout.prop_layout import inferred_prop_spec
 
     result = deepcopy(direction)
     result.setdefault('description', next((beat['intent'] for beat in result.get('beats', ())
@@ -190,8 +297,7 @@ def hydrate_direction(direction, source=''):
             row.setdefault('color', [[.31, .50, .73], [.68, .42, .30]][index % 2])
             row.setdefault('position', [(index - (len(humans) - 1) / 2) * .92, 0., 0.])
         else:
-            key = scene_prop_key(row.get('label', ''))
-            size, color = default_prop_spec(key)
+            size, color = inferred_prop_spec(row, source)
             row.setdefault('shape', 'box')
             if 'size' not in row:
                 row.update(size=size, sizeMode='dimensions')

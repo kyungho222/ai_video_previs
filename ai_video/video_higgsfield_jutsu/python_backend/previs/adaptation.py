@@ -349,8 +349,14 @@ def prepare_execution(design, job, emit):
     finalization=job.get('semanticFinalization') or {}
     if finalization.get('status') not in (None,'repaired'):
         for issue in finalization.get('remainingIssues',finalization.get('issues',[])):
-            warning={**issue,'stage':'semantic_finalization','reason':issue['reason'],'path':issue['path'],
-                     'status':'unverified','repairStatus':finalization['status']}
+            reason = issue.get('reason') or issue.get('kind') or 'semantic_issue'
+            path = issue.get('path')
+            if not path:
+                event_id, card = issue.get('eventId'), issue.get('sourceCard')
+                path = (f'eventStates.{event_id}' if event_id else
+                        f'cards[{card}]' if type(card) is int else 'eventStates')
+            warning = {**issue, 'stage': 'semantic_finalization', 'reason': reason, 'path': path,
+                       'status': 'unverified', 'repairStatus': finalization['status']}
             prepared['unresolved'].append(warning)
             prepared['sceneState']['warnings'].append(warning)
     if finalization:job.setdefault('sceneAdapter',{})['semanticFinalization']=finalization

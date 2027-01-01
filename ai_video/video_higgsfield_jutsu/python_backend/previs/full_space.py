@@ -258,7 +258,7 @@ not a doorway. Include source quotes copied verbatim in the original language. U
 recognizable in the attached background image with that ID. For inferred rows use empty evidence fields.
 For an explicitly requested pan toward an exterior or a shot showing only the setting, supply the sourceCard
 (zero-based) and destination area in spatialDesign.shots with the exact source quote. Omit ordinary actor shots
-from this array. targetId can name an environment ID or be empty to frame the whole area. Keep interaction choreography in beats and do not insert
+from this array. targetId can name an environment ID or be empty to frame the whole area. Keep interaction choreography in the declared action fields and do not insert
 environment IDs into the action-level camera focus. Use simple IDs. Return no coordinate or size estimates for
 environment; Python will lay out the area. If people actually cross between multiple interiors, also fill
 connectedStage so the existing walk path can be verified; otherwise keep its arrays empty.
@@ -597,6 +597,11 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
                                              space.get('fixtures', ()), source)
     if exterior_route:
         report['exteriorRoute'] = exterior_route
+    from .exterior_route import place_exterior_travel
+    travel_bindings = place_exterior_travel(
+        job.get('exteriorTravelBindings', ()), areas, room_bounds, primary, plan, space.get('fixtures', ()))
+    if travel_bindings:
+        report['exteriorTravel'] = travel_bindings
     missing = set(areas)-room_bounds.keys()
     issues.extend({'kind': 'area_position_unresolved', 'area': key} for key in sorted(missing))
     from ..resources.scene_motion import sample_track
@@ -722,6 +727,8 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
     bounds = [min(r[0] for r in room_bounds.values()), min(r[1] for r in room_bounds.values()),
               max(r[2] for r in room_bounds.values()), max(r[3] for r in room_bounds.values())]
     geometry = physical_set_geometry({**space, 'bounds':bounds,'walls':walls,'openings':openings,'height':2.9})
+    if travel_bindings and (grade := travel_bindings[0].get('floorGrade')):
+        geometry['floorGrade'] = grade
     geometry['environment'] = environment
     geometry['environmentRefs'] = [
         {'id': row['objectId'], 'area': row['area'],
@@ -789,17 +796,25 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
             shot_proposals.append({'sourceCard':card,'area':next(iter(targets)),
                                    'targetId':'','mode':'pan_to_space'})
             existing_pans.add(card)
-    from .source_camera_cues import source_tracks_performer
+    from .source_camera_cues import source_camera_clauses, source_tracks_performer
     from ..scenario.sections import mask_dialogue
     from ..scene.scene_intent import _source_camera_framing, _source_camera_movement
 
     camera_cards = {row.get('sourceCard', index) for index, row in enumerate(plan['scenes'])}
     performer_cards = set()
     fixed_full_cards = set()
+    axial_performer_cards = set()
     for index, row in enumerate(plan['scenes']):
         card = row.get('sourceCard', index)
         focused_people = [registered[key] for key in row['camera']['focus']
                           if registered.get(key, {}).get('kind') == 'human']
+        if focused_people and 0 <= card < len(cards) and row['camera']['movement'] in ('push', 'pull', 'zoom_in', 'zoom_out'):
+            clauses = source_camera_clauses(cards[card]['text'])
+            motions = {_source_camera_movement(clause) for clause in clauses}
+            explicit_pan = any(re.search(r'패닝|팬\s*(?:샷|숏|이동|촬|하|한|해|\()|\bpan(?:s|ning)?\b', clause, re.I)
+                               for clause in clauses)
+            if row['camera']['movement'] in motions and 'pan' not in motions and not explicit_pan:
+                axial_performer_cards.add(card)
         if (focused_people and 0 <= card < len(cards)
                 and source_tracks_performer(cards[card]['text'], focused_people)):
             performer_cards.add(card)
@@ -815,6 +830,10 @@ def compile_spatial_design(job, plan, space, topology, *, prepare_camera=None):
         # A set proposal may describe the background visible behind the cast.
         # An explicit fixed full shot gives the performer camera that interval.
         if card in fixed_full_cards:
+            continue
+        if card in axial_performer_cards and shot['mode'] == 'pan_to_space':
+            # An establishing view supplies context. It cannot replace a
+            # source-backed push/pull with an inferred landscape pan.
             continue
         group_view = any(row.get('sourceCard', index) == card and sum(
             registered[key]['kind'] == 'human' for key in row['camera']['focus'] if key in registered

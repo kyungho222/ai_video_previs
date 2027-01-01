@@ -2117,9 +2117,10 @@ def bind_scoped_duplicate_references(direction, registry, source):
         if len(rows) < 2:
             continue
         known = registered.get(ident)
-        if (known and known.get('required') and rows[0]['label'] == known['label']
-                and rows[0]['kind'] == known['kind'] and all(row == rows[0] for row in rows[1:])
-                and _registry_instance_limit(known['label'], known['kind'], source) == 1):
+        # A registered ID is one identity even when the registry uses a
+        # generic role label and the model repeats its source name per card.
+        identities = {(row['kind'], ' '.join(row['label'].split()).casefold()) for row in rows}
+        if known and len(identities) == 1 and rows[0]['kind'] == known['kind']:
             redundant.update(id(row) for row in rows[1:])
             findings.append({'kind': 'duplicate_definition_collapsed', 'objectId': ident,
                              'duplicates': len(rows) - 1, 'status': 'recovered'})

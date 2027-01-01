@@ -183,7 +183,7 @@ class AssetRequest(BaseModel):
 
 class CharacterPhotoRequest(AssetRequest):
     kind: Literal["character"] = "character"
-    prompt: str = "인물 사진을 기준으로 캐릭터 디자인 시트 제작"
+    prompt: str = "첨부 이미지를 기준으로 캐릭터 디자인 시트 제작"
     sourceAssetId: None = None
 
 
@@ -423,7 +423,10 @@ def create_asset_router(
             if photos:
                 try:
                     source_images = await load_photo_references(photos)
-                    await review_photos(source_images, transport)
+                    await review_photos(
+                        source_images, transport,
+                        allow_artwork=RENDER_STYLES[payload.style].get("allow_character_artwork", False),
+                    )
                 except HTTPException as error:
                     logger.info("[에셋] 사진 변환 중단 · 작업 %s\n  사진 검사 · HTTP %s",
                                 asset_id, error.status_code)
@@ -438,8 +441,8 @@ def create_asset_router(
                     except HTTPException:
                         logger.info("[에셋] 수정 실패 · 작업 %s\n  수정할 배경 이미지 없음", asset_id)
                         raise
-            attempt = image_attempt(payload.prompt, profile, payload.style, source_images=source_images,
-                                    character_photo=bool(photos))
+            attempt = image_attempt(payload.prompt, profile, payload.style, kind=payload.kind,
+                                    source_images=source_images, character_photo=bool(photos))
             attempt.payload["prompt"] = attach_presentation_rules(attempt.payload["prompt"], review["generationRules"])
             try:
                 async with asyncio.timeout(220):

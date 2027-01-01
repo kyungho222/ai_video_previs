@@ -140,6 +140,8 @@ def create_voice_router(root: Path, *, video_assets=None, character_profiles=Non
     allow_local_without_login = os.getenv("VOICE_STUDIO_LOCAL_NO_AUTH") == "1"
 
     async def authorize(request: Request, credentials: HTTPBasicCredentials | None = Depends(auth)):
+        if getattr(request.state, 'production_console_authenticated', False):
+            return
         if (
             allow_local_without_login
             and request.client and request.client.host in {"127.0.0.1", "::1"}

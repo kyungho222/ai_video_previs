@@ -12,7 +12,7 @@ ACTIONS = HUMAN_GESTURES + HUMAN_POSTURES + HEAD_ACTIONS + ARM_ACTIONS + PROP_AC
            'slap', 'turn', 'jump', 'fall', 'lie_down', 'fly', 'move')
 KINDS = ('human', 'quadruped', 'bird', 'prop')
 FRAMINGS = ('wide', 'full', 'medium', 'close')
-MOVEMENTS = ('locked', 'track', 'orbit', 'push', 'pull', 'pan', 'tilt', 'handheld')
+MOVEMENTS = ('locked', 'track', 'orbit', 'push', 'pull', 'zoom_in', 'zoom_out', 'pan', 'tilt', 'handheld')
 
 
 def obj(properties):
@@ -90,6 +90,7 @@ SCENE_SCHEMA['properties']['spatialContext'] = obj({
     'relations': array(obj({'subject':TEXT,'target':TEXT,'kind':TEXT,'scope':TEXT,'referenceFrame':TEXT})),
     'setGeometry': obj({
         'floorBounds': {**array(NUMBER), 'minItems': 4, 'maxItems': 4},
+        'floorGrade': obj({'startY': NUMBER, 'slope': {'type': 'number', 'minimum': 0, 'maximum': .35}}),
         'walls': array(obj({'center': VECTOR, 'size': VECTOR})),
         'areas': array(obj({'id': TEXT, 'label': TEXT, 'kind': TEXT, 'bounds': {**array(NUMBER), 'minItems': 4, 'maxItems': 4},
                             'source': TEXT, 'sourceQuote': TEXT, 'imageId': TEXT})),
@@ -480,8 +481,18 @@ def validate_scene(value, duration, scene_count=None):
                 previous[key] = max(previous.get(key,0),end)
         vector(t.get('position'), -50, 50, path + '.position')
         pos = t.get('position')
-        if isinstance(pos, list) and len(pos) > 2 and finite(pos[2]) and pos[2] < 0:
-            fail(path + '.position[2]', 'track.position.z must be at or above ground')
+        context = value.get('spatialContext')
+        geometry = context.get('setGeometry') if isinstance(context, dict) else None
+        grade = geometry.get('floorGrade') if isinstance(geometry, dict) else None
+        bounds = geometry.get('floorBounds') if isinstance(geometry, dict) else None
+        graded = (isinstance(grade, dict) and finite(grade.get('startY')) and finite(grade.get('slope'))
+                  and 0 < grade['slope'] <= .35 and isinstance(bounds, list) and len(bounds) == 4
+                  and all(finite(coord) for coord in bounds) and bounds[1] < grade['startY'] < bounds[3])
+        if isinstance(pos, list) and len(pos) == 3 and all(finite(coord) for coord in pos):
+            floor = (min(0., (pos[1] - grade['startY']) * grade['slope'])
+                     if graded and bounds[0] <= pos[0] <= bounds[2] and bounds[1] <= pos[1] <= bounds[3] else 0.)
+            if pos[2] < floor - 1e-7:
+                fail(path + '.position[2]', 'track.position.z must be at or above ground')
         if t.get('handPosition') is not None:
             vector(t['handPosition'],-50,50,path+'.handPosition')
             if t.get('action') not in ('reach','point','handshake','hold_hands','high_five','fist_bump','shared_heart','link_arms'):
@@ -552,6 +563,11 @@ def validate_scene(value, duration, scene_count=None):
         if (isinstance(bounds, list) and len(bounds) == 4 and all(finite(x) for x in bounds)
                 and (bounds[0] >= bounds[2] or bounds[1] >= bounds[3])):
             fail('spatialContext.setGeometry.floorBounds', 'ordered floor bounds required')
+        grade = geometry.get('floorGrade')
+        if (isinstance(grade, dict) and finite(grade.get('startY')) and isinstance(bounds, list)
+                and len(bounds) == 4 and all(finite(x) for x in bounds)
+                and not bounds[1] < grade['startY'] < bounds[3]):
+            fail('spatialContext.setGeometry.floorGrade.startY', 'grade must start inside the floor bounds')
         walls = geometry.get('walls')
         for i, wall in enumerate(walls if isinstance(walls, list) else ()):
             if isinstance(wall, dict):

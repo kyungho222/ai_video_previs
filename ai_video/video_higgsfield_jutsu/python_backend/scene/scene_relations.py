@@ -733,8 +733,10 @@ def source_support_placements(direction, source):
     terms = {}
     for row in props:
         key = scene_prop_key(row)
-        terms[row['id']] = '(?:' + '|'.join(re.escape(label) for label in
-            dict.fromkeys([row['label'], *(CATALOG[key][0] if key else ())])) + ')'
+        names = [re.escape(label) for label in dict.fromkeys([row['label'], *(CATALOG[key][0] if key else ())])]
+        if key == 'cup':
+            names.append(r'(?:커피|차|음료)\s+(?:한|두|세|\d+)\s*잔')
+        terms[row['id']] = '(?:' + '|'.join(names) + ')'
     placements = []
     for card, section in enumerate(source_scene_sections(source) or [{'text': source}]):
         for quote in re.split(r'[.!?。\n]', mask_dialogue(section['text'])):
@@ -751,8 +753,8 @@ def source_support_placements(direction, source):
                         continue
                     item, surface = terms[child['id']], terms[parent['id']]
                     located = re.search(
-                        surface + r'(?:\s*(?:위|상판|표면))?\s*(?:에|에는|위에)[^,]{0,28}?'
-                        + item + r'(?:들)?(?:이|가|은|는)?\s*놓(?:여|인)', quote, re.I)
+                        surface + r'(?:\s*(?:위|상판|표면))?\s*(?:에는|에|위에)[^,]{0,28}?'
+                        + item + r'(?:들)?(?:이|가|은|는)?\s*(?:놓(?:여|인)|얹혀|올려져)', quote, re.I)
                     modified = re.search(
                         item + r'(?:들)?(?:이|가|은|는)\s+놓(?:인|여진)\s+' + surface, quote, re.I)
                     placed_on = re.search(
@@ -769,6 +771,131 @@ def source_support_placements(direction, source):
                            for found_card, found in placements):
                     placements.append((card, row))
     return placements
+
+
+def _open_container_bounds(subject):
+    """Find the bottom and interior wall faces of an open physical proxy."""
+    from ..resources.scene_props import scene_local_prop_parts
+    parts = [(center, extent) for shape, center, extent, _ in scene_local_prop_parts(subject)
+             if shape == 'box']
+    bottoms = [(c, s) for c, s in parts if min(s[:2]) >= .5 and s[2] < .4
+               and abs(c[0]) < .12 and abs(c[1]) < .12]
+    if not bottoms:
+        return None
+    center, size = min(bottoms, key=lambda part: part[0][2])
+    top = center[2] + size[2]/2
+    if any(c[2]-s[2]/2 > top and min(s[:2]) >= .5 for c,s in parts):
+        return None
+    low, high = [center[i]-size[i]/2 for i in range(3)], [center[i]+size[i]/2 for i in range(3)]
+    for i in (0, 1):
+        sides = [[c[i]-sign*s[i]/2 for c,s in parts if sign*c[i] > .25 and s[i] < .22
+                  and s[1-i] > .45 and c[2]+s[2]/2 > top+.1] for sign in (-1, 1)]
+        if not all(sides):
+            return None
+        low[i], high[i] = max(low[i], max(sides[0])), min(high[i], min(sides[1]))
+    return (low, high) if all(low[i] < high[i] for i in (0, 1)) else None
+
+
+def resolve_opening_pickup_placements(plan, source):
+    """Place a stationary, source-supported pickup within the authored actor's reach."""
+    from math import dist
+    from ..resources.scene_motion import _scene_rotate_xy, human_pose, sample_track
+    from ..resources.scene_props import scene_local_prop_parts, scene_part_bounds, scene_support_is_planar
+    from .scene_state import _support_contains, _supported_prop_xy, support_top
+
+    objects = {row['id']: row for row in plan['subjects']}
+    relations = (plan.get('spatialContext') or {}).get('relations', ())
+    declared = [(row['subject'], row['target'], row['evidence'], 'supported_by')
+                for card, row in source_support_placements(plan, source) if card == 0]
+    declared.extend((row['subject'], row['target'], None, row['kind']) for row in relations
+                    if row.get('kind') in ('supported_by', 'inside') and row.get('scope') == 'initial')
+    supports = {}
+    for item, surface, quote, kind in declared:
+        supports.setdefault(item, {}).setdefault(surface, {}).setdefault(kind, quote)
+    changes = []
+    for item, parents in supports.items():
+        if len(parents) != 1:
+            continue
+        surface, descriptions = next(iter(parents.items()))
+        prop, support = objects.get(item), objects.get(surface)
+        inside = 'inside' in descriptions
+        evidence = descriptions['inside' if inside else 'supported_by']
+        if (not prop or not support or support['kind'] != 'prop' or prop['kind'] != 'prop'
+                or prop.get('geometryLocked') or (not inside and not scene_support_is_planar(support))
+                or source_has_coordinates(source, prop['position'], source)
+                or any(row['prop'] == item for row in plan.get('initialOwnership', ()))
+                or any(row['subject'] == item for row in (plan.get('executionLinks') or {}).get('attachments', ()))):
+            continue
+        bounds = _open_container_bounds(support) if inside else None
+        if inside and not bounds:
+            continue
+        pickup = min((row for row in plan['tracks'] if row.get('target') == item and row['action'] == 'hold'
+                      and row.get('ownership') not in ('release', 'transfer')), key=lambda row: row['start'], default=None)
+        if not pickup or pickup.get('handPosition') or pickup.get('pickupSupport') not in (None, surface):
+            continue
+        time = (pickup['start'] + pickup['end']) / 2
+        if any(row['subject'] in (item, surface) and row['start'] <= time for row in plan['tracks']):
+            continue
+        actor = sample_track(plan, pickup['subject'], time)
+        pose = human_pose(actor)
+        hand = (pickup.get('hand') or 'right')[0].upper()
+        scale = objects[pickup['subject']]['size']
+        local = _scene_rotate_xy([a*b for a,b in zip(pose['joints'][hand + '_Shoulder'],scale)], actor['yaw'])
+        shoulder = [a + b for a, b in zip(actor['position'], local)]
+        low, high = scene_part_bounds(scene_local_prop_parts(prop))
+        center = _scene_rotate_xy([(a+b)*s/2 for a,b,s in zip(low,high,prop['size'])], prop['yaw'])
+        top = support['position'][2] + bounds[1][2] * support['size'][2] if bounds else support_top(support)
+        base_z = top - low[2] * prop['size'][2]
+        local_corners = [_scene_rotate_xy([x*prop['size'][0], y*prop['size'][1], 0], prop['yaw'])
+                         for x in (low[0], high[0]) for y in (low[1], high[1])]
+        current = prop['position']
+        current_distance = dist(shoulder, [a+b for a,b in zip(current,center)])
+        on_surface = abs(current[2] - base_z) <= .025 and all(
+            _support_contains(support, [current[0]+x, current[1]+y], bounds=bounds) for x,y,_ in local_corners)
+        positioned = any(row.get('subject') == item and row.get('kind') in (*_RELATIONS, 'adjacent', 'near', 'distance')
+                         and row.get('scope') in ('initial', 'entire') for row in relations)
+        if on_surface and (current_distance <= .56*scale[2] or positioned):
+            pickup.setdefault('pickupSupport', surface)
+            continue
+        if positioned:
+            continue
+        desired = [shoulder[i] - center[i] for i in range(2)]
+        trials = []
+        for shift in (0, -.14, .14, -.28, .28, -.42, .42):
+            nudge = _scene_rotate_xy([0, shift, 0], support['yaw'])
+            point = [desired[i] + nudge[i] for i in range(2)]
+            point = _supported_prop_xy(support, {**prop, 'position': [*point, base_z]}, bounds=bounds)
+            corners = [[point[0] + x, point[1] + y] for x, y, _ in local_corners]
+            if not all(_support_contains(support, corner, bounds=bounds) for corner in corners):
+                continue
+            box = [(min(c[i] for c in corners), max(c[i] for c in corners)) for i in range(2)]
+            occupied = False
+            for other in objects.values():
+                if other['kind'] != 'prop' or other['id'] in (item, surface):
+                    continue
+                position = other['position']
+                if not position[2] < base_z + prop['size'][2] or position[2] + other['size'][2] <= base_z:
+                    continue
+                delta = _scene_rotate_xy([1., 0., 0.], other['yaw'])
+                radii = [(abs(delta[i])*other['size'][0] + abs(delta[1-i])*other['size'][1])/2 for i in range(2)]
+                if all(box[i][0] < position[i] + radii[i] and box[i][1] > position[i] - radii[i] for i in range(2)):
+                    occupied = True
+                    break
+            if not occupied:
+                position = [*point, base_z]
+                goal = [a+b for a,b in zip(position,center)]
+                trials.append((dist(shoulder, goal),position))
+        if trials:
+            distance, position = min(trials)
+            pickup['pickupSupport'] = surface
+            if on_surface and distance >= current_distance - .001:
+                continue
+            before = prop['position']
+            prop['position'] = position
+            changes.append({'subject': item, 'support': surface, 'before': before, 'after': position,
+                            'shoulderToGripMetres': round(distance, 4), 'eventIds': pickup.get('eventIds', []),
+                            'relation': 'inside' if inside else 'supported_by', 'evidence': evidence})
+    return changes
 
 
 def apply_scene_support_placements(plan, source):

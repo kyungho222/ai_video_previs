@@ -8,12 +8,13 @@ import re
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.routing import APIRoute
 
 load_dotenv(override=False)
 ROOT = Path(__file__).resolve().parent
 FEATURE_ROOT = ROOT / "ai_video/video_higgsfield_jutsu"
+PRODUCTION_CONSOLE_URL = 'https://api-aipro.chatbaram.com/v1/previs'
 
 
 class ChatPollingAccessFilter(logging.Filter):
@@ -140,6 +141,7 @@ def create_app(*, video_router=None, python_client=None, agent=None, previs_root
         return {"status": "ok", "runtime": "python"}
 
     public = FEATURE_ROOT / "public"
+    production_login = os.getenv('PREVIS_PRODUCTION_CONSOLE_LOGIN') == '1'
 
     @app.get("/", include_in_schema=False)
     @app.get("/jutsu-remote.html", include_in_schema=False)
@@ -147,6 +149,12 @@ def create_app(*, video_router=None, python_client=None, agent=None, previs_root
     @app.get("/previs-console-dev.html", include_in_schema=False)
     async def console():
         return FileResponse(public / "previs-console01.html", headers={"Cache-Control": "no-store"})
+
+    @app.get("/asset-creator.html", include_in_schema=False)
+    async def asset_console():
+        if production_login:
+            return FileResponse(public / "asset-creator.html", headers={"Cache-Control": "no-store"})
+        return RedirectResponse("https://php8.han.kr/study/asset-creator.html", headers={"Cache-Control": "no-store"})
 
     for name in (*CONSOLE_ASSETS, *MOVIE_ASSETS, *VOICE_ASSETS):
 
@@ -162,7 +170,19 @@ def create_app(*, video_router=None, python_client=None, agent=None, previs_root
             dependencies=dependencies,
         )
 
-    if os.getenv('PREVIS_LOCAL_CONSOLE_LOGIN') == '1' and os.getenv('PREVIS_HANDOFF_EXPORT') != '1':
+    if production_login:
+        from ai_video.video_higgsfield_jutsu.python_backend.local_console_access import install_local_console_access
+        from ai_video.video_higgsfield_jutsu.python_backend.usage.usage_database import usage_database_allowed
+
+        username = os.getenv('PREVIS_PRODUCTION_CONSOLE_USERNAME', '').strip()
+        password = os.getenv('PREVIS_PRODUCTION_CONSOLE_PASSWORD', '').strip()
+        asset_database = os.getenv('PREVIS_PRODUCTION_CONSOLE_ASSET_DB', '').strip()
+        if not (1 <= len(username) <= 64 and 16 <= len(password.encode('utf-8')) <= 256
+                and usage_database_allowed(asset_database, override=True)):
+            raise RuntimeError('Set the production console username, password (16–256 bytes), and asset DB.')
+        install_local_console_access(app, read_password=lambda: password, read_username=lambda: username,
+                                     public_url=PRODUCTION_CONSOLE_URL, asset_database=asset_database)
+    elif os.getenv('PREVIS_LOCAL_CONSOLE_LOGIN') == '1' and os.getenv('PREVIS_HANDOFF_EXPORT') != '1':
         from ai_video.video_higgsfield_jutsu.python_backend.local_console_access import (
             install_local_console_access, local_console_password,
         )

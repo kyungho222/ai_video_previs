@@ -71,7 +71,7 @@ DIRECTION_SCHEMA['properties']['requirements']['items']['properties'].update({
 DIRECTION_SCHEMA['properties']['beats']['items']['properties']['timingEvidence'] = {'type': ['string', 'null']}
 DIRECTION_SCHEMA['properties']['initialOwnership']=deepcopy(SCENE_SCHEMA['properties']['initialOwnership'])
 DIRECTION_SCHEMA['properties']['subjects']['items']['properties'].pop('geometryLocked',None)
-for _execution_field in ('propType', 'geometryRole'):
+for _execution_field in ('geometryRole',):
     DIRECTION_SCHEMA['properties']['subjects']['items']['properties'].pop(_execution_field, None)
 DIRECTION_SCHEMA['properties']['subjects']['items']['properties']['initialState']['properties'].pop('supportTarget', None)
 DIRECTION_SCHEMA['properties']['subjects']['items']['properties'].pop('floorContact',None)
@@ -102,6 +102,7 @@ def direction_wire_schema(*,source=None,object_registry=None,sections=None,asset
         if isinstance(value,list):return [detach(child) for child in value]
         return value
     result = detach(DIRECTION_SCHEMA)
+    result['properties']['subjects']['items']['properties'].pop('propType', None)
     result['properties']['beats']['items']['properties']['actions']['items']['properties'].pop('eventIds', None)
     # Keep provider-facing numeric ranges aligned with the execution validator.
     # Homogeneous vectors remain provider compatible: per-axis ground checks and
@@ -273,9 +274,32 @@ def sequential_grasp_actions(beat, *, source=None, subjects=()):
                 and len({actions[index].get('hand') or 'right' for index in pickup}) == 1):
             slots.update({index: (slot, len(indices)) for slot, index in enumerate(indices)})
 
+    objects={s['id']:s for s in subjects}
+    from .scene_ownership import source_pickup_use
+
+    for indices in gestures.values():
+        for first, second in zip(indices, indices[1:]):
+            grab, use = actions[first], actions[second]
+            prop = objects.get(grab.get('target'))
+            if (grab.get('action') == 'hold' and grab.get('ownership') in (None, 'keep')
+                    and use.get('target') == grab.get('target')
+                    and prop and source_pickup_use(prop, text, use=use.get('action'))):
+                chain = indices if re.search(r'한\s*뒤|넘긴\s*뒤|다음|이후|\b(?:then|afterwards?|after)\b',
+                                             text, re.I) else [first, second]
+                slots.update({i: (slot, len(chain)) for slot, i in enumerate(chain)})
+    for actor in {row.get('subject') for row in actions if isinstance(row, dict)}:
+        linked = [i for i, row in enumerate(actions) if isinstance(row, dict) and row.get('subject') == actor
+                  and row.get('action') in ('close_book', 'turn') and row.get('eventIds')]
+        if len(linked) == 2:
+            close, gaze = (actions[i] for i in linked)
+            if (close['action'] == 'close_book' and gaze.get('bodyPart') == 'head'
+                    and set(close['eventIds']) & set(gaze['eventIds'])
+                    and re.search(r'덮[^.!?\n]{0,48}(?:바라보|바라본|응시)|'
+                                  r'clos\w*[^.!?\n]{0,48}(?:look|gaze)', text, re.I)):
+                slots.update({i: (slot, 2) for slot, i in enumerate(linked)})
+
     if not _PLACEMENT_RELEASE.search(text):
         return slots
-    objects={s['id']:s for s in subjects}
     actors={a.get('subject') for a in actions}
     for actor in actors:
         indices=[i for i,a in enumerate(actions) if a.get('subject')==actor
@@ -816,6 +840,25 @@ def direction_candidate(value, duration, titles=(), *, spans=None, adjustments=N
                     possessed.add(pair)
         actions=expanded
         gesture_slots=sequential_grasp_actions({**beat,'actions':actions},source=source_text,subjects=subjects)
+        for action_index, action in enumerate(actions[:-1]):
+            use = actions[action_index + 1]
+            if (action_index not in gesture_slots or action_index + 1 not in gesture_slots
+                    or action.get('action') != 'hold' or action.get('ownership') not in (None, 'keep')
+                    or action.get('subject') != use.get('subject') or action.get('target') != use.get('target')):
+                continue
+            from .scene_ownership import source_pickup_use
+            prop_row = next((row for row in subjects if row['id'] == action.get('target')), None)
+            if prop_row is None or not source_pickup_use(prop_row, excerpt, use=use.get('action')):
+                continue
+            actor, prop = action['subject'], action['target']
+            hand = action.get('hand') or use.get('hand')
+            if not hand and owners.get(prop) == actor:
+                hand = held_hands.get(prop)
+            if not hand:
+                occupied = {held_hands[item] for item, owner in owners.items() if owner == actor and item != prop}
+                hand = next((candidate for candidate in ('right', 'left') if candidate not in occupied), None)
+            if hand and use.get('hand') in (None, hand):
+                action['hand'] = use['hand'] = hand
         primary = [a for a in actions if action_channel(a.get('action'))!='expression' and (
                    a.get('role') in ('performer', 'speaker') or
                    (a.get('role') is None and a.get('action') != 'idle'))]

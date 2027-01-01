@@ -1,5 +1,6 @@
 """State transitions authored with the scene and audited before adaptation."""
 from hashlib import sha256
+import re
 
 from ..scene.scene_execution_links import _mentions_entity
 from ..scene.scene_intent import source_scene_sections
@@ -43,6 +44,11 @@ def use_event_owned_actions(schema):
     action['properties']['beatIndex'] = {'type': 'integer', 'minimum': 0,
                                          'description': 'Local beat within the event sourceCard, starting at zero.'}
     action['required'].append('beatIndex')
+    action['properties']['target']['description'] = (
+        'Explicit registered ID for this action when it uses or observes a target. '
+        'Choose by action type and source. Never inherit a different action target from the event. '
+        'Null or omission is only for actions that do not need a target.'
+    )
     row = fields['eventStates']['items']
     row['properties']['actions'] = {**actions, 'minItems': 1}
     row['required'].append('actions')
@@ -62,8 +68,14 @@ def repair_source_event_targets(direction, area_ids, source):
     import re
     from ..scene.scene_intent import source_quote_match
 
+    from ..resources.scene_props import scene_prop_key
+    from ..scene.scene_ownership import source_pickup_use
+
     cards = source_scene_sections(source) or [{'text': source}]
+    objects = {row['id']: row for row in direction.get('subjects', ())
+               if isinstance(row, dict) and isinstance(row.get('id'), str)}
     changes = []
+    late_acquisitions = set()
     camera_body_turn = re.compile(
         r'(?:카메라|렌즈)(?:를|을)?\s*(?:쪽으로|향해|향하여)\s*(?:몸(?:을)?|상체(?:를)?)\s*돌'
         r'|\bturn\w*\s+(?:(?:his|her|their|the)\s+)?(?:body\s+)?'
@@ -75,6 +87,27 @@ def repair_source_event_targets(direction, area_ids, source):
         if (type(card) is not int or not 0 <= card < len(cards)
                 or not source_quote_match(proof, mask_dialogue(cards[card]['text']))):
             continue
+        obj = objects.get(target)
+        if obj and card > 0 and source_pickup_use(obj, proof, use=event.get('action')):
+            late_acquisitions.add((event.get('actor'), target))
+        target_is_view = (target == 'camera' or obj and
+                          (obj.get('kind') == 'human' or scene_prop_key(obj) not in ('book', 'menu')))
+        target_in_quote = (obj and _mentions_entity(proof, obj)
+                           or obj and scene_prop_key(obj) == 'window' and re.search(r'창밖|창\s*너머', proof)
+                           or target == 'camera' and re.search(r'카메라|\bcamera\b', proof, re.I))
+        if (target_is_view and target_in_quote and event.get('action') in ('look', 'gaze', 'turn_head', 'look_at', 'turn')
+                and not re.search(_OPERATION_TARGET_EVIDENCE['turn_page'], proof, re.I)
+                and re.search(r'바라보|바라본|응시|시선을\s*(?:옮|돌|향)|'
+                              r'\b(?:look\w* (?:at|toward|out)|gaze\w* (?:at|toward|out))\b', proof, re.I)
+                and not re.search(r'않|말고|금지|\b(?:not|never|without)\b', proof, re.I)):
+            for action in event.get('actions') or ():
+                if (isinstance(action, dict) and action.get('action') == 'turn_page'
+                        and action.get('target', target) == target
+                        and action.get('subject') in (None, event.get('actor'))):
+                    action.update(action='turn', target=target, bodyPart='head', tracking='continuous')
+                    event['action'] = 'look'
+                    changes.append({'eventId': event.get('eventId'), 'before': 'turn_page', 'after': 'turn',
+                                    'reason': 'source_gaze_not_page_turn', 'target': target, 'sourceQuote': proof})
         if event.get('action') == 'sit' and isinstance(target, str):
             floor_alias = (any(target == f'{area}_floor' for area in area_ids)
                            and re.search(r'바닥|지면|\b(?:floor|ground)\b', proof, re.I))
@@ -97,6 +130,20 @@ def repair_source_event_targets(direction, area_ids, source):
                     event['target'] = 'camera'
                     changes.append({'eventId': event.get('eventId'), 'before': before, 'after': 'turn',
                                     'reason': 'source_body_turn_to_camera', 'sourceQuote': proof})
+    if late_acquisitions and isinstance(direction.get('initialOwnership'), list):
+        opening = mask_dialogue(cards[0]['text'])
+        retained = []
+        for row in direction['initialOwnership']:
+            pair = (row.get('owner'), row.get('prop')) if isinstance(row, dict) else (None, None)
+            proof = row.get('evidence') if isinstance(row, dict) else None
+            if (pair in late_acquisitions and proof and not source_quote_match(proof, opening)
+                    and source_pickup_use(objects[pair[1]], proof, require_use=False)
+                    and any(source_quote_match(proof, mask_dialogue(card['text'])) for card in cards[1:])):
+                changes.append({'reason': 'explicit_later_pickup_not_initial_ownership',
+                                'subject': pair[0], 'target': pair[1], 'sourceQuote': proof})
+            else:
+                retained.append(row)
+        direction['initialOwnership'] = retained
     return changes
 
 
@@ -125,8 +172,63 @@ def remove_foreign_card_beats(direction, source):
     return changes
 
 
-def attach_event_actions(direction, *, source=None):
-    """Project event-owned actions into their authored beat without inferring new actions."""
+# Use execution capabilities to filter object kinds. These source patterns
+# authorize conservative recovery of a missing operation target.
+_OPERATION_TARGET_EVIDENCE = {
+    'turn_page': r'(?:책장|페이지|쪽)\s*(?:을|를|이|가)?[^.!?\n]{0,18}넘|\b(?:turn|flip)\w*[^.!?\n]{0,20}\bpages?\b',
+    'close_book': r'(?:책|책자|메뉴판)(?:을|를)?\s*(?:덮|닫)|\bclos\w*[^.!?\n]{0,20}\b(?:book|menu)\b',
+    'drink': r'마시|마신|\b(?:drink\w*|sip\w*)\b',
+    'pour': r'따르|따른|붓|\bpour\w*\b',
+    'eat': r'먹|한입|\b(?:eat\w*|bite\w*)\b',
+    'open_door': r'열|\bopen\w*\b',
+    'close_door': r'닫|\bclos\w*\b',
+    'open_drawer': r'열|\bopen\w*\b',
+    'close_drawer': r'닫|\bclos\w*\b',
+}
+
+
+def _missing_operation_targets(verb, quote, objects, kinds):
+    from ..resources.scene_props import CATALOG, scene_prop_key
+
+    pattern = _OPERATION_TARGET_EVIDENCE.get(verb)
+    if not pattern:
+        return []
+    compatible = []
+    for row in objects.values():
+        if row.get('kind') != 'prop' or row.get('geometryRole') == 'region':
+            continue
+        key = scene_prop_key(row)
+        role = row.get('role')
+        if not key and 'propType' not in row and isinstance(role, str) and role in CATALOG:
+            key = role
+        if key in kinds:
+            compatible.append((row, key))
+    candidates = set()
+    for clause in re.split(r'[.!?。\n]', quote):
+        if (not re.search(pattern, clause, re.I)
+                or re.search(r'않|말고|금지|\b(?:not|never|without)\b', clause, re.I)):
+            continue
+        # An exact object name is stronger than a generic catalog alias.
+        exact = []
+        for row, key in compatible:
+            label = row.get('label') or ''
+            aliases = {name.casefold() for name in CATALOG[key][0]}
+            if (re.search(r'(?<![\w-])' + re.escape(row['id']) + r'(?![\w-])', clause)
+                    or label and label.casefold() not in aliases and re.search(
+                        r'(?<![\w-])' + re.escape(label) + r'(?![A-Za-z0-9_-])', clause, re.I)):
+                exact.append(row['id'])
+        if exact:
+            candidates.update(exact)
+        elif verb == 'turn_page':
+            # "Turns a page" identifies the class, without naming a title.
+            candidates.update(row['id'] for row, _ in compatible)
+        else:
+            candidates.update(row['id'] for row, _ in compatible if _mentions_entity(clause, row))
+    return sorted(candidates)
+
+
+def attach_event_actions(direction, *, source=None, registry=None, adjustments=None, strict_prop_events=False):
+    """Project event actions; resolve missing operation targets only with unique evidence."""
     by_card = {}
     for beat in direction.get('beats', []):
         if isinstance(beat, dict) and type(beat.get('card', 0)) is int:
@@ -134,7 +236,16 @@ def attach_event_actions(direction, *, source=None):
             by_card.setdefault(beat.get('card', 0), []).append(beat)
     from ..scene.scene_intent import source_quote_match
 
+    from ..resources.scene_interaction import _OPERATION_KINDS
+
     cards = (source_scene_sections(source) or [{'text': source}]) if source else []
+    objects = {row['id']: row for row in (registry or {}).get('objects', ())}
+    scene_objects = {row['id']: row for row in direction.get('subjects', ())
+                     if isinstance(row, dict) and isinstance(row.get('id'), str) and row.get('label')}
+    if registry is None:
+        objects = scene_objects
+    from .semantic_prop_actions import VERBS
+
     issues = []
     for event in direction.get('eventStates') or []:
         if not isinstance(event, dict):
@@ -151,7 +262,8 @@ def attach_event_actions(direction, *, source=None):
         for action in actions:
             slot = action.get('beatIndex') if isinstance(action, dict) else None
             subject = (action.get('subject') or event.get('actor')) if isinstance(action, dict) else None
-            if (cards and type(slot) is int and slot > 0 and len(by_card.get(card, ())) == 1
+            if (not strict_prop_events
+                    and cards and type(slot) is int and slot > 0 and len(by_card.get(card, ())) == 1
                     and subject == event.get('actor')):
                 issues.append({'eventId': ident, 'reason': 'unambiguous_local_beat_recovered',
                                'sourceCard': card, 'before': slot, 'after': 0})
@@ -163,7 +275,27 @@ def attach_event_actions(direction, *, source=None):
                 continue
             beat = by_card[card][slot]
             projected = {**{key: value for key, value in action.items() if key != 'beatIndex'}, 'subject': subject}
-            if 'target' not in projected and event.get('target') is not None:
+            verb = projected['action']
+            if verb in VERBS:
+                issues.append({'eventId': ident, 'reason': 'uncompiled_custody_action', 'action': verb})
+                continue
+            kinds = _OPERATION_KINDS.get(verb)
+            if cards and kinds and not projected.get('target'):
+                if strict_prop_events:
+                    issues.append({'eventId': ident, 'reason': 'operation_target_missing', 'action': verb})
+                    continue
+                candidates = _missing_operation_targets(verb, event['sourceQuote'], objects, kinds)
+                detail = {'eventId': ident, 'sourceCard': card, 'action': verb,
+                          'subject': subject, 'sourceQuote': event['sourceQuote']}
+                if len(candidates) != 1 or candidates[0] not in scene_objects:
+                    issues.append({**detail, 'reason': 'operation_target_unresolved', 'candidates': candidates})
+                    continue
+                projected['target'] = candidates[0]
+                action['target'] = candidates[0]
+                if adjustments is not None:
+                    adjustments.append({**detail, 'reason': 'source_operation_target_recovered',
+                                        'target': candidates[0]})
+            elif not strict_prop_events and 'target' not in projected and event.get('target') is not None:
                 projected['target'] = event['target']
             if not isinstance(beat.get('actions'), list):
                 beat['actions'] = []
@@ -261,6 +393,7 @@ def source_expectations(source, registry, events):
 
 def bind_events(events, actions, initial=()):
     """Consume distinct implementing actions in execution order and carry their state forward."""
+    from .semantic_prop_actions import VERBS
     claimed = set()
     ordered = []
     issues = []
@@ -273,7 +406,22 @@ def bind_events(events, actions, initial=()):
                 continue
             if 'eventIds' in action and ident not in (action.get('eventIds') or ()):
                 continue
-            if (action.get('subject') != event['actor']
+            if event.get('action') in VERBS:
+                ownership = {'acquire': 'keep', 'handover': 'transfer', 'put_down': 'release'}[event['action']]
+                steps = [step for step in event.get('actions') or ()
+                         if step.get('action') == 'hold' and step.get('ownership') == ownership
+                         and step.get('target') == event.get('target')]
+                if not any(all(action.get(key) == step.get(key) for key in
+                               ('subject', 'action', 'target', 'hand', 'ownership', 'releaseTarget'))
+                           for step in steps):
+                    continue
+            elif event.get('actions'):
+                if not any(action.get('subject') == (step.get('subject') or event['actor'])
+                           and action.get('action') == step.get('action')
+                           and action.get('target') == step.get('target')
+                           for step in event['actions'] if isinstance(step, dict)):
+                    continue
+            elif (action.get('subject') != event['actor']
                     or action.get('action') not in (event.get('acceptableActions') or [event['action']])
                     or event.get('target') is not None and action.get('target') != event['target']):
                 continue
@@ -314,6 +462,8 @@ def restore_unambiguous_postures(events, direction):
         if any(row.get('subject') == event['actor'] and action_channel(row.get('action')) == 'posture'
                for row in actions):
             continue
+        if any(event['eventId'] in (row.get('eventIds') or ()) for _, row in direction_actions(direction)):
+            continue  # A conflicting semantic ID must not be attached to a second action.
         actions.append(dict(subject=event['actor'], action=options[0], target=None, role='performer', yaw=None, eventIds=[event['eventId']]))
         changes.append(dict(eventId=event['eventId'], action=options[0], sourceCard=event['sourceCard']))
     return changes
@@ -407,6 +557,24 @@ def assess_states(authored, expected, direction, source, registry, *, area_ids=(
             accepted.append({'startState': inherited_start, **row, 'acceptableActions': (required or {}).get('acceptableActions')})
     bindings, binding_issues = bind_events(accepted, direction_actions(direction), direction.get('initialOwnership') or ())
     issues.extend(binding_issues)
+    if sparse:
+        for requirement in expected:
+            if requirement['eventId'] in represented:
+                continue
+            for authored_event in accepted:
+                if authored_event['eventId'] not in bindings or authored_event['sourceCard'] != requirement['sourceCard']:
+                    continue
+                proof = authored_event['sourceQuote']
+                if not (source_quote_match(requirement['sourceQuote'], proof)
+                        or source_quote_match(proof, requirement['sourceQuote'])):
+                    continue
+                matches = [step for step in authored_event.get('actions') or ()
+                           if (step.get('subject') or authored_event.get('actor')) == requirement['actor']
+                           and step.get('action') in (requirement.get('acceptableActions') or [requirement['action']])
+                           and (requirement.get('target') is None or step.get('target') == requirement['target'])]
+                if matches:
+                    represented.add(requirement['eventId'])
+                    break
     issues.extend({'eventId': row['eventId'], 'reason': 'required_event_state_missing'}
                   for row in expected if row['eventId'] not in represented)
     return {'status': 'issues_found' if issues else 'verified' if accepted else 'no_events', 'bindings': bindings, 'expected': expected,

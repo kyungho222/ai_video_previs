@@ -429,7 +429,8 @@ Python executes the selected camera subjects. close crops to upper/head geometry
 full frames whole subjects, wide leaves more space. Python measures actual animated geometry.
 locked fixes camera for the interval, track follows subjects, orbit interpolates azimuth toward
 end_azimuth, pan keeps camera position fixed and rotates to follow moving focus subjects,
-push moves closer without cropping. Azimuth 0 looks from +Y at the subject's front;
+push and pull translate at fixed focal length. zoom_in and zoom_out change focal length at a fixed position.
+Azimuth 0 looks from +Y at the subject's front;
 90 looks from +X. With default yaw 0 and no explicit user camera direction, set
 azimuth=end_azimuth=0 in every scene and do not use orbit. For rotated subjects,
 align the camera with their actual front (azimuth=-yaw), not a fixed world side.

@@ -25,7 +25,10 @@ button:disabled { opacity: .55; cursor: wait; }
 .job:empty { display: none; }
 .design-score { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 24px; margin-bottom: 12px; padding: 12px 16px; background: #0f1724; border: 1px solid #526988; border-radius: 8px; }
 .design-score[hidden] { display: none; }
-#design-score-value { display: block; color: #a9c8ff; font-size: 1.55rem; }
+#design-score-heading { flex-basis: 100%; margin: 0; }
+#design-score-values { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 12px; width: 100%; margin: 0; }
+#design-score-values dt { color: #bfd0e7; font-size: .85rem; }
+#design-score-values dd { margin: 3px 0 0; color: #a9c8ff; font-size: 1.15rem; font-weight: 600; }
 .design-score p { margin: 4px 0; }
 .design-score-note { color: #bfd0e7; font-size: .85rem; }
 details { border-top: 1px solid #32445e; padding: 11px 0; }
