@@ -1,6 +1,7 @@
 """Durable, read-only console history grouped by the source previs job."""
 
 from contextlib import contextmanager
+from itertools import islice
 import json
 from pathlib import Path
 import re
@@ -259,13 +260,18 @@ class UsageHistory:
         source = video['source']
         return source.get('jobId') or source.get('uploadedId') or source.get('recoveredId')
 
-    def list_records(self, service, manager, *, offset=0, limit=20, hidden=False):
+    def list_records(self, service, manager, *, offset=0, limit=20, hidden=False, without_completed_video=False):
         self.sync(service,manager)
+        query = ('SELECT job_id,data,created FROM history_jobs WHERE '
+                 'EXISTS(SELECT 1 FROM history_hidden h WHERE h.job_id=history_jobs.job_id)=? '
+                 'ORDER BY created DESC,job_id')
         with self.db() as db:
-            rows = db.execute('SELECT job_id,data,created FROM history_jobs WHERE '
-                              'EXISTS(SELECT 1 FROM history_hidden h WHERE h.job_id=history_jobs.job_id)=? '
-                              'ORDER BY created DESC,job_id LIMIT ? OFFSET ?',
-                              (int(hidden),limit+1,offset)).fetchall()
+            if without_completed_video:
+                cursor = db.execute(query, (int(hidden),))
+                matches = self._rows_without_completed_video(cursor, manager)
+                rows = list(islice(matches, offset, offset + limit + 1))
+            else:
+                rows = db.execute(query + ' LIMIT ? OFFSET ?', (int(hidden), limit + 1, offset)).fetchall()
         videos = manager.store.for_sources([row['job_id'] for row in rows[:limit]])
         items = []
         for row in rows[:limit]:
@@ -277,10 +283,19 @@ class UsageHistory:
             record['appliedPrompt'] = plan.get('prompt_markdown') if isinstance(plan,dict) else None
             record['previs'] = self.media(record,service,manager)
             record['videos'] = [self.video_summary(v, service) for v in videos
-                                if self.source_id(v) == record['jobId'] and v['state'] == 'completed'
-                                and not v['metadata'].get('outputDeleted')]
+                                if self.source_id(v) == record['jobId'] and self._retained_completed_video(v)]
             items.append(record)
         return {'items':items,'nextOffset':offset+limit if len(rows)>limit else None}
+
+    @staticmethod
+    def _retained_completed_video(video):
+        return video['state'] == 'completed' and not video['metadata'].get('outputDeleted')
+
+    def _rows_without_completed_video(self, cursor, manager):
+        while rows := cursor.fetchmany(100):
+            completed_sources = {self.source_id(video) for video in manager.store.for_sources(
+                [row['job_id'] for row in rows]) if self._retained_completed_video(video)}
+            yield from (row for row in rows if row['job_id'] not in completed_sources)
 
     def production_details(self, job_id, service, manager, *, tenant=None):
         self.sync(service, manager)

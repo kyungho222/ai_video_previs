@@ -287,9 +287,11 @@ def create_api_router(*, root=DEFAULT_ROOT, python_client=None, agent=None, tran
             raise HTTPException(500, detail='공간 가이드 샘플을 저장하지 못했습니다.') from None
 
     @router.get("/api/usage-history")
-    async def usage_history(offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100), hidden: bool = False):
+    async def usage_history(offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100),
+                            hidden: bool = False, without_completed_video: bool = False):
         return await asyncio.to_thread(service.usage_history.list_records, service, video_router.manager,
-                                       offset=offset, limit=limit, hidden=hidden)
+                                       offset=offset, limit=limit, hidden=hidden,
+                                       without_completed_video=without_completed_video)
 
     @router.post('/api/usage-history/videos/delete')
     async def delete_generated_videos(body: HistoryDeleteRequest):

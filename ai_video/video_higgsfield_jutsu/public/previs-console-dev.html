@@ -31,7 +31,7 @@ h1{font-size:21px;margin:3px 0}
 .console-view{display:flex;flex-direction:column;flex:1;min-height:0}.console-view[hidden],#usage-history-panel[hidden]{display:none}
 .console-tabs{flex-shrink:0}.console-tabs button{padding:8px 16px}
 #usage-history-panel{flex:1;min-height:0;overflow:auto;padding:18px 20px}
-.usage-history-toolbar{display:flex;align-items:center;gap:14px;margin-bottom:16px}.usage-history-toolbar span{font-size:13px;color:#adc0d9}
+.usage-history-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:14px;margin-bottom:16px}.usage-history-toolbar span{font-size:13px;color:#adc0d9}
 #usage-history-records{display:grid;gap:18px}.usage-history-record{padding:16px;border:1px solid #344155;border-radius:10px;background:#18212e}
 .usage-history-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px}.usage-history-heading h2{padding:0;border:0;font-size:14px;overflow-wrap:anywhere}.usage-history-heading span{font-size:12px;color:#adc0d9}
 .usage-history-grid{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,6fr);grid-template-areas:"previs generated" "prompts generated";grid-template-rows:auto 1fr;align-items:start;gap:18px;margin-bottom:14px}.usage-history-previs{grid-area:previs}.usage-history-prompts{grid-area:prompts}.usage-history-generated{grid-area:generated}.usage-history-grid section{min-width:0}.usage-history-grid h3{font-size:14px;margin:0 0 10px}.usage-history-grid h4{font-size:12px;color:#adc0d9;margin:12px 0 6px}
@@ -375,7 +375,7 @@ tabs.forEach((tab, index) => {
 });
 
 const [{initUsageHistory}, {renderVideoValidation}, {createApiClient}, {initPrevis, bindPrevisChatModel, bindUsageDatabaseToggle}] = await Promise.all([
-  import(apiBase + '/usage-history.js?v=history-member-id'),
+  import(apiBase + '/usage-history.js?v=history-video-filter'),
   import(apiBase + '/video-validation.js?v=20261214-frame-layout'),
   import(apiBase + '/api-client.js?v=shared-console-api'),
   import(apiBase + '/previs-console.js?v=remove-previs-upload')
@@ -476,7 +476,7 @@ const previs = initPrevis({request, apiUrl, renderVideoValidation, localConsole,
 activatePrevis = previs.activateWorkspace;
 if (document.querySelector('[data-console-view="chat"][aria-selected="true"]')) activatePrevis();
 activateHistory = initUsageHistory({request, apiUrl, openHistoryJob:previs.openHistoryJob,
-  openVideoJob:previs.openVideoJob, storageScope:devConsole ? 'development' : ''});
+  openVideoJob:previs.openVideoJob, storageScope:devConsole ? 'development' : '', allowVideoFilter:localConsole});
 if (document.querySelector('[data-console-view="history"][aria-selected="true"]')) activateHistory();
 
 void import(apiBase + '/shortform.js?v=console-screenplay')

@@ -1,4 +1,4 @@
-export function initUsageHistory({request, apiUrl, openHistoryJob, storageScope = ''}) {
+export function initUsageHistory({request, apiUrl, openHistoryJob, storageScope = '', allowVideoFilter = false}) {
   const records = document.getElementById('usage-history-records');
   const status = document.getElementById('usage-history-status');
   const refresh = document.getElementById('usage-history-refresh');
@@ -7,6 +7,8 @@ export function initUsageHistory({request, apiUrl, openHistoryJob, storageScope 
   let deleting = false;
   let nextOffset = null;
   let showHidden = false;
+  const withoutVideo = document.createElement('input');
+  withoutVideo.type = 'checkbox';
   const batchStorageKey = 'usageHistory.deletionBatches' + (storageScope ? ':' + storageScope : '');
   let deletionBatches = new Map();
   try {
@@ -30,6 +32,11 @@ export function initUsageHistory({request, apiUrl, openHistoryJob, storageScope 
   const deleteVideos = document.createElement('button');
   deleteVideos.type = 'button';
   hiddenView.after(selectLabel, bulkDelete, deleteVideos);
+  if (allowVideoFilter) {
+    const videoFilter = document.createElement('label');
+    videoFilter.append(withoutVideo, document.createTextNode(' 완성 영상 없는 기록만'));
+    hiddenView.after(videoFilter);
+  }
 
   const productionSearch = document.createElement('form');
   const productionInput = document.createElement('input');
@@ -89,6 +96,7 @@ export function initUsageHistory({request, apiUrl, openHistoryJob, storageScope 
   }
 
   function updateSelection() {
+    withoutVideo.disabled = deleting || loading;
     const inputs = selections();
     const pending = new Set([...deletionBatches.values()].flat());
     for (const input of inputs) {
@@ -441,13 +449,16 @@ export function initUsageHistory({request, apiUrl, openHistoryJob, storageScope 
     more.disabled = true;
     status.textContent = '사용기록을 불러오는 중…';
     try {
-      const data = await request('/api/usage-history?offset=' + (reset ? 0 : nextOffset) + '&limit=20&hidden=' + showHidden);
+      const params = new URLSearchParams({offset: reset ? 0 : nextOffset, limit: 20, hidden: showHidden});
+      if (withoutVideo.checked) params.set('without_completed_video', 'true');
+      const data = await request('/api/usage-history?' + params);
       if (reset) records.replaceChildren();
       for (const item of data.items) records.append(card(item));
       nextOffset = data.nextOffset;
       more.hidden = nextOffset === null;
-      status.textContent = (records.children.length ? records.children.length + '개 기록' :
-        (showHidden ? '숨긴 기록이 없습니다.' : '표시할 사용기록이 없습니다.'));
+      status.textContent = records.children.length ? records.children.length + '개 기록' :
+        withoutVideo.checked ? '완성 영상 없는 기록이 없습니다.' :
+        showHidden ? '숨긴 기록이 없습니다.' : '표시할 사용기록이 없습니다.';
     } catch (error) {
       status.textContent = '사용기록을 불러오지 못했습니다. ' + error.message;
     } finally {
@@ -460,6 +471,12 @@ export function initUsageHistory({request, apiUrl, openHistoryJob, storageScope 
   }
 
   refresh.addEventListener('click', () => void load(true));
+  withoutVideo.addEventListener('change', () => {
+    records.replaceChildren();
+    nextOffset = null;
+    more.hidden = true;
+    void load(true);
+  });
   hiddenView.addEventListener('click', () => {
     showHidden = !showHidden;
     hiddenView.textContent = showHidden ? '일반 기록 보기' : '숨긴 기록 보기';
